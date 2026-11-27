@@ -10,7 +10,7 @@ use crate::places::Place;
 /// The setting the changed keys are saved under.
 pub const SETTING_KEY: &str = "shortcuts";
 
-/// Keys the app keeps for itself: F12 writes a note for Claude, Tab moves between boxes and buttons, and the arrow keys
+/// Keys the app keeps for itself: F12 writes a note, Tab moves between boxes and buttons, and the arrow keys
 /// move through the lists ([`list_keys`]).
 pub const KEPT: [&str; 7] = ["F12", "Tab", "Shift+Tab", "Up", "Down", "Left", "Right"];
 

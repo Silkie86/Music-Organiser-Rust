@@ -2,24 +2,29 @@
 //! Developer (the beta checklist, the self-check, where the logs are, the made-up activity card); a tester's hides it,
 //! along with the daily self-check that marks that checklist.
 //!
-//! A copy the launcher built (not put in by the installer) is always his: testers only ever use the installer. It
-//! also keeps the `developer` setting, so his installed copy, which shares his data folder, shows the tab too.
+//! Testers only get the release workflow's build (it sets `MO_RELEASE` when it builds, on every system). Any other
+//! build (the launcher's, cargo's) is Solomon's, and it keeps the `developer` setting in the data folder, so his
+//! copy of a release, which shares that data folder, shows the tab too. Copying or moving a release's .exe changes
+//! nothing: it's still a release build.
 
 use std::sync::OnceLock;
 
-/// The setting that says this data folder is Solomon's: "1" once a launcher build has run on it.
+/// The setting that says this data folder is Solomon's: "1" once a build of his own has run on it.
 pub const SETTING_KEY: &str = "developer";
+
+/// Whether this is the release workflow's build, the one testers get.
+pub const RELEASE_BUILD: bool = !env!("MO_RELEASE").is_empty();
 
 static ON: OnceLock<bool> = OnceLock::new();
 
-/// Whether the Developer parts show, from whether this copy was installed and the `developer` setting.
-pub fn decide(installed: bool, saved: Option<&str>) -> bool {
-    !installed || saved == Some("1")
+/// Whether the Developer parts show, from whether this is a release build and the `developer` setting.
+pub fn decide(release_build: bool, saved: Option<&str>) -> bool {
+    !release_build || saved == Some("1")
 }
 
-/// Whether a run should keep the `developer` setting now: a launcher build on a data folder that hasn't got it yet.
-pub fn keeps_setting(installed: bool, saved: Option<&str>) -> bool {
-    !installed && saved != Some("1")
+/// Whether a run should keep the `developer` setting now: a build of Solomon's own on a data folder without it.
+pub fn keeps_setting(release_build: bool, saved: Option<&str>) -> bool {
+    !release_build && saved != Some("1")
 }
 
 /// Fixes the answer for this run, once, at the start. Later calls change nothing.
@@ -37,15 +42,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_installed_copy_without_the_setting_is_a_testers() {
-        // A launcher build: always Solomon's, and it keeps the setting for his installed copy.
+    fn only_a_release_build_without_the_setting_is_a_testers() {
+        // A build of Solomon's own: always his, and it keeps the setting for his copy of a release.
         assert!(decide(false, None));
         assert!(keeps_setting(false, None));
         assert!(!keeps_setting(false, Some("1")));
-        // His installed copy, on the data folder a launcher build has marked.
+        // His copy of a release, on the data folder his own build has marked.
         assert!(decide(true, Some("1")));
         assert!(!keeps_setting(true, Some("1")));
-        // A tester's: installed, on a data folder no launcher build has run on.
+        // A tester's: a release build on a data folder none of his builds has run on.
         assert!(!decide(true, None));
         assert!(!decide(true, Some("0")));
         assert!(!keeps_setting(true, None));

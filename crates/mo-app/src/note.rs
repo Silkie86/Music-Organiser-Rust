@@ -1,4 +1,4 @@
-//! F12 anywhere in the app: a note to Claude about what's on screen, saved with a picture of the window and the
+//! F12 anywhere in the app: a note (for Claude on Solomon's copy, for him from a beta tester) about what's on screen, saved with a picture of the window and the
 //! app's last log lines in `notes\` in the app's data folder, the same as the C# app. Claude reads that folder from
 //! Solomon's PC, so a test at home needs no copying out.
 //!

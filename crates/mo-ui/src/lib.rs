@@ -225,7 +225,7 @@ fn connect_finder(app: &AppWindow, shortcuts: &Shortcuts, feed: &Feed) {
     finder_pages(app, shortcuts);
     finder::add_source(app, "settings", std::sync::Arc::new(mo_app::finder::settings()));
     finder::on_open(mo_app::finder::Kind::Setting, |app, hit, _| {
-        let Some(tab) = mo_app::settings::Tab::ALL.into_iter().find(|t| t.name() == hit.id) else { return false };
+        let Some(&tab) = mo_app::settings::Tab::shown().iter().find(|t| t.name() == hit.id) else { return false };
         settings::open_on(app, tab);
         true
     });
@@ -553,7 +553,7 @@ fn coming(place: Place) -> &'static str {
             "The biggest ways to free disk space, across plugins, songs, spare copies and duplicates. Built in phase 4."
         }
         Place::Backup => "A lean copy of your music on another drive.",
-        Place::Settings => "General, Folders, DAWs, Shortcuts and Developer. Filled in as each page arrives.",
+        Place::Settings => "General, Folders, DAWs and Shortcuts. Filled in as each page arrives.",
     }
 }
 

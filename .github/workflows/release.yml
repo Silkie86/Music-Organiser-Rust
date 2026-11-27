@@ -156,7 +156,10 @@ jobs:
           shared-key: dist
           save-if: ${{ github.event_name == 'push' || inputs.release }}
       - name: Build the app (dist)
-        # --locked: exactly the libraries Cargo.lock names, the ones CI tested.
+        # --locked: exactly the libraries Cargo.lock names, the ones CI tested. MO_RELEASE marks the copy testers get:
+        # it hides Settings > Developer unless the data folder is Solomon's (mo_app::developer).
+        env:
+          MO_RELEASE: "1"
         run: cargo build --locked --profile dist -p mo-ui --bin music-organiser
       - name: Build the CLAP plugin (dist)
         run: cargo build --locked --profile dist -p mo-plugin

@@ -1064,6 +1064,11 @@ fn change(key: &str, value: &str) {
 /// Marks this data folder as Solomon's (`mo_app::developer`), so his installed copy shows Settings › Developer too.
 pub fn keep_developer() {
     change(mo_app::developer::SETTING_KEY, "1");
+    // A run that can't write its settings keeps the mark only until it closes: say so, as his copy of a release would
+    // then hide the tab.
+    if PAGE.with(|p| p.borrow().as_ref().is_some_and(|p| !p.writable)) {
+        log::warning("Settings", "This data folder couldn't be marked as yours: the settings can't be saved this run");
+    }
 }
 
 /// A setting as it stands: this app's change, else the C# app's choice (for the pages that remember things). Before
@@ -2328,7 +2333,6 @@ fn show(app: &AppWindow) {
     });
 }
 
-/// A Developer fact's button: open its folder, or show this run's log in its folder.
 /// Opens one of the app's own folders (notes, logs), made first if nothing has been saved in it yet.
 fn open_own_folder(dir: &Path) {
     let Some(feed) = PAGE.with(|p| p.borrow().as_ref().map(|p| p.feed.clone())) else { return };
@@ -2338,6 +2342,7 @@ fn open_own_folder(dir: &Path) {
     crate::files::open_folder(&feed, &dir.display().to_string());
 }
 
+/// A Developer fact's button: open its folder, or show this run's log in its folder.
 fn open_fact(i: i32) {
     let found = PAGE.with(|p| {
         let p = p.borrow();

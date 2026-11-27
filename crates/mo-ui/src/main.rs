@@ -127,12 +127,12 @@ fn main() -> Result<(), slint::PlatformError> {
         mo_library::list_copy::keep(&library, &data.join(mo_library::list_copy::FILE_NAME));
     }
     let (settings, writable) = mo_ui::settings::load(&data, &library);
-    // Solomon's own copy shows Settings › Developer; a beta tester's (installed, on a data folder no launcher build has
-    // run on) doesn't.
-    let installed = std::env::current_exe().is_ok_and(|exe| mo_app::update::installed(&exe));
+    // Solomon's own copy shows Settings › Developer; a beta tester's (a release build, on a data folder none of his own
+    // builds has run on) doesn't.
+    let release = mo_app::developer::RELEASE_BUILD;
     let developer_saved = settings.get(mo_app::developer::SETTING_KEY);
-    mo_app::developer::set(mo_app::developer::decide(installed, developer_saved));
-    let keep_developer = mo_app::developer::keeps_setting(installed, developer_saved);
+    mo_app::developer::set(mo_app::developer::decide(release, developer_saved));
+    let keep_developer = mo_app::developer::keeps_setting(release, developer_saved);
     let shortcuts = Shortcuts::from_setting(settings.get(mo_app::shortcuts::SETTING_KEY));
     // Settings' pace: how many low-priority threads background work gets, from now until the app closes.
     let pace = Pace::from_setting(settings.get(mo_app::app_settings::PACE_KEY));
