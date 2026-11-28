@@ -764,6 +764,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         save_narrow(&window, &out, name)?;
     }
     sounds.invoke_pick_view(0);
+    edit_narrow_shots(&app, &window, &out)?;
     app.set_place(Place::Songs.index() as i32);
 
     // The song panel, on the first song, on Overview and on Plugins.
@@ -5004,9 +5005,10 @@ fn part_shots(
     Ok(())
 }
 
-/// The Edit strip (E) along the bottom of Sounds (the 1.1 plan's light sample edits, mock-up 8): opened on a made-up
-/// drum loop with a fade in, a fade out and a normalise made, and two beats of it picked. Undo and redo step through
-/// the edits, and Esc lets the part go, then closes the strip.
+/// The Edit strip (E) along the bottom of Sounds (the 1.1 plan's light sample edits; its look is mock-up 12): opened
+/// on a made-up drum loop with a fade in, a fade out and a normalise made, and two beats of it picked and playing.
+/// Undo and redo step through the edits, and Esc lets the part go, then closes the strip. Then its other looks
+/// (mock-up 14), and its Slices.
 fn edit_shots(
     app: &mo_ui::AppWindow,
     window: &MinimalSoftwareWindow,
@@ -5034,7 +5036,32 @@ fn edit_shots(
     }
     hover(window, -1.0, -1.0);
     capture(window);
+    // The screen is a picture of the waveform, three times as high as the screen itself (as it is, dim and lit).
+    let picture = edit.get_wave_picture().size();
+    if picture.width < 600 || picture.height < 300 || picture.height % 3 != 0 {
+        return Err(format!("sounds-edit.png: the screen's picture is {} by {}", picture.width, picture.height));
+    }
+    // Play: the part plays from its start, and what has played of it is lit behind the play head (nothing really
+    // plays here, so the place it has got to is said by hand: a little over a beat in). Autoplay is on, so picking
+    // the sound played it: that's stopped first, or the strip's Play would only stop it.
+    mo_ui::sounds::stop_on_escape(app);
+    let part_from = f64::from(edit.get_view_from() + edit.get_pick_from() * edit.get_view_seconds());
+    if !mo_ui::sounds::toggle_play(app) || !edit.get_playing() {
+        return Err("sounds-edit.png: Play didn't play the part picked on the strip".into());
+    }
+    mo_ui::sounds::edit_played_for_screens(app, part_from + EDIT_PLAYED);
+    let (lit_from, head) = (edit.get_played_from(), edit.get_played());
+    if (lit_from - edit.get_pick_from()).abs() > 1e-3 || head <= lit_from || head >= edit.get_pick_to() {
+        return Err(format!("sounds-edit.png: the play is lit from {lit_from} to {head}, not inside the part picked"));
+    }
+    if edit.get_level_left() <= 0.0 || edit.get_peak_text().is_empty() {
+        return Err("sounds-edit.png: the meter shows no level as the part plays, or no loudest moment".into());
+    }
     shots.push(("sounds-edit.png".into(), capture(window)));
+    // Play again stops it, and nothing is lit any more.
+    if !mo_ui::sounds::toggle_play(app) || edit.get_playing() || edit.get_played() != 0.0 {
+        return Err("sounds-edit.png: Play again didn't stop the part".into());
+    }
     // Undo takes the last edit back, and redo makes it again.
     mo_ui::sounds::run_action(app, "sounds.editUndo");
     let undone = mo_ui::sounds::edit_state_for_screens().2;
@@ -5068,16 +5095,565 @@ fn edit_shots(
     for _ in 0..tools.len() {
         mo_ui::sounds::run_action(app, "sounds.editUndo");
     }
-    if edit.get_has_edits() || edit.get_can_undo() || !edit.get_can_redo() {
+    if edit.get_has_edits() || edit.get_can_undo() || !edit.get_can_redo() || edit.get_can_save() {
         return Err("sounds-edit.png: with every edit undone, Save copy still has something to save".into());
     }
+    // The edits made again, for the strip's other looks; then all undone again, as the Slices' pictures find it.
+    for _ in 0..tools.len() {
+        mo_ui::sounds::run_action(app, "sounds.editRedo");
+    }
+    edit_look_shots(app, window, shots)?;
+    for _ in 0..MANY_EDITS {
+        if edit.get_can_undo() {
+            mo_ui::sounds::run_action(app, "sounds.editUndo");
+        }
+    }
+    if edit.get_has_edits() || edit.get_can_undo() {
+        return Err("sounds-edit-saved.png: undo didn't take back every edit the strip's looks made".into());
+    }
     data.invoke_card_chosen("sounds.edit".into());
+    slices_shots(app, window, shots)?;
     // As the page was, for the pictures after this one.
     pick_sound(app, 6);
     data.set_played(0.35);
     data.set_tile_played(0.35);
     Ok(())
 }
+
+/// The Edit strip in the narrowest window the app allows, on the drum loop [`edit_shots`] leaves with a long list of
+/// edits: the keys are narrower, the sound's name and the tools that wait for the stretcher give way to them, the
+/// ruler counts every other beat, and the oldest of its four edits' chips run off the left. Then its Slices, whose
+/// choices take a row of their own under the tools.
+fn edit_narrow_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let edit = app.global::<mo_ui::SoundEdit>();
+    let data = app.global::<mo_ui::SoundsData>();
+    let found = (0..64).any(|row| {
+        pick_sound(app, row);
+        data.get_picked().name == EDIT_SOUND
+    });
+    if !found {
+        return Err(format!("sounds-edit-narrow.png: no made-up sound called {EDIT_SOUND} to open the strip on").into());
+    }
+    mo_ui::sounds::stop_on_escape(app);
+    // Its long list of edits taken back, and four made (the strip's own picture's three, then turned down 3 dB: an
+    // edit that isn't the copy saved for that picture), with two beats picked.
+    mo_ui::sounds::edit_for_screens(app, drum_loop(), None, &[]);
+    for _ in 0..MANY_EDITS {
+        if edit.get_can_undo() {
+            mo_ui::sounds::run_action(app, "sounds.editUndo");
+        }
+    }
+    let tools = ["sounds.editFadeIn", "sounds.editFadeOut", "sounds.editNormalise"];
+    mo_ui::sounds::edit_for_screens(app, drum_loop(), None, &tools);
+    for _ in 0..6 {
+        edit.invoke_gain_stepped(-1);
+    }
+    mo_ui::sounds::edit_for_screens(app, drum_loop(), Some((0.25, 0.375)), &[]);
+    let edits = tools.len() + 1;
+    if !edit.get_shown() || edit.get_slicing() || edit.get_chips().row_count() != edits || !edit.get_has_part() {
+        return Err("sounds-edit-narrow.png: the strip isn't open on its four edits with a part picked".into());
+    }
+    if edit.get_saved() || !edit.get_can_save() || edit.get_peak_text() != "\u{2212}3.0" {
+        return Err(format!(
+            "sounds-edit-narrow.png: turned down 3 dB the edit's loudest moment reads \"{}\", or it has no copy to save",
+            edit.get_peak_text()
+        )
+        .into());
+    }
+    hover(window, -1.0, -1.0);
+    save_narrow(window, out, "sounds-edit-narrow.png")?;
+    // In the narrow window the ruler had room for fewer numbers; back in the usual one it counts every beat again.
+    capture(window);
+    if edit.get_ruler().row_count() != 17 {
+        let marks = edit.get_ruler().row_count();
+        return Err(format!("sounds-edit-narrow.png: back in the usual window the ruler has {marks} marks").into());
+    }
+    // The Slices: the part picked let go first, as they cut the whole edit.
+    mo_ui::sounds::escape(app);
+    edit.invoke_tool("sounds.editSlices".into());
+    if !edit.get_slicing() || edit.get_cuts().row_count() < 8 {
+        return Err("sounds-slices-narrow.png: the Slices aren't on".into());
+    }
+    save_narrow(window, out, "sounds-slices-narrow.png")?;
+    // As the page was, for the pictures after these: the Slices off, the edits taken back (each step of the gain is
+    // an undo of its own), the strip closed.
+    edit.invoke_tool("sounds.editSlices".into());
+    for _ in 0..MANY_EDITS {
+        if edit.get_can_undo() {
+            mo_ui::sounds::run_action(app, "sounds.editUndo");
+        }
+    }
+    if edit.get_slicing() || edit.get_has_edits() {
+        return Err("sounds-slices-narrow.png: the strip wasn't left as it was found".into());
+    }
+    data.invoke_card_chosen("sounds.edit".into());
+    mo_ui::sounds::stop_on_escape(app);
+    data.invoke_close_panel();
+    Ok(())
+}
+
+/// How far into the part picked the Edit strip's play has got for its picture (seconds): a little over a beat.
+const EDIT_PLAYED: f64 = 0.58;
+
+/// The Edit strip's waveform on its screen, in the usual window with the strip at its usual height: its left end,
+/// how wide it is, and how far down a waveform at full scale starts (where the fades' handles sit).
+const EDIT_WAVE: (f32, f32, f32) = (255.0, 1088.0, 644.0);
+
+/// How far left the fade out's handle is dragged for its picture.
+const EDIT_FADE_DRAG: f32 = 150.0;
+
+/// The Edit strip's other looks (mock-up 14), on the drum loop with its three edits and no part picked: the original
+/// held, a fade's handle dragged, an edit turned up too loud, and a copy saved.
+fn edit_look_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    shots: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let edit = app.global::<mo_ui::SoundEdit>();
+    hover(window, -1.0, -1.0);
+    let plain = capture(window);
+    // O held (A on the switch): the original is heard and seen, as it was, in grey, lit where it has played.
+    edit.invoke_hear_original(true);
+    mo_ui::sounds::edit_played_for_screens(app, 2.6);
+    if !edit.get_original() || !edit.get_playing() || edit.get_played() <= 0.0 {
+        return Err("sounds-edit-original.png: holding O didn't play the original".into());
+    }
+    capture(window);
+    shots.push(("sounds-edit-original.png".into(), capture(window)));
+    edit.invoke_hear_original(false);
+    if edit.get_original() || edit.get_playing() {
+        return Err("sounds-edit-original.png: letting O go didn't stop the original".into());
+    }
+    // A fade's handle dragged with the mouse: the sound changes shape under it, how it was stays as a faint outline,
+    // and the fade's length counts along beside the handle. Let go, it's one edit, and one step for undo.
+    let (left, wide, top) = EDIT_WAVE;
+    let button = slint::platform::PointerEventButton::Left;
+    let handle = slint::LogicalPosition::new(left + edit.get_fade_out() * wide, top);
+    let to = slint::LogicalPosition::new(handle.x - EDIT_FADE_DRAG, top + 6.0);
+    let was = edit.get_fade_out();
+    window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: handle });
+    window.dispatch_event(slint::platform::WindowEvent::PointerPressed { position: handle, button });
+    window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: to });
+    capture(window);
+    let held = capture(window);
+    let (now, text) = (edit.get_fade_out(), edit.get_fade_text());
+    window.dispatch_event(slint::platform::WindowEvent::PointerReleased { position: to, button });
+    hover(window, -1.0, -1.0);
+    if now >= was || !text.starts_with("Fade out") {
+        return Err(format!(
+            "sounds-edit-fade.png: dragging the fade out's handle from {handle:?} moved it from {was} to {now} and \
+             said \"{text}\"; has it moved?"
+        ));
+    }
+    if !edit.get_fade_text().is_empty() || capture(window) == plain {
+        return Err("sounds-edit-fade.png: the fade's length stayed up once its handle was let go, or no fade".into());
+    }
+    shots.push(("sounds-edit-fade.png".into(), held));
+    mo_ui::sounds::run_action(app, "sounds.editUndo");
+    if (edit.get_fade_out() - was).abs() > 1e-4 {
+        return Err("sounds-edit-fade.png: the fade dragged wasn't one step for undo".into());
+    }
+    // Too loud: turned up 6 dB past full scale, its tops are red, the gain is amber and the meter shows over.
+    for _ in 0..12 {
+        edit.invoke_gain_stepped(1);
+    }
+    if !edit.get_too_loud() || !edit.get_over() || edit.get_peak_text() != "+6.0" {
+        return Err(format!(
+            "sounds-edit-loud.png: 6 dB over full scale reads \"{}\" on the meter (too loud: {}, over: {})",
+            edit.get_peak_text(),
+            edit.get_too_loud(),
+            edit.get_over()
+        ));
+    }
+    capture(window);
+    shots.push(("sounds-edit-loud.png".into(), capture(window)));
+    edit.invoke_gain_reset();
+    if edit.get_too_loud() || edit.get_over() || edit.get_gain_changed() {
+        return Err("sounds-edit-loud.png: the gain put back left the edit too loud".into());
+    }
+    // Saved: the button says so, with the copy's name beside it (nothing is written here). Another edit, and there's
+    // a copy to save again.
+    mo_ui::sounds::run_action(app, "sounds.editSave");
+    if !edit.get_saved() || edit.get_save_note() != "Saved in Edited sounds" || edit.get_save_detail().is_empty() {
+        return Err(format!(
+            "sounds-edit-saved.png: Save copy left the button saying \"{}\" beside \"{}\"",
+            edit.get_save_text(),
+            edit.get_save_note()
+        ));
+    }
+    capture(window);
+    shots.push(("sounds-edit-saved.png".into(), capture(window)));
+    mo_ui::sounds::run_action(app, "sounds.editReverse");
+    if edit.get_saved() || !edit.get_save_note().is_empty() || !edit.get_can_save() {
+        return Err("sounds-edit-saved.png: after another edit the strip still says its copy is saved".into());
+    }
+    Ok(())
+}
+
+/// The Edit strip's Slices (slice to pads, mock-up 9; their look is mock-up 13), on the drum loop the strip's own
+/// picture left picked: cut at its hits, with the fifth slice playing from its pad; then Send's menu; then a send to
+/// Bitwig counting along with its pads filling, and the slices in Bitwig (mock-up 14's last moment). Checked besides:
+/// the pads' second page; a line dragged, taken away and put back; the cuts on the beats; the sensitivity; undo and
+/// redo; the edit's own tools waiting; Esc's steps; and the slicing kept for the sound's next opening. Last, that a
+/// long list of edits doesn't push the strip wider than the page.
+fn slices_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    shots: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let edit = app.global::<mo_ui::SoundEdit>();
+    let data = app.global::<mo_ui::SoundsData>();
+    let cuts = || mo_ui::sounds::edit_slices_for_screens().0;
+    // Where the line of the cut `i` is, from 0 to 1 across the waveform.
+    let line = |i: usize| edit.get_cuts().row_data(i).map(|c| c.at);
+    // How near a line a press takes hold of it: about 5 points of the waveform's width.
+    let within = 0.004;
+    let click_at = |at: f32| {
+        edit.invoke_slice_down(at, within, true);
+        edit.invoke_slice_up(false);
+        // The click plays the slice: stopped, for the pictures.
+        mo_ui::sounds::stop_on_escape(app);
+    };
+    let double_click_at = |at: f32| {
+        edit.invoke_slice_down(at, within, true);
+        edit.invoke_slice_up(false);
+        edit.invoke_slice_down(at, within, true);
+        edit.invoke_slice_double();
+        edit.invoke_slice_up(false);
+        mo_ui::sounds::stop_on_escape(app);
+    };
+    mo_ui::sounds::edit_for_screens(app, drum_loop(), None, &["sounds.editSlices"]);
+    let hits = cuts();
+    if !edit.get_slicing() || hits < 8 || edit.get_cuts().row_count() != hits || edit.get_pads().row_count() != hits {
+        return Err(format!("sounds-slices.png: the Slices aren't on, or cut the drum loop into {hits} slices"));
+    }
+    if edit.get_send_text() != format!("Send {hits} slices") || !edit.get_can_send() {
+        return Err(format!("sounds-slices.png: Send says \"{}\" for {hits} slices", edit.get_send_text()));
+    }
+    // A click in the fifth slice picks it.
+    let (Some(fifth), Some(sixth)) = (line(4), line(5)) else {
+        return Err("sounds-slices.png: the fifth and sixth lines aren't on show".into());
+    };
+    click_at((fifth + sixth) / 2.0);
+    if mo_ui::sounds::edit_slices_for_screens().1 != Some(4)
+        || (edit.get_slice_from() - fifth).abs() > 1e-4
+        || (edit.get_slice_to() - sixth).abs() > 1e-4
+        || !edit.get_has_part()
+    {
+        return Err("sounds-slices.png: a click in the fifth slice didn't pick it".into());
+    }
+    // The strip's foot names it, with how long it is and the pad it goes on; and the drag handle carries it.
+    if edit.get_slice_name() != "Slice 5" || !edit.get_slice_facts().ends_with("pad E1") {
+        let (name, facts) = (edit.get_slice_name(), edit.get_slice_facts());
+        return Err(format!("sounds-slices.png: with the fifth slice picked the foot says \"{name}\", \"{facts}\""));
+    }
+    if edit.get_slice_number() != 5 || edit.get_drag_text() != "Drag slice 5" || !edit.get_can_drag() {
+        return Err(format!(
+            "sounds-slices.png: with the fifth slice picked the handle says \"{}\"",
+            edit.get_drag_text()
+        ));
+    }
+    hover(window, -1.0, -1.0);
+    capture(window);
+    let sliced = capture(window);
+    // The pads: a press on the sixth plays its slice (nothing really plays here, so where it has got to is said by
+    // hand), and the fifth's again; that's the picture, with the slice lit as far as it has played.
+    let playing_from = |pad: (f32, f32), number: i32| {
+        click(window, pad.0, pad.1);
+        let plays = edit.get_playing() && edit.get_slice_number() == number;
+        plays.then(|| f64::from(edit.get_view_from() + edit.get_slice_from() * edit.get_view_seconds()))
+    };
+    if playing_from(SLICES_PAD_6, 6).is_none() || edit.get_slice_name() != "Slice 6" {
+        return Err("sounds-slices.png: a press on the sixth pad didn't play its slice; have the pads moved?".into());
+    }
+    let Some(slice_from) = playing_from(SLICES_PAD_5, 5) else {
+        return Err("sounds-slices.png: a press on the fifth pad didn't play its slice; have the pads moved?".into());
+    };
+    mo_ui::sounds::edit_played_for_screens(app, slice_from + SLICE_PLAYED);
+    let (lit_from, head) = (edit.get_played_from(), edit.get_played());
+    if (lit_from - edit.get_slice_from()).abs() > 1e-3 || head <= lit_from || head >= edit.get_slice_to() {
+        return Err(format!(
+            "sounds-slices.png: the play is lit from {lit_from} to {head}, not inside the fifth slice"
+        ));
+    }
+    hover(window, -1.0, -1.0);
+    capture(window);
+    shots.push(("sounds-slices.png".into(), capture(window)));
+    mo_ui::sounds::stop_on_escape(app);
+    if capture(window) != sliced {
+        return Err("sounds-slices.png: stopped, the strip isn't as it was before its pads were pressed".into());
+    }
+    // More than sixteen slices: the pads have a second page, which a click on its dot turns to, and a slice picked
+    // on the first turns back.
+    if hits > 16 {
+        click(window, SLICES_PAGE_2.0, SLICES_PAGE_2.1);
+        hover(window, -1.0, -1.0);
+        let second = capture(window);
+        if second == sliced {
+            return Err(
+                "sounds-slices.png: a click on the pads' second dot didn't turn their page; has it moved?".into()
+            );
+        }
+        // The first pad there is the seventeenth slice's.
+        if playing_from(SLICES_PAD_1, 17).is_none() {
+            return Err(
+                "sounds-slices.png: on the pads' second page the first pad isn't the seventeenth slice's".into()
+            );
+        }
+        mo_ui::sounds::stop_on_escape(app);
+        click_at((fifth + sixth) / 2.0);
+        hover(window, -1.0, -1.0);
+        if capture(window) != sliced {
+            return Err("sounds-slices.png: the pads' page didn't follow the slice picked back to the first".into());
+        }
+    }
+    // Send's menu, opened with the mouse: above its button, as the strip is at the foot of the window.
+    click(window, SLICES_SEND.0, SLICES_SEND.1);
+    hover(window, -1.0, -1.0);
+    let menu = capture(window);
+    if menu == sliced {
+        return Err("sounds-slices-send.png: Send's menu didn't open; has the button moved?".into());
+    }
+    shots.push(("sounds-slices-send.png".into(), menu));
+    // A click away from it closes it.
+    click(window, SLICES_AWAY.0, SLICES_AWAY.1);
+    hover(window, -1.0, -1.0);
+    if capture(window) != sliced {
+        return Err("sounds-slices-send.png: a click away from Send's menu didn't close it".into());
+    }
+    // Sent to Bitwig, with no slice picked (nothing is written or sent here: how far it has got is said by hand). The
+    // button counts along as the slices are made, and their pads fill.
+    if !mo_ui::sounds::escape(app) || edit.get_slice_number() != 0 {
+        return Err("sounds-slices-sending.png: Esc didn't let the slice picked go".into());
+    }
+    // First a send that couldn't be made (how it ended is said by hand, with words like the link's own): the strip
+    // says so beside Send, in red, over why, and Send is as it was.
+    let not_sent = (
+        "Couldn't send the slices",
+        "Bitwig isn't answering. Check that Bitwig Studio is open, with the DAWmate controller added (Settings > \
+         Controllers > Add controller > DAWmate > DAW link).",
+    );
+    hover(window, -1.0, -1.0);
+    capture(window);
+    let unsent = capture(window);
+    if !mo_ui::sounds::run_action(app, "sounds.editSlicesBitwig") || !edit.get_sending() {
+        return Err("sounds-slices-not-sent.png: Send to Bitwig didn't take the slices".into());
+    }
+    mo_ui::sounds::edit_slices_sent_for_screens(app, Err(not_sent));
+    let said = edit.get_send_note() == not_sent.0 && edit.get_send_detail() == not_sent.1;
+    if !said || edit.get_sending() || edit.get_sent() || !edit.get_can_send() {
+        return Err(format!(
+            "sounds-slices-not-sent.png: with the slices not sent the strip says \"{}\" beside \"{}\"",
+            edit.get_send_note(),
+            edit.get_send_text()
+        ));
+    }
+    hover(window, -1.0, -1.0);
+    capture(window);
+    let failed = capture(window);
+    if failed == unsent {
+        return Err("sounds-slices-not-sent.png: nothing on the strip says the slices weren't sent".into());
+    }
+    shots.push(("sounds-slices-not-sent.png".into(), failed));
+    // Sent again, that's past: this send says how it goes itself.
+    let pads_made = || usize::try_from(edit.get_pads_made()).unwrap_or(usize::MAX);
+    let begun = mo_ui::sounds::run_action(app, "sounds.editSlicesBitwig") && edit.get_sending() && !edit.get_can_send();
+    if !edit.get_send_note().is_empty() {
+        return Err("sounds-slices-sending.png: sent again, the strip still says the slices weren't sent".into());
+    }
+    if !begun || edit.get_send_text() != format!("Making 1 of {hits}") || pads_made() != 0 || !edit.get_pads_making() {
+        return Err(format!("sounds-slices-sending.png: a send just begun says \"{}\"", edit.get_send_text()));
+    }
+    // Another send waits for this one.
+    if mo_ui::sounds::run_action(app, "sounds.editSave") || edit.get_send_text() != format!("Making 1 of {hits}") {
+        return Err("sounds-slices-sending.png: a second send was taken while the first is on its way".into());
+    }
+    let made = SLICES_MADE.min(hits - 1);
+    mo_ui::sounds::edit_slices_made_for_screens(app, made);
+    let along = (edit.get_send_progress() - made as f32 / hits as f32).abs() < 1e-6;
+    if edit.get_send_text() != format!("Making {} of {hits}", made + 1) || pads_made() != made || !along {
+        return Err(format!(
+            "sounds-slices-sending.png: with {made} of {hits} slices made the button says \"{}\", {} along",
+            edit.get_send_text(),
+            edit.get_send_progress()
+        ));
+    }
+    hover(window, -1.0, -1.0);
+    capture(window);
+    shots.push(("sounds-slices-sending.png".into(), capture(window)));
+    // All made: it's Bitwig's turn. Then they're in: the button says so, and can be pressed again.
+    mo_ui::sounds::edit_slices_made_for_screens(app, hits);
+    if edit.get_send_text() != "Waiting for Bitwig" || edit.get_pads_making() || !edit.get_sending() {
+        return Err(format!(
+            "sounds-slices-sent.png: with every slice made the button says \"{}\"",
+            edit.get_send_text()
+        ));
+    }
+    mo_ui::sounds::edit_slices_sent_for_screens(app, Ok(()));
+    let there = !edit.get_sending() && edit.get_sent() && edit.get_can_send() && pads_made() == hits;
+    if !there || edit.get_send_text() != "In Bitwig" {
+        return Err(format!(
+            "sounds-slices-sent.png: with the slices in Bitwig the button says \"{}\"",
+            edit.get_send_text()
+        ));
+    }
+    capture(window);
+    shots.push(("sounds-slices-sent.png".into(), capture(window)));
+    // A line dragged moves its cut; undo puts it back, and redo moves it again.
+    let (Some(third), Some(fourth)) = (line(2), line(3)) else {
+        return Err("sounds-slices.png: the third and fourth lines aren't on show".into());
+    };
+    let to = third + (fourth - third) * 0.4;
+    // The mouse over a line takes hold of it; the lines' mark is what has its shape worked out again.
+    let mark = edit.get_cuts_mark();
+    let held = |at: f32| edit.invoke_slice_near(at, within, edit.get_cuts_mark());
+    if !held(third) || held(to) {
+        return Err("sounds-slices.png: the mouse takes hold of a line where there's none, or of none on one".into());
+    }
+    edit.invoke_slice_down(third, within, true);
+    edit.invoke_slice_move(to, true, true);
+    edit.invoke_slice_up(false);
+    let near = |i: usize, at: f32| line(i).is_some_and(|now| (now - at).abs() < 1e-4);
+    if !near(2, to) || cuts() != hits || !edit.get_can_undo() {
+        return Err("sounds-slices.png: dragging the third line didn't move its cut".into());
+    }
+    if edit.get_cuts_mark() == mark || held(third) || !held(to) {
+        return Err("sounds-slices.png: the mouse's shape didn't follow the line that was dragged".into());
+    }
+    mo_ui::sounds::run_action(app, "sounds.editUndo");
+    let back = near(2, third) && edit.get_can_redo();
+    mo_ui::sounds::run_action(app, "sounds.editRedo");
+    if !back || !near(2, to) {
+        return Err("sounds-slices.png: undo and redo didn't step through the cuts".into());
+    }
+    // A double-click on a line takes it away; one where there's none puts a cut there.
+    double_click_at(to);
+    if cuts() != hits - 1 {
+        return Err("sounds-slices.png: a double-click on a line didn't take it away".into());
+    }
+    double_click_at(third);
+    if cuts() != hits || !near(2, third) {
+        return Err("sounds-slices.png: a double-click between two lines didn't add a cut there".into());
+    }
+    // On the beats: four bars of four, or a cut a bar; and each slice on to the sound's end.
+    edit.invoke_cut_at_picked("Every beat".into());
+    let beats = cuts();
+    edit.invoke_cut_at_picked("Every bar".into());
+    if beats != 16 || cuts() != 4 || edit.get_cut_at() != "Every bar" || edit.get_cut_at_hits() {
+        return Err(format!("sounds-slices.png: on the beats there are {beats} cuts, and {} on the bars", cuts()));
+    }
+    edit.invoke_each_picked("to the sound's end".into());
+    click_at(0.1);
+    if edit.get_each() != "to the sound's end" || (edit.get_slice_to() - 1.0).abs() > 1e-4 {
+        return Err("sounds-slices.png: each slice doesn't run on to the sound's end when asked to".into());
+    }
+    edit.invoke_each_picked("to the next cut".into());
+    // Back at the hits. The sensitivity up takes smaller hits too, and down only the biggest; let go, it's one undo.
+    edit.invoke_cut_at_picked("Hits".into());
+    if cuts() != hits || !edit.get_cut_at_hits() || edit.get_cut_at() != "Hits" {
+        return Err("sounds-slices.png: Cut at Hits didn't put the cuts back at the hits".into());
+    }
+    edit.invoke_sensitivity_moved(1.0);
+    let most = cuts();
+    edit.invoke_sensitivity_moved(0.0);
+    let fewest = cuts();
+    edit.invoke_sensitivity_released(0.0);
+    if most < hits || fewest > hits || fewest == 0 {
+        return Err(format!("sounds-slices.png: the sensitivity gives {fewest}, {hits} and {most} cuts, low to high"));
+    }
+    mo_ui::sounds::run_action(app, "sounds.editUndo");
+    if cuts() != hits || (edit.get_sensitivity() - 0.5).abs() > 1e-6 {
+        return Err("sounds-slices.png: the sensitivity slider let go wasn't one step for undo".into());
+    }
+    // With the Slices on, the edit's own tools wait.
+    let edits = mo_ui::sounds::edit_state_for_screens().2;
+    if mo_ui::sounds::run_action(app, "sounds.editReverse") || mo_ui::sounds::edit_state_for_screens().2 != edits {
+        return Err("sounds-slices.png: an edit's tool worked with the Slices on".into());
+    }
+    // The cuts are back where they were when the slices went to Bitwig, and the button says so again. Save is the
+    // slices' too: to their folder (nothing is written here), and then it says "Saved".
+    if !edit.get_sent() || edit.get_send_text() != "In Bitwig" {
+        return Err("sounds-slices-sent.png: back at the cuts that went to Bitwig, the button doesn't say so".into());
+    }
+    if !mo_ui::sounds::run_action(app, "sounds.editSave") || !edit.get_sending() {
+        return Err("sounds-slices-sent.png: Save with the Slices on didn't send them to their folder".into());
+    }
+    mo_ui::sounds::edit_slices_made_for_screens(app, hits);
+    mo_ui::sounds::edit_slices_sent_for_screens(app, Ok(()));
+    if edit.get_sending() || !edit.get_sent() || edit.get_send_text() != "Saved" {
+        return Err(format!(
+            "sounds-slices-sent.png: with the slices saved the button says \"{}\"",
+            edit.get_send_text()
+        ));
+    }
+    // Esc: the slice picked goes, then the Slices (the strip stays, with the edit's tools), then the strip.
+    click_at((fifth + sixth) / 2.0);
+    if !mo_ui::sounds::escape(app) || mo_ui::sounds::edit_slices_for_screens().1.is_some() || !edit.get_slicing() {
+        return Err("sounds-slices.png: Esc didn't let the slice picked go first".into());
+    }
+    if !edit.get_slice_name().is_empty() || !edit.get_slice_facts().starts_with("Pads C1 to ") {
+        return Err(format!("sounds-slices.png: with no slice picked the foot says \"{}\"", edit.get_slice_facts()));
+    }
+    if edit.get_slice_number() != 0 || edit.get_drag_text() != "Drag a slice" || edit.get_can_drag() {
+        return Err(format!("sounds-slices.png: with no slice picked the handle says \"{}\"", edit.get_drag_text()));
+    }
+    if !mo_ui::sounds::escape(app) || edit.get_slicing() || !edit.get_shown() {
+        return Err("sounds-slices.png: a second Esc didn't turn the Slices off and leave the strip open".into());
+    }
+    // On again, the cuts are as they were left; and closed and opened again, the Slices are still on.
+    edit.invoke_tool("sounds.editSlices".into());
+    edit.invoke_slice_down(third, within, true);
+    edit.invoke_slice_move(to, true, true);
+    edit.invoke_slice_up(false);
+    edit.invoke_tool("sounds.editSlices".into());
+    edit.invoke_tool("sounds.editSlices".into());
+    if !edit.get_slicing() || cuts() != hits || !near(2, to) {
+        return Err("sounds-slices.png: the cuts weren't kept while the Slices were off".into());
+    }
+    data.invoke_card_chosen("sounds.edit".into());
+    mo_ui::sounds::edit_for_screens(app, drum_loop(), None, &[]);
+    if !edit.get_slicing() || cuts() != hits || !near(2, to) {
+        return Err("sounds-slices.png: the sound's slicing wasn't kept for its next opening".into());
+    }
+    edit.invoke_tool("sounds.editSlices".into());
+    // A long list of edits: its chips run off the left of their row, and the strip stays as wide as the page.
+    let margin = |pixels: &[u8]| crop_rgb(pixels, WIDTH, (WIDTH - 20, 0), (20, HEIGHT));
+    hover(window, -1.0, -1.0);
+    let before = margin(&capture(window));
+    for _ in 0..MANY_EDITS {
+        mo_ui::sounds::run_action(app, "sounds.editReverse");
+    }
+    if edit.get_chips().row_count() != MANY_EDITS || margin(&capture(window)) != before {
+        return Err("sounds-edit.png: a long list of edits pushed the Edit strip wider than the page".into());
+    }
+    data.invoke_card_chosen("sounds.edit".into());
+    Ok(())
+}
+
+/// The Edit strip's Send button with the Slices on, at the right end of the strip's foot, and a place on the sound's
+/// name in the strip's row of tools, where a click does nothing but close a menu.
+const SLICES_SEND: (f32, f32) = (1319.0, 854.0);
+const SLICES_AWAY: (f32, f32) = (380.0, 591.0);
+
+/// The Slices' pads, in the usual window with the strip at its usual height: the first (bottom left), the fifth and
+/// the sixth (the row above it), and the second of the dots under them, which turns to their second page.
+const SLICES_PAD_1: (f32, f32) = (1185.0, 788.0);
+const SLICES_PAD_5: (f32, f32) = (1185.0, 740.0);
+const SLICES_PAD_6: (f32, f32) = (1232.0, 740.0);
+const SLICES_PAGE_2: (f32, f32) = (1263.0, 817.0);
+
+/// How far into its slice the play has got for the Slices' picture (seconds): under half of a slice of the drum loop.
+const SLICE_PLAYED: f64 = 0.1;
+
+/// How many slices have their file in the picture of a send counting along: twelve, as mock-up 14 has it.
+const SLICES_MADE: usize = 12;
+
+/// Enough edits that their chips are wider than the Edit strip.
+const MANY_EDITS: usize = 40;
 
 /// The made-up sound the Edit strip's picture opens on: a drum loop at 128 BPM, 7.5 s long (four bars).
 const EDIT_SOUND: &str = "Hats 128";
