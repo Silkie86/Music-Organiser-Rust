@@ -20,7 +20,7 @@ use mo_audio::AudioData;
 use mo_audio::edit::{Edit, Span};
 use mo_audio::hits;
 
-use super::{History, Host, Made, Opened, Strip, carry, play_edit, show, stop, view};
+use super::{History, Host, Made, Opened, SNAP_REACH, Strip, carry, play_edit, show, snaps, stop, view};
 use crate::edit_copy::{self, LEAST_SLICE_SECONDS, MOST_SLICES, Source};
 use crate::{sound_part, to_bitwig};
 
@@ -28,9 +28,9 @@ use crate::{sound_part, to_bitwig};
 pub const SLICES: &str = "sounds.editSlices";
 pub const TO_BITWIG: &str = "sounds.editSlicesBitwig";
 
-/// How much further off than a press takes hold of a line a hit pulls a line to it: 8 px to the press's 5, as a picked
-/// part's edges.
-const SNAP_OVER_HOLD: f64 = 1.6;
+/// How much further off than a press takes hold of a line a hit pulls a line to it: 8 px to the press's 5, as a part's
+/// edges on the card, then as much further as the strip's snap reaches ([`SNAP_REACH`]): 24 px.
+const SNAP_OVER_HOLD: f64 = 1.6 * SNAP_REACH;
 
 /// What the menus call the choices: the cuts at the hits, or on the beats, so many apart; and how far each slice runs.
 const HITS: &str = "Hits";
@@ -119,8 +119,7 @@ impl Slicing {
     /// room for a slice; none when it doesn't move.
     fn moved(&self, cut: usize, to: f64, seconds: f64) -> Option<Slicing> {
         let now = *self.cuts.get(cut)?;
-        let low = if cut == 0 { 0.0 } else { self.cuts[cut - 1] + LEAST_SLICE_SECONDS };
-        let high = self.cuts.get(cut + 1).copied().unwrap_or(seconds) - LEAST_SLICE_SECONDS;
+        let (low, high) = self.room(cut, seconds)?;
         if low > high || !to.is_finite() {
             return None;
         }
@@ -130,6 +129,15 @@ impl Slicing {
             next.cuts[cut] = to;
             next
         })
+    }
+
+    /// Where the cut `cut` may go in a sound `seconds` long: no nearer the cuts either side than the shortest slice
+    /// (the first from the start, the last up to the shortest slice before the end). None for no such cut.
+    fn room(&self, cut: usize, seconds: f64) -> Option<(f64, f64)> {
+        self.cuts.get(cut)?;
+        let low = if cut == 0 { 0.0 } else { self.cuts[cut - 1] + LEAST_SLICE_SECONDS };
+        let high = self.cuts.get(cut + 1).copied().unwrap_or(seconds) - LEAST_SLICE_SECONDS;
+        Some((low, high))
     }
 
     /// With a cut more at `at`; none when there's no room for one there (too near another or the end, or there are
@@ -189,10 +197,11 @@ impl Sliced {
 
 /// A press on the Slices' waveform, while the button is down.
 pub(super) struct Press {
-    /// Where it was, and how near a line counts as on it (seconds into the edit).
+    /// Where it was, and how near a line counts as on it (seconds into the edit); `free` for no snapping to the hits
+    /// (snap to hits off, or Shift held while it's on).
     at: f64,
     within: f64,
-    shift: bool,
+    free: bool,
     on: On,
 }
 
@@ -573,8 +582,8 @@ pub fn each_picked(host: &dyn Host, choice: &str) {
 }
 
 /// A press on the Slices' waveform of the sound `o`, `at` (0 to 1 across what's shown): on a line no further off
-/// than `within`, to drag it; in a slice, to play it or carry it out; `shift` for no snapping to the hits.
-fn press(o: &mut Opened, at: f64, within: f64, shift: bool) {
+/// than `within`, to drag it; in a slice, to play it or carry it out; `free` for no snapping to the hits.
+fn press(o: &mut Opened, at: f64, within: f64, free: bool) {
     let (from, to) = view(o);
     let long = (to - from).max(1e-9);
     let Some((slicing, made)) = now(o) else { return };
@@ -585,14 +594,27 @@ fn press(o: &mut Opened, at: f64, within: f64, shift: bool) {
             slicing.slice_at(at, made.audio.seconds()).map_or(On::Nothing, |slice| On::Slice { slice, carried: false })
         }
     };
-    o.slice_press = Some(Press { at, within, shift, on });
+    o.slice_press = Some(Press { at, within, free, on });
 }
 
 /// A press on the Slices' waveform, `at` (0 to 1 across what's shown), a line within `within` of it taken hold of;
-/// `shift` for no snapping to the hits.
+/// `shift` held or not (the other way round from snap to hits, while it's held).
 pub fn down(strip: &mut Strip, at: f64, within: f64, shift: bool) {
+    let free = !snaps(strip, shift);
     if let Some(o) = strip.sound.as_mut() {
-        press(o, at, within, shift);
+        press(o, at, within, free);
+    }
+}
+
+/// The hits a line dragged (`dragged`), or a cut added, may snap to: for a line, those in the room it has between
+/// the lines either side, so it's never pulled up against one; for a cut, those with room for one, so it never goes
+/// onto a hit that has a line already and does nothing (with the snap's reach three times what it was, that would be
+/// most double-clicks near a line).
+fn free_hits(slicing: &Slicing, made: &Made, dragged: Option<usize>) -> Vec<f64> {
+    let hits = made.all_hits.iter().map(|(hit, _)| *hit);
+    match dragged.and_then(|cut| slicing.room(cut, made.audio.seconds())) {
+        Some((low, high)) => hits.filter(|hit| (low..=high).contains(hit)).collect(),
+        None => hits.filter(|hit| slicing.cuts.iter().all(|cut| (cut - hit).abs() >= LEAST_SLICE_SECONDS)).collect(),
     }
 }
 
@@ -607,9 +629,9 @@ enum Dragged {
 }
 
 /// The mouse moved with the button down on the sound `o`, to `at` (0 to 1 across what's shown); `far` once it has
-/// gone too far from the press to be a click. A line follows it (to the hit nearby, unless `shift`); a slice is
+/// gone too far from the press to be a click. A line follows it (to the hit nearby, unless `free`); a slice is
 /// carried out of the app.
-fn drag(o: &mut Opened, at: f64, shift: bool, far: bool) -> Dragged {
+fn drag(o: &mut Opened, at: f64, free: bool, far: bool) -> Dragged {
     let (from, to) = view(o);
     let Some((slicing, made)) = now(o) else { return Dragged::Nothing };
     let seconds = made.audio.seconds();
@@ -619,11 +641,10 @@ fn drag(o: &mut Opened, at: f64, shift: bool, far: bool) -> Dragged {
     match on {
         On::Line { cut, moved } if moved || far => {
             let at = from + at.clamp(0.0, 1.0) * (to - from);
-            let at = if shift {
+            let at = if free {
                 at
             } else {
-                let hits: Vec<f64> = made.all_hits.iter().map(|(hit, _)| *hit).collect();
-                sound_part::snap_to(&hits, at, within * SNAP_OVER_HOLD)
+                sound_part::snap_to(&free_hits(slicing, made, Some(cut)), at, within * SNAP_OVER_HOLD)
             };
             let next = slicing.moved(cut, at, seconds);
             if let Some(press) = o.slice_press.as_mut() {
@@ -645,10 +666,14 @@ fn drag(o: &mut Opened, at: f64, shift: bool, far: bool) -> Dragged {
     }
 }
 
-/// The mouse moved with the button down, to `at` (0 to 1 across what's shown); `shift` for no snapping to the hits,
-/// `far` once it has gone too far from the press to be a click.
+/// The mouse moved with the button down, to `at` (0 to 1 across what's shown); `shift` held or not (the other way
+/// round from snap to hits, while it's held), `far` once it has gone too far from the press to be a click.
 pub fn moved(host: &dyn Host, at: f64, shift: bool, far: bool) {
-    let dragged = host.strip().borrow_mut().sound.as_mut().map_or(Dragged::Nothing, |o| drag(o, at, shift, far));
+    let dragged = {
+        let mut s = host.strip().borrow_mut();
+        let free = !snaps(&s, shift);
+        s.sound.as_mut().map_or(Dragged::Nothing, |o| drag(o, at, free, far))
+    };
     match dragged {
         Dragged::Nothing => {}
         Dragged::Line => show(host),
@@ -727,7 +752,7 @@ fn play(host: &dyn Host, slice: usize) {
 }
 
 /// A double-click on the sound `o`, where the press was: on a line, the line goes; elsewhere, there's a cut there
-/// (on the hit nearby, unless Shift is held). Whether the cuts changed.
+/// (on the hit nearby, unless the press was `free`). Whether the cuts changed.
 ///
 /// The toolkit calls any second press soon after a click, close by, a double-click as it's let go, however far the
 /// mouse went in between, and says so before it says the button came up. So a click on a line and then, at once, a
@@ -738,15 +763,14 @@ fn double_click(o: &mut Opened) -> bool {
     if matches!(press.on, On::Line { moved: true, .. } | On::Slice { carried: true, .. }) {
         return false;
     }
-    let (at, within, shift) = (press.at, press.within, press.shift);
+    let (at, within, free) = (press.at, press.within, press.free);
     let next = match slicing.cut_near(at, within) {
         Some(cut) => slicing.without_cut(cut),
         None => {
-            let at = if shift {
+            let at = if free {
                 at
             } else {
-                let hits: Vec<f64> = made.all_hits.iter().map(|(hit, _)| *hit).collect();
-                sound_part::snap_to(&hits, at, within * SNAP_OVER_HOLD)
+                sound_part::snap_to(&free_hits(slicing, made, None), at, within * SNAP_OVER_HOLD)
             };
             slicing.with_cut(at, made.audio.seconds())
         }
@@ -1063,11 +1087,15 @@ mod tests {
     /// A sound two seconds long, open in the strip and made: a big hit every half second, and a small one after the
     /// first.
     fn opened() -> Opened {
+        opened_with(&[(0.0, 40.0), (0.25, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)])
+    }
+
+    /// Two seconds of sound with these hits (where, and how much each rises).
+    fn opened_with(hits: &[(f64, f32)]) -> Opened {
         let mut audio = AudioData { sample_rate: 1_000, channels: vec![vec![0.5; 2_000]], ..AudioData::default() };
         audio.file_seconds = audio.seconds();
-        let hits = [(0.0, 40.0), (0.25, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)];
         Opened {
-            made: Some(made(&audio, &[], &hits)),
+            made: Some(made(&audio, &[], hits)),
             original: Some(Arc::new(audio)),
             ..Opened::new(1, Source { path: "a.wav".into(), span: None }, "a".into(), 0, None)
         }
@@ -1137,8 +1165,8 @@ mod tests {
     }
 
     /// A press at `seconds` into the two-second sound (all of it on show), a line within 20 ms of it taking hold.
-    fn press_at(o: &mut Opened, seconds: f64, shift: bool) {
-        press(o, seconds / 2.0, 0.01, shift);
+    fn press_at(o: &mut Opened, seconds: f64, free: bool) {
+        press(o, seconds / 2.0, 0.01, free);
     }
 
     #[test]
@@ -1203,15 +1231,21 @@ mod tests {
         assert!(double_click(&mut o));
         assert_eq!(cuts(&o), [0.0, 0.25, 0.52, 1.0, 1.5]);
         assert_eq!(release(&mut o, false), Released::Nothing);
-        // Where the hit nearby has a line already there's no room for one: nothing changes, and it's still no click.
+        // Too near a line there's no room for one: nothing changes, and it's still no click.
         press_at(&mut o, 0.275, false);
         assert!(!double_click(&mut o));
         assert_eq!(cuts(&o), [0.0, 0.25, 0.52, 1.0, 1.5]);
         assert_eq!(release(&mut o, false), Released::Nothing);
+        // Further off, near a hit that has a line already: a cut just where the press was, not one on that hit (no
+        // room there).
+        press_at(&mut o, 1.07, false);
+        assert!(double_click(&mut o));
+        assert_eq!(cuts(&o), [0.0, 0.25, 0.52, 1.0, 1.07, 1.5]);
+        assert_eq!(release(&mut o, false), Released::Nothing);
         // Each was a step for undo.
         let history = &mut o.sliced.as_mut().unwrap().history;
-        assert_eq!(history.undo.len(), 3);
-        assert!(history.undo() && history.undo() && history.undo() && !history.undo());
+        assert_eq!(history.undo.len(), 4);
+        assert!(history.undo() && history.undo() && history.undo() && history.undo() && !history.undo());
         assert_eq!(cuts(&o), [0.0, 0.5, 1.0, 1.5]);
     }
 
@@ -1252,6 +1286,40 @@ mod tests {
         assert_eq!(drag(&mut o, 0.25, true, true), Dragged::Line);
         assert_eq!(release(&mut o, false), Released::Line);
         assert_eq!((cuts(&o), steps(&o)), (vec![0.0, 0.5, 1.0, 1.5], (false, false)));
+    }
+
+    #[test]
+    fn a_line_dragged_never_snaps_to_a_hit_past_the_line_beside_it() {
+        // A small hit just before the second line, too small to be cut at.
+        let mut o = opened_with(&[(0.0, 40.0), (0.46, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)]);
+        slices_on(&mut o);
+        assert_eq!(cuts(&o), [0.0, 0.5, 1.0, 1.5]);
+        // The third line dragged to just past the second: the small hit is in reach, but past that line, where it
+        // can't go. It stays where the mouse is.
+        press_at(&mut o, 1.0, false);
+        assert_eq!(drag(&mut o, 0.275, false, true), Dragged::Line);
+        assert_eq!(cuts(&o), [0.0, 0.5, 0.55, 1.5]);
+    }
+
+    #[test]
+    fn with_snap_to_hits_off_a_line_goes_just_where_it_is_dragged_unless_shift_is_held() {
+        let mut strip = Strip { sound: Some(opened()), ..Strip::default() };
+        slices_on(strip.sound.as_mut().unwrap());
+        // The second line, half a second in, dragged to near the small hit a quarter of a second in: where it got
+        // to. Then back, and let go.
+        let drag_line = |strip: &mut Strip, shift: bool| {
+            down(strip, 0.25, 0.01, shift);
+            let o = strip.sound.as_mut().unwrap();
+            let free = o.slice_press.as_ref().unwrap().free;
+            assert_eq!(drag(o, 0.13, free, true), Dragged::Line);
+            let at = cuts(o)[1];
+            assert_eq!(drag(o, 0.25, free, true), Dragged::Line);
+            assert_eq!(release(o, false), Released::Line);
+            at
+        };
+        assert_eq!((drag_line(&mut strip, false), drag_line(&mut strip, true)), (0.25, 0.26), "on: Shift for none");
+        super::super::set_snap(&mut strip, false);
+        assert_eq!((drag_line(&mut strip, false), drag_line(&mut strip, true)), (0.26, 0.25), "off: Shift to snap");
     }
 
     #[test]

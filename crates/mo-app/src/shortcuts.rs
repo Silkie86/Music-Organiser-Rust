@@ -142,6 +142,12 @@ pub const SOUNDS_ACTIONS: &[Action] = &[
         "Alt+S",
     ),
     action("sounds.editSlicesBitwig", "Send the slices to a Drum Machine in Bitwig, one to a pad from C1", "Alt+B"),
+    // Snap to hits (Solomon, 29 Nov 2026): H for hits, as S and T are taken.
+    action(
+        "sounds.editSnap",
+        "Snap to hits in the Edit strip, or not: a part's edges and the slices' lines jump to the nearest hit",
+        "Alt+H",
+    ),
 ];
 
 /// The Plugins page's own actions, with the C# ids. Clean up and Uninstall join with the page's second part.
