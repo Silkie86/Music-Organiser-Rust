@@ -87,6 +87,11 @@ const SILENCE: f32 = 1e-5;
 /// How near a hit an edge of the part picked is on it (seconds): a snap puts it right there.
 const ON_HIT: f64 = 1e-4;
 
+/// How much further a hit pulls what's dragged on the strip (a part's edges, the Slices' lines) than a part's edge on
+/// the card, which a hit takes within 8 px: three times as far, 24 px, so the snap is felt (Solomon, 29 Nov 2026:
+/// "snap to transient in edit mode option"). Its key turns it off ([`SNAP`]).
+const SNAP_REACH: f64 = 3.0;
+
 /// What the Save button says until a copy is asked for.
 const SAVE_COPY: &str = "Save copy";
 
@@ -104,6 +109,7 @@ pub const NORMALISE: &str = "sounds.editNormalise";
 pub const LOUDER: &str = "sounds.editLouder";
 pub const QUIETER: &str = "sounds.editQuieter";
 pub const LOOP: &str = "sounds.editLoop";
+pub const SNAP: &str = "sounds.editSnap";
 
 /// What the strip asks of the screen it's on (the app's Sounds page, the plugin's panel): the sound picked in its
 /// list, somewhere to show itself, a thread to read and make on, a player, and somewhere for what's dragged out, saved
@@ -168,6 +174,10 @@ pub trait Host {
 
     /// Shows the saved copy `copy` in its folder.
     fn reveal(&self, copy: PathBuf);
+
+    /// Snap to hits was turned on or off with its key ([`SNAP`]): the app keeps how it was left for next time; the
+    /// plugin keeps it only while it's loaded (it never writes the app's settings).
+    fn snap_changed(&self, on: bool);
 
     /// Sends `slices`: each a file of its own in a folder for this slicing in Edited sounds
     /// ([`edit_copy::slices_to_keep`]), then put on a Drum Machine in Bitwig, or their folder opened; away from the
@@ -439,6 +449,9 @@ pub struct Strip {
     /// The copy last asked for (being saved, saved, or why it couldn't be), and how many have been.
     copy: Option<Copy>,
     saves: u64,
+    /// Snap to hits is off ([`SNAP`]): a part's edges and the Slices' lines go just where they're dragged, unless
+    /// Shift is held. On until its key turns it off, or the host says it was left off ([`set_snap`]).
+    snap_off: bool,
 }
 
 /// The columns of the strip's waveform, and what they were worked out for: the edit made (by its outline, which is
@@ -592,6 +605,8 @@ pub struct Showing {
     /// did, when a trim or a loop keeps less than all of the file. None when it's the whole file; and none for a long
     /// sound only a part of which was read, as how long its file is isn't known here.
     pub file_part: Option<(f32, f32)>,
+    /// Snap to hits is on: its key is lit ([`SNAP`]).
+    pub snap: bool,
     /// The Slices.
     pub slices: slices::Showing,
 }
@@ -645,6 +660,7 @@ impl Default for Showing {
             save_detail: String::new(),
             save_failed: false,
             file_part: None,
+            snap: true,
             slices: slices::Showing::default(),
         }
     }
@@ -654,6 +670,17 @@ impl Default for Showing {
 /// ([`key_up`]).
 pub fn set_original_key(strip: &mut Strip, key: &str) {
     key.clone_into(&mut strip.original_key);
+}
+
+/// Snap to hits on or off, as the host kept it (the app: as it was left last time).
+pub fn set_snap(strip: &mut Strip, on: bool) {
+    strip.snap_off = !on;
+}
+
+/// Whether what's dragged snaps to the hits now: while snap to hits is on, unless Shift is held; while it's off, only
+/// with Shift held.
+fn snaps(strip: &Strip, shift: bool) -> bool {
+    strip.snap_off == shift
 }
 
 /// Runs one of the strip's actions (its key, its button or its line on the card's menu), if it's one of them: whether
@@ -679,6 +706,7 @@ pub fn run_action(host: &dyn Host, id: &str) -> Option<bool> {
     Some(match id {
         slices::SLICES => slices::toggle(host),
         slices::TO_BITWIG => slices::send(host, slices::To::Bitwig),
+        SNAP => toggle_snap(host),
         ORIGINAL => hear_original(host, true),
         UNDO if slicing => slices::step(host, true),
         REDO if slicing => slices::step(host, false),
@@ -717,6 +745,18 @@ pub fn run_action(host: &dyn Host, id: &str) -> Option<bool> {
         }
         _ => return None,
     })
+}
+
+/// Snap to hits on, or off (its key): the host is told, so the app keeps it for next time.
+fn toggle_snap(host: &dyn Host) -> bool {
+    let on = {
+        let mut s = host.strip().borrow_mut();
+        s.snap_off = !s.snap_off;
+        !s.snap_off
+    };
+    host.snap_changed(on);
+    show(host);
+    true
 }
 
 /// Whether the strip is open on a sound that's read and ready to edit.
@@ -1361,15 +1401,19 @@ pub fn part_picked(host: &dyn Host, from: f64, to: f64) {
     show(host);
 }
 
-/// Where a part's edge goes with the mouse at `at` (0 to 1 across what's shown): on the nearest hit no further than
-/// `within`, else at `at`.
-pub fn snap(strip: &Strip, at: f32, within: f32) -> f32 {
+/// Where a part's edge goes with the mouse at `at` (0 to 1 across what's shown), `within` being how near a hit takes
+/// an edge on the card (0 to 1 across, as the screen has it): while it [`snaps`], on the nearest hit no further than
+/// [`SNAP_REACH`] times that, else at `at`.
+pub fn snap(strip: &Strip, at: f32, within: f32, shift: bool) -> f32 {
+    if !snaps(strip, shift) {
+        return at;
+    }
     let Some(o) = strip.sound.as_ref() else { return at };
     let Some(made) = o.made.as_ref() else { return at };
     let (from, to) = view(o);
     let long = (to - from).max(1e-9);
     let hits: Vec<f64> = made.hits.iter().map(|h| (h - from) / long).collect();
-    sound_part::snap_to(&hits, f64::from(at), f64::from(within)) as f32
+    sound_part::snap_to(&hits, f64::from(at), f64::from(within) * SNAP_REACH) as f32
 }
 
 /// A click on the strip's waveform, `at` (0 to 1 across what's shown): the edit plays from there, to the end of the
@@ -1736,7 +1780,7 @@ pub fn laid_out(host: &dyn Host, room: Room) {
 
 /// The strip as it is now. `plays`: its play is what plays ([`Host::plays`]).
 fn showing(s: &mut Strip, plays: bool) -> Showing {
-    let mut show = Showing { open: s.open, ..Showing::default() };
+    let mut show = Showing { open: s.open, snap: !s.snap_off, ..Showing::default() };
     let Strip { sound, columns, wave, room, copy, sending, .. } = s;
     let Some(o) = sound.as_mut() else {
         (*columns, *wave) = (None, None);
@@ -2671,6 +2715,8 @@ mod tests {
         /// The sends asked for (where to, and how many slices), and whether it takes them.
         takes_sends: std::cell::Cell<bool>,
         sends: RefCell<Vec<(slices::To, usize)>>,
+        /// What it was told of snap to hits turned on and off.
+        snaps: RefCell<Vec<bool>>,
     }
 
     impl Fake {
@@ -2732,6 +2778,9 @@ mod tests {
         }
         fn reveal(&self, copy: PathBuf) {
             self.revealed.borrow_mut().push(copy);
+        }
+        fn snap_changed(&self, on: bool) {
+            self.snaps.borrow_mut().push(on);
         }
         fn send(&self, to: slices::To, slices: slices::Slices) -> bool {
             self.sends.borrow_mut().push((to, slices.spans.len()));
@@ -2817,6 +2866,35 @@ mod tests {
         // A part of a sound with no edits is a trim of it: an edit all the same.
         assert_eq!(*host.carried.borrow(), ["the sound", "an edit", "an edit"]);
         assert!(host.shown().can_drag);
+    }
+
+    #[test]
+    fn snap_to_hits_pulls_three_times_as_far_as_the_card_and_its_key_turns_it_off_and_on() {
+        // A second long, with a hit half way; on the card a hit takes an edge within 1% of the width.
+        let mut strip = strip(1_000, Vec::new());
+        strip.sound.as_mut().unwrap().made.as_mut().unwrap().hits = [0.0, 0.5].into();
+        let host = Fake::on(strip);
+        let snap_at = |at: f32, shift: bool| snap(&host.strip.borrow(), at, 0.01, shift);
+        // On as it starts: an edge 2% off the hit goes onto it (the card would leave it), one 5% off stays where the
+        // mouse is, and with Shift held none snaps.
+        show(&host);
+        assert!(host.shown().snap);
+        assert_eq!((snap_at(0.48, false), snap_at(0.45, false), snap_at(0.48, true)), (0.5, 0.45, 0.48));
+        // Its key turns it off, and the host is told (the app keeps it): an edge goes where the mouse is, and with
+        // Shift held it snaps.
+        assert_eq!(run_action(&host, SNAP), Some(true));
+        assert!(!host.shown().snap);
+        assert_eq!((snap_at(0.48, false), snap_at(0.48, true)), (0.48, 0.5));
+        // On again, with the Slices on too: the key is the whole strip's.
+        assert_eq!(run_action(&host, slices::SLICES), Some(true));
+        assert_eq!(run_action(&host, SNAP), Some(true));
+        assert!(host.shown().snap && host.shown().slices.on);
+        assert_eq!(*host.snaps.borrow(), [false, true]);
+        // As the host kept it (the app, as it was left).
+        set_snap(&mut host.strip.borrow_mut(), false);
+        show(&host);
+        assert!(!host.shown().snap);
+        assert_eq!(snap_at(0.48, false), 0.48);
     }
 
     #[test]

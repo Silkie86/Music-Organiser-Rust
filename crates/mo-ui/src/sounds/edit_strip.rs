@@ -31,6 +31,9 @@ use super::{FEED, HERE, PAGE, did, drag_out, kit, part, play_in_memory, player};
 use crate::canvas::{self, Canvas, Kind};
 use crate::{AppWindow, EditChip, EditMark, EditRoom, SliceCut, SoundEdit, SoundsData, Theme, gpu};
 
+/// The setting that keeps snap to hits as it was left: "0" for off (on unless it says so).
+const SNAP_KEY: &str = "sounds_edit_snap";
+
 thread_local! {
     /// The strip: one to the window.
     static STRIP: Rc<RefCell<Strip>> = Rc::default();
@@ -277,6 +280,11 @@ impl Host for OnPage<'_> {
         crate::files::reveal(&feed, &path, shell::folder_of(&path));
     }
 
+    /// Kept in the app's settings, for next time.
+    fn snap_changed(&self, on: bool) {
+        crate::settings::remember(SNAP_KEY, if on { "1" } else { "0" });
+    }
+
     /// On a thread of its own; a card says how it went. The strip counts the slices along as they're made, and Send
     /// comes back once it's done; slices that couldn't be sent say so beside it too, with the card's words.
     fn send(&self, to: To, slices: Slices) -> bool {
@@ -378,6 +386,10 @@ fn do_job(job: Job) {
 
 pub(super) fn wire(app: &AppWindow) {
     let data = app.global::<SoundEdit>();
+    // Snap to hits as it was left.
+    let snap = crate::settings::value(SNAP_KEY).as_deref() != Some("0");
+    STRIP.with(|s| strip::set_snap(&mut s.borrow_mut(), snap));
+    data.set_snap_on(snap);
     let weak = app.as_weak();
     data.on_laid_out(move |r| {
         if let Some(app) = weak.upgrade() {
@@ -422,7 +434,7 @@ pub(super) fn wire(app: &AppWindow) {
             strip::fade_let_go(&host(&app), fade_in);
         }
     });
-    data.on_snap(|at, within| STRIP.with(|s| strip::snap(&s.borrow(), at, within)));
+    data.on_snap(|at, within, shift| STRIP.with(|s| strip::snap(&s.borrow(), at, within, shift)));
     data.on_wave_pressed(|| STRIP.with(|s| strip::wave_pressed(&mut s.borrow_mut())));
     let weak = app.as_weak();
     data.on_picked(move |from, to| {
@@ -559,6 +571,7 @@ pub(super) fn show_keys(app: &AppWindow, keys: &Shortcuts) {
     data.set_loop_key(key(strip::LOOP));
     data.set_slices_key(key(slices::SLICES));
     data.set_bitwig_key(key(slices::TO_BITWIG));
+    data.set_snap_key(key(strip::SNAP));
     STRIP.with(|s| strip::set_original_key(&mut s.borrow_mut(), keys.key_of(strip::ORIGINAL)));
 }
 
@@ -838,6 +851,7 @@ fn show(app: &AppWindow, showing: Showing) {
         save_failed,
         // The plugin's: its list shows the file's own waveform beside the strip. Here the card does that itself.
         file_part: _,
+        snap,
         slices,
     } = showing;
     data.set_shown(open);
@@ -893,6 +907,7 @@ fn show(app: &AppWindow, showing: Showing) {
     data.set_save_note(save_note.into());
     data.set_save_detail(save_detail.into());
     data.set_save_failed(save_failed);
+    data.set_snap_on(snap);
     let slices::Showing {
         on,
         cuts,

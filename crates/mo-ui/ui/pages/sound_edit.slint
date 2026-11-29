@@ -190,6 +190,9 @@ export global SoundEdit {
     // only while Bitwig is the DAW it's in. And how long the edits wait, as the tip says it.
     in property <bool> can-bitwig: true;
     in property <string> kept-while: "while the app is open";
+    // Snap to hits is on (its key is lit): a part's edges and the Slices' lines jump to the nearest hit as they're
+    // dragged, unless Shift is held; off, they go just where they're dragged, unless it is.
+    in property <bool> snap-on: true;
     // The keys from the shortcut list, for the tips.
     in property <string> play-key;
     in property <string> slices-key;
@@ -207,6 +210,7 @@ export global SoundEdit {
     in property <string> louder-key;
     in property <string> quieter-key;
     in property <string> loop-key;
+    in property <string> snap-key;
     // The screen was laid out, or its size or the window's scale changed: the room its waveform has.
     callback laid-out(EditRoom);
     // Play: the edit plays (the part picked, or the slice, with one), or stops.
@@ -218,7 +222,9 @@ export global SoundEdit {
     // A fade's handle dragged to `at` (0 to 1 across; the fade in's for `true`), and let go.
     callback fade-moving(bool, float);
     callback fade-let-go(bool);
-    pure callback snap(float, float) -> float;
+    // Where a part's edge goes with the mouse at `at` (0 to 1 across), `within` being how near a hit takes it on the
+    // card, Shift held or not.
+    pure callback snap(float, float, bool) -> float;
     // How long a part of so many seconds is, as its badge says it ("0.94 s · 2 beats"), at this tempo (0 for none).
     pure callback part-text(float, float) -> string;
     callback wave-pressed();
@@ -242,7 +248,8 @@ export global SoundEdit {
     callback sensitivity-released(float);
     callback each-picked(string);
     // A press on the Slices' waveform at `at` (0 to 1 across), a line within `within` of it taken hold of, Shift held
-    // or not (no snapping to the hits); the mouse moved with it held (`far` once it has gone too far to be a click);
+    // or not (the other way round from snap to hits); the mouse moved with it held (`far` once it has gone too far to
+    // be a click);
     // let go (`cut-short` when the window lost the mouse); and a double-click.
     callback slice-down(float, float, bool);
     callback slice-move(float, bool, bool);
@@ -539,7 +546,7 @@ component EditScreen inherits Well {
             seek(at) => { SoundEdit.seek(at); }
             stop => { SoundEdit.stop(); }
             pressed => { SoundEdit.wave-pressed(); }
-            snap(at, within) => { SoundEdit.snap(at, within) }
+            snap(at, within, shift) => { SoundEdit.snap(at, within, shift) }
             picked(from, to) => { SoundEdit.picked(from, to); }
             drag-part => { SoundEdit.drag-part(); }
             part-let-go => { SoundEdit.drag-let-go(); }
@@ -860,18 +867,20 @@ export component EditStrip inherits Rectangle {
     // each of these is where they stop fitting, added up: Play 36, the name (240 beside the edit's tools, 200 beside
     // the Slices' choices, and at least 120), the edit's tools 407 (505 with the three that wait for the stretcher),
     // the Slices key and choices up to 594 (with the longest of the choices' words, "to the sound's end") and the
-    // Sensitivity's track, undo to close 233, 8 between each two, and 12 at each end.
+    // Sensitivity's track, undo to close 263 (snap to hits 30 among them), 8 between each two, and 12 at each end.
     //   The name: it would be squeezed under 120 below this (the Slices' own row always has room for it).
-    property <bool> named: SoundEdit.slicing || self.width >= 860px;
+    property <bool> named: SoundEdit.slicing || self.width >= 890px;
     //   The three tools that wait for the stretcher, beside the name at its full width.
-    property <bool> roomy: self.width >= 1088px;
-    //   So little room that the keys are narrower (a small window).
-    property <bool> tight: !SoundEdit.slicing && self.width < 724px;
+    property <bool> roomy: self.width >= 1118px;
+    //   So little room that the keys are narrower (a small window), and Whole and Zoom share a place: the one that
+    //   can be used shows. Then undo to close is 214, as it was before snap to hits: the row fits the narrowest
+    //   window the app allows.
+    property <bool> tight: !SoundEdit.slicing && self.width < 754px;
     //   The Slices' choices beside the Slices key; under this they have a row of their own. The Sensitivity's track
     //   gives way first, from 120 down to 64, so the name keeps 176: room for a heading as long as "64 slices ·
     //   16 bars" under it, whatever the choices say.
-    property <bool> one-row: self.width >= 1170px;
-    property <length> track: clamp(self.width - 1106px, 64px, 120px);
+    property <bool> one-row: self.width >= 1200px;
+    property <length> track: clamp(self.width - 1136px, 64px, 120px);
     Rectangle {
         y: 0;
         height: 1px;
@@ -1120,14 +1129,24 @@ export component EditStrip inherits Rectangle {
                         }
                         if !root.tight: ToolsGap { }
                         HorizontalLayout {
+                            // Snap to hits: on, its magnet lit (Solomon, 29 Nov 2026).
                             IconKey {
+                                tight: root.tight;
+                                icon: Icons.magnet;
+                                lit: SoundEdit.snap-on;
+                                enabled: root.on;
+                                tip: SoundEdit.snap-on ? "Snap to hits is on: edges and lines jump to the nearest hit (hold Shift to place them freely)" : "Snap to hits is off: edges and lines go where you drag them (hold Shift to snap)";
+                                key: SoundEdit.snap-key;
+                                clicked => { SoundEdit.tool("sounds.editSnap"); }
+                            }
+                            if !root.tight || SoundEdit.zoomed: IconKey {
                                 tight: root.tight;
                                 icon: Icons.whole;
                                 tip: "See the whole sound";
                                 enabled: SoundEdit.zoomed;
                                 clicked => { SoundEdit.zoom(false); }
                             }
-                            IconKey {
+                            if !root.tight || !SoundEdit.zoomed: IconKey {
                                 tight: root.tight;
                                 icon: Icons.zoom;
                                 tip: "Zoom in on the part picked";
@@ -1300,7 +1319,7 @@ export component EditStrip inherits Rectangle {
                 horizontal-stretch: 0;
                 InfoTip {
                     text: SoundEdit.slicing
-                        ? "A line at every cut: drag one to move it (it snaps to the hits; hold Shift for none), double-click one to take it away, or between two to add one. Click a slice to hear it, or drag it out on its own. The slices you send are saved in a folder of their own in " + SoundEdit.folder-text + "; the file on disk never changes."
+                        ? "A line at every cut: drag one to move it (" + (SoundEdit.snap-on ? "it snaps to the hits; hold Shift for none" : "hold Shift to snap it to the hits") + "), double-click one to take it away, or between two to add one. Click a slice to hear it, or drag it out on its own. The slices you send are saved in a folder of their own in " + SoundEdit.folder-text + "; the file on disk never changes."
                         : "The file on disk never changes: what you save or drag out is a copy in " + SoundEdit.folder-text + ". Your edits wait here " + SoundEdit.kept-while + ", sound by sound, until you come back to them.";
                 }
             }

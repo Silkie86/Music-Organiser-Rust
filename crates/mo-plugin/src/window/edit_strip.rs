@@ -287,7 +287,7 @@ impl OnPanel {
         let me = Rc::clone(self);
         data.on_fade_let_go(move |fade_in| strip::fade_let_go(&*me, fade_in));
         let me = Rc::clone(self);
-        data.on_snap(move |at, within| strip::snap(&me.strip.borrow(), at, within));
+        data.on_snap(move |at, within, shift| strip::snap(&me.strip.borrow(), at, within, shift));
         let me = Rc::clone(self);
         data.on_wave_pressed(move || strip::wave_pressed(&mut me.strip.borrow_mut()));
         let me = Rc::clone(self);
@@ -371,6 +371,7 @@ impl OnPanel {
         data.set_loop_key(key(strip::LOOP));
         data.set_slices_key(key(slices::SLICES));
         data.set_bitwig_key(key(slices::TO_BITWIG));
+        data.set_snap_key(key(strip::SNAP));
         strip::set_original_key(&mut self.strip.borrow_mut(), keys.key_of(strip::ORIGINAL));
         *self.keys.borrow_mut() = keys;
     }
@@ -774,6 +775,7 @@ impl Host for OnPanel {
             save_detail,
             save_failed,
             file_part,
+            snap,
             slices,
         } = showing;
         // The part of its own file the strip is on, for its sound's line in the list.
@@ -834,6 +836,7 @@ impl Host for OnPanel {
         data.set_save_note(save_note.into());
         data.set_save_detail(save_detail.into());
         data.set_save_failed(save_failed);
+        data.set_snap_on(snap);
         let slices::Showing {
             on,
             cuts,
@@ -1088,6 +1091,10 @@ impl Host for OnPanel {
             shell::reveal(&path, shell::folder_of(&path), shell::exists(&path), shell::Os::THIS)
         });
     }
+
+    /// Kept in the strip, which the plugin keeps from one window to the next while it's loaded: it never writes the
+    /// app's settings.
+    fn snap_changed(&self, _: bool) {}
 
     /// On a thread of its own ([`deliver`]). The strip counts the slices along as they're made, and Send comes back
     /// once it's done, at a window's next tick ([`OnPanel::tick`]): this window's, or the next one's if this one has
@@ -1875,6 +1882,27 @@ mod tests {
         strip::for_screens(&*next, sound(), None, &[]);
         assert!(b.data().get_shown());
         assert_eq!(b.chips().len(), 2);
+    }
+
+    #[test]
+    fn snap_to_hits_goes_off_and_on_with_its_key_and_stays_as_it_was_left_for_the_next_window() {
+        let b = Bench::new();
+        b.pick(0);
+        b.read(None, &[]);
+        assert!(b.data().get_snap_on(), "on as it starts");
+        assert_eq!(b.data().get_snap_key(), "Alt+H");
+        // Alt+H, with no box being typed in: off.
+        assert!(b.host.key_down("Alt+H", false));
+        assert!(!b.data().get_snap_on());
+        // The next window's strip is as this one left it.
+        let kept = b.host.put_away().expect("nothing is in the middle of it");
+        let next = b.next_window(kept);
+        b.panel.invoke_edit();
+        strip::for_screens(&*next, sound(), None, &[]);
+        assert!(b.data().get_shown() && !b.data().get_snap_on());
+        // Its key on the strip: on again.
+        b.data().invoke_tool(strip::SNAP.into());
+        assert!(b.data().get_snap_on());
     }
 
     #[test]

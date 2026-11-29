@@ -3307,6 +3307,8 @@ export global Icons {
     out property <string> add: "M 8 3 L 8 13 M 3 8 L 13 8";
     // Three dots: more things to do with what's picked.
     out property <string> more: "M 2.5 8 A 0.75 0.75 0 1 0 4 8 A 0.75 0.75 0 1 0 2.5 8 M 7.25 8 A 0.75 0.75 0 1 0 8.75 8 A 0.75 0.75 0 1 0 7.25 8 M 12 8 A 0.75 0.75 0 1 0 13.5 8 A 0.75 0.75 0 1 0 12 8";
+    // A horseshoe magnet: snap to hits (the Edit strip's).
+    out property <string> magnet: "M 3.5 2 L 3.5 8.5 A 4.5 4.5 0 0 0 12.5 8.5 L 12.5 2 L 9.5 2 L 9.5 8.5 A 1.5 1.5 0 0 1 6.5 8.5 L 6.5 2 Z M 3.5 5 L 6.5 5 M 9.5 5 L 12.5 5";
     // A ring round a dot: record.
     out property <string> record: "M 13.5 8 A 5.5 5.5 0 1 1 2.5 8 A 5.5 5.5 0 1 1 13.5 8 M 10 8 A 2 2 0 1 1 6 8 A 2 2 0 1 1 10 8";
     // A magnifier: search (the page's search box and Ctrl+K).
@@ -4538,7 +4540,7 @@ export component Waveform inherits Rectangle {
     // sound (Solomon, 11 Nov 2026: "maybe only there over the waveform right click should stop it").
     callback stop();
     // Picking a part of it (the Sounds card's, the 1.1 plan's light sample edits): a press and drag across it picks
-    // one, lit between two lines, its edges on the sound's hits nearby (`snap`; Shift: just where the mouse is). A
+    // one, lit between two lines, its edges on the sound's hits nearby (`snap`, told whether Shift is held). A
     // press on an edge moves that edge; a press inside the part that moves carries the part out of the app
     // (`drag-part`, then `part-let-go` if the button comes up before the drag has got going). A click still plays from
     // there: one outside the part lets it go first (`picked(0, 0)`).
@@ -4562,9 +4564,10 @@ export component Waveform inherits Rectangle {
     callback wants-hits();
     // A left press on it, to pick a part or change one: the page notes whose waveform it is (and finds its hits).
     callback pressed();
-    // Where an edge goes when the mouse is at `at` (0 to 1): on the hit nearest it, if one is no further away than
-    // `within` (0 to 1 of the width), else at `at`.
-    pure callback snap(float, float) -> float;
+    // Where an edge goes when the mouse is at `at` (0 to 1), Shift held or not: on the hit nearest it, if one is no
+    // further away than `within` (0 to 1 of the width) and Shift isn't held (the card's way; the Edit strip's has a
+    // switch, and reaches further), else at `at`.
+    pure callback snap(float, float, bool) -> float;
     callback picked(float, float);
     callback drag-part();
     callback part-let-go();
@@ -4601,10 +4604,8 @@ export component Waveform inherits Rectangle {
     pure function place(x: length) -> float {
         clamp(x / max(1px, root.width), 0, 1)
     }
-    // How near a hit an edge snaps to it, from 0 to 1 of the width: not at all with Shift held.
-    pure function snap-within(shift: bool) -> float {
-        shift ? 0 : root.snap-room / max(1px, root.width)
-    }
+    // How near a hit an edge snaps to it, from 0 to 1 of the width.
+    property <float> snap-within: root.snap-room / max(1px, root.width);
     // Where the Waveform sits in the window, in pixels. The window puts a picture on a whole pixel but draws a path just
     // where it is, so the card draws the lines as far past a whole pixel as the Waveform sits, and the picture goes that
     // far back: the lines land just where the path's would.
@@ -4760,7 +4761,7 @@ export component Waveform inherits Rectangle {
                     root.doing = 3;
                 } else {
                     root.doing = 1;
-                    root.fixed = root.snap(root.place(self.mouse-x), root.snap-within(e.modifiers.shift));
+                    root.fixed = root.snap(root.place(self.mouse-x), root.snap-within, e.modifiers.shift);
                     root.moving = root.fixed;
                     // An edge that isn't where the mouse is has gone to a hit.
                     root.fixed-on-hit = root.fixed != root.place(self.mouse-x);
@@ -4769,7 +4770,7 @@ export component Waveform inherits Rectangle {
             } else if root.can-pick && e.kind == PointerEventKind.move && self.pressed {
                 if root.changing && (root.moved || abs(self.mouse-x - self.pressed-x) > 3px) {
                     root.moved = true;
-                    root.moving = root.snap(root.place(self.mouse-x), root.snap-within(e.modifiers.shift));
+                    root.moving = root.snap(root.place(self.mouse-x), root.snap-within, e.modifiers.shift);
                     root.moving-on-hit = root.moving != root.place(self.mouse-x);
                 } else if root.doing == 3
                     && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
@@ -4984,10 +4985,12 @@ export component JoinedKey inherits Rectangle {
 }
 
 // A sign on its own in a row of tools, with no cap round it (the Edit strip's undo, redo and zoom): it brightens
-// under the mouse. One that can't be used is faint, and still says what it does when the mouse rests on it.
+// under the mouse. One that can't be used is faint, and still says what it does when the mouse rests on it. `lit` is
+// a switch that's on (the strip's snap to hits): its sign in the accent, a line of light under it, as a `JoinedKey`'s.
 export component IconKey inherits Rectangle {
     in property <string> icon;
     in property <bool> enabled: true;
+    in property <bool> lit;
     in property <bool> tight;
     in property <string> tip;
     in property <string> key;
@@ -5006,8 +5009,17 @@ export component IconKey inherits Rectangle {
         viewbox-height: 16;
         commands: root.icon;
         stroke: !root.enabled ? Theme.faint.transparentize(50%)
+            : root.lit ? Theme.accent
             : touch.has-hover ? Theme.text : Theme.text.transparentize(14%);
         stroke-width: 1.5px;
+    }
+    if root.lit && root.enabled: Rectangle {
+        x: Space.sm;
+        y: parent.height - 3px;
+        width: parent.width - 2 * Space.sm;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
     }
     touch := TouchArea {
         clicked => {

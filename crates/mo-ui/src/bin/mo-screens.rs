@@ -5062,6 +5062,23 @@ fn edit_shots(
     if !mo_ui::sounds::toggle_play(app) || edit.get_playing() || edit.get_played() != 0.0 {
         return Err("sounds-edit.png: Play again didn't stop the part".into());
     }
+    // Snap to hits turned off with its key: its magnet isn't lit, and its tip (the mouse on it) says so. Then on again.
+    if !mo_ui::sounds::run_action(app, "sounds.editSnap") || edit.get_snap_on() {
+        return Err("sounds-edit-snap-off.png: its key didn't turn snap to hits off".into());
+    }
+    hover(window, EDIT_SNAP.0, EDIT_SNAP.1);
+    capture(window);
+    let off = capture(window);
+    hover(window, -1.0, -1.0);
+    if !mo_ui::sounds::run_action(app, "sounds.editSnap") || !edit.get_snap_on() {
+        return Err("sounds-edit-snap-off.png: its key didn't turn snap to hits on again".into());
+    }
+    // The tip shows above the strip, as wide as its words: has the key moved?
+    let tip = crop_rgb(&off, WIDTH, (EDIT_SNAP.0 as u32 - 200, EDIT_SNAP.1 as u32 + 20), (400, 30));
+    if tip == crop_rgb(&capture(window), WIDTH, (EDIT_SNAP.0 as u32 - 200, EDIT_SNAP.1 as u32 + 20), (400, 30)) {
+        return Err("sounds-edit-snap-off.png: no tip shows with the mouse on the snap key: has it moved?".into());
+    }
+    shots.push(("sounds-edit-snap-off.png".into(), off));
     // Undo takes the last edit back, and redo makes it again.
     mo_ui::sounds::run_action(app, "sounds.editUndo");
     let undone = mo_ui::sounds::edit_state_for_screens().2;
@@ -5205,6 +5222,9 @@ const EDIT_WAVE: (f32, f32, f32) = (255.0, 1088.0, 644.0);
 
 /// How far left the fade out's handle is dragged for its picture.
 const EDIT_FADE_DRAG: f32 = 150.0;
+
+/// The middle of the Edit strip's snap to hits key, in the usual window.
+const EDIT_SNAP: (f32, f32) = (1299.0, 591.0);
 
 /// The Edit strip's other looks (mock-up 14), on the drum loop with its three edits and no part picked: the original
 /// held, a fade's handle dragged, an edit turned up too loud, and a copy saved.
