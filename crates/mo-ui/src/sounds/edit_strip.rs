@@ -31,9 +31,6 @@ use super::{FEED, HERE, PAGE, did, drag_out, kit, part, play_in_memory, player};
 use crate::canvas::{self, Canvas, Kind};
 use crate::{AppWindow, EditChip, EditMark, EditRoom, SliceCut, SoundEdit, SoundsData, Theme, gpu};
 
-/// The setting that keeps snap to hits as it was left: "0" for off (on unless it says so).
-const SNAP_KEY: &str = "sounds_edit_snap";
-
 thread_local! {
     /// The strip: one to the window.
     static STRIP: Rc<RefCell<Strip>> = Rc::default();
@@ -282,7 +279,7 @@ impl Host for OnPage<'_> {
 
     /// Kept in the app's settings, for next time.
     fn snap_changed(&self, on: bool) {
-        crate::settings::remember(SNAP_KEY, if on { "1" } else { "0" });
+        crate::settings::remember(strip::SNAP_KEY, if on { "1" } else { "0" });
     }
 
     /// On a thread of its own; a card says how it went. The strip counts the slices along as they're made, and Send
@@ -387,7 +384,7 @@ fn do_job(job: Job) {
 pub(super) fn wire(app: &AppWindow) {
     let data = app.global::<SoundEdit>();
     // Snap to hits as it was left.
-    let snap = crate::settings::value(SNAP_KEY).as_deref() != Some("0");
+    let snap = strip::snap_setting(crate::settings::value(strip::SNAP_KEY).as_deref());
     STRIP.with(|s| strip::set_snap(&mut s.borrow_mut(), snap));
     data.set_snap_on(snap);
     let weak = app.as_weak();
@@ -434,7 +431,7 @@ pub(super) fn wire(app: &AppWindow) {
             strip::fade_let_go(&host(&app), fade_in);
         }
     });
-    data.on_snap(|at, within, shift| STRIP.with(|s| strip::snap(&s.borrow(), at, within, shift)));
+    data.on_snap(|at, within, shift, other| STRIP.with(|s| strip::snap(&s.borrow(), at, within, shift, other)));
     data.on_wave_pressed(|| STRIP.with(|s| strip::wave_pressed(&mut s.borrow_mut())));
     let weak = app.as_weak();
     data.on_picked(move |from, to| {

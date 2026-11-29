@@ -90,8 +90,8 @@ struct Answers {
     saved: Mutex<Option<(u64, Result<PathBuf, String>)>>,
     /// The screen's picture, drawn, with its number.
     picture: Mutex<Option<(u64, Drawn)>>,
-    /// The shortcut list as the app's settings have it, once they're read.
-    keys: Mutex<Option<Shortcuts>>,
+    /// The shortcut list as the app's settings have it, once they're read, and whether they have snap to hits on.
+    keys: Mutex<Option<(Shortcuts, bool)>>,
 }
 
 /// The sends of the strip's slices, kept by the plugin and not by a window ([`crate::Instance::edit_sends`]), as the
@@ -287,7 +287,7 @@ impl OnPanel {
         let me = Rc::clone(self);
         data.on_fade_let_go(move |fade_in| strip::fade_let_go(&*me, fade_in));
         let me = Rc::clone(self);
-        data.on_snap(move |at, within, shift| strip::snap(&me.strip.borrow(), at, within, shift));
+        data.on_snap(move |at, within, shift, other| strip::snap(&me.strip.borrow(), at, within, shift, other));
         let me = Rc::clone(self);
         data.on_wave_pressed(move || strip::wave_pressed(&mut me.strip.borrow_mut()));
         let me = Rc::clone(self);
@@ -341,12 +341,14 @@ impl OnPanel {
         });
         self.show_keys(panel, Shortcuts::default());
         if !HERE {
-            // The keys as the app's Settings have them: its settings file is read, never written, and off the
-            // window's thread (the data drive may be asleep).
+            // The keys as the app's Settings have them, and snap to hits as the app was left: its settings file is
+            // read, never written, and off the window's thread (the data drive may be asleep).
             let answers = Arc::clone(&self.answers);
             background("mo-plugin-edit-keys", move || {
-                let setting = crate::midi::setting(&mo_app::paths::data_dir(), shortcuts::SETTING_KEY);
-                *crate::threads::lock(&answers.keys) = Some(Shortcuts::from_setting(setting.as_deref()));
+                let data = mo_app::paths::data_dir();
+                let keys = Shortcuts::from_setting(crate::midi::setting(&data, shortcuts::SETTING_KEY).as_deref());
+                let snap = strip::snap_setting(crate::midi::setting(&data, strip::SNAP_KEY).as_deref());
+                *crate::threads::lock(&answers.keys) = Some((keys, snap));
             });
         }
     }
@@ -479,8 +481,11 @@ impl OnPanel {
     /// The window's timer: what the strip's threads found is taken in, the strip follows the line picked in the list,
     /// and its play shows as it goes, on the strip and on its sound's line.
     pub(super) fn tick(&self, panel: &Panel) {
-        if let Some(keys) = take(&self.answers.keys) {
+        if let Some((keys, snap)) = take(&self.answers.keys) {
             self.show_keys(panel, keys);
+            // Unless it was turned on or off here since the plugin was loaded.
+            strip::set_snap(&mut self.strip.borrow_mut(), snap);
+            strip::show(self);
         }
         if let Some((ask, (id, answer))) = take(&self.answers.work) {
             strip::arrived(self, ask, id, answer);
@@ -1093,7 +1098,7 @@ impl Host for OnPanel {
     }
 
     /// Kept in the strip, which the plugin keeps from one window to the next while it's loaded: it never writes the
-    /// app's settings.
+    /// app's settings. (Until it's changed here, each window takes the app's.)
     fn snap_changed(&self, _: bool) {}
 
     /// On a thread of its own ([`deliver`]). The strip counts the slices along as they're made, and Send comes back
@@ -1885,24 +1890,32 @@ mod tests {
     }
 
     #[test]
-    fn snap_to_hits_goes_off_and_on_with_its_key_and_stays_as_it_was_left_for_the_next_window() {
+    fn snap_to_hits_starts_as_the_app_left_it_and_once_changed_here_stays_so_for_the_next_window() {
         let b = Bench::new();
         b.pick(0);
         b.read(None, &[]);
         assert!(b.data().get_snap_on(), "on as it starts");
         assert_eq!(b.data().get_snap_key(), "Alt+H");
-        // Alt+H, with no box being typed in: off.
-        assert!(b.host.key_down("Alt+H", false));
+        // The app's settings read (as each window does): the app left it off.
+        let app_says = |host: &OnPanel, on: bool| {
+            *lock(&host.answers.keys) = Some((Shortcuts::default(), on));
+            host.tick(&b.panel);
+        };
+        app_says(&b.host, false);
         assert!(!b.data().get_snap_on());
-        // The next window's strip is as this one left it.
+        // Alt+H, with no box being typed in: on, here.
+        assert!(b.host.key_down("Alt+H", false));
+        assert!(b.data().get_snap_on());
+        // The next window's strip is as this one left it, whatever the app's settings say.
         let kept = b.host.put_away().expect("nothing is in the middle of it");
         let next = b.next_window(kept);
         b.panel.invoke_edit();
         strip::for_screens(&*next, sound(), None, &[]);
-        assert!(b.data().get_shown() && !b.data().get_snap_on());
-        // Its key on the strip: on again.
+        app_says(&next, false);
+        assert!(b.data().get_shown() && b.data().get_snap_on());
+        // Its key on the strip: off again.
         b.data().invoke_tool(strip::SNAP.into());
-        assert!(b.data().get_snap_on());
+        assert!(!b.data().get_snap_on());
     }
 
     #[test]

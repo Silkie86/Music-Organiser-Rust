@@ -5073,7 +5073,7 @@ fn edit_shots(
     if !mo_ui::sounds::run_action(app, "sounds.editSnap") || !edit.get_snap_on() {
         return Err("sounds-edit-snap-off.png: its key didn't turn snap to hits on again".into());
     }
-    // The tip shows above the strip, as wide as its words: has the key moved?
+    // The tip shows under the key, as wide as its words: has the key moved?
     let tip = crop_rgb(&off, WIDTH, (EDIT_SNAP.0 as u32 - 200, EDIT_SNAP.1 as u32 + 20), (400, 30));
     if tip == crop_rgb(&capture(window), WIDTH, (EDIT_SNAP.0 as u32 - 200, EDIT_SNAP.1 as u32 + 20), (400, 30)) {
         return Err("sounds-edit-snap-off.png: no tip shows with the mouse on the snap key: has it moved?".into());

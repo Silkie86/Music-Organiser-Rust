@@ -119,8 +119,7 @@ impl Slicing {
     /// room for a slice; none when it doesn't move.
     fn moved(&self, cut: usize, to: f64, seconds: f64) -> Option<Slicing> {
         let now = *self.cuts.get(cut)?;
-        let low = if cut == 0 { 0.0 } else { self.cuts[cut - 1] + LEAST_SLICE_SECONDS };
-        let high = self.cuts.get(cut + 1).copied().unwrap_or(seconds) - LEAST_SLICE_SECONDS;
+        let (low, high) = self.room(cut, seconds)?;
         if low > high || !to.is_finite() {
             return None;
         }
@@ -130,6 +129,15 @@ impl Slicing {
             next.cuts[cut] = to;
             next
         })
+    }
+
+    /// Where the cut `cut` may go in a sound `seconds` long: no nearer the cuts either side than the shortest slice
+    /// (the first from the start, the last up to the shortest slice before the end). None for no such cut.
+    fn room(&self, cut: usize, seconds: f64) -> Option<(f64, f64)> {
+        self.cuts.get(cut)?;
+        let low = if cut == 0 { 0.0 } else { self.cuts[cut - 1] + LEAST_SLICE_SECONDS };
+        let high = self.cuts.get(cut + 1).copied().unwrap_or(seconds) - LEAST_SLICE_SECONDS;
+        Some((low, high))
     }
 
     /// With a cut more at `at`; none when there's no room for one there (too near another or the end, or there are
@@ -598,14 +606,16 @@ pub fn down(strip: &mut Strip, at: f64, within: f64, shift: bool) {
     }
 }
 
-/// The hits a line dragged (`dragged`), or a cut added, may snap to: those with no other line on them, so a line
-/// isn't pulled up against its neighbour, nor a cut onto one that's there already (with the snap's reach three times
-/// what it was, that would be most double-clicks near a line).
+/// The hits a line dragged (`dragged`), or a cut added, may snap to: for a line, those in the room it has between
+/// the lines either side, so it's never pulled up against one; for a cut, those with room for one, so it never goes
+/// onto a hit that has a line already and does nothing (with the snap's reach three times what it was, that would be
+/// most double-clicks near a line).
 fn free_hits(slicing: &Slicing, made: &Made, dragged: Option<usize>) -> Vec<f64> {
-    let lined = |hit: f64| {
-        slicing.cuts.iter().enumerate().any(|(i, cut)| Some(i) != dragged && (cut - hit).abs() < LEAST_SLICE_SECONDS)
-    };
-    made.all_hits.iter().map(|(hit, _)| *hit).filter(|hit| !lined(*hit)).collect()
+    let hits = made.all_hits.iter().map(|(hit, _)| *hit);
+    match dragged.and_then(|cut| slicing.room(cut, made.audio.seconds())) {
+        Some((low, high)) => hits.filter(|hit| (low..=high).contains(hit)).collect(),
+        None => hits.filter(|hit| slicing.cuts.iter().all(|cut| (cut - hit).abs() >= LEAST_SLICE_SECONDS)).collect(),
+    }
 }
 
 /// What the mouse moving with the button down came to.
@@ -1077,11 +1087,15 @@ mod tests {
     /// A sound two seconds long, open in the strip and made: a big hit every half second, and a small one after the
     /// first.
     fn opened() -> Opened {
+        opened_with(&[(0.0, 40.0), (0.25, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)])
+    }
+
+    /// Two seconds of sound with these hits (where, and how much each rises).
+    fn opened_with(hits: &[(f64, f32)]) -> Opened {
         let mut audio = AudioData { sample_rate: 1_000, channels: vec![vec![0.5; 2_000]], ..AudioData::default() };
         audio.file_seconds = audio.seconds();
-        let hits = [(0.0, 40.0), (0.25, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)];
         Opened {
-            made: Some(made(&audio, &[], &hits)),
+            made: Some(made(&audio, &[], hits)),
             original: Some(Arc::new(audio)),
             ..Opened::new(1, Source { path: "a.wav".into(), span: None }, "a".into(), 0, None)
         }
@@ -1272,6 +1286,19 @@ mod tests {
         assert_eq!(drag(&mut o, 0.25, true, true), Dragged::Line);
         assert_eq!(release(&mut o, false), Released::Line);
         assert_eq!((cuts(&o), steps(&o)), (vec![0.0, 0.5, 1.0, 1.5], (false, false)));
+    }
+
+    #[test]
+    fn a_line_dragged_never_snaps_to_a_hit_past_the_line_beside_it() {
+        // A small hit just before the second line, too small to be cut at.
+        let mut o = opened_with(&[(0.0, 40.0), (0.46, 8.0), (0.5, 20.0), (1.0, 20.0), (1.5, 20.0)]);
+        slices_on(&mut o);
+        assert_eq!(cuts(&o), [0.0, 0.5, 1.0, 1.5]);
+        // The third line dragged to just past the second: the small hit is in reach, but past that line, where it
+        // can't go. It stays where the mouse is.
+        press_at(&mut o, 1.0, false);
+        assert_eq!(drag(&mut o, 0.275, false, true), Dragged::Line);
+        assert_eq!(cuts(&o), [0.0, 0.5, 0.55, 1.5]);
     }
 
     #[test]

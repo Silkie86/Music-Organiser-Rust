@@ -223,8 +223,8 @@ export global SoundEdit {
     callback fade-moving(bool, float);
     callback fade-let-go(bool);
     // Where a part's edge goes with the mouse at `at` (0 to 1 across), `within` being how near a hit takes it on the
-    // card, Shift held or not.
-    pure callback snap(float, float, bool) -> float;
+    // card, Shift held or not, the part's other edge where it is (-1 for none yet).
+    pure callback snap(float, float, bool, float) -> float;
     // How long a part of so many seconds is, as its badge says it ("0.94 s · 2 beats"), at this tempo (0 for none).
     pure callback part-text(float, float) -> string;
     callback wave-pressed();
@@ -546,7 +546,7 @@ component EditScreen inherits Well {
             seek(at) => { SoundEdit.seek(at); }
             stop => { SoundEdit.stop(); }
             pressed => { SoundEdit.wave-pressed(); }
-            snap(at, within, shift) => { SoundEdit.snap(at, within, shift) }
+            snap(at, within, shift, other) => { SoundEdit.snap(at, within, shift, other) }
             picked(from, to) => { SoundEdit.picked(from, to); }
             drag-part => { SoundEdit.drag-part(); }
             part-let-go => { SoundEdit.drag-let-go(); }

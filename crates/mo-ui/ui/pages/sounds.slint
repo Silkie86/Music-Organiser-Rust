@@ -1355,7 +1355,7 @@ component SoundPanel inherits SidePanel {
             wants-hits => { SoundsData.wants-hits(); }
             pressed => { SoundsData.part-pressed(); }
             // Shift: just where the mouse is.
-            snap(at, within, shift) => { SoundsData.snap-part(at, shift ? 0 : within) }
+            snap(at, within, shift, other) => { SoundsData.snap-part(at, shift ? 0 : within) }
             picked(from, to) => { SoundsData.pick-part(from, to); }
             drag-part => { SoundsData.drag-part(); }
             part-let-go => { SoundsData.drag-let-go(); }
