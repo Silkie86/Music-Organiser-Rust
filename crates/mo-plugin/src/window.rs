@@ -354,6 +354,17 @@ impl Lines {
         library.as_ref().and_then(|l| l.list.sound(at)).is_some_and(|s| s.analysis.as_ref().is_some_and(|a| a.is_loop))
     }
 
+    /// The id of the sound at place `at` in the whole list (a star of the Galaxy).
+    fn id_at(&self, at: usize) -> Option<i64> {
+        self.library.borrow().as_ref()?.list.sound(at).map(|s| s.id)
+    }
+
+    /// The row the sound at place `at` in the whole list is on: a star of the Galaxy, which shows the list's own
+    /// sounds, is always on one.
+    fn row_at(&self, at: usize) -> Option<usize> {
+        self.shown.borrow().iter().position(|&shown| shown == at)
+    }
+
     /// The id of the sound on `row`.
     fn sound(&self, row: usize) -> Option<i64> {
         let library = self.library.borrow();
@@ -1652,6 +1663,7 @@ impl Shown {
         };
         let (sky, weak) = (Rc::clone(&self.sky), panel.as_weak());
         let (was_cancelled, last) = (Rc::clone(&cancelled), Rc::clone(&swept));
+        let click_play = Rc::clone(&play);
         panel.on_sky_down(move |x, y, pan| {
             let mut sky = sky.borrow_mut();
             // A second button pressed while one is held changes nothing: the first press carries on.
@@ -1699,10 +1711,19 @@ impl Shown {
         });
         let was_cancelled = Rc::clone(&cancelled);
         panel.on_sky_cancelled(move || was_cancelled.set(true));
-        let (sky, weak) = (Rc::clone(&self.sky), panel.as_weak());
+        let (sky, weak, lines) = (Rc::clone(&self.sky), panel.as_weak(), Rc::clone(&self.lines));
         let player = Arc::clone(&self.instance.player);
         let (heard, stop) = (Rc::clone(&self.heard), self.stopper());
-        let arrow_play = Rc::clone(&play);
+        // An arrow key, the Swept card and a click play a star and pick it; a sweep picks the last it played.
+        let arrow_play = {
+            let (weak, lines) = (panel.as_weak(), Rc::clone(&self.lines));
+            Rc::new(move |at: usize| {
+                play(at);
+                if let Some(panel) = weak.upgrade() {
+                    pick_star(&panel, &lines, at);
+                }
+            })
+        };
         panel.on_sky_up(move |side| {
             let mut sky = sky.borrow_mut();
             let cancelled = cancelled.get();
@@ -1720,20 +1741,27 @@ impl Shown {
             if panned {
                 sky.moved();
             }
-            // Let go after sweeping: the sound stops with the mouse, as in the app.
+            // Let go after sweeping: the sound stops with the mouse, as in the app, and the star it rang last is the one
+            // picked.
             if was_swept {
                 player.stop();
                 heard.set(None);
+                if let (Some(at), Some(panel)) = (sky.picked, weak.upgrade()) {
+                    pick_star(&panel, &lines, at);
+                }
             }
             if let Some(at) = click.and_then(|(x, y)| sky.star_at(x, y)) {
                 // A click on the star that's playing stops it (it stays ringed).
                 if heard.get().is_some_and(|(what, _)| what == Heard::Star(at)) {
                     stop();
                 } else {
-                    play(at);
+                    click_play(at);
                 }
                 sky.picked = Some(at);
                 sky.on_trail(at, false);
+                if let Some(panel) = weak.upgrade() {
+                    pick_star(&panel, &lines, at);
+                }
             }
         });
         // Light by: what makes a star bigger and brighter, as the app's chip on the map.
@@ -1873,6 +1901,12 @@ impl Shown {
         };
         if !on_card {
             self.sky_on_processor(&mut sky);
+        }
+        // One sound picked, as on the app's Sounds page: the ring is round the list's line picked (one picked before
+        // the Galaxy was opened, or with the DAW's knob), except while a button is held on the map: a sweep rings
+        // each star it plays, and the last one is picked as it's let go.
+        if !sky.view.pressed() {
+            sky.picked = usize::try_from(self.panel.get_picked()).ok().and_then(|row| self.lines.at(row));
         }
         self.sky_names(&mut sky);
         self.sky_mini(&mut sky);
@@ -2520,6 +2554,19 @@ impl Shown {
     /// The mouse is going down where it is: if that's on the Edit strip, the lists get the keys ([`press_on_strip`]).
     fn press_on_the_strip(&self) {
         press_on_strip(&self.panel, self.pointer.get().y);
+    }
+}
+
+/// A star picked in the Galaxy (`at`, its place in the whole list) is the list's line picked too, as on the app's
+/// Sounds page, which has one sound picked: the Edit strip follows it, Edit and "In Bitwig's Sampler" take it, and the
+/// list shows it picked, in sight, when it's back (Solomon, 29 Nov: the Edit strip didn't follow the Galaxy).
+fn pick_star(panel: &Panel, lines: &Lines, at: usize) {
+    let Some(row) = lines.row_at(at).and_then(|row| i32::try_from(row).ok()) else { return };
+    if row != panel.get_picked() {
+        panel.set_picked(row);
+        // A line is 48 points tall; the list turns only when it's out of sight.
+        panel.set_sounds_show_top(row as f32 * 48.0);
+        panel.set_sounds_show_ask(panel.get_sounds_show_ask().wrapping_add(1));
     }
 }
 
@@ -3730,5 +3777,32 @@ mod tests {
         assert_eq!((picked.id, picked.name.as_str(), place, is_loop), (12, "break", at(12), false));
         assert_eq!((picked.seconds, picked.bpm), (0.0, None));
         assert!(lines.picked(2).is_none());
+    }
+
+    #[test]
+    fn a_star_picked_in_the_galaxy_is_the_lists_line_picked_too_and_brought_into_sight() {
+        let sounds = [(10, r"D:\Drums\kick.wav"), (11, r"D:\Drums\snare.wav"), (12, r"D:\Loops\break.wav")];
+        let library =
+            Arc::new(Library::new(sounds.iter().map(|(id, path)| mo_sounds::Sound::new(*id, path)).collect()));
+        let at = |id: i64| library.list.find(id).unwrap();
+        let lines = Lines::default();
+        // The list (and so the Galaxy) shows the break, then the kick.
+        lines.show(Some(Arc::clone(&library)), Arc::new(vec![at(12), at(10)]));
+        assert_eq!((lines.row_at(at(10)), lines.id_at(at(10))), (Some(1), Some(10)));
+        let (panel, _window) = test_panel();
+        assert_eq!(panel.get_picked(), -1);
+        // The kick's star: its line is picked, and the list asked to bring it into sight (48 points a line).
+        pick_star(&panel, &lines, at(10));
+        assert_eq!((panel.get_picked(), panel.get_sounds_show_top(), panel.get_sounds_show_ask()), (1, 48.0, 1));
+        // The same star again asks nothing more of the list.
+        pick_star(&panel, &lines, at(10));
+        assert_eq!((panel.get_picked(), panel.get_sounds_show_ask()), (1, 1));
+        // The break's star.
+        pick_star(&panel, &lines, at(12));
+        assert_eq!((panel.get_picked(), panel.get_sounds_show_top(), panel.get_sounds_show_ask()), (0, 0.0, 2));
+        // A place the list doesn't show (never a star on show) leaves the line picked as it is.
+        pick_star(&panel, &lines, at(11));
+        assert_eq!((panel.get_picked(), panel.get_sounds_show_ask()), (0, 2));
+        assert_eq!(lines.row_at(at(11)), None);
     }
 }

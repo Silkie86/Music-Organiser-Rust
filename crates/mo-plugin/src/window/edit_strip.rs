@@ -506,7 +506,8 @@ impl OnPanel {
             // Their folder is opened from here, not from the send's own thread, which is a low one ([`launch`]).
             launch(format!("open {folder}"), move || shell::open(&folder, None, shell::Os::THIS));
         }
-        // Another line picked in the list (a click, an arrow key, the DAW's knob): the strip edits that sound now.
+        // Another line picked in the list (a click, an arrow key, the DAW's knob, a star picked in the Galaxy): the strip
+        // edits that sound now.
         let open = strip::open_on(&self.strip.borrow());
         let on_row = usize::try_from(panel.get_picked()).ok().and_then(|row| self.lines.sound(row));
         if let (Some(open), Some(on_row)) = (open, on_row)
@@ -704,15 +705,13 @@ impl Host for OnPanel {
         &self.strip
     }
 
-    /// The sound on the line picked in the list. With no line picked (the list was searched again and doesn't show the
-    /// strip's sound any more) it's still the strip's own sound, so the strip stays open on it. With the Galaxy in the
-    /// list's place the line picked is out of sight: the strip isn't opened from there, and one that's open stays.
+    /// The sound on the line picked in the list. A star picked in the Galaxy picks its line (`window::pick_star`), so
+    /// with the Galaxy in the list's place the strip opens on that star and follows the next one. With no line picked
+    /// (the list was searched again and doesn't show the strip's sound any more) it's still the strip's own sound, so
+    /// the strip stays open on it.
     fn picked(&self) -> Option<Picked> {
         let panel = self.panel.upgrade()?;
         let open = strip::open_on(&self.strip.borrow());
-        if open.is_none() && panel.get_galaxy() {
-            return None;
-        }
         let row = usize::try_from(panel.get_picked()).ok();
         if let Some((picked, ..)) = row.and_then(|row| self.lines.picked(row)) {
             return Some(picked);
@@ -998,19 +997,20 @@ impl Host for OnPanel {
             && self.mine.get().is_some_and(|n| self.playing.get() == Some(n) && self.player.still_playing(n))
     }
 
-    /// The strip's play, or the sound itself from a click on its line (being read still, or playing), or an edit of
-    /// it the last window left playing.
+    /// The strip's play, or the sound itself from a click on its line or its star (being read still, or playing), or
+    /// an edit of it the last window left playing.
     fn picked_plays(&self) -> bool {
         if self.plays() {
             return true;
         }
         let Some(picked) = self.picked() else { return false };
-        match self.heard.get() {
-            Some((Heard::Line(sound) | Heard::Edit(sound), started)) if sound == picked.id => {
-                !started || self.playing.get().is_some_and(|n| self.player.still_playing(n))
-            }
-            _ => false,
-        }
+        let Some((heard, started)) = self.heard.get() else { return false };
+        let sound = match heard {
+            Heard::Line(sound) | Heard::Edit(sound) => Some(sound),
+            Heard::Star(at) => self.lines.id_at(at),
+            Heard::Part(_) => None,
+        };
+        sound == Some(picked.id) && (!started || self.playing.get().is_some_and(|n| self.player.still_playing(n)))
     }
 
     fn stop(&self) {
@@ -1394,6 +1394,14 @@ mod tests {
             self.host.tick(&self.panel);
         }
 
+        /// The star of the sound with id `sound` is picked in the Galaxy (a click, an arrow, the Swept card, a sweep
+        /// let go), as the window picks it, and the window's timer has run since.
+        fn star(&self, sound: i64) {
+            let at = self.library.list.find(sound).expect("a sound of the bench's");
+            super::super::pick_star(&self.panel, &self.lines, at);
+            self.host.tick(&self.panel);
+        }
+
         /// The strip, open on the sound picked, gets what that sound's file holds ([`sound`]): `tools`' edits are
         /// made and a part of it picked (0 to 1 of it). Opens the strip first if it's closed.
         fn read(&self, part: Option<(f64, f64)>, tools: &[&str]) {
@@ -1468,10 +1476,40 @@ mod tests {
         // The same button closes it.
         b.panel.invoke_edit();
         assert!(!b.data().get_shown() && b.host.on().is_none());
-        // With the Galaxy in the list's place the line picked is out of sight: the strip isn't opened from there.
+    }
+
+    #[test]
+    fn the_strip_opens_on_the_star_picked_in_the_galaxy_and_follows_the_next_one() {
+        let b = Bench::new();
+        // The Galaxy in the list's place, and the break's star picked: Edit opens the strip on the break.
         b.panel.set_galaxy(true);
+        b.star(12);
+        assert_eq!(b.panel.get_picked(), 2, "its line is picked too");
         b.panel.invoke_edit();
-        assert!(!b.data().get_shown());
+        assert!(b.data().get_shown());
+        assert_eq!(b.data().get_name(), "break");
+        b.read(None, &[strip::REVERSE]);
+        assert_eq!(b.chips().len(), 1);
+        // Another star picked: the strip follows it (Solomon, 29 Nov: it stayed on the sound it was opened on).
+        b.star(11);
+        assert_eq!(b.data().get_name(), "snare");
+        assert_eq!(b.host.on(), Some((11, b.library.list.find(11))));
+        // The snare's star clicked and playing is the sound picked playing, as its line would be: Space stops it.
+        let at = b.library.list.find(11).expect("the snare");
+        b.heard.set(Some((Heard::Star(at), false)));
+        assert!(b.host.picked_plays());
+        b.heard.set(Some((Heard::Star(b.library.list.find(12).expect("the break")), false)));
+        assert!(!b.host.picked_plays(), "another star playing isn't the snare");
+        b.heard.set(None);
+        // Back on the break's star: its edit waited for it.
+        b.star(12);
+        b.read(None, &[]);
+        assert_eq!((b.data().get_name().as_str(), b.chips().len()), ("break", 1));
+        // Back in the list, the break's line is the one picked, and the strip stays on it.
+        b.panel.set_galaxy(false);
+        b.host.tick(&b.panel);
+        assert_eq!((b.panel.get_picked(), b.panel.get_edit_row()), (2, 2));
+        assert_eq!(b.data().get_name(), "break");
     }
 
     #[test]
