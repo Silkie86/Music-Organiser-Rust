@@ -964,16 +964,17 @@ export component Panel inherits Window {
                         tip: root.record-open ? "Fold recording away" : "Record from the DAW or a sound card";
                         clicked => { root.record-open = !root.record-open; }
                     }
-                    // Opens the Edit strip on the sound picked in the list, and closes it; lit while the strip shows.
+                    // Opens the Edit strip on the sound picked (a line of the list, or a star of the Galaxy, which picks
+                    // its line), and closes it; lit while the strip shows.
                     StudioButton {
                         horizontal-stretch: 0;
                         sign: Icons.edit;
                         text: "Edit";
                         open: SoundEdit.shown;
-                        enabled: SoundEdit.shown || (root.picked >= 0 && !root.galaxy);
+                        enabled: SoundEdit.shown || root.picked >= 0;
                         tip: SoundEdit.shown ? "Close the Edit strip (your edits wait here until you come back)"
                             : self.enabled ? "Edit the picked sound: trim, fade, reverse, turn it up or down. Its file never changes"
-                            : "Pick a sound in the list to edit it";
+                            : "Pick a sound to edit it";
                         key: SoundEdit.edit-key;
                         clicked => {
                             list-keys.focus();
