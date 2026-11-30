@@ -1146,13 +1146,26 @@ impl Shown {
                 first(Read::Ready(Arc::clone(kept)));
             }
             let read = library::read();
-            match (kept, read) {
-                (None, read) => first(read),
+            let shown = match (kept, read) {
+                (None, read) => {
+                    let shown = match &read {
+                        Read::Ready(library) => Some(Arc::clone(library)),
+                        Read::Not(_) => None,
+                    };
+                    first(read);
+                    shown
+                }
                 (Some(kept), Read::Ready(again)) if !Arc::ptr_eq(&kept, &again) => {
-                    *lock(&slots.library_again) = Some(again);
+                    *lock(&slots.library_again) = Some(Arc::clone(&again));
+                    Some(again)
                 }
                 // The same, or it couldn't be read again: the one kept stays.
-                (Some(_), _) => {}
+                (Some(kept), _) => Some(kept),
+            };
+            // Then the copies Hide duplicates leaves out: the list on show takes them in as a library read again
+            // does (slow to look up, so after the list is on show).
+            if let Some(copied) = shown.as_ref().and_then(library::with_known_copies) {
+                *lock(&slots.library_again) = Some(copied);
             }
         });
     }
