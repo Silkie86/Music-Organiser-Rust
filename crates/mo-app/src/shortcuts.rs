@@ -10,7 +10,7 @@ use crate::places::Place;
 /// The setting the changed keys are saved under.
 pub const SETTING_KEY: &str = "shortcuts";
 
-/// Keys the app keeps for itself: F12 writes a note for Claude, Tab moves between boxes and buttons, and the arrow keys
+/// Keys the app keeps for itself: F12 writes a note, Tab moves between boxes and buttons, and the arrow keys
 /// move through the lists ([`list_keys`]).
 pub const KEPT: [&str; 7] = ["F12", "Tab", "Shift+Tab", "Up", "Down", "Left", "Right"];
 
@@ -475,7 +475,7 @@ impl Shortcuts {
         let says = shown(&key);
         if KEPT.iter().any(|k| normalise(k) == normalise(&key)) {
             return match key.as_str() {
-                "F12" => "F12 is kept for writing a note to Claude.".to_owned(),
+                "F12" => "F12 is kept for writing a note.".to_owned(),
                 "Tab" | "Shift+Tab" => format!("{says} is kept for moving between boxes and buttons."),
                 _ => format!("{says} is kept for moving through the lists."),
             };
@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn kept_keys_cant_be_given_and_question_marks_are_one_key() {
         let mut keys = Shortcuts::default();
-        assert!(keys.set("app.search", "F12").contains("note to Claude"));
+        assert!(keys.set("app.search", "F12").contains("writing a note"));
         assert!(keys.set("app.search", "Tab").contains("kept"));
         assert_eq!(keys.key_of("app.search"), "Ctrl+F");
         keys.set("app.help", "Shift+?");

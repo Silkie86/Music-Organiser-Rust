@@ -250,7 +250,7 @@ pub fn part_of(name: &str, folder: bool) -> (&'static str, &'static str) {
         "sounds" => ("Playground sound", "The SoundFont the Playground plays"),
         "playground" | "playground-quick" => ("Playground ideas", "Your Playground ideas and quick saves"),
         "logs" => ("Logs", "What the app did, for when something goes wrong"),
-        "notes" => ("Notes for Claude", "What you wrote with F12, with its pictures"),
+        "notes" => ("F12 notes", "What you wrote with F12, with its pictures"),
         "reports" | "probe" => ("Test reports", "Live tests, self-checks and MO Probe"),
         OLD_DATABASES_FOLDER => (OLD_DATABASES, OLD_DATABASES_WHAT),
         // The test plugin's takes and Chord check's, and the curve files made to drag: before, they were "Everything

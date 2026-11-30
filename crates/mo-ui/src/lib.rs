@@ -458,7 +458,8 @@ fn show_key_rows(app: &AppWindow, shortcuts: &Shortcuts, place: Place) {
         help.tips.iter().map(|t| slint::SharedString::from(*t)).collect::<Vec<_>>(),
     )));
     // F1, or ? when F1 was given to something else, so the Help sign always names a key that works (rule 15).
-    let help_key = [shortcuts.key_of("app.helpF1"), shortcuts.key_of("app.help")].into_iter().find(|k| !k.is_empty());
+    let help_key =
+        [shortcuts.shown_key("app.helpF1"), shortcuts.shown_key("app.help")].into_iter().find(|k| !k.is_empty());
     app.set_help_key(help_key.unwrap_or_default().into());
     let (page, everywhere) = key_rows(shortcuts, place);
     app.set_page_key_rows(ModelRc::new(VecModel::from(page)));
@@ -489,7 +490,7 @@ fn key_rows(shortcuts: &Shortcuts, place: Place) -> (Vec<KeyRow>, Vec<KeyRow>) {
     page.extend(list_keys(place).iter().map(|(key, what)| row(key, what)));
     let mut everywhere: Vec<KeyRow> =
         APP_ACTIONS.iter().filter(|a| is_built(a.id)).map(|a| row(&shortcuts.shown_key(a.id), a.what)).collect();
-    everywhere.push(row("F12", "Write a note for Claude about what's on screen"));
+    everywhere.push(row("F12", "Write a note about what's on screen"));
     (page, everywhere)
 }
 

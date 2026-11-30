@@ -1,4 +1,4 @@
-//! F12: the note to Claude. The picture is taken before the dialog opens, so it shows the page, not the dialog. What's
+//! F12: the note. The picture is taken before the dialog opens, so it shows the page, not the dialog. What's
 //! typed is kept in the draft file a moment after each pause in typing (and straight away if the app closes or
 //! crashes first), and saving happens off the window's thread, ending in an activity card that says where it went.
 //!

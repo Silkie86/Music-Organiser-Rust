@@ -667,6 +667,8 @@ pub fn connect(app: &AppWindow, setup: Setup) {
         }
     });
     data.on_open_fact(open_fact);
+    data.on_open_notes(|| open_own_folder(&mo_app::note::notes_dir()));
+    data.on_open_logs(|| open_own_folder(&mo_app::paths::logs_dir()));
     let weak = app.as_weak();
     data.on_move_data(move || {
         let weak = weak.clone();
@@ -2439,6 +2441,15 @@ fn show(app: &AppWindow) {
         data.set_data_moving(p.data_moving.is_some());
         data.set_data_ready(pending.is_some() && p.data_moving.is_none());
     });
+}
+
+/// Opens one of the app's own folders (notes, logs), made first if nothing has been saved in it yet.
+fn open_own_folder(dir: &Path) {
+    let Some(feed) = PAGE.with(|p| p.borrow().as_ref().map(|p| p.feed.clone())) else { return };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warning("Settings", &format!("Couldn't make {}: {e}", dir.display()));
+    }
+    crate::files::open_folder(&feed, &dir.display().to_string());
 }
 
 /// A Developer fact's button: open its folder, or show this run's log in its folder.
