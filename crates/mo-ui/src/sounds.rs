@@ -8,12 +8,20 @@ mod bitwig;
 mod copies;
 mod did;
 mod drag_out;
+mod edit_strip;
 pub use drag_out::card_at_row;
+pub use edit_strip::{
+    for_screens as edit_for_screens, played_for_screens as edit_played_for_screens,
+    slices_made_for_screens as edit_slices_made_for_screens, slices_sent_for_screens as edit_slices_sent_for_screens,
+    slices_state_for_screens as edit_slices_for_screens, state_for_screens as edit_state_for_screens,
+};
+pub use part::hits_for_screens;
 mod file_dates;
 mod galaxy;
 mod grid;
 mod kit;
 mod like;
+mod part;
 mod peaks;
 mod sky;
 mod tree;
@@ -178,6 +186,15 @@ struct Page {
     /// That play was trimmed (Trim silence was on): its samples don't hold the whole file, so a click on its waveform
     /// plays it again from there rather than moving along what was read.
     play_trimmed: bool,
+    /// Where that play's samples start in its file, in seconds: a part picked on the card, read on its own, starts
+    /// where the play does, and the player's position is counted from there.
+    play_offset: f64,
+    /// That play is of a part picked on the card: where it starts and where the part ends, in seconds into the file.
+    /// It stops at the end ([`playing_changed`]'s ticker stops a part that's played as it's read).
+    play_part: Option<(f64, f64)>,
+    /// That play is the Edit strip's: the edit (or the original while it's held), in memory ([`edit_strip`]). Its
+    /// waveform is the strip's, which shows where it is and stops it.
+    play_edit: bool,
     /// Each sound's place in `list`, by id.
     places: Arc<HashMap<i64, usize>>,
     /// Every sound's fingerprint, once read, for Sounds like this and Rediscover.
@@ -266,6 +283,9 @@ impl Default for Page {
             play: 0,
             play_reads: 0.0,
             play_trimmed: false,
+            play_offset: 0.0,
+            play_part: None,
+            play_edit: false,
             places: Arc::default(),
             index: None,
             no_index: None,
@@ -448,6 +468,7 @@ pub fn player() -> &'static Player {
             let _ = slint::invoke_from_event_loop(move || {
                 ended(&key, why.as_deref());
                 crate::song_player::ended(&key, why.as_deref());
+                crate::arrangement_play::ended(&key);
             });
         });
         player.choose(output.clone());
@@ -622,7 +643,7 @@ fn card_wave(s: &Sound) -> (String, i32) {
     let first = ((all as f64 * mo_audio::MAX_SECONDS / seconds).round() as usize).clamp(1, all);
     peaks::with(s, |w| {
         let rest = std::iter::repeat_n(0.0, all - first);
-        (list::wave_path_of(whole_wave::lines(&w.to_vec(), first).into_iter().chain(rest)), all as i32)
+        (list::wave_path_of(mo_app::sound_part::lines(&w.to_vec(), first).into_iter().chain(rest)), all as i32)
     })
     .unwrap_or_default()
 }
@@ -684,23 +705,33 @@ pub fn compute_here() {
     HERE.with(|h| *h.borrow_mut() = true);
 }
 
-/// A graphics card came (the window is up, or came back): the galaxy is drawn on it.
+/// A graphics card came (the window is up, or came back): the galaxy is drawn on it, and the tiles and the Edit
+/// strip's screen from now on.
 pub fn graphics_ready(app: &AppWindow) {
     galaxy::draw(app);
     grid::graphics_ready(app);
+    edit_strip::graphics_ready(app);
 }
 
-/// The graphics card went (the window closed, or the card was reset): the galaxy's and the tiles' painters go too, at
-/// once, even as the window itself goes.
+/// The graphics card went (the window closed, or the card was reset): the galaxy's, the tiles' and the Edit strip's
+/// painters go too, at once, even as the window itself goes.
 pub fn card_gone() {
     galaxy::painter_gone();
     grid::card_gone();
+    edit_strip::card_gone();
 }
 
-/// The graphics card went: the galaxy's picture on show goes too, and the tiles draw their own shapes.
+/// The graphics card went: the galaxy's picture on show goes too, the tiles draw their own shapes, and the Edit
+/// strip's screen is drawn again without it.
 pub fn graphics_gone(app: &AppWindow) {
     galaxy::card_gone(app);
     grid::graphics_gone(app);
+    edit_strip::graphics_gone(app);
+}
+
+/// The window's theme has new colours: the Edit strip's screen is drawn again in them.
+pub fn look_changed(app: &AppWindow) {
+    edit_strip::look_changed(app);
 }
 
 /// Wires the page and starts reading the sound library at `sounds_db` in the background, then how much your songs use
@@ -2568,10 +2599,13 @@ fn none_to_show(app: &AppWindow, title: &str, text: String) {
             p.played = Arc::default();
             p.history.clear();
             p.picked = None;
+            part::forget();
             p.counts = None;
             // Not read after all: the list's word ([`listed`]) doesn't take the place of why.
             p.read = false;
         });
+        // The Edit strip's sound went with them.
+        edit_strip::close(app);
         crate::finder::add_source(app, "sounds", Arc::new(finder::Sounds(Arc::default())));
         refresh(app);
     }
@@ -2679,6 +2713,7 @@ pub fn show(app: &AppWindow, library: Library, view: Option<&str>, autoplay: Opt
             p.trim_db = mo_audio::trim::level_db(crate::settings::value(list::TRIM_LEVEL_KEY).as_deref());
         }
         p.picked = None;
+        part::forget();
         p.rediscover.clear();
         p.re_started = false;
         // The years come with Rediscover's first answer for these sounds.
@@ -2690,6 +2725,8 @@ pub fn show(app: &AppWindow, library: Library, view: Option<&str>, autoplay: Opt
         // An answer still on its way was for the old list: it's dropped.
         p.re_asked += 1;
     });
+    // No sound is picked in the new list: the Edit strip closes (its edits are kept for the sound's next pick).
+    edit_strip::close(app);
     galaxy::show_trail(app);
     let list = PAGE.with(|p| p.borrow().list.clone());
     crate::finder::add_source(app, "sounds", Arc::new(finder::Sounds(list)));
@@ -2708,8 +2745,12 @@ pub fn show(app: &AppWindow, library: Library, view: Option<&str>, autoplay: Opt
 /// What the picked sound offers besides Play: (its words, its id in the shortcut list). The card shows them as
 /// buttons after Play (Solomon's F12 note, 2026-11-02 03:28) and the right-click menu lists them under Play, from this
 /// one list so the two can't drift apart.
-const CARD_ACTIONS: &[(&str, &str)] =
-    &[("Send to Bitwig", TO_BITWIG), ("Show in folder", "sounds.reveal"), ("Copy path", "sounds.copyPath")];
+const CARD_ACTIONS: &[(&str, &str)] = &[
+    ("Send to Bitwig", TO_BITWIG),
+    ("Edit", edit_strip::EDIT),
+    ("Show in folder", "sounds.reveal"),
+    ("Copy path", "sounds.copyPath"),
+];
 
 /// Send to Bitwig's id in the shortcut list (the C# app's).
 const TO_BITWIG: &str = "sounds.toBitwig";
@@ -2721,6 +2762,12 @@ static SENDING: AtomicBool = AtomicBool::new(false);
 /// The card's buttons and menu again, with keys changed in Settings.
 pub fn show_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     show_actions(&app.global::<SoundsData>(), shortcuts);
+    edit_strip::show_keys(app, shortcuts);
+}
+
+/// A key let go while the page is shown: letting go of O ends hearing the original on the Edit strip.
+pub fn key_up(app: &AppWindow, text: &str) {
+    edit_strip::key_up(app, text);
 }
 
 /// The card's buttons and the right-click menu, with each one's key and tooltip from the shortcut list (rule 15).
@@ -2729,7 +2776,7 @@ fn show_actions(data: &SoundsData, shortcuts: &Shortcuts) {
     // under it.
     let play = MenuItem {
         what: "Play or stop".into(),
-        key: shortcuts.key_of("app.play").into(),
+        key: shortcuts.shown_key("app.play").into(),
         id: "play".into(),
         enabled: true,
     };
@@ -2737,16 +2784,16 @@ fn show_actions(data: &SoundsData, shortcuts: &Shortcuts) {
     // which takes the keys (the review of 10 Nov, X3-6: its key shows here and in the box's tooltip, not on the card).
     let favourite = MenuItem {
         what: "Favourite, or not".into(),
-        key: shortcuts.key_of(FAVOURITE).into(),
+        key: shortcuts.shown_key(FAVOURITE).into(),
         id: FAVOURITE.into(),
         enabled: true,
     };
     let tag =
-        MenuItem { what: "Add a tag…".into(), key: shortcuts.key_of(TAG).into(), id: TAG.into(), enabled: true };
+        MenuItem { what: "Add a tag…".into(), key: shortcuts.shown_key(TAG).into(), id: TAG.into(), enabled: true };
     let mut menu = vec![play, favourite, tag, MenuItem { enabled: true, ..MenuItem::default() }];
     let mut actions = Vec::new();
     for &(text, id) in CARD_ACTIONS {
-        let key = SharedString::from(shortcuts.key_of(id));
+        let key = SharedString::from(shortcuts.shown_key(id));
         menu.push(MenuItem { what: text.into(), key: key.clone(), id: id.into(), enabled: true });
         actions.push(CardAction {
             text: text.into(),
@@ -2767,9 +2814,9 @@ fn show_actions(data: &SoundsData, shortcuts: &Shortcuts) {
          waveform."
             .into(),
     );
-    data.set_play_key(shortcuts.key_of("app.play").into());
-    data.set_favourite_key(shortcuts.key_of(FAVOURITE).into());
-    data.set_tag_key(shortcuts.key_of(TAG).into());
+    data.set_play_key(shortcuts.shown_key("app.play").into());
+    data.set_favourite_key(shortcuts.shown_key(FAVOURITE).into());
+    data.set_tag_key(shortcuts.shown_key(TAG).into());
     data.set_tag_tip(what_of(TAG).into());
 }
 
@@ -2784,6 +2831,7 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
     data.set_lines(ModelRc::from(LINES.with(|m| m.clone()) as Rc<dyn Model<Data = SoundLine>>));
     data.set_views(strings(VIEWS));
     show_actions(&data, shortcuts);
+    edit_strip::show_keys(app, shortcuts);
     // The filters whose choices don't come from the sounds (length, key, tempo) show from the start, without numbers
     // until the sounds are read, so the rows don't jump when they are.
     show_chips(app);
@@ -3005,6 +3053,8 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
     tree::wire(app);
     galaxy::wire(app);
     drag_out::wire(app);
+    part::wire(app);
+    edit_strip::wire(app);
     let weak = app.as_weak();
     data.on_list_made(move || {
         // The tiles and the List each come back where they were when they're made again: back on the page, or
@@ -3133,12 +3183,15 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
             let p = p.borrow();
             (p.picked, p.playing)
         });
+        // The end of the part picked on the card, if one is: a click in it moves a play of that part, and any other
+        // play is read again from there, to play as far as its end.
+        let part_end = part::picked_seconds().map(|(_, end)| end);
         match (picked, playing) {
             (Some(i), Some((j, seconds))) if i == j => {
                 let to = f64::from(at) * seconds;
                 match PLAYER.get() {
-                    Some(player) if PAGE.with(|p| seeks(&p.borrow(), player.playing().as_deref(), to)) => {
-                        player.seek(to);
+                    Some(player) if PAGE.with(|p| seeks(&p.borrow(), player.playing().as_deref(), to, part_end)) => {
+                        player.seek(to - PAGE.with(|p| p.borrow().play_offset));
                     }
                     // Still being read, or read only as far as its start: read again from there (newest wins).
                     _ => play_picked(&app, f64::from(at)),
@@ -3152,6 +3205,8 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
     data.on_close_panel(move || {
         let Some(app) = weak.upgrade() else { return };
         PAGE.with(|p| p.borrow_mut().picked = None);
+        part::let_go(&app);
+        edit_strip::close(&app);
         app.global::<SoundsData>().set_panel_shown(false);
         redraw();
         // The galaxy's ring leaves the star with it.
@@ -3163,9 +3218,18 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
         if let Some(app) = weak.upgrade() {
             if id == "play" {
                 toggle_play(&app);
+            } else if id == edit_strip::EDIT {
+                // The menu's Edit opens the strip on the sound right-clicked (picked by the click), never closes it.
+                edit_strip::open(&app);
             } else {
                 run_action(&app, &id);
             }
+        }
+    });
+    let weak = app.as_weak();
+    data.on_card_chosen(move |id| {
+        if let Some(app) = weak.upgrade() {
+            run_action(&app, &id);
         }
     });
 }
@@ -4196,6 +4260,10 @@ fn pick(app: &AppWindow, at: usize) {
         data.set_picked(picked_sound(&p, at));
         show_picked_tags(&data, &p);
     });
+    if let Some(id) = PAGE.with(|p| p.borrow().list.sound(at).map(|s| s.id)) {
+        part::sound_picked(app, id);
+        edit_strip::sound_picked(app);
+    }
     data.set_panel_shown(true);
     find_alike(app, at);
     galaxy::show_picked(app);
@@ -4398,6 +4466,10 @@ fn step(app: &AppWindow, d: i32, held: bool) {
 /// Space and the Play button: stops the picked sound if it's playing, else plays it (a play you meant, kept for
 /// History and Most liked).
 pub fn toggle_play(app: &AppWindow) -> bool {
+    // With the Edit strip open on it, the edit plays (or stops).
+    if edit_strip::toggle_play(app) {
+        return true;
+    }
     let (picked, playing) = PAGE.with(|p| {
         let p = p.borrow();
         (p.picked, p.playing)
@@ -4414,10 +4486,16 @@ pub fn toggle_play(app: &AppWindow) -> bool {
     true
 }
 
-/// Plays the picked sound from `from` (0 to 1 of its waveform). The file is read off the window's thread.
+/// Plays the picked sound from `from` (0 to 1 of its waveform). The file is read off the window's thread. With a part
+/// picked on its card, only the part plays: from its start, or from `from` when that's inside it, to its end.
 fn play_picked(app: &AppWindow, from: f64) {
-    if let Some(at) = PAGE.with(|p| p.borrow().picked) {
-        play_sound(app, at, from, mo_audio::MAX_SECONDS);
+    let Some(at) = PAGE.with(|p| p.borrow().picked) else { return };
+    match PAGE.with(|p| p.borrow().list.sound(at).map(|s| s.id)).and_then(part::of) {
+        Some(part) => {
+            let from = if from > part.from && from < part.to { from } else { part.from };
+            play_from(app, at, from, mo_audio::MAX_SECONDS, Some(part.to));
+        }
+        None => play_sound(app, at, from, mo_audio::MAX_SECONDS),
     }
 }
 
@@ -4428,6 +4506,12 @@ fn play_picked(app: &AppWindow, from: f64) {
 /// a minute in), and so is one of a minute exactly, which may be longer ([`card_wave`]); a sweep still reads only its
 /// start.
 fn play_sound(app: &AppWindow, at: usize, from: f64, most: f64) {
+    play_from(app, at, from, most, None);
+}
+
+/// [`play_sound`], or with `till` (0 to 1 of the way through) only as far as that: a part picked on the card, read on
+/// its own ([`mo_app::edit_copy::read_part`]) and played without Trim silence.
+fn play_from(app: &AppWindow, at: usize, from: f64, most: f64, till: Option<f64>) {
     let Some((at, path, seconds, trim)) = PAGE.with(|p| {
         let p = p.borrow();
         let s = p.list.sound(at)?;
@@ -4436,11 +4520,18 @@ fn play_sound(app: &AppWindow, at: usize, from: f64, most: f64) {
     }) else {
         return;
     };
-    let streams = most >= mo_audio::MAX_SECONDS && !(seconds > 0.0 && seconds < mo_audio::MAX_SECONDS);
+    let trim = trim.filter(|_| till.is_none());
+    let part = till.map(|till| (from * seconds, till * seconds));
+    // A part longer than a minute plays as it's read, as a long sound does (only a minute's read whole first).
+    let streams = match part {
+        Some((start, end)) => end - start > mo_audio::MAX_SECONDS,
+        None => most >= mo_audio::MAX_SECONDS && !(seconds > 0.0 && seconds < mo_audio::MAX_SECONDS),
+    };
     // A MIDI loop playing, or one still being made, would play over it (or start on top of it later).
     crate::midi::stop_for_another(app);
     crate::curve_editor::call_off_tone();
     crate::song_player::stop_for_another(app);
+    crate::arrangement_play::stop_for_another(app);
     // The screenshots show a sound playing without a sound card.
     let here = HERE.with(|h| *h.borrow());
     let ask = if here { 0 } else { PLAYS.fetch_add(1, Ordering::SeqCst) + 1 };
@@ -4450,16 +4541,61 @@ fn play_sound(app: &AppWindow, at: usize, from: f64, most: f64) {
         let mut p = p.borrow_mut();
         p.playing = Some((at, seconds.max(0.001)));
         p.play = ask;
-        // Played as it's read, a click anywhere moves it: the player reads the file again from there.
-        p.play_reads = if streams { f64::INFINITY } else { most };
+        // Played as it's read, a click anywhere moves it: the player reads the file again from there. A part is read
+        // as far as its end.
+        p.play_reads = match part {
+            Some((_, end)) => end,
+            None if streams => f64::INFINITY,
+            None => most,
+        };
         p.play_trimmed = trim.is_some() && !streams;
+        // A part read on its own starts where the play does, not at the file's start (one played as it's read is
+        // counted from the file's start by the player).
+        p.play_offset = match part {
+            Some((start, _)) if !streams => start,
+            _ => 0.0,
+        };
+        p.play_part = part;
+        p.play_edit = false;
     });
     playing_changed(app);
     if here {
         return;
     }
-    let job = PlayJob { ask, path, from, seconds, most, streams, trim, window: app.as_weak(), held: Arc::default() };
+    // A part read on its own: as far as its end.
+    let till = till.filter(|_| !streams);
+    let job =
+        PlayJob { ask, path, from, seconds, most, streams, trim, till, window: app.as_weak(), held: Arc::default() };
     ask_reader(job);
+}
+
+/// Plays `sound`, made in memory (the Edit strip's edit, or the original it was read from), as the sound at `at`'s:
+/// from `from` seconds into it, and only as far as `till` when there's a part picked on the strip. Nothing is read, so
+/// it starts at once.
+fn play_in_memory(app: &AppWindow, at: usize, sound: Arc<mo_audio::AudioData>, from: f64, till: Option<f64>) {
+    // A MIDI loop playing, or one still being made, would play over it.
+    crate::midi::stop_for_another(app);
+    crate::curve_editor::call_off_tone();
+    crate::song_player::stop_for_another(app);
+    crate::arrangement_play::stop_for_another(app);
+    let here = HERE.with(|h| *h.borrow());
+    let ask = if here { 0 } else { PLAYS.fetch_add(1, Ordering::SeqCst) + 1 };
+    // A read still going for an older play doesn't start its sound after this one.
+    NEWEST_PLAY.fetch_max(ask, Ordering::SeqCst);
+    PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.playing = Some((at, sound.seconds().max(0.001)));
+        p.play = ask;
+        p.play_reads = f64::INFINITY;
+        p.play_trimmed = false;
+        p.play_offset = 0.0;
+        p.play_part = till.map(|till| (from, till));
+        p.play_edit = true;
+    });
+    playing_changed(app);
+    if !here {
+        player().play(sound, ask.to_string(), from);
+    }
 }
 
 /// How many sounds may be read at once. Plays asked while every reader is busy replace each other (rule 12), so
@@ -4513,6 +4649,9 @@ struct PlayJob {
     /// Trim silence was on when it was asked for, with the level it counts as silence: it starts past the silence at
     /// its start and stops at the end of the sound, not the end of the file.
     trim: Option<f32>,
+    /// It's read only as far as this (0 to 1 of the way through), from `from`, on its own: a part picked on the card,
+    /// a minute long or less.
+    till: Option<f64>,
     window: slint::Weak<AppWindow>,
     /// How many of its reader's jobs are held: one more while this one is, so the reader is free once it's none.
     held: Arc<AtomicUsize>,
@@ -4529,7 +4668,7 @@ impl Drop for PlayJob {
 /// (`mo_app::sweep_timing`) hear when it's being opened, and when it's handed to the output, overtaken by a newer sound
 /// or dropped, by this play's number; for a sound the sweep didn't ask for they count nothing.
 fn read_and_play(job: PlayJob) {
-    let PlayJob { ask, ref path, from, seconds, most, streams, trim, ref window, .. } = job;
+    let PlayJob { ask, ref path, from, seconds, most, streams, trim, till, ref window, .. } = job;
     let (path, window) = (path.clone(), window.clone());
     // Still the newest play, with no stop since.
     let wanted = || {
@@ -4551,11 +4690,16 @@ fn read_and_play(job: PlayJob) {
     let reads = if trim.is_some() && most < mo_audio::MAX_SECONDS { most + TRIM_LEAD_ROOM } else { most };
     // A long sound plays as it's read, as soon as its first part is (from its start with Trim silence on, past the
     // silence there); any other is read first, as far as it plays.
-    let read = if streams {
+    let read = if let Some(till) = till {
+        // Only the part is read, however long the sound.
+        mo_app::edit_copy::read_part(Path::new(&path), from * seconds, till * seconds).map(ToPlay::Part)
+    } else if streams {
         let quiet = trim.filter(|_| from == 0.0);
-        mo_audio::play::Stream::open(Path::new(&path), from * seconds, quiet, &|| wanted().is_ok()).map(ToPlay::Stream)
+        mo_audio::play::Stream::open(Path::new(&path), from * seconds, quiet, &|| wanted().is_ok())
+            .map(ToPlay::Stream)
+            .map_err(|e| e.to_string())
     } else {
-        mo_audio::read(Path::new(&path), reads).map(ToPlay::Whole)
+        mo_audio::read(Path::new(&path), reads).map(ToPlay::Whole).map_err(|e| e.to_string())
     };
     // Looked at again as it starts, with no stop or other sound able to come in between: one asked for since wins,
     // rather than this sound starting after it and playing on while the page shows another or none.
@@ -4574,10 +4718,11 @@ fn read_and_play(job: PlayJob) {
             }
             player().play_if(Arc::new(audio), ask.to_string(), start, wanted)
         }
+        Ok(ToPlay::Part(part)) => player().play_if(Arc::new(part), ask.to_string(), 0.0, wanted),
         Err(e) => match wanted() {
             Err(unwanted) => Err(unwanted),
             Ok(()) => {
-                couldnt_play(&path, ask, &e.to_string(), window);
+                couldnt_play(&path, ask, &e, window);
                 return;
             }
         },
@@ -4599,6 +4744,8 @@ fn read_and_play(job: PlayJob) {
 enum ToPlay {
     Stream(mo_audio::play::Stream),
     Whole(mo_audio::AudioData),
+    /// A part picked on the card, faded where it was cut: it plays from its start, which is `from`.
+    Part(mo_audio::AudioData),
 }
 
 /// How much further a sweep's read goes with Trim silence on, for the silence at the start it skips.
@@ -4685,7 +4832,11 @@ fn stop(app: &AppWindow) {
     if let Some(player) = PLAYER.get() {
         player.stop();
     }
-    PAGE.with(|p| p.borrow_mut().playing = None);
+    PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.playing = None;
+        p.play_edit = false;
+    });
     playing_changed(app);
 }
 
@@ -4702,6 +4853,13 @@ pub fn escape(app: &AppWindow) -> bool {
     // Favourites from Bitwig's card lies over the sound card: it goes first.
     if data.get_bitwig_shown() {
         bitwig::close(app);
+        return true;
+    }
+    // The Edit strip's part, then the strip, then a part picked on the card go before the card.
+    if edit_strip::escape(app) {
+        return true;
+    }
+    if part::let_go(app) {
         return true;
     }
     if PAGE.with(|p| p.borrow().picked.is_some()) {
@@ -4737,11 +4895,16 @@ pub fn stop_for_another(app: &AppWindow) {
 /// Whether a click `to` seconds into the waveform of the sound shown playing can move the play the player has
 /// (`player_has`: its key), rather than reading the sound again from there: only when the player has that very play
 /// (not an older one, nor none while it's still being read) and the play read that far (a sweep reads only its start).
-fn seeks(p: &Page, player_has: Option<&str>, to: f64) -> bool {
+/// With a part picked on the card that ends at `part_end` seconds, only a play of that part can be moved (to where it
+/// was read from on); without one, only a play that isn't of a part.
+fn seeks(p: &Page, player_has: Option<&str>, to: f64, part_end: Option<f64>) -> bool {
     p.playing.is_some()
         && player_has.is_some_and(|key| key.parse() == Ok(p.play))
+        && to >= p.play_offset
         && to < p.play_reads
         && !p.play_trimmed
+        && !p.play_edit
+        && p.play_part.map(|(_, end)| end) == part_end
 }
 
 /// A sound played to its end by itself: `key` is its play's number. With `why`, a long sound played as it was read
@@ -4758,6 +4921,7 @@ fn ended(key: &str, why: Option<&str>) {
         }
         let path = p.playing.and_then(|(at, _)| p.list.sound(at)).map(|s| s.path.clone());
         p.playing = None;
+        p.play_edit = false;
         Some(path)
     });
     // An older sound, cut off by a newer one that's still reading: the newer one keeps the page.
@@ -4780,6 +4944,7 @@ fn ended(key: &str, why: Option<&str>) {
                 data.set_played(1.0);
                 data.set_tile_played(1.0);
             }
+            edit_strip::show_playing(&app, false);
         }
     });
 }
@@ -4793,13 +4958,14 @@ thread_local! {
 fn playing_changed(app: &AppWindow) {
     WINDOW.with(|w| *w.borrow_mut() = Some(app.as_weak()));
     let data = app.global::<SoundsData>();
-    let (picked_plays, any) = PAGE.with(|p| {
+    let (picked_plays, any, edit) = PAGE.with(|p| {
         let p = p.borrow();
-        (p.playing.is_some() && p.playing.map(|(i, _)| i) == p.picked, p.playing.is_some())
+        (p.playing.is_some() && p.playing.map(|(i, _)| i) == p.picked, p.playing.is_some(), p.play_edit)
     });
     data.set_playing(picked_plays);
     data.set_played(0.0);
     data.set_tile_played(0.0);
+    edit_strip::show_playing(app, any && edit);
     redraw();
     // Nothing really plays for the screenshots, so nothing moves the waveform along there.
     if !any || HERE.with(|h| *h.borrow()) {
@@ -4810,8 +4976,39 @@ fn playing_changed(app: &AppWindow) {
     TICKER.with(|t| {
         t.start(TimerMode::Repeated, Duration::from_millis(40), move || {
             let Some(app) = weak.upgrade() else { return };
-            let Some(seconds) = PAGE.with(|p| p.borrow().playing.map(|(_, s)| s)) else { return };
-            let at = PLAYER.get().and_then(Player::position).unwrap_or(0.0);
+            let Some((seconds, offset, part, play, edit)) = PAGE.with(|p| {
+                let p = p.borrow();
+                p.playing.map(|(_, s)| (s, p.play_offset, p.play_part, p.play, p.play_edit))
+            }) else {
+                return;
+            };
+            let player = PLAYER.get();
+            // The Edit strip's play: its waveform shows where it is, and it stops at the end of the strip's part.
+            if edit {
+                let ours = player.and_then(Player::playing).is_some_and(|key| key.parse() == Ok(play));
+                let at = player.and_then(Player::position).filter(|_| ours);
+                if !edit_strip::tick(&app, at) {
+                    stop(&app);
+                }
+                return;
+            }
+            let at = match part {
+                // A part: where it starts until the player has it (its place is the sound before's till then), and
+                // stopped at the part's end once it's there.
+                Some((start, end)) => {
+                    if player.and_then(Player::playing).is_none_or(|key| key.parse() != Ok(play)) {
+                        start
+                    } else {
+                        let at = player.and_then(Player::position).unwrap_or(0.0) + offset;
+                        if at >= end {
+                            stop(&app);
+                            return;
+                        }
+                        at
+                    }
+                }
+                None => player.and_then(Player::position).unwrap_or(0.0) + offset,
+            };
             let data = app.global::<SoundsData>();
             data.set_played((at / seconds).clamp(0.0, 1.0) as f32);
             // A tile's waveform is the sound's first minute: a longer sound's tile has played through by then.
@@ -4823,6 +5020,9 @@ fn playing_changed(app: &AppWindow) {
 /// Runs one of the page's own actions (from its key or its menu). Returns whether it did anything, so an unused key
 /// goes on.
 pub fn run_action(app: &AppWindow, id: &str) -> bool {
+    if let Some(done) = edit_strip::run_action(app, id) {
+        return done;
+    }
     let picked = PAGE.with(|p| {
         let p = p.borrow();
         p.picked.and_then(|at| p.list.sound(at)).map(|s| (s.id, s.path.clone(), s.name().to_owned()))
@@ -6218,15 +6418,32 @@ mod tests {
     fn a_click_on_the_waveform_moves_only_the_play_the_player_has_as_far_as_it_was_read() {
         // Play 6 of the sound at 4 is a sweep's: only its first 4 s were read.
         let p = Page { playing: Some((4, 30.0)), play: 6, play_reads: 4.0, ..Page::default() };
-        assert!(seeks(&p, Some("6"), 2.0));
+        assert!(seeks(&p, Some("6"), 2.0, None));
         // Past what was read, the sound is read again from there; so it is while play 6 is still being read (the
         // player has nothing, or an older play of the same sound).
-        assert!(!seeks(&p, Some("6"), 15.0));
-        assert!(!seeks(&p, None, 2.0));
-        assert!(!seeks(&p, Some("5"), 2.0));
+        assert!(!seeks(&p, Some("6"), 15.0, None));
+        assert!(!seeks(&p, None, 2.0, None));
+        assert!(!seeks(&p, Some("5"), 2.0, None));
         // A long sound played as it's read: a click anywhere in it moves it, as the player reads it again from there.
         let streamed = Page { playing: Some((4, 311.0)), play: 6, play_reads: f64::INFINITY, ..Page::default() };
-        assert!(seeks(&streamed, Some("6"), 250.0));
+        assert!(seeks(&streamed, Some("6"), 250.0, None));
+        // A part from 2 s to 5 s, read on its own from 3 s on: a click from there to its end moves it; one before
+        // where it was read from, or after the part, reads it again, as does a click once the part has changed or gone.
+        let part = Page {
+            playing: Some((4, 30.0)),
+            play: 6,
+            play_reads: 5.0,
+            play_offset: 3.0,
+            play_part: Some((3.0, 5.0)),
+            ..Page::default()
+        };
+        assert!(seeks(&part, Some("6"), 4.0, Some(5.0)));
+        assert!(!seeks(&part, Some("6"), 2.5, Some(5.0)));
+        assert!(!seeks(&part, Some("6"), 5.5, Some(5.0)));
+        assert!(!seeks(&part, Some("6"), 4.0, Some(6.0)));
+        assert!(!seeks(&part, Some("6"), 4.0, None));
+        // And a play of the whole sound isn't moved once a part is picked: the part plays instead.
+        assert!(!seeks(&p, Some("6"), 2.0, Some(5.0)));
     }
 
     #[test]

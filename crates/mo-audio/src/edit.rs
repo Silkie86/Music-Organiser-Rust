@@ -256,16 +256,25 @@ pub fn peak(audio: &AudioData) -> f32 {
 pub fn part(audio: &AudioData, span: Span) -> AudioData {
     let frames = frames_of(audio);
     let span = span.within(frames).unwrap_or(Span { start: frames, end: frames });
-    let rate = f64::from(audio.sample_rate);
     let mut out = AudioData {
         channels: audio.channels.iter().map(|ch| ch[span.start..span.end].to_vec()).collect(),
         embedded_is_loop: if span.len() == frames { audio.embedded_is_loop } else { None },
         ..audio.clone_notes()
     };
-    let n = span.len();
-    let edge_in = if span.start > 0 { ((EDGE_IN_SECONDS * rate).round() as usize).min(n / 2) } else { 0 };
-    let edge_out = if span.end < frames { ((EDGE_OUT_SECONDS * rate).round() as usize).min(n / 2) } else { 0 };
-    for ch in &mut out.channels {
+    ease_cuts(&mut out, span.start > 0, span.end < frames);
+    out.file_seconds = out.seconds();
+    out
+}
+
+/// Fades a part cut out of a sound in over [`EDGE_IN_SECONDS`] when it was cut at its start (`cut_start`) and out
+/// over [`EDGE_OUT_SECONDS`] when it was cut at its end (`cut_end`), so neither cut clicks: [`part`]'s edges, for a
+/// part read on its own ([`crate::read_span`]).
+pub fn ease_cuts(audio: &mut AudioData, cut_start: bool, cut_end: bool) {
+    let n = frames_of(audio);
+    let rate = f64::from(audio.sample_rate);
+    let edge_in = if cut_start { ((EDGE_IN_SECONDS * rate).round() as usize).min(n / 2) } else { 0 };
+    let edge_out = if cut_end { ((EDGE_OUT_SECONDS * rate).round() as usize).min(n / 2) } else { 0 };
+    for ch in &mut audio.channels {
         for (i, s) in ch.iter_mut().enumerate().take(edge_in) {
             *s *= i as f32 / edge_in as f32;
         }
@@ -273,8 +282,6 @@ pub fn part(audio: &AudioData, span: Span) -> AudioData {
             ch[n - 1 - j] *= j as f32 / edge_out as f32;
         }
     }
-    out.file_seconds = out.seconds();
-    out
 }
 
 impl AudioData {
@@ -383,6 +390,108 @@ pub fn slices(frames: usize, cuts: &[usize]) -> Vec<Span> {
 pub fn has_sound(audio: &AudioData, span: Span, level: f32) -> bool {
     let Some(span) = span.within(frames_of(audio)) else { return false };
     audio.channels.iter().any(|ch| ch[span.start..span.end].iter().any(|s| s.is_finite() && s.abs() > level))
+}
+
+/// How long the sound is (frames) before each of `edits` and after the last, `frames` long to start with: as [`apply`]
+/// makes it, without doing the work.
+pub fn lengths(frames: usize, edits: &[Edit]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(edits.len() + 1);
+    let mut n = frames;
+    out.push(n);
+    for edit in edits {
+        n = match *edit {
+            Edit::Trim(span) => span.within(n).map_or(n, Span::len),
+            Edit::LoopCrossfade { span, frames: cross } => match span.unwrap_or(Span { start: 0, end: n }).within(n) {
+                // A loop of the whole sound comes out shorter by its crossfade ([`looped`]).
+                Some(s) if s.start == 0 && s.end == n => n - cross.min(n / 2),
+                Some(s) => s.len(),
+                None => n,
+            },
+            _ => n,
+        };
+        out.push(n);
+    }
+    out
+}
+
+/// Where frame `at` of the sound `edits` made (from one `frames` long) came from in the sound before them: through a
+/// trim or a loop it's as far in again as they started, through a reverse it's mirrored, and a fade, a gain or a
+/// normalise leaves it where it was. So the original can be heard from the place the edit has reached. A place past
+/// the end is the end.
+pub fn place_before(frames: usize, edits: &[Edit], at: usize) -> usize {
+    let lengths = lengths(frames, edits);
+    let mut at = at.min(lengths.last().copied().unwrap_or(frames));
+    for (edit, &n) in edits.iter().zip(&lengths).rev() {
+        at = match *edit {
+            Edit::Trim(span) => span.within(n).map_or(at, |s| at + s.start),
+            Edit::LoopCrossfade { span, .. } => {
+                span.unwrap_or(Span { start: 0, end: n }).within(n).map_or(at, |s| at + s.start)
+            }
+            Edit::Reverse(span) => mirrored(span, n, at),
+            _ => at,
+        }
+        .min(n);
+    }
+    at
+}
+
+/// Where frame `at` of the sound before `edits` (`frames` long) is in the sound they make: [`place_before`] the other
+/// way. A frame a trim or a loop cut off is at the edge it was cut at.
+pub fn place_after(frames: usize, edits: &[Edit], at: usize) -> usize {
+    let lengths = lengths(frames, edits);
+    let mut at = at.min(frames);
+    for (edit, n) in edits.iter().zip(lengths.windows(2)) {
+        let (before, after) = (n[0], n[1]);
+        at = match *edit {
+            Edit::Trim(span) => span.within(before).map_or(at, |s| at.saturating_sub(s.start)),
+            Edit::LoopCrossfade { span, .. } => {
+                span.unwrap_or(Span { start: 0, end: before }).within(before).map_or(at, |s| at.saturating_sub(s.start))
+            }
+            Edit::Reverse(span) => mirrored(span, before, at),
+            _ => at,
+        }
+        .min(after);
+    }
+    at
+}
+
+/// The stretch of the sound before `edits` (`frames` long) that the frames `span` of the sound they make came from:
+/// the shortest that holds where every one of them did ([`place_before`]). Through a trim or a loop it's as far in
+/// again as they started; a reverse that holds all of it only turns it round, and one that reaches part way into it
+/// brings frames in from further off, so it widens to hold those too. None when nothing of `span` is in the sound.
+pub fn came_from(frames: usize, edits: &[Edit], span: Span) -> Option<Span> {
+    let lengths = lengths(frames, edits);
+    let mut at = span.within(lengths.last().copied().unwrap_or(frames))?;
+    for (edit, &n) in edits.iter().zip(&lengths).rev() {
+        let whole = Span { start: 0, end: n };
+        let moved = move |by: Span| Span { start: at.start + by.start, end: at.end + by.start };
+        at = match *edit {
+            Edit::Trim(span) => span.within(n).map_or(at, moved),
+            Edit::LoopCrossfade { span, .. } => span.unwrap_or(whole).within(n).map_or(at, moved),
+            Edit::Reverse(span) => match span.unwrap_or(whole).within(n) {
+                // What's inside the reverse came from its mirror there; what's either side of it stayed.
+                Some(r) if at.start < r.end && at.end > r.start => {
+                    let (first, past) = (at.start.max(r.start), at.end.min(r.end));
+                    Span {
+                        start: if at.start < r.start { at.start } else { r.start + r.end - past },
+                        end: if at.end > r.end { at.end } else { r.start + r.end - first },
+                    }
+                }
+                _ => at,
+            },
+            _ => at,
+        };
+        at = Span { start: at.start.min(n), end: at.end.min(n) };
+    }
+    Some(at)
+}
+
+/// Frame `at` of a sound `n` long, after (or before) `span` of it (all of it for `None`) is reversed.
+fn mirrored(span: Option<Span>, n: usize, at: usize) -> usize {
+    match span.unwrap_or(Span { start: 0, end: n }).within(n) {
+        Some(s) if at >= s.start && at < s.end => s.start + s.end - 1 - at,
+        _ => at,
+    }
 }
 
 #[cfg(test)]
@@ -643,5 +752,93 @@ mod tests {
         assert!(!has_sound(&a, Span::new(0, 500), 0.01));
         assert!(has_sound(&a, Span::new(600, 800), 0.01));
         assert!(!has_sound(&a, Span::new(2_000, 3_000), 0.01));
+    }
+
+    #[test]
+    fn lengths_are_as_the_edits_make_them() {
+        let a = sound(vec![sine(48_000, 220.0)]);
+        let lists: [&[Edit]; 4] = [
+            &[],
+            &[Edit::Trim(Span::new(1_000, 40_000)), Edit::Reverse(None), Edit::Gain { db: -3.0, span: None }],
+            &[Edit::LoopCrossfade { span: None, frames: 480 }, Edit::Trim(Span::new(100, 90_000))],
+            &[
+                Edit::LoopCrossfade { span: Some(Span::new(2_000, 30_000)), frames: 960 },
+                Edit::Trim(Span::new(50_000, 60_000)),
+                Edit::Normalise { peak_db: 0.0 },
+            ],
+        ];
+        for edits in lists {
+            let lengths = lengths(a.len(), edits);
+            assert_eq!(lengths.len(), edits.len() + 1);
+            for (i, &n) in lengths.iter().enumerate() {
+                assert_eq!(n, apply(&a, &edits[..i]).len(), "after {:?}", &edits[..i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_in_the_edit_is_found_in_the_sound_before_it_and_back() {
+        // Each frame holds its own number, so where a frame came from can be read off it.
+        let a = sound(vec![(0..48_000).map(|i| i as f32).collect()]);
+        let edits = [
+            Edit::Trim(Span::new(1_000, 41_000)),
+            Edit::Reverse(Some(Span::new(5_000, 20_000))),
+            Edit::Fade { span: Span::new(0, 480), way: Way::In, curve: Curve::Linear },
+            Edit::LoopCrossfade { span: Some(Span::new(2_000, 30_000)), frames: 200 },
+        ];
+        let out = apply(&a, &edits);
+        // Away from the fades, the crossfade and the eased edges of the reverse.
+        for at in [10, 500, 2_999, 3_100, 10_000, 17_000, 17_900, 18_200, 25_000, 27_500] {
+            let from = place_before(a.len(), &edits, at);
+            assert_eq!(out.channels[0][at], from as f32, "frame {at}");
+            assert_eq!(place_after(a.len(), &edits, from), at, "and back, from {from}");
+        }
+        // Cut off: at the edge it was cut at. Past the end: the end.
+        assert_eq!(place_after(a.len(), &edits, 0), 0);
+        assert_eq!(place_after(a.len(), &edits, 47_000), out.len());
+        assert_eq!(place_before(a.len(), &edits, 1_000_000), place_before(a.len(), &edits, out.len()));
+        // No edits: where it was.
+        assert_eq!(place_before(a.len(), &[], 123), 123);
+        assert_eq!(place_after(a.len(), &[], 123), 123);
+    }
+
+    #[test]
+    fn the_stretch_a_part_of_the_edit_came_from_holds_every_frame_of_it_and_no_more() {
+        let frames = 240;
+        let lists: [&[Edit]; 6] = [
+            &[],
+            &[Edit::Trim(Span::new(40, 200))],
+            &[Edit::Reverse(None), Edit::Gain { db: -3.0, span: None }],
+            // A reverse inside a part, one over its edge, and one past it.
+            &[Edit::Trim(Span::new(20, 220)), Edit::Reverse(Some(Span::new(50, 90))), Edit::Normalise { peak_db: 0.0 }],
+            &[
+                Edit::Reverse(Some(Span::new(10, 120))),
+                Edit::LoopCrossfade { span: Some(Span::new(30, 200)), frames: 8 },
+                Edit::Reverse(Some(Span::new(100, 160))),
+                Edit::Trim(Span::new(5, 150)),
+            ],
+            &[
+                Edit::LoopCrossfade { span: None, frames: 16 },
+                Edit::Fade { span: Span::new(0, 9), way: Way::In, curve: Curve::Linear },
+            ],
+        ];
+        for edits in lists {
+            let after = lengths(frames, edits).last().copied().unwrap();
+            for start in (0..after).step_by(7) {
+                for end in (start + 1..=after).step_by(5) {
+                    let places = (start..end).map(|at| place_before(frames, edits, at));
+                    let (first, last) = places.fold((usize::MAX, 0), |(a, b), p| (a.min(p), b.max(p)));
+                    let from = came_from(frames, edits, Span { start, end });
+                    assert_eq!(from, Some(Span { start: first, end: last + 1 }), "{start}..{end} of {edits:?}");
+                }
+            }
+            // Nothing of it in the sound: nowhere. Reaching past the end: what there is of it.
+            assert_eq!(came_from(frames, edits, Span { start: after, end: after + 10 }), None);
+            assert_eq!(came_from(frames, edits, Span { start: 3, end: 3 }), None);
+            assert_eq!(
+                came_from(frames, edits, Span { start: 0, end: after + 10 }),
+                came_from(frames, edits, Span { start: 0, end: after })
+            );
+        }
     }
 }

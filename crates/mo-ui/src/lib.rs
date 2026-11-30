@@ -11,6 +11,7 @@ pub use screens::*;
 
 pub mod ahead;
 pub mod arrangement;
+pub mod arrangement_play;
 pub mod backup;
 pub mod beta;
 mod canvas;
@@ -97,6 +98,7 @@ pub fn page_name() -> &'static str {
 pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> Result<AppWindow, slint::PlatformError> {
     let app = AppWindow::new()?;
     arrangement::connect(&app);
+    arrangement_play::connect(&app);
     waves::connect(&app);
     apply_look(&app, look);
     show_places(&app, &shortcuts);
@@ -130,6 +132,16 @@ pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> R
     let key_feed = feed.clone();
     app.global::<AppKeys>().on_key(move |text, ctrl, shift, alt, meta, repeat| {
         key_pressed(&weak, &key_feed, &key_name(&text, ctrl, shift, alt, meta), repeat)
+    });
+
+    // A key let go: the Sounds page's Edit strip plays the original while O is held.
+    let weak = app.as_weak();
+    app.on_key_up(move |text| {
+        if let Some(app) = weak.upgrade()
+            && app.get_place() == Place::Sounds.index() as i32
+        {
+            sounds::key_up(&app, &text);
+        }
     });
 
     // A filter menu's search: the same matching on every page.
@@ -225,7 +237,7 @@ fn connect_finder(app: &AppWindow, shortcuts: &Shortcuts, feed: &Feed) {
     finder_pages(app, shortcuts);
     finder::add_source(app, "settings", std::sync::Arc::new(mo_app::finder::settings()));
     finder::on_open(mo_app::finder::Kind::Setting, |app, hit, _| {
-        let Some(&tab) = mo_app::settings::Tab::shown().iter().find(|t| t.name() == hit.id) else { return false };
+        let Some(tab) = mo_app::settings::Tab::ALL.into_iter().find(|t| t.name() == hit.id) else { return false };
         settings::open_on(app, tab);
         true
     });
@@ -318,6 +330,7 @@ pub fn keys_changed(app: &AppWindow, shortcuts: &Shortcuts) {
     sounds::show_keys(app, shortcuts);
     presets::show_keys(app, shortcuts);
     midi::show_keys(app, shortcuts);
+    arrangement_play::show_keys(app, shortcuts);
     plugins::show_keys(app, shortcuts);
     space::show(app);
     if let Some(place) = place() {
@@ -334,7 +347,7 @@ fn show_places(app: &AppWindow, shortcuts: &Shortcuts) {
         .map(|p| PlaceInfo {
             name: p.name().into(),
             coming: coming(*p).into(),
-            key: shortcuts.key_of(p.shortcut_id()).into(),
+            key: shortcuts.shown_key(p.shortcut_id()).into(),
             icon: icon(app, *p),
         })
         .collect();
@@ -348,13 +361,15 @@ fn show_places(app: &AppWindow, shortcuts: &Shortcuts) {
     let settings = Place::Settings.index();
     app.set_rail(ModelRc::new(VecModel::from(places[..settings].to_vec())));
     app.set_places(ModelRc::new(VecModel::from(places)));
-    app.global::<FinderData>().set_jump_key(shortcuts.key_of("app.jump").into());
+    app.global::<FinderData>().set_jump_key(shortcuts.shown_key("app.jump").into());
+    // Ctrl+K's own key for opening a line in its DAW (not on the list), as this computer names it.
+    app.global::<FinderData>().set_daw_key(mo_app::shortcuts::shown("Ctrl+Enter").into());
 }
 
 /// The Songs and Backup pages' buttons' tooltips, and the MIDI page's Read MIDI again's key: what each does and its
 /// key, from the one shortcut list (rule 15).
 fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
-    let action = |id: &str| ActionKey { what: what_of(id).into(), key: shortcuts.key_of(id).into() };
+    let action = |id: &str| ActionKey { what: what_of(id).into(), key: shortcuts.shown_key(id).into() };
     let data = app.global::<SongsData>();
     data.set_open_key(action("projects.open"));
     data.set_open_own_key(action("projects.openOwn"));
@@ -365,8 +380,8 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     let backup = app.global::<BackupData>();
     backup.set_run_key(action("backup.now"));
     backup.set_stop_key(action("backup.stop"));
-    app.global::<MidiData>().set_read_again_key(shortcuts.key_of("midi.readAgain").into());
-    app.global::<AppKeys>().set_list_top_key(shortcuts.key_of("app.listTop").into());
+    app.global::<MidiData>().set_read_again_key(shortcuts.shown_key("midi.readAgain").into());
+    app.global::<AppKeys>().set_list_top_key(shortcuts.shown_key("app.listTop").into());
 }
 
 /// Whether the place at `index` is one of the Presets page's two (Presets and Curves: one page, a section each).
@@ -443,7 +458,8 @@ fn show_key_rows(app: &AppWindow, shortcuts: &Shortcuts, place: Place) {
         help.tips.iter().map(|t| slint::SharedString::from(*t)).collect::<Vec<_>>(),
     )));
     // F1, or ? when F1 was given to something else, so the Help sign always names a key that works (rule 15).
-    let help_key = [shortcuts.key_of("app.helpF1"), shortcuts.key_of("app.help")].into_iter().find(|k| !k.is_empty());
+    let help_key =
+        [shortcuts.shown_key("app.helpF1"), shortcuts.shown_key("app.help")].into_iter().find(|k| !k.is_empty());
     app.set_help_key(help_key.unwrap_or_default().into());
     let (page, everywhere) = key_rows(shortcuts, place);
     app.set_page_key_rows(ModelRc::new(VecModel::from(page)));
@@ -470,10 +486,10 @@ fn page_actions(place: Place) -> &'static [Action] {
 /// keeps for itself. An app-wide action that isn't built yet isn't listed, so every key on the sheet works (X3-22).
 fn key_rows(shortcuts: &Shortcuts, place: Place) -> (Vec<KeyRow>, Vec<KeyRow>) {
     let row = |key: &str, what: &str| KeyRow { key: key.into(), what: what.into() };
-    let mut page: Vec<KeyRow> = page_actions(place).iter().map(|a| row(shortcuts.key_of(a.id), a.what)).collect();
+    let mut page: Vec<KeyRow> = page_actions(place).iter().map(|a| row(&shortcuts.shown_key(a.id), a.what)).collect();
     page.extend(list_keys(place).iter().map(|(key, what)| row(key, what)));
     let mut everywhere: Vec<KeyRow> =
-        APP_ACTIONS.iter().filter(|a| is_built(a.id)).map(|a| row(shortcuts.key_of(a.id), a.what)).collect();
+        APP_ACTIONS.iter().filter(|a| is_built(a.id)).map(|a| row(&shortcuts.shown_key(a.id), a.what)).collect();
     everywhere.push(row("F12", "Write a note about what's on screen"));
     (page, everywhere)
 }
@@ -509,6 +525,7 @@ pub fn apply_look(app: &AppWindow, look: &Look) {
     arrangement::set_look(app, look);
     piano_roll::look_changed(app);
     curve_editor::look_changed(app);
+    sounds::look_changed(app);
 }
 
 pub(crate) fn rgb(c: u32) -> Color {
@@ -553,7 +570,7 @@ fn coming(place: Place) -> &'static str {
             "The biggest ways to free disk space, across plugins, songs, spare copies and duplicates. Built in phase 4."
         }
         Place::Backup => "A lean copy of your music on another drive.",
-        Place::Settings => "General, Folders, DAWs and Shortcuts. Filled in as each page arrives.",
+        Place::Settings => "General, Folders, DAWs, Shortcuts and Developer. Filled in as each page arrives.",
     }
 }
 
@@ -592,14 +609,18 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         // Where everything the app removes goes first, from any page.
         "app.recycleBin" => files::open_recycle_bin(feed),
         // Space plays the picked sound on the Sounds page, loops the picked part on the MIDI page, auditions the
-        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's newest bounce on Songs (review SZ-3);
+        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's newest bounce on Songs (review SZ-3),
+        // or its MIDI from the arrangement when it has no bounce (and stops the arrangement while that plays);
         // elsewhere it's left for the page (a button, a text box).
         "app.play" => {
             let place = app.get_place();
-            return (place == Place::Songs.index() as i32 && songs::toggle_play(&app))
+            let songs = place == Place::Songs.index() as i32;
+            return (songs && arrangement_play::playing() && arrangement_play::toggle_play(&app))
+                || (songs && songs::toggle_play(&app))
                 || (place == Place::Sounds.index() as i32 && sounds::toggle_play(&app))
                 || (place == Place::Midi.index() as i32 && midi::toggle_play(&app))
-                || (on_presets_page(place) && presets::toggle_play(&app));
+                || (on_presets_page(place) && presets::toggle_play(&app))
+                || (songs && arrangement_play::toggle_play(&app));
         }
         // Ctrl+F: the keys go to the page's search box, its words picked (review X3-22). The page on show sees the
         // count change; a page without a search box lets the key go on. Not while Ctrl+K or the F12 note is open, as
@@ -664,7 +685,8 @@ fn stop_what_plays(app: &AppWindow) -> bool {
     let audition = presets::stop_on_escape(app);
     let tone = curve_editor::stop_tone(app);
     let song = song_player::stop_on_escape(app);
-    sound || midi || audition || tone || song
+    let arranged = arrangement_play::stop_on_escape(app);
+    sound || midi || audition || tone || song || arranged
 }
 
 /// Moves the pick of the list on show one line up (`by` -1) or down (1), as its Up and Down keys do (on Sounds' Tiles, a
@@ -749,13 +771,14 @@ mod tests {
         assert_eq!(page[0].what.as_str(), what_of("projects.open"));
         assert!(page.iter().any(|r| r.key == "Up, Down"), "{page:?}");
         // Every key that works everywhere, and none that isn't built yet (X3-22), then F12.
-        assert!(everywhere.iter().any(|r| r.key == "Ctrl+F" && r.what == what_of("app.search")));
+        let shown = mo_app::shortcuts::shown;
+        assert!(everywhere.iter().any(|r| r.key == shown("Ctrl+F") && r.what == what_of("app.search")));
         assert!(everywhere.iter().any(|r| r.key == "Esc" && r.what == what_of("app.escape")));
         assert!(!everywhere.iter().any(|r| r.key == "F5" || r.what.contains("(coming)")), "{everywhere:?}");
         assert_eq!(everywhere.last().map(|r| r.key.as_str()), Some("F12"));
         // Backup has keys of its own now (X3-21); Settings has none.
         let (backup, _) = key_rows(&keys, Place::Backup);
-        assert_eq!(backup.first().map(|r| r.key.as_str()), Some("Ctrl+Enter"));
+        assert_eq!(backup.first().map(|r| r.key.to_string()), Some(shown("Ctrl+Enter")));
         assert!(key_rows(&keys, Place::Settings).0.is_empty());
     }
 

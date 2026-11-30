@@ -28,9 +28,6 @@ fn main() {
     });
     println!("cargo:rustc-env=MO_BUILD={}", build.unwrap_or_default());
     println!("cargo:rerun-if-env-changed=MO_BUILD");
-    // Set by the release workflow only: the copy testers get (mo_app::developer).
-    println!("cargo:rustc-env=MO_RELEASE={}", std::env::var("MO_RELEASE").unwrap_or_default());
-    println!("cargo:rerun-if-env-changed=MO_RELEASE");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");

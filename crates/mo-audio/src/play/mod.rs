@@ -10,7 +10,7 @@ mod output;
 mod stream;
 
 pub use output::{Event, Events, Opened, Outputs, Render, SystemOutputs};
-pub use stream::Stream;
+pub use stream::{Maker, Stream};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -196,6 +196,18 @@ impl Player {
         from: impl FnOnce(Option<(&str, f64)>) -> Result<f64, E>,
     ) -> Result<(), E> {
         self.start_from(sound, key.into(), true, from)
+    }
+
+    /// [`Player::play`], from where `from` says, given the key of the sound playing and where it is at that moment (in
+    /// seconds), with nothing able to start or stop meanwhile; or not at all when it says no (`Err`). So one sound takes
+    /// another's place from the same moment in it (the Sounds Edit strip's original, while it's held, and its edit).
+    pub fn play_from<E>(
+        &self,
+        sound: Arc<AudioData>,
+        key: impl Into<String>,
+        from: impl FnOnce(Option<(&str, f64)>) -> Result<f64, E>,
+    ) -> Result<(), E> {
+        self.start_from(sound, key.into(), false, from)
     }
 
     /// [`Player::play`], only if `wanted` still says so as the sound starts, with no other play or stop able to come
