@@ -25,8 +25,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # system without unsafe code here. Already in the build for folder walks.
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
-# Asking an NTFS backup drive to compress a new copy of a save (squeeze.rs). Already in the build for mo-space.
-windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }
 
 # Reading a copy back from the drive itself: Linux is told to let go of what it holds of the copy, a Mac to keep
 # none of it. Already in the build for mo-space.

@@ -391,37 +391,3 @@ fn half_copies_a_cut_off_run_left_are_cleared_by_the_next_run() {
     let lists: Vec<String> = tree(&backup.join(".mo-backup")).into_iter().filter(|p| p.starts_with("parts-")).collect();
     assert_eq!(lists, vec!["parts-2-2.txt"], "this run's own list is removed when it ends");
 }
-
-#[test]
-fn a_save_is_compressed_by_the_drive_and_reads_back_the_same() {
-    let root = fixtures("backup-copy-compressed-save");
-    let music = root.join("music");
-    let backup = root.join("backup");
-    // Like a Bitwig save: a big document that shrinks a lot. And a sound beside it, left as it is.
-    let save: Vec<u8> = (0..(4usize << 20)).map(|i| (i / 64 % 7) as u8).collect();
-    let sound: Vec<u8> = (0..(1usize << 20)).map(|i| (i * 7919 % 251) as u8).collect();
-    write(&music.join("Song/Song 3.bwproject"), &save, 100);
-    write(&music.join("Song/samples/Kick.wav"), &sound, 100);
-    fs::create_dir_all(&backup).unwrap();
-    let stop = AtomicBool::new(false);
-    let options = Options { keep_older_below: 0, stamp: "2026-12-07 10.00".into() };
-    let list = files(&music, &stop).unwrap();
-    let report = run(&list, &backup, &options, &stop).unwrap();
-    assert_eq!(of_lines(&report.lines, "Song 3.bwproject"), Outcome::New);
-    assert_eq!(of_lines(&report.lines, "Kick.wav"), Outcome::New);
-    let save_copy = place_on_backup(&backup, &music.join("Song/Song 3.bwproject")).unwrap();
-    let sound_copy = place_on_backup(&backup, &music.join("Song/samples/Kick.wav")).unwrap();
-    assert_eq!(fs::read(&save_copy).unwrap(), save);
-    assert_eq!(fs::read(&sound_copy).unwrap(), sound);
-    // Windows' test drives are NTFS: the save is marked compressed there, the sound isn't.
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const COMPRESSED: u32 = 0x800;
-        assert_ne!(fs::metadata(&save_copy).unwrap().file_attributes() & COMPRESSED, 0);
-        assert_eq!(fs::metadata(&sound_copy).unwrap().file_attributes() & COMPRESSED, 0);
-    }
-    // A second run finds both up to date.
-    let again = run(&list, &backup, &options, &stop).unwrap();
-    assert_eq!(of_lines(&again.lines, "Song 3.bwproject"), Outcome::UpToDate);
-}

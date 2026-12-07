@@ -5,8 +5,7 @@
 //! A file is left as it is when the backup's [record](crate::record) says both it and its copy are unchanged since it
 //! was copied, or when the copy has the same size and time (within a drive's clock steps), or the same bytes. A new
 //! file whose bytes are already on the backup shares them (a hard link: NTFS and most Mac and Linux drives) instead of
-//! taking room again; on a drive that can't (exFAT, FAT32) it's copied as usual. A new copy of a save (or of anything
-//! else that isn't a sound) is compressed by the drive itself on Windows ([`squeeze`]). When a
+//! taking room again; on a drive that can't (exFAT, FAT32) it's copied as usual. When a
 //! file has changed since the last backup, the copy it replaces is kept in `<backup>\Older versions\<stamp>\…` if it's
 //! small (Solomon, 31 Oct 2026: big files don't pile up old copies), so a small file you overwrote by mistake can still
 //! be found. A big one is kept too when what replaces it is empty or less than half its size (a save a crash cut
@@ -31,7 +30,6 @@ use crate::from_drive::FromDrive;
 use crate::parts::Parts;
 use crate::plan::{DEFAULT_BIG_SAVE, place_on_backup};
 use crate::record::{self, Entry, Record};
-use crate::squeeze;
 use mo_space::size::FileEntry;
 
 /// The folder on the backup drive that keeps replaced copies of small files.
@@ -178,7 +176,6 @@ pub fn run(files: &[FileEntry], backup: &Path, options: &Options, stop: &AtomicB
     let cant_share = AtomicBool::new(false);
     let can_link = OnceLock::new();
     let from_memory = AtomicBool::new(false);
-    let cant_compress = AtomicBool::new(false);
     let ctx = Ctx {
         backup,
         options,
@@ -190,7 +187,6 @@ pub fn run(files: &[FileEntry], backup: &Path, options: &Options, stop: &AtomicB
         can_link: &can_link,
         parts: &parts,
         from_memory: &from_memory,
-        cant_compress: &cant_compress,
     };
     let do_one = |(i, f, place): &Work<'_>| -> (usize, Line) {
         let (outcome, written, shared) =
@@ -302,8 +298,6 @@ struct Ctx<'a> {
     parts: &'a Parts,
     /// A new copy was checked against the system's memory: it wouldn't read it back from the drive itself.
     from_memory: &'a AtomicBool,
-    /// The backup drive won't compress files (not NTFS, or not Windows): don't ask again this run.
-    cant_compress: &'a AtomicBool,
 }
 
 impl Ctx<'_> {
@@ -703,13 +697,6 @@ fn copy_checked(source: &Source<'_>, to: &Path, ctx: &Ctx<'_>) -> io::Result<(u6
     // A new file only: should `to` still be there (a temporary copy that couldn't be cleared away, perhaps a second
     // name of another file on the backup), writing into it could change that file.
     let mut out = File::create_new(to)?;
-    // A save takes far less room compressed by the drive itself, and stays an ordinary file (see `squeeze`).
-    if !ctx.cant_compress.load(Ordering::Relaxed)
-        && squeeze::shrinks(&source.path.to_string_lossy(), source.size)
-        && !squeeze::compress(&out)
-    {
-        ctx.cant_compress.store(true, Ordering::Relaxed);
-    }
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; buffer_for(source.size)];
     let mut total: u64 = 0;

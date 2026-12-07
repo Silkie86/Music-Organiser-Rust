@@ -404,3 +404,29 @@ fn a_kept_file_in_the_large_zip_form_copies_over_whole() {
     assert!(matches!(&packed, Packed::Written { kept: 1, damaged, .. } if damaged.is_empty()), "{packed:?}");
     assert_eq!(bytes_in(&zip_path, "Stems/Take.wav"), vec![5u8; 4000]);
 }
+
+#[test]
+fn a_big_save_shrinks_in_the_zip_and_a_big_sound_is_stored() {
+    let root = fixtures("backup-pack-big-save");
+    let music = root.join("music");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    // Over 16 MB, which would count as a sound by its size alone: a Bitwig save is mostly an uncompressed document.
+    let save = music.join("Song/Song 24.bwproject");
+    let sound = music.join("Song/bounce/Mix.wav");
+    let big: Vec<u8> = (0..(17usize << 20)).map(|i| (i / 64 % 7) as u8).collect();
+    write(&save, &big, 100);
+    write(&sound, &big, 100);
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(&backup).unwrap();
+    let name = &pack_names(&[("Song", 1)], &HashMap::new())[0];
+    assert!(matches!(packer.pack_song(&[save, sound], name, 1, &stop).unwrap(), Packed::Written { .. }));
+    let zip_path = backup.join(SONGS).join(name);
+    let mut zip = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+    let save_name = names_in(&zip_path).into_iter().find(|n| n.ends_with("Song 24.bwproject")).unwrap();
+    let sound_name = names_in(&zip_path).into_iter().find(|n| n.ends_with("Mix.wav")).unwrap();
+    assert_eq!(zip.by_name(&save_name).unwrap().compression(), zip::CompressionMethod::Deflated);
+    assert!(zip.by_name(&save_name).unwrap().compressed_size() < (1 << 20));
+    assert_eq!(zip.by_name(&sound_name).unwrap().compression(), zip::CompressionMethod::Stored);
+    assert_eq!(read_in(&zip_path, &save_name), big);
+}
