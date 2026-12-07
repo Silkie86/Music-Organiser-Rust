@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
+use mo_formats::paths::has_extension;
 use mo_formats::textscan::{safe_file_name, unsafe_in_file_name};
 use mo_space::size::is_sound;
 use rayon::prelude::*;
@@ -355,6 +356,12 @@ impl<'a> Packer<'a> {
 }
 
 /// What a zip packed again says: the kept files it lost (the zip before didn't have them) and found damaged.
+/// Whether a file is a Bitwig or FL save: mostly an uncompressed document, so it shrinks a lot even when it's big (a
+/// 10.5 MB Bitwig save holds 8.5 MB of it, which deflates to 0.6 MB), though a big file otherwise counts as a sound.
+fn is_daw_save(inside: &str) -> bool {
+    has_extension(inside, &mo_formats::bitwig::EXTENSIONS) || has_extension(inside, &mo_formats::fl::EXTENSIONS)
+}
+
 fn written(bytes: u64, kept: usize, missing: Vec<String>, bad: Vec<String>) -> Packed {
     let kept = kept.saturating_sub(missing.len());
     let damaged = bad
@@ -623,9 +630,9 @@ fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBo
     for item in items {
         match &item.source {
             Source::File(source) => {
-                // Sounds (audio, sample-library files, anything big) barely shrink: stored as they are. Projects,
-                // presets and MIDI shrink a lot.
-                let method = match is_sound(&item.inside, item.size) {
+                // Sounds (audio, sample-library files, anything big) barely shrink: stored as they are. Projects
+                // (big Bitwig and FL saves too), presets and MIDI shrink a lot.
+                let method = match is_sound(&item.inside, item.size) && !is_daw_save(&item.inside) {
                     true => CompressionMethod::Stored,
                     false => CompressionMethod::Deflated,
                 };
