@@ -1,7 +1,8 @@
 //! Backing up by folder (Solomon, 1 Nov 2026: "should be able to bulk back up by folder"): a list of folders you pick
 //! (your FL Studio Data, Samples, Bitwig folders...), backed up together in one go. Each folder is either **whole**
-//! (everything in it goes, whatever the level says) or **slimmed** (the level's rules: big unused audio and extra big
-//! saves stay out).
+//! (everything in it goes, whatever the level says), **slimmed** (the level's rules: big unused audio and extra big
+//! saves stay out) or **off** (Solomon, 7 Dec 2026: kept on the list but not backed up, so it needn't be taken off and
+//! added again; a folder inside it that's on still goes, and the samples a song elsewhere uses still go with the song).
 //!
 //! [`gather`] walks every folder in the list (several at a time) and gives the files [`crate::plan::plan`] needs; give
 //! it the list as [`crate::plan::Listed`], so it knows which files are in a whole folder. A folder inside another one
@@ -23,6 +24,8 @@ pub enum Mode {
     /// The level's rules decide.
     #[default]
     Slimmed,
+    /// Not backed up for now; what the backup already holds of it stays there, and isn't called gone.
+    Off,
 }
 
 /// One folder in the list.
@@ -39,6 +42,7 @@ pub fn to_text(list: &[Folder]) -> String {
             let mode = match f.mode {
                 Mode::Whole => "whole",
                 Mode::Slimmed => "slimmed",
+                Mode::Off => "off",
             };
             format!("{mode}\t{}\n", f.path.display())
         })
@@ -53,6 +57,7 @@ pub fn from_text(text: &str) -> Vec<Folder> {
             let mode = match mode {
                 "whole" => Mode::Whole,
                 "slimmed" => Mode::Slimmed,
+                "off" => Mode::Off,
                 _ => return None,
             };
             (!path.is_empty()).then(|| Folder { path: PathBuf::from(path), mode })
@@ -70,6 +75,9 @@ pub struct Gathered {
     pub online_only: Vec<PathBuf>,
     /// Folders in the list that aren't there now.
     pub missing: Vec<PathBuf>,
+    /// Folders in the list that are turned off ([`Mode::Off`]), as listed: nothing in them was gathered (unless it's in
+    /// a folder inside them that's on).
+    pub off: Vec<PathBuf>,
     /// The listed folders that name their files: each as listed, and where it really is.
     named: Vec<(PathBuf, PathBuf)>,
     /// Where the backup really is: nothing in it is kept.
@@ -201,29 +209,39 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
 ///   link (the outer walk leaves links alone, so the inner one is walked on its own then).
 /// - Each file takes the spelling of the nearest listed folder it's in (the first of two that are the same place), so
 ///   it matches your projects' paths and that folder keeps its own choice.
+/// - A folder that's off isn't walked, and a file whose nearest listed folder is off is left out (a folder that's on
+///   inside it is walked, and its files gathered).
 pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathered, Stopped> {
     struct There<'a> {
         listed: &'a Path,
         real: PathBuf,
+        off: bool,
     }
     let mut out = Gathered::default();
     let mut there: Vec<There<'_>> = Vec::new();
     for f in list {
+        if f.mode == Mode::Off {
+            out.off.push(f.path.clone());
+        }
         let real = if f.path.is_dir() { fs::canonicalize(&f.path).ok() } else { None };
         let Some(real) = real else {
-            out.missing.push(f.path.clone());
+            // One that's off isn't missed.
+            if f.mode != Mode::Off {
+                out.missing.push(f.path.clone());
+            }
             continue;
         };
-        // The first of two listed folders that are the same place names its files.
+        // The first of two listed folders that are the same place names its files (and decides whether it's off).
         if !there.iter().any(|t| t.real == real) {
-            there.push(There { listed: &f.path, real });
+            there.push(There { listed: &f.path, real, off: f.mode == Mode::Off });
         }
     }
     // Deepest first, so the first one a file is in is the nearest.
     there.sort_by_key(|t| std::cmp::Reverse(t.real.components().count()));
+    // Walked from each folder that's on and isn't inside another that's on.
     let roots: Vec<&Path> = there
         .iter()
-        .filter(|t| !there.iter().any(|o| o.real != t.real && t.real.starts_with(&o.real)))
+        .filter(|t| !t.off && !there.iter().any(|o| !o.off && o.real != t.real && t.real.starts_with(&o.real)))
         .map(|t| t.real.as_path())
         .collect();
     let backup = fs::canonicalize(backup).ok();
@@ -231,12 +249,16 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
         .par_iter()
         .map(|&root| {
             let inside: Vec<&There<'_>> = there.iter().filter(|t| t.real.starts_with(root)).collect();
-            // Left out when it's in the backup; else named from the nearest listed folder it's in.
+            // Left out when it's in the backup, or the nearest listed folder it's in is off; else named from that
+            // folder.
             let name = |path: &mut PathBuf| {
                 if backup.as_ref().is_some_and(|b| path.starts_with(b)) {
                     return false;
                 }
                 if let Some((t, rest)) = inside.iter().find_map(|t| Some((t, path.strip_prefix(&t.real).ok()?))) {
+                    if t.off {
+                        return false;
+                    }
                     *path = t.listed.join(rest);
                 }
                 true
@@ -251,6 +273,7 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
         out.files.extend(f.files);
         out.online_only.extend(f.online_only);
     }
+    // Folders that are off stay named: a song's folder in one, or holding one, is walked on its own when measured.
     out.named = there.into_iter().map(|t| (t.listed.to_path_buf(), t.real)).collect();
     out.backup = backup;
     Ok(out)

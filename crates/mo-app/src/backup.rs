@@ -374,6 +374,8 @@ pub struct Prepared {
     pub songs: Vec<SongFiles>,
     /// Folders on the list that aren't there now.
     pub missing: Vec<PathBuf>,
+    /// Folders on the list that are turned off: not walked, and nothing of them the backup keeps is called gone.
+    pub off: Vec<PathBuf>,
     /// Everything in the folders (and the samples outside them the songs use), before anything is left out.
     pub all_bytes: u64,
     /// Each folder on the list's size, in the list's order; `None` for one that isn't there.
@@ -658,6 +660,7 @@ pub fn prepare(
         plan,
         songs: song_files,
         missing: gathered.missing,
+        off: gathered.off,
         all_bytes,
         folder_bytes,
         made_for: (settings.folders.clone(), settings.level),
@@ -1091,11 +1094,17 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         .map(|(i, f)| FolderLine {
             path: f.path.display().to_string(),
             size: match ready.map(|p| p.folder_bytes[i]) {
+                // Nothing of it is walked: no size to give.
+                _ if f.mode == Mode::Off => String::new(),
                 Some(Some(b)) => size_text(b),
                 Some(None) => "Not plugged in".to_owned(),
                 None => String::new(),
             },
-            mode: usize::from(f.mode == Mode::Slimmed),
+            mode: match f.mode {
+                Mode::Whole => 0,
+                Mode::Slimmed => 1,
+                Mode::Off => 2,
+            },
         })
         .collect();
     let (goes, of_all, goes_part, left_out) = match ready {

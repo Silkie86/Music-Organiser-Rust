@@ -107,6 +107,7 @@ impl Holdings {
 /// `present` is every file in your folders now, as the walk found them (and the samples outside them your songs use):
 /// only the files the backup holds that aren't among them are asked about. `missing` is the folders on your backup's
 /// list that aren't there now: nothing in them, or on a drive one of them was on where none of `present` is, counts.
+/// `off` is the folders on the list that are turned off: nothing in them counts either (they weren't walked).
 /// `holdings` is what the last look read, brought up to date here.
 ///
 /// Asks the system about each file that may be gone, several at a time on the current rayon pool (call it inside the
@@ -116,6 +117,7 @@ pub fn find(
     backup: &Path,
     present: &[&Path],
     missing: &[&Path],
+    off: &[&Path],
     holdings: &mut Holdings,
     stop: &AtomicBool,
 ) -> io::Result<Vec<Gone>> {
@@ -135,9 +137,10 @@ pub fn find(
     let on_drives: HashSet<&str> = present.iter().map(|k| drive_key(k)).collect();
     let swapped: HashSet<&str> =
         missing.iter().map(|m| drive_key(m)).filter(|d| !d.is_empty() && !on_drives.contains(d)).collect();
+    let off: Vec<String> = off.iter().filter_map(|m| key_of(m)).collect();
     let cant_tell = |key: &str| {
         swapped.contains(drive_key(key))
-            || missing.iter().any(|m| key.strip_prefix(m.as_str()).is_some_and(|r| r.starts_with('/')))
+            || missing.iter().chain(&off).any(|m| key.strip_prefix(m.as_str()).is_some_and(|r| r.starts_with('/')))
     };
 
     // Each file the backup holds that isn't in your folders now: where it was, and each version kept of it (where, its

@@ -51,12 +51,12 @@ fn gone_from(backup: &Path, music: &Path) -> Vec<Gone> {
 fn gone_with(backup: &Path, music: &Path, missing: &[&Path], holdings: &mut Holdings) -> Vec<Gone> {
     let now: Vec<PathBuf> = files(music, &AtomicBool::new(false)).unwrap().into_iter().map(|f| f.path).collect();
     let present: Vec<&Path> = now.iter().map(PathBuf::as_path).collect();
-    find(backup, &present, missing, holdings, &AtomicBool::new(false)).unwrap()
+    find(backup, &present, missing, &[], holdings, &AtomicBool::new(false)).unwrap()
 }
 
 /// What's gone with nothing in your folders now.
 fn gone_without(backup: &Path, stop: bool) -> std::io::Result<Vec<Gone>> {
-    find(backup, &[], &[], &mut Holdings::default(), &AtomicBool::new(stop))
+    find(backup, &[], &[], &[], &mut Holdings::default(), &AtomicBool::new(stop))
 }
 
 /// Where each gone file was, as its place on the backup (a path in a test folder can be written two ways on Windows,
@@ -206,7 +206,7 @@ fn a_drive_whose_letter_another_drive_may_have_is_never_gone() {
     back_up(&files(&music, &AtomicBool::new(false)).unwrap(), &backup);
     fs::remove_dir_all(&music).unwrap();
     let listed = music.join("Samples");
-    let swapped = find(&backup, &[], &[listed.as_path()], &mut Holdings::default(), &AtomicBool::new(false));
+    let swapped = find(&backup, &[], &[listed.as_path()], &[], &mut Holdings::default(), &AtomicBool::new(false));
     assert!(swapped.unwrap().is_empty());
     assert_eq!(gone_without(&backup, false).unwrap().len(), 1);
 }

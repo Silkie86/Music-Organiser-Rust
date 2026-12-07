@@ -29,7 +29,8 @@ pub fn find(prepared: &Prepared, backup: &Path, holdings: &mut Holdings, stop: &
         .chain(prepared.plan.left_out.iter().map(|s| s.file.path.as_path()))
         .collect();
     let missing: Vec<&Path> = prepared.missing.iter().map(PathBuf::as_path).collect();
-    gone::find(backup, &present, &missing, holdings, stop)
+    let off: Vec<&Path> = prepared.off.iter().map(PathBuf::as_path).collect();
+    gone::find(backup, &present, &missing, &off, holdings, stop)
 }
 
 /// Whether one of your DAWs made the file, and clears such files away itself: a project file that's an autosave, or

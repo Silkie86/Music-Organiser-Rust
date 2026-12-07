@@ -234,3 +234,39 @@ fn the_list_keeps_through_text() {
     assert_eq!(from_text(&to_text(&list)), list);
     assert!(from_text("odd line\nwhole\t\n").is_empty());
 }
+
+#[test]
+fn a_folder_turned_off_stays_out_and_one_on_inside_it_still_goes() {
+    let root = fixtures("backup-folders-off");
+    let bitwig = root.join("Bitwig");
+    let fl = root.join("FL");
+    let kept = fl.join("Keep");
+    let unplugged = root.join("Unplugged");
+    for d in [&bitwig, &kept] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(bitwig.join("Song.bwproject"), b"bw").unwrap();
+    fs::write(bitwig.join("Old.bwproject"), b"old").unwrap();
+    fs::write(fl.join("Song.flp"), b"fl").unwrap();
+    fs::write(kept.join("Mine.flp"), b"mine").unwrap();
+    fs::create_dir_all(bitwig.join("Old")).unwrap();
+    fs::write(bitwig.join("Old/Older.bwproject"), b"older").unwrap();
+    let list = vec![
+        Folder { path: bitwig.clone(), mode: Mode::Slimmed },
+        // Off inside one that's on: its files stay out.
+        Folder { path: bitwig.join("Old"), mode: Mode::Off },
+        // Off, with one that's on inside it: only that one goes.
+        Folder { path: fl.clone(), mode: Mode::Off },
+        Folder { path: kept.clone(), mode: Mode::Slimmed },
+        // Off and not there: not missed.
+        Folder { path: unplugged.clone(), mode: Mode::Off },
+    ];
+    let got = gather(&list, &root.join("Backup"), &AtomicBool::new(false)).unwrap();
+    let mut names: Vec<String> =
+        got.files.iter().map(|f| f.path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+    names.sort();
+    assert_eq!(names, ["Bitwig/Old.bwproject", "Bitwig/Song.bwproject", "FL/Keep/Mine.flp"]);
+    assert!(got.missing.is_empty());
+    assert_eq!(got.off, vec![bitwig.join("Old"), fl, unplugged]);
+    assert_eq!(from_text(&to_text(&list)), list);
+}

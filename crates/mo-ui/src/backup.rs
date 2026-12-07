@@ -301,7 +301,11 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     });
     let weak = app.as_weak();
     data.on_mode_picked(move |row, m| {
-        let mode = if m == 0 { Mode::Whole } else { Mode::Slimmed };
+        let mode = match m {
+            0 => Mode::Whole,
+            2 => Mode::Off,
+            _ => Mode::Slimmed,
+        };
         change(&weak, |s| s.set_mode(usize::try_from(row).unwrap_or(usize::MAX), mode));
     });
     let weak = app.as_weak();
