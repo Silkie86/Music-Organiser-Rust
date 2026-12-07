@@ -612,9 +612,9 @@ fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBo
     for item in items {
         match &item.source {
             Source::File(source) => {
-                // Sounds (audio, sample-library files, anything big) barely shrink: stored as they are. Projects,
-                // presets and MIDI shrink a lot.
-                let method = match is_sound(&item.inside, item.size) {
+                // Sounds (audio, sample-library files, anything big) barely shrink: stored as they are. Projects
+                // (big Bitwig and FL saves too), presets and MIDI shrink a lot.
+                let method = match is_sound(&item.inside, item.size) && !crate::squeeze::is_save(&item.inside) {
                     true => CompressionMethod::Stored,
                     false => CompressionMethod::Deflated,
                 };

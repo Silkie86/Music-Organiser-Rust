@@ -19,6 +19,7 @@
 //!   wrote, so the check finds what the drive keeps.
 //! - [`pack`]: the other format, one zip per song.
 //! - [`folders`]: backing up a list of folders in one go, each whole or slimmed.
+//! - [`squeeze`]: DAW saves (and other files that aren't sounds) take less room on the backup drive.
 
 pub mod copy;
 pub mod folders;
@@ -29,6 +30,7 @@ pub mod pack;
 pub(crate) mod parts;
 pub mod plan;
 pub mod record;
+pub mod squeeze;
 
 /// The error a job gives back when you stop it.
 pub(crate) fn stopped() -> std::io::Error {
