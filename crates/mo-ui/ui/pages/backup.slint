@@ -287,7 +287,7 @@ export component BackupPage inherits Rectangle {
                             // How the folders go, behind its "i" (Solomon, 24 Nov 2026: explanations in tooltips).
                             VerticalLayout {
                                 alignment: center;
-                                InfoTip { text: "All backed up together. Whole: everything goes. Slimmed: How much decides."; }
+                                InfoTip { text: "All backed up together. Whole: everything goes. Slimmed: How much decides. Off: stays on the list, not backed up."; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -302,7 +302,7 @@ export component BackupPage inherits Rectangle {
                                 for f[i] in BackupData.folders: FolderRow {
                                     path: f.path;
                                     size: f.size;
-                                    modes: ["Whole", "Slimmed"];
+                                    modes: ["Whole", "Slimmed", "Off"];
                                     mode: f.mode;
                                     mode-picked(m) => { BackupData.mode-picked(i, m); }
                                     remove => { BackupData.remove-folder(i); }

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use mo_backup::copy::{Options, run};
 use mo_backup::gone::{Gone, Holdings, Kept, find};
 use mo_backup::pack::{Packer, SONGS};
-use mo_backup::plan::place_on_backup;
+use mo_backup::plan::{Listed, place_on_backup};
 use mo_space::size::{FileEntry, files};
 
 fn fixtures(name: &str) -> PathBuf {
@@ -51,12 +51,12 @@ fn gone_from(backup: &Path, music: &Path) -> Vec<Gone> {
 fn gone_with(backup: &Path, music: &Path, missing: &[&Path], holdings: &mut Holdings) -> Vec<Gone> {
     let now: Vec<PathBuf> = files(music, &AtomicBool::new(false)).unwrap().into_iter().map(|f| f.path).collect();
     let present: Vec<&Path> = now.iter().map(PathBuf::as_path).collect();
-    find(backup, &present, missing, holdings, &AtomicBool::new(false)).unwrap()
+    find(backup, &present, missing, &Listed::default(), holdings, &AtomicBool::new(false)).unwrap()
 }
 
 /// What's gone with nothing in your folders now.
 fn gone_without(backup: &Path, stop: bool) -> std::io::Result<Vec<Gone>> {
-    find(backup, &[], &[], &mut Holdings::default(), &AtomicBool::new(stop))
+    find(backup, &[], &[], &Listed::default(), &mut Holdings::default(), &AtomicBool::new(stop))
 }
 
 /// Where each gone file was, as its place on the backup (a path in a test folder can be written two ways on Windows,
@@ -206,7 +206,8 @@ fn a_drive_whose_letter_another_drive_may_have_is_never_gone() {
     back_up(&files(&music, &AtomicBool::new(false)).unwrap(), &backup);
     fs::remove_dir_all(&music).unwrap();
     let listed = music.join("Samples");
-    let swapped = find(&backup, &[], &[listed.as_path()], &mut Holdings::default(), &AtomicBool::new(false));
+    let swapped =
+        find(&backup, &[], &[listed.as_path()], &Listed::default(), &mut Holdings::default(), &AtomicBool::new(false));
     assert!(swapped.unwrap().is_empty());
     assert_eq!(gone_without(&backup, false).unwrap().len(), 1);
 }
@@ -266,4 +267,25 @@ fn a_look_reads_again_only_what_changed() {
     assert_eq!(gone_from(&backup, &music).len(), 3);
     // Another backup is another drive's holdings.
     assert!(gone_with(&root.join("empty backup"), &music, &[], &mut holdings).is_empty());
+}
+
+#[test]
+fn a_folder_turned_off_is_never_gone_but_one_on_inside_it_still_is() {
+    use mo_backup::folders::{Folder, Mode};
+    let root = fixtures("backup-gone-off");
+    let music = root.join("music");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    write(&music.join("Old/Old.flp"), &[3u8; 500], 100);
+    write(&music.join("Old/Keep/Mine.flp"), &[4u8; 600], 100);
+    back_up(&files(&music, &AtomicBool::new(false)).unwrap(), &backup);
+    let listed = Listed::new(&[
+        Folder { path: music.join("Old"), mode: Mode::Off },
+        Folder { path: music.join("Old/Keep"), mode: Mode::Slimmed },
+    ]);
+    // Both deleted, and nothing walked: only the one in the folder that's on is gone.
+    fs::remove_dir_all(music.join("Old")).unwrap();
+    fs::create_dir_all(music.join("Old")).unwrap();
+    let gone = find(&backup, &[], &[], &listed, &mut Holdings::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(places(&backup, &gone), [place_on_backup(&backup, &music.join("Old/Keep/Mine.flp")).unwrap()]);
 }

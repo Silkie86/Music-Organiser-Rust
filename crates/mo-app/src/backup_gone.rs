@@ -28,8 +28,11 @@ pub fn find(prepared: &Prepared, backup: &Path, holdings: &mut Holdings, stop: &
         .map(|f| f.path.as_path())
         .chain(prepared.plan.left_out.iter().map(|s| s.file.path.as_path()))
         .collect();
-    let missing: Vec<&Path> = prepared.missing.iter().map(PathBuf::as_path).collect();
-    gone::find(backup, &present, &missing, holdings, stop)
+    // A folder that's off and isn't there counts as one that isn't there: another drive may have taken its letter.
+    let missing: Vec<&Path> =
+        prepared.missing.iter().chain(prepared.off.iter().filter(|f| !f.is_dir())).map(PathBuf::as_path).collect();
+    let listed = mo_backup::plan::Listed::new(&prepared.made_for.0);
+    gone::find(backup, &present, &missing, &listed, holdings, stop)
 }
 
 /// Whether one of your DAWs made the file, and clears such files away itself: a project file that's an autosave, or

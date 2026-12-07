@@ -303,13 +303,14 @@ pub struct Folders<'a> {
     /// Where the backup goes. Files already in it are never planned again, so a backup inside one of your music
     /// folders doesn't copy itself into itself.
     pub backup: &'a Path,
-    /// The folders on the list, Whole or Slimmed: everything in a Whole folder goes, whatever the level says (every
+    /// The folders on the list, Whole, Slimmed or Off: everything in a Whole folder goes, whatever the level says (every
     /// save, autosave and cache, whatever its size and whether a project uses it).
     pub listed: &'a Listed,
 }
 
-/// The folders on the list, each Whole or Slimmed. A file follows the nearest one it's in, so a Slimmed folder inside
-/// a Whole one keeps its own choice (and a Whole one inside a Slimmed one too).
+/// The folders on the list, each Whole, Slimmed or Off. A file follows the nearest one it's in, so a Slimmed folder
+/// inside a Whole one keeps its own choice (and a Whole one inside a Slimmed one, or one that's on inside one that's
+/// off, too).
 #[derive(Clone, Debug, Default)]
 pub struct Listed(HashMap<String, Mode>);
 
@@ -331,6 +332,17 @@ impl Listed {
     /// The same for a path key (from [`mo_space::key`]).
     fn whole_key(&self, k: &str) -> bool {
         folders_above(k).find_map(|f| self.0.get(f)) == Some(&Mode::Whole)
+    }
+
+    /// Whether this path is turned off: the nearest listed folder it's in is Off (what the backup keeps of it stays,
+    /// and isn't called gone).
+    pub fn off(&self, path: &Path) -> bool {
+        folders_above(&key(&path.to_string_lossy())).find_map(|f| self.0.get(f)) == Some(&Mode::Off)
+    }
+
+    /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
+    pub fn any_on(&self) -> bool {
+        self.0.values().any(|m| *m != Mode::Off)
     }
 }
 

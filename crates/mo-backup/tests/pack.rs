@@ -404,3 +404,27 @@ fn a_kept_file_in_the_large_zip_form_copies_over_whole() {
     assert!(matches!(&packed, Packed::Written { kept: 1, damaged, .. } if damaged.is_empty()), "{packed:?}");
     assert_eq!(bytes_in(&zip_path, "Stems/Take.wav"), vec![5u8; 4000]);
 }
+
+#[test]
+fn a_zip_keeps_what_it_holds_from_a_folder_turned_off() {
+    use mo_backup::folders::{Folder, Mode};
+    use mo_backup::plan::Listed;
+    let root = fixtures("backup-pack-off");
+    let music = root.join("music");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let new = music.join("Projects/Track_3.flp");
+    let old = music.join("Old/Track_1.flp");
+    write(&new, &[1u8; 900], 100);
+    write(&old, &[2u8; 800], 100);
+    let stop = AtomicBool::new(false);
+    let name = &pack_names(&[("Track", 1)], &HashMap::new())[0];
+    let packer = Packer::new(&backup).unwrap();
+    assert!(matches!(packer.pack_song(&[new.clone(), old.clone()], name, 1, &stop).unwrap(), Packed::Written { .. }));
+    // Old is turned off: only the new save is packed now, and the old one stays in the zip though it's still there.
+    let listed = Listed::new(&[Folder { path: music.join("Old"), mode: Mode::Off }]);
+    let packer = Packer::new(&backup).unwrap().keeping_off(listed);
+    let packed = packer.pack_song(&[new], name, 1, &stop).unwrap();
+    assert!(matches!(packed, Packed::UpToDate { kept: 1 }), "{packed:?}");
+    assert!(names_in(&backup.join(SONGS).join(name)).iter().any(|n| n.ends_with("Old/Track_1.flp")));
+}

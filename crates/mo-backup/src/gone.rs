@@ -14,6 +14,8 @@
 //! - one in a folder on your backup's list that isn't there now (the page says it isn't plugged in);
 //! - one on a drive where such a folder was and none of your files are now: another drive may have taken its letter.
 //!
+//! And one whose nearest folder on the list is turned off isn't asked about: it wasn't walked, and the backup keeps it.
+//!
 //! And only while the backup still has it. What the backup holds is kept in [`Holdings`] between looks, so a look only
 //! reads again its record, or a song zip, when that changed.
 
@@ -29,7 +31,7 @@ use std::time::SystemTime;
 use rayon::prelude::*;
 
 use crate::pack::{self, Line, ZipList};
-use crate::plan::{from_backup, place_on_backup};
+use crate::plan::{Listed, from_backup, place_on_backup};
 use crate::record::{self, Record};
 use crate::stopped;
 
@@ -107,7 +109,8 @@ impl Holdings {
 /// `present` is every file in your folders now, as the walk found them (and the samples outside them your songs use):
 /// only the files the backup holds that aren't among them are asked about. `missing` is the folders on your backup's
 /// list that aren't there now: nothing in them, or on a drive one of them was on where none of `present` is, counts.
-/// `holdings` is what the last look read, brought up to date here.
+/// `listed` is the folder list: nothing whose nearest listed folder is off counts either (it wasn't walked, and the
+/// backup keeps it). `holdings` is what the last look read, brought up to date here.
 ///
 /// Asks the system about each file that may be gone, several at a time on the current rayon pool (call it inside the
 /// app's low-priority pool, never on the window's thread). Nothing backed up yet, or no backup drive: none. A record
@@ -116,6 +119,7 @@ pub fn find(
     backup: &Path,
     present: &[&Path],
     missing: &[&Path],
+    listed: &Listed,
     holdings: &mut Holdings,
     stop: &AtomicBool,
 ) -> io::Result<Vec<Gone>> {
@@ -149,6 +153,9 @@ pub fn find(
             return;
         }
         let Some(was) = from_backup(rel) else { return };
+        if listed.off(&was) {
+            return;
+        }
         maybe.entry(key).or_insert_with(|| (was, Vec::new())).1.push(version);
     };
     for (size, time, rel) in &holdings.record.1 {
