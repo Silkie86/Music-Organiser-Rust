@@ -7,7 +7,8 @@
 //! [`gather`] walks every folder in the list (several at a time) and gives the files [`crate::plan::plan`] needs; give
 //! it the list as [`crate::plan::Listed`], so it knows which files are in a whole folder. A folder inside another one
 //! in the list is walked once, as part of the outer one, and still keeps its own choice. A folder that isn't there (a
-//! drive not plugged in, a link to nowhere) is listed as missing, and the rest go on. Folders are only read.
+//! drive not plugged in, a link to nowhere) is listed as missing (unless it's off), and the rest go on. Folders are
+//! only read.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub struct Folder {
     pub mode: Mode,
 }
 
-/// The list as plain text, one folder a line ("whole" or "slimmed", a tab, the path), to keep in the settings.
+/// The list as plain text, one folder a line ("whole", "slimmed" or "off", a tab, the path), to keep in the settings.
 pub fn to_text(list: &[Folder]) -> String {
     list.iter()
         .map(|f| {
@@ -209,8 +210,9 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
 ///   link (the outer walk leaves links alone, so the inner one is walked on its own then).
 /// - Each file takes the spelling of the nearest listed folder it's in (the first of two that are the same place), so
 ///   it matches your projects' paths and that folder keeps its own choice.
-/// - A folder that's off isn't walked, and a file whose nearest listed folder is off is left out (a folder that's on
-///   inside it is walked, and its files gathered).
+/// - A folder that's off isn't walked on its own, and a file whose nearest listed folder is off is left out (a folder
+///   that's on inside it is walked, and its files gathered). One inside a folder that's on is still gone through by
+///   that folder's walk, its files dropped.
 pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathered, Stopped> {
     struct There<'a> {
         listed: &'a Path,
@@ -231,9 +233,16 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
             }
             continue;
         };
-        // The first of two listed folders that are the same place names its files (and decides whether it's off).
-        if !there.iter().any(|t| t.real == real) {
-            there.push(There { listed: &f.path, real, off: f.mode == Mode::Off });
+        // The first of two listed folders that are the same place names its files; one that's on beats one that's
+        // off (a folder Space moved, listed off by its old place and on by its new one, still goes, named as on).
+        let off = f.mode == Mode::Off;
+        match there.iter_mut().find(|t| t.real == real) {
+            None => there.push(There { listed: &f.path, real, off }),
+            Some(t) if t.off && !off => {
+                t.listed = &f.path;
+                t.off = false;
+            }
+            Some(_) => {}
         }
     }
     // Deepest first, so the first one a file is in is the nearest.

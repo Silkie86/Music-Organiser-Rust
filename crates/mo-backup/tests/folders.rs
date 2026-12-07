@@ -270,3 +270,18 @@ fn a_folder_turned_off_stays_out_and_one_on_inside_it_still_goes() {
     assert_eq!(got.off, vec![bitwig.join("Old"), fl, unplugged]);
     assert_eq!(from_text(&to_text(&list)), list);
 }
+
+#[test]
+fn one_place_listed_off_and_on_still_goes() {
+    let root = fixtures("backup-folders-off-and-on");
+    let music = root.join("Music");
+    fs::create_dir_all(&music).unwrap();
+    fs::write(music.join("Song.flp"), b"song").unwrap();
+    // Its old place, a link (as Space's folder move leaves), listed off before its new place, listed on.
+    let old = root.join("Old");
+    folder_link(&music, &old);
+    let list = vec![Folder { path: old, mode: Mode::Off }, Folder { path: music.clone(), mode: Mode::Slimmed }];
+    let got = gather(&list, &root.join("Backup"), &AtomicBool::new(false)).unwrap();
+    let paths: Vec<PathBuf> = got.files.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(paths, vec![music.join("Song.flp")], "walked, and named as the folder that's on");
+}

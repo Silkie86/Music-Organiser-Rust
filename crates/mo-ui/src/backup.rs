@@ -183,7 +183,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         let store = mo_app::paths::data_dir().join(BACKUP_PRINTS);
         let mut broke = false;
         // Nothing to walk yet: only the drive's room is wanted.
-        let result = (!settings.folders.is_empty()).then(|| {
+        let result = settings.any_on().then(|| {
             // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
             // store of prints breaks as it's opened.
             let planned = background::guarded(|| {
@@ -709,7 +709,7 @@ fn show(weak: &Weak<AppWindow>) {
         let state = match (&s.prepared, &s.failed) {
             (Some(p), _) => PlanState::Ready(p),
             (None, Some(why)) => PlanState::Failed(why),
-            _ if s.settings.drive.is_none() || s.settings.folders.is_empty() => PlanState::Waiting,
+            _ if s.settings.drive.is_none() || !s.settings.any_on() => PlanState::Waiting,
             _ => PlanState::Working,
         };
         // The room of the drive picked now, not of one picked before.

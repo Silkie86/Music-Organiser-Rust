@@ -177,6 +177,11 @@ impl Settings {
         }
     }
 
+    /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
+    pub fn any_on(&self) -> bool {
+        self.folders.iter().any(|f| f.mode != Mode::Off)
+    }
+
     pub fn set_mode(&mut self, index: usize, mode: Mode) {
         if let Some(f) = self.folders.get_mut(index) {
             f.mode = mode;
@@ -794,6 +799,8 @@ fn run_on(
         let Ok(packer) = Packer::new(backup) else {
             return LastRun { when, ok: false, line: "The backup drive isn't there".to_owned() };
         };
+        // What a song's zip holds from a folder turned off stays in it.
+        let packer = packer.keeping_off(plan::Listed::new(&settings.folders));
         // The zips already there, so no song takes the name of another's (one gone from your folders, say).
         let on_backup = match lists(backup, stop) {
             Ok(found) => {
@@ -1124,6 +1131,7 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
     };
     let plan_note = match plan {
         _ if settings.folders.is_empty() => "Add a folder to see what goes".to_owned(),
+        _ if !settings.any_on() => "Turn a folder on to see what goes".to_owned(),
         _ if settings.drive.is_none() => "Pick a backup drive to see what goes".to_owned(),
         PlanState::Failed(why) => format!("Couldn't work out what goes: {why}"),
         _ => "Working out what goes…".to_owned(),
