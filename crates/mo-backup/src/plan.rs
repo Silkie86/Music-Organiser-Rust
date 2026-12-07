@@ -297,6 +297,21 @@ pub fn big_changes(shapes: &[SaveShape]) -> Vec<String> {
     out
 }
 
+/// Whether a file goes as a plain file even in the zip format: a sound (a sample, multisample, wavetable or sample
+/// library) that isn't a DAW save (Solomon, 7 Dec 2026). Sounds barely shrink in a zip, and one sound many songs use
+/// (a Library multisample is in hundreds of his Bitwig projects) would be stored again in every song's zip; as a plain
+/// file it's stored once, shared by every song, at the same place as on your computer, so it goes back where it was.
+pub fn goes_plain(path: &Path, size: u64) -> bool {
+    let p = path.to_string_lossy();
+    (is_sound(&p, size) || mo_formats::paths::has_extension(&p, &["multisample", "wt"])) && !is_daw_save(&p)
+}
+
+/// Whether a file is a Bitwig or FL save: big ones are still saves, though a big file otherwise counts as a sound.
+pub fn is_daw_save(path: &str) -> bool {
+    use mo_formats::paths::has_extension;
+    has_extension(path, &mo_formats::bitwig::EXTENSIONS) || has_extension(path, &mo_formats::fl::EXTENSIONS)
+}
+
 /// Folders the backup treats in a special way.
 #[derive(Clone, Copy, Debug)]
 pub struct Folders<'a> {

@@ -479,3 +479,18 @@ fn a_whole_drive_counts_as_a_whole_folder() {
     let p = plan(vec![file(path, 50 * MB)], &[], &Used::default(), folders, Rules::default());
     assert!(goes(&p, path));
 }
+
+#[test]
+fn sounds_go_plain_in_the_zip_format_and_saves_go_in_the_zips() {
+    use mo_backup::plan::goes_plain;
+    let mb = 1 << 20;
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\samples\kick.wav"), mb));
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\multi-samples\Chh 1 Select-2.multisample"), 11 * mb));
+    assert!(goes_plain(Path::new(r"K:\Bitwig Studio\Library\Multisamples\Chh 1 Select.multisample"), 11 * mb));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\wavetables\Saw.wt"), 200 << 10));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\Strings.nki.ncw"), 3 * mb));
+    // A big save is still a save, and goes in its song's zip.
+    assert!(!goes_plain(Path::new(r"K:\Projects\TEKA TEK\TEKA TEK dubstep 24.bwproject"), 45 * mb));
+    assert!(!goes_plain(Path::new(r"I:\FL\Projects\blue funk.flp"), 20 * mb));
+    assert!(!goes_plain(Path::new(r"K:\Projects\a\notes.txt"), 2 << 10));
+}

@@ -71,8 +71,8 @@ pub enum Format {
     /// Plain folders you can open without the app; only what changed is copied.
     #[default]
     Folders,
-    /// One zip per song, holding every sample it uses. Whole folders, and files that are no song's (presets, MIDI,
-    /// samples no song uses), still go as plain folders.
+    /// One zip per song, holding its saves and small files. Sounds (samples, multisamples, wavetables: see
+    /// [`plan::goes_plain`]), whole folders, and files that are no song's (presets, MIDI) still go as plain folders.
     Zips,
 }
 
@@ -607,7 +607,8 @@ pub fn prepare(
     let plan = plan::plan(files, &infos, &used, Folders { backup: &backup, listed: &listed }, rules);
 
     // Each song's files that go: its saves, the samples it uses, and (when it has a folder to itself) the rest of it.
-    // Files in whole folders stay out of the zips: they go as plain folders.
+    // Files in whole folders, and sounds (stored once, shared by every song), stay out of the zips: they go as plain
+    // folders.
     let going: HashMap<String, &FileEntry> =
         plan.copy.iter().map(|f| (case::key(&f.path.to_string_lossy()), f)).collect();
     // The files in each song's own folder, found in one pass over the plan: each file's folders, looked up.
@@ -644,6 +645,7 @@ pub fn prepare(
                 if let Some(f) = going.get(&k)
                     && seen.insert(k)
                     && !listed.whole(&f.path)
+                    && !plan::goes_plain(&f.path, f.size)
                 {
                     list.push(f.path.clone());
                 }
@@ -1226,7 +1228,7 @@ pub fn format_note(format: Format) -> &'static str {
             "Open it in Explorer without the app. Only new or changed files are copied, and the small files a backup replaces are kept as older versions."
         }
         Format::Zips => {
-            "One zip per song in Songs, with every sample it uses. Easy to move or send. Whole folders, and files that aren't any song's, go as plain folders."
+            "One zip per song in Songs, with its saves. Samples, multisamples and wavetables go as plain files at their own places, stored once for every song that uses them. So do whole folders and files that aren't any song's."
         }
     }
 }
