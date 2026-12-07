@@ -450,7 +450,10 @@ fn a_sound_a_zip_held_stays_until_its_plain_copy_is_on_the_backup() {
     none.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
     assert!(names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
     // Once it's safely on the backup as a plain file, it goes from the zip.
-    let placed: HashSet<String> = [mo_formats::case::key(&kick.to_string_lossy())].into();
+    // Keyed as a run keys the files it copied: their paths as walked (a test folder's `\\?\` aside on Windows, as the
+    // zip's own list names them).
+    let walked = kick.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+    let placed: HashSet<String> = [mo_formats::case::key(&walked)].into();
     let packer = Packer::new(&backup).unwrap().keeping_sounds_not_placed(placed);
     packer.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
     assert!(!names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
