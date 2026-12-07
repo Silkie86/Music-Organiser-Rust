@@ -177,6 +177,11 @@ impl Settings {
         }
     }
 
+    /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
+    pub fn any_on(&self) -> bool {
+        self.folders.iter().any(|f| f.mode != Mode::Off)
+    }
+
     pub fn set_mode(&mut self, index: usize, mode: Mode) {
         if let Some(f) = self.folders.get_mut(index) {
             f.mode = mode;
@@ -374,6 +379,8 @@ pub struct Prepared {
     pub songs: Vec<SongFiles>,
     /// Folders on the list that aren't there now.
     pub missing: Vec<PathBuf>,
+    /// Folders on the list that are turned off: not walked, and nothing of them the backup keeps is called gone.
+    pub off: Vec<PathBuf>,
     /// Everything in the folders (and the samples outside them the songs use), before anything is left out.
     pub all_bytes: u64,
     /// Each folder on the list's size, in the list's order; `None` for one that isn't there.
@@ -658,6 +665,7 @@ pub fn prepare(
         plan,
         songs: song_files,
         missing: gathered.missing,
+        off: gathered.off,
         all_bytes,
         folder_bytes,
         made_for: (settings.folders.clone(), settings.level),
@@ -791,6 +799,8 @@ fn run_on(
         let Ok(packer) = Packer::new(backup) else {
             return LastRun { when, ok: false, line: "The backup drive isn't there".to_owned() };
         };
+        // What a song's zip holds from a folder turned off stays in it.
+        let packer = packer.keeping_off(plan::Listed::new(&settings.folders));
         // The zips already there, so no song takes the name of another's (one gone from your folders, say).
         let on_backup = match lists(backup, stop) {
             Ok(found) => {
@@ -1091,11 +1101,17 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         .map(|(i, f)| FolderLine {
             path: f.path.display().to_string(),
             size: match ready.map(|p| p.folder_bytes[i]) {
+                // Nothing of it is walked: no size to give.
+                _ if f.mode == Mode::Off => String::new(),
                 Some(Some(b)) => size_text(b),
                 Some(None) => "Not plugged in".to_owned(),
                 None => String::new(),
             },
-            mode: usize::from(f.mode == Mode::Slimmed),
+            mode: match f.mode {
+                Mode::Whole => 0,
+                Mode::Slimmed => 1,
+                Mode::Off => 2,
+            },
         })
         .collect();
     let (goes, of_all, goes_part, left_out) = match ready {
@@ -1115,6 +1131,7 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
     };
     let plan_note = match plan {
         _ if settings.folders.is_empty() => "Add a folder to see what goes".to_owned(),
+        _ if !settings.any_on() => "Turn a folder on to see what goes".to_owned(),
         _ if settings.drive.is_none() => "Pick a backup drive to see what goes".to_owned(),
         PlanState::Failed(why) => format!("Couldn't work out what goes: {why}"),
         _ => "Working out what goes…".to_owned(),

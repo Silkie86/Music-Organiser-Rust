@@ -43,7 +43,7 @@ use crate::copy::{BUFFER, CantStart, Drive, FAT32_LARGEST, PART, put_in_place, r
 use crate::from_drive::FromDrive;
 use crate::gone::{Places, Stamp, stamp};
 use crate::parts::Parts;
-use crate::plan::{from_backup, place_on_backup};
+use crate::plan::{Listed, from_backup, place_on_backup};
 use crate::record::{nanos, safe_rel};
 use crate::stopped;
 
@@ -168,6 +168,8 @@ pub struct Packer<'a> {
     parts: Parts,
     /// A zip was checked against the system's memory: it wouldn't read it back from the drive itself.
     from_memory: AtomicBool,
+    /// The folder list: what a zip holds from a folder that's turned off stays in it.
+    listed: Listed,
 }
 
 impl<'a> Packer<'a> {
@@ -183,7 +185,15 @@ impl<'a> Packer<'a> {
             places: Places::default(),
             parts: Parts::start(backup),
             from_memory: AtomicBool::new(false),
+            listed: Listed::default(),
         })
+    }
+
+    /// Keeps what each zip holds from a folder on this list that's turned off, as a file gone from your folders is
+    /// kept: turning a folder off backs nothing of it up from then on, but takes nothing away.
+    pub fn keeping_off(mut self, listed: Listed) -> Self {
+        self.listed = listed;
+        self
     }
 
     /// Whether a zip packed so far couldn't be read back from the drive itself (the drive or share wouldn't: see
@@ -203,7 +213,8 @@ impl<'a> Packer<'a> {
 
     /// Packs one song's files into `<backup>\Songs\<name>` (a name from [`pack_names`]; `song` is the song's id),
     /// unless the zip there already holds them as they are now. A file the zip there holds that isn't among them stays
-    /// in it while it isn't in your folders (deleted, moved, or on a drive that isn't plugged in). A file that can't be
+    /// in it while it isn't in your folders (deleted, moved, or on a drive that isn't plugged in), or is in a folder
+    /// that's turned off ([`Packer::keeping_off`]). A file that can't be
     /// read or placed fails the whole zip (a song pack missing a sample would look whole and not be), and so does a zip
     /// of that name that belongs to another song, or whose list can't be read; the zip already there stays as it was.
     pub fn pack_song(&self, files: &[PathBuf], name: &str, song: u64, stop: &AtomicBool) -> io::Result<Packed> {
@@ -244,7 +255,7 @@ impl<'a> Packer<'a> {
             if seen.contains(&key) {
                 continue;
             }
-            if !from_backup(inside).is_some_and(|p| self.places.there(&p)) {
+            if !from_backup(inside).is_some_and(|p| self.places.there(&p) && !self.listed.off(&p)) {
                 seen.insert(key);
                 items.push(Item { source: Source::Kept, inside: inside.clone(), size: *size, time: *time });
                 kept += 1;
