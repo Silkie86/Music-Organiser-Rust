@@ -479,3 +479,17 @@ fn a_whole_drive_counts_as_a_whole_folder() {
     let p = plan(vec![file(path, 50 * MB)], &[], &Used::default(), folders, Rules::default());
     assert!(goes(&p, path));
 }
+
+#[test]
+fn sounds_go_plain_in_the_zip_format() {
+    use mo_backup::plan::goes_plain;
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\samples\kick.wav")));
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\multi-samples\Chh 1 Select-2.multisample")));
+    assert!(goes_plain(Path::new(r"K:\Bitwig Studio\Library\Multisamples\Chh 1 Select.multisample")));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\wavetables\Saw.wt")));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\Strings.nki.ncw")));
+    // Anything else stays in the song's zip, however big (a video bounce, an archive).
+    assert!(!goes_plain(Path::new(r"K:\Projects\a\Song render.mp4")));
+    assert!(!goes_plain(Path::new(r"K:\Projects\TEKA TEK\TEKA TEK dubstep 24.bwproject")));
+    assert!(!goes_plain(Path::new(r"K:\Projects\a\notes.txt")));
+}

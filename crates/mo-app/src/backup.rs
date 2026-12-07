@@ -71,8 +71,8 @@ pub enum Format {
     /// Plain folders you can open without the app; only what changed is copied.
     #[default]
     Folders,
-    /// One zip per song, holding every sample it uses. Whole folders, and files that are no song's (presets, MIDI,
-    /// samples no song uses), still go as plain folders.
+    /// One zip per song, holding its saves and other files. Sounds (samples, multisamples, wavetables: see
+    /// [`plan::goes_plain`]), whole folders, and files that are no song's (presets, MIDI) still go as plain folders.
     Zips,
 }
 
@@ -607,7 +607,8 @@ pub fn prepare(
     let plan = plan::plan(files, &infos, &used, Folders { backup: &backup, listed: &listed }, rules);
 
     // Each song's files that go: its saves, the samples it uses, and (when it has a folder to itself) the rest of it.
-    // Files in whole folders stay out of the zips: they go as plain folders.
+    // Files in whole folders, and sounds (stored once, shared by every song), stay out of the zips: they go as plain
+    // folders.
     let going: HashMap<String, &FileEntry> =
         plan.copy.iter().map(|f| (case::key(&f.path.to_string_lossy()), f)).collect();
     // The files in each song's own folder, found in one pass over the plan: each file's folders, looked up.
@@ -639,23 +640,25 @@ pub fn prepare(
         .map(|((song, m), own)| {
             let mut list: Vec<PathBuf> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            let mut take = |p: &Path| {
+            // A save always goes in the zip; a sound the song uses or keeps in its folder goes plain.
+            let mut take = |p: &Path, save: bool| {
                 let k = case::key(&p.to_string_lossy());
                 if let Some(f) = going.get(&k)
                     && seen.insert(k)
                     && !listed.whole(&f.path)
+                    && (save || !plan::goes_plain(&f.path))
                 {
                     list.push(f.path.clone());
                 }
             };
             for s in &m.saves {
-                take(Path::new(&s.path));
+                take(Path::new(&s.path), true);
             }
             for p in &m.used {
-                take(p);
+                take(p, false);
             }
             for p in own {
-                take(p);
+                take(p, false);
             }
             SongFiles { title: song.name.clone(), id: m.id, files: list }
         })
@@ -762,8 +765,8 @@ fn run_on(
     // Borrowed for plain folders (rule 24: borrow, don't copy); only the zip format's shorter list is its own.
     let copy_list: std::borrow::Cow<'_, [FileEntry]> = match settings.format {
         Format::Folders => std::borrow::Cow::Borrowed(&prepared.plan.copy),
-        // Everything that isn't in a song's zip still goes, as plain folders: whole folders, and files no song owns
-        // (presets, MIDI packs, samples no song in the folders uses).
+        // Everything that isn't in a song's zip still goes, as plain folders: whole folders, files no song owns
+        // (presets, MIDI packs), and sounds (samples, multisamples, wavetables: `plan::goes_plain`), stored once.
         Format::Zips => {
             let zipped: HashSet<String> =
                 prepared.songs.iter().flat_map(|s| &s.files).map(|p| case::key(&p.to_string_lossy())).collect();
@@ -827,6 +830,9 @@ fn run_on(
         };
         // Songs whose zip couldn't be made: their files go as plain folders instead, so none is left out of the run.
         let mut unzipped: Vec<&SongFiles> = Vec::new();
+        // A sound a song's zip held before (when zips held their sounds) stays in it until its plain copy is safely on
+        // the drive: one whose copy failed this run isn't lost.
+        let packer = packer.keeping_sounds_not_placed(tally.there.clone());
         let titles: Vec<(&str, u64)> = prepared.songs.iter().map(|s| (s.title.as_str(), s.id)).collect();
         let names = pack_names(&titles, &on_backup);
         for (i, (song, name)) in prepared.songs.iter().zip(&names).enumerate() {
@@ -1226,7 +1232,7 @@ pub fn format_note(format: Format) -> &'static str {
             "Open it in Explorer without the app. Only new or changed files are copied, and the small files a backup replaces are kept as older versions."
         }
         Format::Zips => {
-            "One zip per song in Songs, with every sample it uses. Easy to move or send. Whole folders, and files that aren't any song's, go as plain folders."
+            "One zip per song in Songs, with its saves and other files. Samples, multisamples and wavetables go as plain files at their own places, stored once for every song that uses them. So do whole folders and files that aren't any song's."
         }
     }
 }

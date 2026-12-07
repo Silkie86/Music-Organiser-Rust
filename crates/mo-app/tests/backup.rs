@@ -99,8 +99,10 @@ fn a_song_goes_with_the_sample_it_uses_from_outside_the_folders() {
     let ran = run(&prepared, &settings, &stop, &|_| {});
     let last = &ran.last;
     assert_eq!(ran.went.len(), 1, "a zipped song went too");
-    // The preset is no song's: it still goes, as a plain folder (up to date from the first run); the song is zipped.
-    assert!(last.line.starts_with("2 checked · 1 new or changed"), "{}", last.line);
+    // The preset is no song's, and the sample is a sound (stored once, shared by every song that uses it): both still
+    // go as plain files (up to date from the first run); the song's saves are zipped.
+    assert!(last.line.starts_with("3 checked · 1 new or changed"), "{}", last.line);
+    assert!(prepared.songs[0].files.iter().all(|f| !f.ends_with("Kick.wav")), "the sample isn't in the song's zip");
     let zips: Vec<_> = fs::read_dir(backup.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(zips.len(), 1);
 
@@ -219,7 +221,8 @@ fn a_sample_named_through_a_link_goes_once_from_where_it_really_is() {
     let kicks: Vec<&Path> =
         prepared.plan.copy.iter().map(|f| f.path.as_path()).filter(|p| p.ends_with("Kick.wav")).collect();
     assert_eq!(kicks, vec![moved.join("Kick.wav").as_path()]);
-    assert!(prepared.songs[0].files.contains(&moved.join("Kick.wav")), "the song's zip names where it really is");
+    // A sound goes plain, not in the song's zip (once, from where it really is: above).
+    assert!(!prepared.songs[0].files.iter().any(|f| f.ends_with("Kick.wav")), "{:?}", prepared.songs[0].files);
 }
 
 #[test]

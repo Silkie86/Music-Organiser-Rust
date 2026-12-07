@@ -297,6 +297,16 @@ pub fn big_changes(shapes: &[SaveShape]) -> Vec<String> {
     out
 }
 
+/// Whether a file a song uses goes as a plain file even in the zip format: a sound (a sample, multisample, wavetable
+/// or sample library, by its name) (Solomon, 7 Dec 2026). Sounds barely shrink in a zip, and one sound many songs use
+/// (a Library multisample is in hundreds of his Bitwig projects) would be stored again in every song's zip; as a plain
+/// file it's stored once, shared by every song, at the same place as on your computer, so it goes back where it was.
+/// A song's saves always go in its zip, whatever they're called.
+pub fn goes_plain(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    is_sound(&p, 0) || mo_formats::paths::has_extension(&p, &["multisample", "wt"])
+}
+
 /// Folders the backup treats in a special way.
 #[derive(Clone, Copy, Debug)]
 pub struct Folders<'a> {
