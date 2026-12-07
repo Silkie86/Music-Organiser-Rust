@@ -1,6 +1,7 @@
 //! The second backup format (Solomon, 31 Oct 2026): one zip per song, holding the song's saves the level keeps and
-//! every sample they use, in `<backup>\Songs\<song>.zip`. Tidy and easy to move or send; saves shrink a lot, sounds
-//! barely (they're stored as they are, which also keeps packing quick).
+//! the other files of its own, in `<backup>\Songs\<song>.zip`. Tidy and easy to move or send; saves shrink a lot.
+//! The sounds a song uses (samples, multisamples, wavetables: [`crate::plan::goes_plain`]) go as plain files beside
+//! the zips (Solomon, 7 Dec 2026), stored once however many songs use them; a sound stored in a zip is kept as it is.
 //!
 //! Inside, each file keeps its whole path under its drive letter (`I/Fl Studio Data/…/Song.flp`), as the folder
 //! backup lays them out, so two samples with the same name never clash, and each keeps its date. A `pack.txt` inside
@@ -20,7 +21,8 @@
 //! [`crate::gone`] finds them for the page's warning). Its bytes are copied over exactly as they are, never unpacked
 //! and packed again, so one damaged in the zip stays as it was (and is named), never dropped. One that's still in your
 //! folders but no longer the song's (a sample swapped for another, an autosave the level leaves out) goes from the
-//! zip: you still have it. So a zip on the backup is only ever packed over when its list can be read and names this
+//! zip: you still have it. A sound a zip held from before sounds went plain stays until its plain copy is on the backup
+//! ([`Packer::keeping_sounds_not_placed`]). So a zip on the backup is only ever packed over when its list can be read and names this
 //! song: one that can't be read may keep files gone from your folders, and stays as it is.
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +32,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
+use mo_formats::case;
 use mo_formats::textscan::{safe_file_name, unsafe_in_file_name};
 use mo_space::size::is_sound;
 use rayon::prelude::*;
@@ -42,7 +45,7 @@ use crate::copy::{BUFFER, CantStart, Drive, FAT32_LARGEST, PART, put_in_place, r
 use crate::from_drive::FromDrive;
 use crate::gone::{Places, Stamp, stamp};
 use crate::parts::Parts;
-use crate::plan::{Listed, from_backup, place_on_backup};
+use crate::plan::{Listed, from_backup, goes_plain, place_on_backup};
 use crate::record::{nanos, safe_rel};
 use crate::stopped;
 
@@ -169,6 +172,9 @@ pub struct Packer<'a> {
     from_memory: AtomicBool,
     /// The folder list: what a zip holds from a folder that's turned off stays in it.
     listed: Listed,
+    /// The files safely on the backup as plain files this run (keyed by `case::key`): a sound a zip held before stays
+    /// in it until it's among them ([`Packer::keeping_sounds_not_placed`]). `None`: no such rule.
+    placed: Option<HashSet<String>>,
 }
 
 impl<'a> Packer<'a> {
@@ -185,7 +191,16 @@ impl<'a> Packer<'a> {
             parts: Parts::start(backup),
             from_memory: AtomicBool::new(false),
             listed: Listed::default(),
+            placed: None,
         })
+    }
+
+    /// Keeps a sound (`plan::goes_plain`) a zip held before, while it isn't among `placed`, the files safely on the
+    /// backup as plain files (by `case::key` of their path): since sounds go plain, a song's zip no longer lists them,
+    /// and one whose plain copy failed would otherwise leave the backup altogether.
+    pub fn keeping_sounds_not_placed(mut self, placed: HashSet<String>) -> Self {
+        self.placed = Some(placed);
+        self
     }
 
     /// Keeps what each zip holds from a folder on this list that's turned off, as a file gone from your folders is
@@ -214,7 +229,7 @@ impl<'a> Packer<'a> {
     /// unless the zip there already holds them as they are now. A file the zip there holds that isn't among them stays
     /// in it while it isn't in your folders (deleted, moved, or on a drive that isn't plugged in), or is in a folder
     /// that's turned off ([`Packer::keeping_off`]). A file that can't be
-    /// read or placed fails the whole zip (a song pack missing a sample would look whole and not be), and so does a zip
+    /// read or placed fails the whole zip (a song pack missing a file would look whole and not be), and so does a zip
     /// of that name that belongs to another song, or whose list can't be read; the zip already there stays as it was.
     pub fn pack_song(&self, files: &[PathBuf], name: &str, song: u64, stop: &AtomicBool) -> io::Result<Packed> {
         if !good_name(name) {
@@ -254,7 +269,16 @@ impl<'a> Packer<'a> {
             if seen.contains(&key) {
                 continue;
             }
-            if !from_backup(inside).is_some_and(|p| self.places.there(&p) && !self.listed.off(&p)) {
+            let gone_or_kept = |p: &PathBuf| {
+                !self.places.there(p)
+                    || self.listed.off(p)
+                    || (goes_plain(p)
+                        && self
+                            .placed
+                            .as_ref()
+                            .is_some_and(|placed| !placed.contains(&case::key(&p.to_string_lossy()))))
+            };
+            if from_backup(inside).is_none_or(|p| gone_or_kept(&p)) {
                 seen.insert(key);
                 items.push(Item { source: Source::Kept, inside: inside.clone(), size: *size, time: *time });
                 kept += 1;

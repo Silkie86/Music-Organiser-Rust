@@ -428,3 +428,30 @@ fn a_zip_keeps_what_it_holds_from_a_folder_turned_off() {
     assert!(matches!(packed, Packed::UpToDate { kept: 1 }), "{packed:?}");
     assert!(names_in(&backup.join(SONGS).join(name)).iter().any(|n| n.ends_with("Old/Track_1.flp")));
 }
+
+#[test]
+fn a_sound_a_zip_held_stays_until_its_plain_copy_is_on_the_backup() {
+    use std::collections::HashSet;
+    let root = fixtures("backup-pack-sounds-plain");
+    let music = root.join("music");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let save = music.join("Song/Song.flp");
+    let kick = music.join("Song/samples/Kick.wav");
+    write(&save, &[7u8; 5000], 100);
+    write(&kick, &[1u8; 3000], 100);
+    let stop = AtomicBool::new(false);
+    let name = &pack_names(&[("Song", 1)], &HashMap::new())[0];
+    let zip = backup.join(SONGS).join(name);
+    // Packed the old way, with its sample.
+    Packer::new(&backup).unwrap().pack_song(&[save.clone(), kick.clone()], name, 1, &stop).unwrap();
+    // Now sounds go plain: the zip lists only the save. The sample's plain copy failed: it stays in the zip.
+    let none = Packer::new(&backup).unwrap().keeping_sounds_not_placed(HashSet::new());
+    none.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
+    assert!(names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
+    // Once it's safely on the backup as a plain file, it goes from the zip.
+    let placed: HashSet<String> = [mo_formats::case::key(&kick.to_string_lossy())].into();
+    let packer = Packer::new(&backup).unwrap().keeping_sounds_not_placed(placed);
+    packer.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
+    assert!(!names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
+}

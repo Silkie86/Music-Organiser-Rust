@@ -481,16 +481,15 @@ fn a_whole_drive_counts_as_a_whole_folder() {
 }
 
 #[test]
-fn sounds_go_plain_in_the_zip_format_and_saves_go_in_the_zips() {
+fn sounds_go_plain_in_the_zip_format() {
     use mo_backup::plan::goes_plain;
-    let mb = 1 << 20;
-    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\samples\kick.wav"), mb));
-    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\multi-samples\Chh 1 Select-2.multisample"), 11 * mb));
-    assert!(goes_plain(Path::new(r"K:\Bitwig Studio\Library\Multisamples\Chh 1 Select.multisample"), 11 * mb));
-    assert!(goes_plain(Path::new(r"K:\Projects\a\wavetables\Saw.wt"), 200 << 10));
-    assert!(goes_plain(Path::new(r"K:\Projects\a\Strings.nki.ncw"), 3 * mb));
-    // A big save is still a save, and goes in its song's zip.
-    assert!(!goes_plain(Path::new(r"K:\Projects\TEKA TEK\TEKA TEK dubstep 24.bwproject"), 45 * mb));
-    assert!(!goes_plain(Path::new(r"I:\FL\Projects\blue funk.flp"), 20 * mb));
-    assert!(!goes_plain(Path::new(r"K:\Projects\a\notes.txt"), 2 << 10));
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\samples\kick.wav")));
+    assert!(goes_plain(Path::new(r"K:\Projects\garage roar\multi-samples\Chh 1 Select-2.multisample")));
+    assert!(goes_plain(Path::new(r"K:\Bitwig Studio\Library\Multisamples\Chh 1 Select.multisample")));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\wavetables\Saw.wt")));
+    assert!(goes_plain(Path::new(r"K:\Projects\a\Strings.nki.ncw")));
+    // Anything else stays in the song's zip, however big (a video bounce, an archive).
+    assert!(!goes_plain(Path::new(r"K:\Projects\a\Song render.mp4")));
+    assert!(!goes_plain(Path::new(r"K:\Projects\TEKA TEK\TEKA TEK dubstep 24.bwproject")));
+    assert!(!goes_plain(Path::new(r"K:\Projects\a\notes.txt")));
 }
