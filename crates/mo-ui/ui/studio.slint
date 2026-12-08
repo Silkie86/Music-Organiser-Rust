@@ -508,6 +508,10 @@ export global Widths {
     in-out property <length> songs-time: 40px;
     // The track names in a song's arrangement (0 for the usual width, which depends on the view's width).
     in-out property <length> songs-tracks: 0px;
+    // The Backup page's song list: its height, and its columns.
+    in-out property <length> backup-songs: 320px;
+    in-out property <length> backup-saved: 90px;
+    in-out property <length> backup-size: 72px;
     // 0 until it's dragged: the Curves list takes about a fifth of the room then.
     in-out property <length> curves-list: 0px;
     // The CLAP plugin's (its window sets them from its own file).
@@ -649,6 +653,9 @@ export component RowSeam inherits Rectangle {
     in property <length> most: root.part != "" ? Widths.most(root.part) : 100000px;
     // The new height while dragging.
     callback resizing(length);
+    // The seam is the part's bottom edge (a list above it), not its top (a strip below it): dragging down makes it
+    // taller.
+    in property <bool> below;
     out property <bool> dragging;
     property <length> start-height;
     // Where the press was, in the window: the seam moves while it's dragged.
@@ -699,7 +706,7 @@ export component RowSeam inherits Rectangle {
         moved => {
             if self.pressed {
                 root.dragging = true;
-                root.resizing(clamp(root.start-height - (self.absolute-position.y + self.mouse-y - root.start-y),
+                root.resizing(clamp(root.start-height + (root.below ? 1 : -1) * (self.absolute-position.y + self.mouse-y - root.start-y),
                     root.least, max(root.least, root.most)));
             }
         }

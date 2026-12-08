@@ -401,7 +401,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_place(Place::Backup.index() as i32);
     mo_ui::backup::show_lines(&app, mo_ui::backup::sample_lines());
     mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(false));
+    mo_ui::backup::show_songs(&app, &mo_ui::backup::sample_songs(), &mo_app::backup::SongView::default());
     shots.push(("backup.png".into(), capture(&window)));
+    // The song list, under the folders: the page turned down to it.
+    capture(&window);
+    scroll(&window, 400.0, 500.0, -PAGE_DOWN);
+    shots.push(("backup-songs.png".into(), capture(&window)));
+    scroll(&window, 400.0, 500.0, PAGE_DOWN);
     // The Remove older versions menu, opened.
     let before = capture(&window);
     // The card's words above the button take two lines or three, as the made-up backups' first date (a year ago
@@ -4471,7 +4477,7 @@ fn sample_plugins() -> (mo_app::plugins::Plugins, Vec<mo_library::plugins::Scann
 }
 
 /// The Backup page's Remove older versions button, and how far the page is turned down to show the question it asks.
-const REMOVE_OLDER_BUTTON: (f32, [f32; 2]) = (1150.0, [776.0, 794.0]);
+const REMOVE_OLDER_BUTTON: (f32, [f32; 2]) = (1150.0, [816.0, 834.0]);
 /// The Presets page's Plugin menu: the first thing in its filter column.
 const PLUGIN_CHIP: (f32, f32) = (288.0, 152.0);
 /// A page's turn of the wheel: `-PAGE_DOWN` turns a page down, `PAGE_DOWN` up ([`scroll`]).

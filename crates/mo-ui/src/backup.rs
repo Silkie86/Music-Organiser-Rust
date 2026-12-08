@@ -15,8 +15,8 @@ use chrono::Local;
 use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
-    self, BackedUp, DriveRoom, PageLines, PlanState, Prepared, Progress, Ran, Settings, level_at, library_folders,
-    page_lines,
+    self, BackedUp, DriveRoom, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList, SongOrder, SongView,
+    level_at, library_folders, page_lines, song_list,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -29,7 +29,7 @@ use mo_library::Library;
 use mo_space::prints::Prints;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
-use crate::{AppWindow, BackupData, BackupFolderLine, GoneLine, LeftOutLine, MenuItem};
+use crate::{AppWindow, BackupData, BackupFolderLine, BackupSongLine, GoneLine, LeftOutLine, MenuItem};
 
 /// What the page knows, on the window's thread.
 #[derive(Default)]
@@ -70,6 +70,10 @@ struct Section {
     gone: Option<(PathBuf, Warning)>,
     /// Where Show on the backup reports a file it couldn't show.
     feed: Feed,
+    /// What the song list shows (its search, the Unticked chip, its order), and the songs it shows now, by id, in
+    /// its order.
+    song_view: SongView,
+    song_ids: Vec<u64>,
 }
 
 /// A job for the planner: the ask's number, the settings then, the library's file, and what stops it.
@@ -298,6 +302,58 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         let format = if i == 1 { backup::Format::Zips } else { backup::Format::Folders };
         keep(|s| s.format = format);
         show(&weak);
+    });
+    // The song list: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
+    // file is).
+    let weak = app.as_weak();
+    data.on_song_ticked(move |row| {
+        // Not while a backup runs: it goes by the ticks it started with.
+        let id = SECTION.with(|s| {
+            let s = s.borrow();
+            usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied()).filter(|_| s.running.is_none())
+        });
+        if let Some(id) = id {
+            keep(|s| {
+                let on = s.song_on(id);
+                s.set_songs([id], !on);
+            });
+            show(&weak);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_songs_all(move |on| {
+        let ids = SECTION.with(|s| {
+            let s = s.borrow();
+            if s.running.is_some() { Vec::new() } else { s.song_ids.clone() }
+        });
+        if !ids.is_empty() {
+            keep(|s| s.set_songs(ids, on));
+            show(&weak);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_songs_searched(move |text| {
+        SECTION.with(|s| s.borrow_mut().song_view.search = text.to_string());
+        show_song_list(&weak);
+    });
+    let weak = app.as_weak();
+    data.on_songs_only_off_toggled(move || {
+        SECTION.with(|s| {
+            let view = &mut s.borrow_mut().song_view;
+            view.only_off = !view.only_off;
+        });
+        show_song_list(&weak);
+    });
+    let weak = app.as_weak();
+    data.on_songs_sort_picked(move |column| {
+        SECTION.with(|s| {
+            let view = &mut s.borrow_mut().song_view;
+            let order = SongOrder::of(&column);
+            // The same column again turns it round.
+            view.reversed = view.order == order && !view.reversed;
+            view.order = order;
+        });
+        show_song_list(&weak);
     });
     let weak = app.as_weak();
     data.on_mode_picked(move |row, m| {
@@ -530,9 +586,12 @@ fn start_run(weak: &Weak<AppWindow>) {
     }) else {
         return;
     };
+    // Less what the songs you unticked leave out (the run leaves them out on its own thread).
+    let (off_files, off_bytes) = backup::songs_left_out(&prepared, &settings.skip_songs);
+    let files = prepared.plan.copy.len().saturating_sub(off_files);
     set_busy(
         weak,
-        &Progress::Copying { files: prepared.plan.copy.len(), bytes: prepared.plan.copy_bytes() }.line(),
+        &Progress::Copying { files, bytes: prepared.plan.copy_bytes().saturating_sub(off_bytes) }.line(),
         0.0,
     );
     // The question about older versions goes from the page at once.
@@ -704,14 +763,15 @@ fn set_busy(weak: &Weak<AppWindow>, text: &str, done: f32) {
 fn show(weak: &Weak<AppWindow>) {
     let Some(app) = weak.upgrade() else { return };
     let now = Local::now().naive_local();
-    let (lines, older): (PageLines, OlderCard) = SECTION.with(|s| {
-        let s = s.borrow();
+    let (lines, older, songs, view): (PageLines, OlderCard, SongList, SongView) = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
         let state = match (&s.prepared, &s.failed) {
             (Some(p), _) => PlanState::Ready(p),
             (None, Some(why)) => PlanState::Failed(why),
             _ if s.settings.drive.is_none() || !s.settings.any_on() => PlanState::Waiting,
             _ => PlanState::Working,
         };
+        let songs = song_list(&s.settings, state, &s.song_view, now);
         // The room of the drive picked now, not of one picked before.
         let room = s.room.as_ref().filter(|(d, _)| Some(d) == s.settings.drive.as_ref()).map(|(_, r)| *r);
         // And its older versions, not another drive's.
@@ -725,12 +785,33 @@ fn show(weak: &Weak<AppWindow>) {
             ask: s.older_ask.as_ref().map(|(_, a)| a.question.clone()).unwrap_or_default(),
             done: s.older_done.clone(),
         };
-        (page_lines(&s.settings, room, state, now), older)
+        let lines = page_lines(&s.settings, room, state, now);
+        s.song_ids = songs.rows.iter().map(|r| r.id).collect();
+        (lines, older, songs, s.song_view.clone())
     });
     show_lines(&app, lines);
     show_older(&app, older);
+    show_songs(&app, &songs, &view);
     // The song panel's "Backed up" line follows the drive and the last run.
     crate::songs::backup_changed(&app);
+}
+
+/// Puts only the song list on the page, for what changes nothing else (the search, the Unticked chip, the order):
+/// the rest of the page isn't worked out again for each letter typed.
+fn show_song_list(weak: &Weak<AppWindow>) {
+    let Some(app) = weak.upgrade() else { return };
+    let now = Local::now().naive_local();
+    let (songs, view) = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let state = match &s.prepared {
+            Some(p) => PlanState::Ready(p),
+            None => PlanState::Waiting,
+        };
+        let songs = song_list(&s.settings, state, &s.song_view, now);
+        s.song_ids = songs.rows.iter().map(|r| r.id).collect();
+        (songs, s.song_view.clone())
+    });
+    show_songs(&app, &songs, &view);
 }
 
 /// What the Older versions card shows: its words, the question being asked (or none) and the last removal's line.
@@ -791,8 +872,57 @@ pub fn show_gone(app: &AppWindow, warning: &Warning) {
 pub fn song_line(song: &mo_library::songs::Song, newest: chrono::NaiveDateTime) -> String {
     SECTION.with(|s| {
         let s = s.borrow();
-        s.backed.song_line(s.settings.drive.as_deref(), backup::song_id(song), newest, Local::now().naive_local())
+        let id = backup::song_id(song);
+        if s.settings.drive.is_some() && !s.settings.song_on(id) {
+            return backup::SONG_OFF_LINE.to_owned();
+        }
+        s.backed.song_line(s.settings.drive.as_deref(), id, newest, Local::now().naive_local())
     })
+}
+
+/// The song list's songs as last put on the page, by id, and the lines it shows them with.
+type SongLines = (Vec<u64>, std::rc::Rc<VecModel<BackupSongLine>>);
+
+thread_local! {
+    /// The song list's lines as last put on the page: a tick changes only its own line, so the list keeps its place.
+    static SONG_LINES: RefCell<Option<SongLines>> = const { RefCell::new(None) };
+}
+
+/// Puts the song list on the page. The same songs in the same order as before are changed line by line (a tick, a
+/// size), so the list stays where it was scrolled to; any other list is put in whole.
+pub fn show_songs(app: &AppWindow, list: &SongList, view: &SongView) {
+    use slint::Model;
+    let data = app.global::<BackupData>();
+    data.set_songs_only_off(view.only_off);
+    data.set_songs_sort(view.order.column().into());
+    data.set_songs_reversed(view.reversed);
+    data.set_songs_line(list.line.as_str().into());
+    data.set_songs_all_on(list.all_on);
+    data.set_songs_some_on(list.some_on);
+    let line = |r: &backup::SongRow| BackupSongLine {
+        title: r.title.as_str().into(),
+        saved: r.saved.as_str().into(),
+        size: r.size.as_str().into(),
+        on: r.on,
+    };
+    let ids: Vec<u64> = list.rows.iter().map(|r| r.id).collect();
+    let reused = SONG_LINES.with(|kept| {
+        let kept = kept.borrow();
+        let Some((was, model)) = kept.as_ref().filter(|(was, _)| *was == ids) else { return false };
+        debug_assert_eq!(was.len(), model.row_count());
+        for (i, r) in list.rows.iter().enumerate() {
+            let new = line(r);
+            if model.row_data(i).as_ref() != Some(&new) {
+                model.set_row_data(i, new);
+            }
+        }
+        true
+    });
+    if !reused {
+        let model = std::rc::Rc::new(VecModel::from(list.rows.iter().map(line).collect::<Vec<_>>()));
+        data.set_songs(ModelRc::from(model.clone()));
+        SONG_LINES.with(|kept| *kept.borrow_mut() = Some((ids, model)));
+    }
 }
 
 /// Puts a set of words on the page.
@@ -825,13 +955,27 @@ pub fn show_lines(app: &AppWindow, lines: PageLines) {
     data.set_plan_note(lines.plan_note.into());
 }
 
-/// Made-up words for the screenshots: a drive, five folders (one unplugged) and a worked-out plan.
+/// Made-up words for the screenshots: a drive, five folders (one unplugged) and a worked-out plan, with two of its
+/// songs unticked.
 pub fn sample_lines() -> PageLines {
-    use mo_app::backup::LastRun;
+    let (settings, prepared) = sample();
+    let room = Some(DriveRoom { free: 1100 * GB, total: 1862 * GB });
+    page_lines(&settings, room, PlanState::Ready(&prepared), Local::now().naive_local())
+}
+
+/// The made-up plan's song list, as it first shows.
+pub fn sample_songs() -> SongList {
+    let (settings, prepared) = sample();
+    song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), Local::now().naive_local())
+}
+
+const GB: u64 = 1 << 30;
+
+fn sample() -> (Settings, Prepared) {
+    use mo_app::backup::{LastRun, Owned, SongPick};
     use mo_backup::folders::Folder;
     use mo_backup::plan::{LeftOut, Plan, Skipped};
     use mo_space::size::FileEntry;
-    const GB: u64 = 1 << 30;
     let now = Local::now().naive_local();
     let folder = |p: &str, mode| Folder { path: PathBuf::from(p), mode };
     let settings = Settings {
@@ -848,13 +992,38 @@ pub fn sample_lines() -> PageLines {
             ok: true,
             line: "3,881 checked · 12 new or changed".to_owned(),
         }),
+        // "Test Loop 3" and "Untitled 14" unticked.
+        skip_songs: [4, 9].into_iter().collect(),
         ..Settings::default()
     };
     let file = |size| FileEntry { path: PathBuf::from("x"), size, modified: now };
     let skipped = |size, why| Skipped { file: file(size), why };
+    let songs = [
+        ("Night Drive", 2, 1_900),
+        ("Garage Project", 9, 6_400),
+        ("Neon Remix 40", 30, 10_500),
+        ("Test Loop 3", 70, 41_000),
+        ("Jazzy Garage 14", 120, 12_300),
+        ("Sunday Keys", 200, 820),
+        ("Dub Sketch", 260, 3_100),
+        ("Late Bus", 400, 2_250),
+        ("Untitled 14", 700, 19_800),
+        ("Rain on Glass", 900, 5_600),
+    ];
+    let mut copy = vec![file(512 * GB)];
+    let mut picks = Vec::new();
+    let mut owned = Vec::new();
+    for (i, (title, days, kb)) in songs.into_iter().enumerate() {
+        let id = i as u64 + 1;
+        let bytes = kb << 10;
+        copy.push(file(bytes));
+        owned.push(Owned { songs: vec![id], files: vec![copy.len() - 1], bytes });
+        picks.push(SongPick { id, title: title.to_owned(), newest: Some(now - chrono::Duration::days(days)), bytes });
+    }
+    picks.sort_by(|a, b| a.title.cmp(&b.title));
     let prepared = Prepared {
         plan: Plan {
-            copy: vec![file(512 * GB)],
+            copy,
             left_out: vec![
                 skipped(214 * GB, LeftOut::UnusedSound),
                 skipped(31 * GB, LeftOut::MidSittingSave),
@@ -865,10 +1034,11 @@ pub fn sample_lines() -> PageLines {
         all_bytes: 781 * GB,
         folder_bytes: vec![Some(184 * GB), Some(412 * GB), Some(96 * GB), Some(58 * GB), None],
         made_for: (settings.folders.clone(), settings.level),
+        picks,
+        owned,
         ..Prepared::default()
     };
-    let room = Some(DriveRoom { free: 1100 * GB, total: 1862 * GB });
-    page_lines(&settings, room, PlanState::Ready(&prepared), now)
+    (settings, prepared)
 }
 
 /// Made-up older versions for the screenshots: 38 backups' worth over the past year, and (with `asking`) the question

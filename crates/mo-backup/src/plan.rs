@@ -119,6 +119,10 @@ pub enum LeftOut {
     UnusedSound,
     /// A save that isn't one of the song's milestones ([`Level::Essentials`]).
     NotMilestone,
+    /// A file of a song you unticked on the Backup page's song list (Solomon, 8 Dec 2026): its saves, what's in its
+    /// own folder, and the samples only it uses from outside your folders. The plan itself never leaves one out for
+    /// this: the app does, after it, from the songs you picked.
+    SongOff,
 }
 
 impl LeftOut {
@@ -132,6 +136,7 @@ impl LeftOut {
             LeftOut::OlderBigSave => "Older big save",
             LeftOut::UnusedSound => "Big sound no project uses",
             LeftOut::NotMilestone => "Not one of the song's milestones",
+            LeftOut::SongOff => "A song you unticked",
         }
     }
 }

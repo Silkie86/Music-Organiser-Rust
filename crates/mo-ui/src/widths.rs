@@ -107,6 +107,9 @@ fn give(app: &AppWindow, name: &str, width: f32) {
         "songs.status" => app.global::<crate::Widths>().set_songs_status(width),
         "songs.saved" => app.global::<crate::Widths>().set_songs_saved(width),
         "songs.time" => app.global::<crate::Widths>().set_songs_time(width),
+        "backup.songs" => app.global::<crate::Widths>().set_backup_songs(width),
+        "backup.saved" => app.global::<crate::Widths>().set_backup_saved(width),
+        "backup.size" => app.global::<crate::Widths>().set_backup_size(width),
         _ => debug_assert!(false, "no page has a part called {name}"),
     }
 }

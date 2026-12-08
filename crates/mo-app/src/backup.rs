@@ -11,7 +11,8 @@
 //!
 //! Your music folders are only ever read; the backup drive is only written to by `mo-backup`, with its checks.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,8 +22,9 @@ use chrono::{Local, NaiveDateTime};
 use mo_backup::copy::{self, Outcome};
 use mo_backup::folders::{self, Folder, Mode};
 use mo_backup::pack::{Packed, Packer, lists, owners, pack_names};
-use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, SongInfo, Used};
+use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, Skipped, SongInfo, Used};
 use mo_formats::case;
+use mo_formats::textscan::is_audio_path;
 use mo_library::Library;
 use mo_library::songs::{Song, file_id, group_songs, marked};
 use mo_space::prints::Prints;
@@ -94,6 +96,10 @@ pub struct Settings {
     pub format: Format,
     pub folders: Vec<Folder>,
     pub last_run: Option<LastRun>,
+    /// The songs you unticked on the song list, by id ([`song_id`]): every other song goes, so a new song goes too
+    /// (Solomon, 8 Dec 2026: pick which songs are backed up). One that isn't in the folders now stays on it, so it's
+    /// still unticked when its folder is on again.
+    pub skip_songs: BTreeSet<u64>,
 }
 
 impl Settings {
@@ -119,6 +125,11 @@ impl Settings {
                 "folder" => {
                     folder_lines.push_str(value);
                     folder_lines.push('\n');
+                }
+                "skip" => {
+                    if let Ok(id) = value.trim().parse() {
+                        s.skip_songs.insert(id);
+                    }
                 }
                 "last" => {
                     let mut p = value.splitn(3, '\t');
@@ -150,6 +161,9 @@ impl Settings {
         for line in folders::to_text(&self.folders).lines() {
             out.push_str(&format!("folder\t{line}\n"));
         }
+        for id in &self.skip_songs {
+            out.push_str(&format!("skip\t{id}\n"));
+        }
         if let Some(r) = &self.last_run {
             let line = r.line.replace(['\t', '\n', '\r'], " ");
             out.push_str(&format!("last\t{}\t{}\t{line}\n", r.when.format("%Y-%m-%d %H:%M:%S"), u8::from(r.ok)));
@@ -180,6 +194,22 @@ impl Settings {
     /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
     pub fn any_on(&self) -> bool {
         self.folders.iter().any(|f| f.mode != Mode::Off)
+    }
+
+    /// Whether the song with this id ([`song_id`]) is ticked: it goes.
+    pub fn song_on(&self, id: u64) -> bool {
+        !self.skip_songs.contains(&id)
+    }
+
+    /// Ticks or unticks songs on the song list.
+    pub fn set_songs(&mut self, ids: impl IntoIterator<Item = u64>, on: bool) {
+        for id in ids {
+            if on {
+                self.skip_songs.remove(&id);
+            } else {
+                self.skip_songs.insert(id);
+            }
+        }
     }
 
     pub fn set_mode(&mut self, index: usize, mode: Mode) {
@@ -392,6 +422,89 @@ pub struct Prepared {
     /// How many songs' folders were measured from the walk of the folders on the list, not walked again (the whole-app
     /// review of 19 Nov, SB-3).
     pub from_walk: usize,
+    /// Every song in the folders, for the song list, A to Z.
+    pub picks: Vec<SongPick>,
+    /// The files that go that are songs' own (their saves, what's in a folder of their own, and samples outside your
+    /// folders that only songs use), by the songs that have them. A file goes out only when every song that has it
+    /// is unticked ([`with_songs_left_out`]), so a sample two songs use stays while either is ticked.
+    pub owned: Vec<Owned>,
+}
+
+/// A song on the Backup page's song list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongPick {
+    pub id: u64,
+    pub title: String,
+    /// When its newest save was written.
+    pub newest: Option<NaiveDateTime>,
+    /// The room unticking it saves: the files only it has.
+    pub bytes: u64,
+}
+
+/// Files that go only because of some songs: they stay out once all those songs are unticked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owned {
+    /// The songs that have them ([`song_id`]), smallest first.
+    pub songs: Vec<u64>,
+    /// Where they are in the plan's [`Plan::copy`].
+    pub files: Vec<usize>,
+    pub bytes: u64,
+}
+
+impl Owned {
+    /// Whether these files stay out: every song that has them is unticked.
+    fn out(&self, skip: &BTreeSet<u64>) -> bool {
+        self.songs.iter().all(|id| skip.contains(id))
+    }
+}
+
+/// How many files, and how much room, the songs you unticked leave out of a plan.
+pub fn songs_left_out(prepared: &Prepared, skip: &BTreeSet<u64>) -> (usize, u64) {
+    if skip.is_empty() {
+        return (0, 0);
+    }
+    prepared
+        .owned
+        .iter()
+        .filter(|g| g.out(skip))
+        .fold((0, 0), |(n, b), g| (n + g.files.len(), b.saturating_add(g.bytes)))
+}
+
+/// The plan with the songs you unticked left out: what only they have moves to the files left out (as
+/// [`LeftOut::SongOff`]), they get no zip, and they don't count as backed up. Only borrowed when no song is unticked.
+/// Slow on a big plan (it's copied): on the run's thread, never the window's.
+pub fn with_songs_left_out<'a>(prepared: &'a Prepared, skip: &BTreeSet<u64>) -> Cow<'a, Prepared> {
+    let off = |id: &u64| skip.contains(id);
+    if !prepared.picks.iter().any(|p| off(&p.id)) {
+        return Cow::Borrowed(prepared);
+    }
+    let out: HashSet<usize> =
+        prepared.owned.iter().filter(|g| g.out(skip)).flat_map(|g| g.files.iter().copied()).collect();
+    let mut copy = Vec::with_capacity(prepared.plan.copy.len().saturating_sub(out.len()));
+    let mut left_out = prepared.plan.left_out.clone();
+    for (i, f) in prepared.plan.copy.iter().enumerate() {
+        if out.contains(&i) {
+            left_out.push(Skipped { file: f.clone(), why: LeftOut::SongOff });
+        } else {
+            copy.push(f.clone());
+        }
+    }
+    // Biggest first, as the plan has them.
+    left_out.sort_by(|a, b| b.file.size.cmp(&a.file.size).then_with(|| a.file.path.cmp(&b.file.path)));
+    Cow::Owned(Prepared {
+        plan: Plan { copy, left_out },
+        songs: prepared.songs.iter().filter(|s| !off(&s.id)).cloned().collect(),
+        missing: prepared.missing.clone(),
+        off: prepared.off.clone(),
+        all_bytes: prepared.all_bytes,
+        folder_bytes: prepared.folder_bytes.clone(),
+        made_for: prepared.made_for.clone(),
+        newest: prepared.newest.iter().filter(|(id, _, _)| !off(id)).cloned().collect(),
+        from_walk: prepared.from_walk,
+        picks: prepared.picks.clone(),
+        // Already left out: the files they point to have moved.
+        owned: Vec::new(),
+    })
 }
 
 /// A sample path as a project stores it, made whole: a full path as it is, a relative one from the save's folder.
@@ -627,6 +740,90 @@ pub fn prepare(
             }
         }
     }
+    // Whose each file that goes is, for the song list. A song has its saves, what's in a folder of its own, and the
+    // samples it uses. Only some are a song's own, to leave out when it's unticked: its saves, the audio and DAW files
+    // in its own folder (bounces, stems, recordings, its DAW's own files; not a pack's presets or MIDI beside a demo
+    // song), and the samples outside your folders (added for the songs). A sample in your folders goes as the rest
+    // of the folder does, and everything in a Whole folder always goes, whichever songs are ticked.
+    let at: HashMap<String, usize> =
+        plan.copy.iter().enumerate().map(|(i, f)| (case::key(&f.path.to_string_lossy()), i)).collect();
+    // The songs that name a sample of each file name: a project keeps paths as they were on the PC that saved it (a
+    // drive letter since changed, say), so a file in one song's folder that another song names by its name is
+    // theirs too, as the Space page and the plan count a sample as used.
+    let mut by_name: HashMap<String, Vec<u64>> = HashMap::new();
+    for m in &measured {
+        for p in &m.used {
+            if let Some(name) = p.file_name() {
+                by_name.entry(case::key(&name.to_string_lossy())).or_default().push(m.id);
+            }
+        }
+    }
+    let mut claims: HashMap<usize, (Vec<u64>, bool)> = HashMap::new();
+    // Files in a song's own folder that songs name by their name: theirs too, once every song's claims are in.
+    let mut named: Vec<(usize, &Vec<u64>)> = Vec::new();
+    for (m, own) in measured.iter().zip(&in_own) {
+        let mut claim = |p: &Path, owns: bool| {
+            let k = case::key(&p.to_string_lossy());
+            if let Some(&i) = at.get(&k) {
+                let c = claims.entry(i).or_default();
+                c.0.push(m.id);
+                c.1 |= owns && !listed.whole(p);
+            }
+        };
+        for s in &m.saves {
+            claim(Path::new(&s.path), true);
+        }
+        for p in own {
+            let text = p.to_string_lossy();
+            claim(p, is_audio_path(&text) || mo_library::scan::daw_of(&text).is_some());
+            // Every song that names it by its name has it too.
+            if let (Some(&i), Some(name)) = (at.get(&case::key(&text)), p.file_name())
+                && let Some(ids) = by_name.get(&case::key(&name.to_string_lossy()))
+            {
+                named.push((i, ids));
+            }
+        }
+        for p in &m.used {
+            claim(p, !have.contains(&case::key(&p.to_string_lossy())));
+        }
+    }
+    for (i, ids) in named {
+        claims.entry(i).or_default().0.extend(ids);
+    }
+    let mut groups: HashMap<Vec<u64>, Owned> = HashMap::new();
+    for (i, (mut ids, owns)) in claims {
+        if !owns {
+            continue;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let g = groups.entry(ids).or_insert_with_key(|ids| Owned { songs: ids.clone(), files: Vec::new(), bytes: 0 });
+        g.files.push(i);
+        g.bytes = g.bytes.saturating_add(plan.copy[i].size);
+    }
+    let mut owned: Vec<Owned> = groups.into_values().collect();
+    for g in &mut owned {
+        g.files.sort_unstable();
+    }
+    owned.sort_by(|a, b| a.songs.cmp(&b.songs));
+    let alone: HashMap<u64, u64> = owned
+        .iter()
+        .filter_map(|g| match g.songs.as_slice() {
+            [id] => Some((*id, g.bytes)),
+            _ => None,
+        })
+        .collect();
+    let mut picks: Vec<SongPick> = songs
+        .iter()
+        .zip(&measured)
+        .map(|(song, m)| SongPick {
+            id: m.id,
+            title: song.name.clone(),
+            newest: plan::newest_save(&m.saves, &rules.dates).map(|s| s.modified),
+            bytes: alone.get(&m.id).copied().unwrap_or(0),
+        })
+        .collect();
+    picks.sort_by(|a, b| case::key(&a.title).cmp(&case::key(&b.title)).then(a.id.cmp(&b.id)));
     // Picked as the plan picks it (by real dates, the first of two saved at the same moment), so the song's line
     // follows the plan.
     let newest = measured
@@ -674,6 +871,8 @@ pub fn prepare(
         made_for: (settings.folders.clone(), settings.level),
         newest,
         from_walk: from_walk.into_inner(),
+        picks,
+        owned,
     })
 }
 
@@ -731,6 +930,8 @@ impl Ran {
 /// Copies the plan to the drive (or, for the zip format, packs each song and copies the whole folders), and says how
 /// it went. Never on the window's thread. A run that stops part way still says which songs went before it stopped.
 pub fn run(prepared: &Prepared, settings: &Settings, stop: &AtomicBool, progress: &dyn Fn(Progress)) -> Ran {
+    // The songs you unticked stay out.
+    let prepared = &*with_songs_left_out(prepared, &settings.skip_songs);
     let mut there: HashSet<String> = HashSet::new();
     let mut kept_older = 0;
     let last = run_on(prepared, settings, stop, progress, &mut there, &mut kept_older);
@@ -1084,6 +1285,7 @@ pub fn left_out_title(why: LeftOut) -> &'static str {
         LeftOut::OlderBigSave => "Older big saves",
         LeftOut::UnusedSound => "Big unused sounds",
         LeftOut::NotMilestone => "Not a milestone",
+        LeftOut::SongOff => "Songs you unticked",
     }
 }
 
@@ -1122,9 +1324,16 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         .collect();
     let (goes, of_all, goes_part, left_out) = match ready {
         Some(p) => {
-            let goes = p.plan.copy_bytes();
+            // The songs you unticked, worked out from the plan without copying it (a tick is shown at once).
+            let (off_files, off_bytes) = songs_left_out(p, &settings.skip_songs);
+            let goes = p.plan.copy_bytes().saturating_sub(off_bytes);
             let part = if p.all_bytes == 0 { 0.0 } else { (goes as f64 / p.all_bytes as f64) as f32 };
-            let lines = left_out_lines(&p.plan)
+            let mut lines = left_out_lines(&p.plan);
+            if off_files > 0 {
+                lines.push(LeftOutLine { why: LeftOut::SongOff, files: off_files, bytes: off_bytes });
+                lines.sort_by_key(|l| std::cmp::Reverse(l.bytes));
+            }
+            let lines = lines
                 .into_iter()
                 .map(|l| {
                     let note = format!("{} · {}", l.why.note(), crate::song_panel::count_of(l.files, "file"));
@@ -1173,6 +1382,125 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         plan_note,
     }
 }
+
+/// How the song list is put in order: by the column clicked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SongOrder {
+    /// A to Z.
+    #[default]
+    Title,
+    /// Newest save first.
+    Saved,
+    /// Biggest first.
+    Size,
+}
+
+impl SongOrder {
+    /// The order a column's heading picks ("Song", "Saved", "Size").
+    pub fn of(column: &str) -> SongOrder {
+        match column {
+            "Saved" => SongOrder::Saved,
+            "Size" => SongOrder::Size,
+            _ => SongOrder::Title,
+        }
+    }
+
+    pub fn column(self) -> &'static str {
+        match self {
+            SongOrder::Title => "Song",
+            SongOrder::Saved => "Saved",
+            SongOrder::Size => "Size",
+        }
+    }
+}
+
+/// What the song list shows: which songs, how they're ordered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SongView {
+    /// Words a song's name must hold, each of them, in any order and any case.
+    pub search: String,
+    /// Only the songs you unticked.
+    pub only_off: bool,
+    pub order: SongOrder,
+    /// The other way round.
+    pub reversed: bool,
+}
+
+/// One line of the song list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongRow {
+    pub id: u64,
+    pub title: String,
+    /// When its newest save was written: "3 Aug" this year, "3 Aug 2019" before.
+    pub saved: String,
+    /// The room it takes on its own ("" for none).
+    pub size: String,
+    pub on: bool,
+}
+
+/// The song list, as shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SongList {
+    pub rows: Vec<SongRow>,
+    /// "212 of 230 songs go", or why there's no list yet.
+    pub line: String,
+    /// Every song shown is ticked; some are.
+    pub all_on: bool,
+    pub some_on: bool,
+}
+
+/// The song list from the plan, the songs you unticked and what the list shows. `prepared` is only used when it was
+/// made for the same folder list and level, as [`page_lines`] uses it.
+pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now: NaiveDateTime) -> SongList {
+    let ready = match plan {
+        PlanState::Ready(p) if p.made_for.0 == settings.folders && p.made_for.1 == settings.level => p,
+        _ => return SongList::default(),
+    };
+    let words: Vec<String> = view.search.split_whitespace().map(case::key).collect();
+    let mut picks: Vec<&SongPick> = ready
+        .picks
+        .iter()
+        .filter(|p| !view.only_off || !settings.song_on(p.id))
+        .filter(|p| {
+            let title = case::key(&p.title);
+            words.iter().all(|w| title.contains(w.as_str()))
+        })
+        .collect();
+    // The plan's picks are A to Z already; the others keep that order among equals.
+    match view.order {
+        SongOrder::Title => {}
+        SongOrder::Saved => picks.sort_by_key(|p| std::cmp::Reverse(p.newest)),
+        SongOrder::Size => picks.sort_by_key(|p| std::cmp::Reverse(p.bytes)),
+    }
+    if view.reversed {
+        picks.reverse();
+    }
+    let date = |d: NaiveDateTime| {
+        use chrono::Datelike;
+        if d.year() == now.year() { d.format("%-d %b").to_string() } else { d.format("%-d %b %Y").to_string() }
+    };
+    let rows: Vec<SongRow> = picks
+        .iter()
+        .map(|p| SongRow {
+            id: p.id,
+            title: p.title.clone(),
+            saved: p.newest.map(date).unwrap_or_default(),
+            size: if p.bytes == 0 { String::new() } else { size_text(p.bytes) },
+            on: settings.song_on(p.id),
+        })
+        .collect();
+    let on = ready.picks.iter().filter(|p| settings.song_on(p.id)).count();
+    let line = match ready.picks.len() {
+        0 => "No songs in these folders".to_owned(),
+        1 if on == 1 => "The 1 song goes".to_owned(),
+        n if on == n => format!("All {} go", crate::songs::plural(n, "song")),
+        n => format!("{} of {} left out", thousands(n - on), crate::songs::plural(n, "song")),
+    };
+    SongList { all_on: !rows.is_empty() && rows.iter().all(|r| r.on), some_on: rows.iter().any(|r| r.on), rows, line }
+}
+
+/// The song panel's "Backed up" line for a song you unticked on the Backup page.
+pub const SONG_OFF_LINE: &str = "Left out of backups (unticked on the Backup page)";
 
 /// The level at a place on the How much switch.
 pub fn level_at(i: usize) -> Level {
@@ -1328,6 +1656,7 @@ mod tests {
                 ok: true,
                 line: "3,881 checked\t· 12 new".to_owned(),
             }),
+            skip_songs: [7, 42].into_iter().collect(),
         };
         let dir = std::env::temp_dir().join(format!("mo-backup-settings-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1339,6 +1668,7 @@ mod tests {
         assert_eq!(back.level, Level::Essentials);
         assert_eq!(back.format, Format::Zips);
         assert_eq!(back.folders, s.folders);
+        assert_eq!(back.skip_songs, s.skip_songs, "the songs you unticked stay unticked");
         assert_eq!(back.last_run.map(|r| r.line), Some("3,881 checked · 12 new".to_owned()));
         assert_eq!(Settings::load(&dir.join("none.txt")), Settings::default());
     }

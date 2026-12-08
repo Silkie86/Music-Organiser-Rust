@@ -353,3 +353,130 @@ fn a_slim_backup_takes_every_save_a_copy_wrote_at_once() {
         assert!(going.contains(save), "{} goes", save.display());
     }
 }
+
+/// Two songs in `music`: "Song" (two saves, ids 1 and 2) uses `kick` and `only`, and has `snare` from the folders;
+/// "Other" (one save, id 3) uses `kick` too, and names a `Pad.wav` where it was on another PC.
+fn two_songs(dir: &Path, song: [&Path; 2], other: &Path, kick: &Path, only: &Path, snare: &Path) -> Library {
+    let db = dir.join("library.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE song_choices (kind TEXT, a TEXT, b TEXT, PRIMARY KEY (kind, a));
+         CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL COLLATE NOCASE, name TEXT NOT NULL,
+             daw TEXT NOT NULL, folder TEXT, size INTEGER, mtime INTEGER, file_missing INTEGER DEFAULT 0);
+         CREATE TABLE samples (project_id INTEGER, path TEXT, found INTEGER);",
+    )
+    .unwrap();
+    let folder = |p: &Path| p.parent().unwrap().display().to_string();
+    let text = |p: &Path| p.display().to_string();
+    c.execute(
+        "INSERT INTO projects (id, path, name, daw, folder, size, mtime) VALUES
+             (1, ?1, 'Song', 'FL Studio', ?2, 5, 1700000000),
+             (2, ?3, 'Song_2', 'FL Studio', ?2, 5, 1750000000),
+             (3, ?4, 'Other', 'FL Studio', ?5, 5, 1760000000)",
+        rusqlite::params![text(song[0]), folder(song[0]), text(song[1]), text(other), folder(other)],
+    )
+    .unwrap();
+    let elsewhere = Path::new("/another pc/Pad.wav");
+    for (id, sample) in [(2, kick), (2, only), (2, snare), (3, kick), (3, elsewhere)] {
+        c.execute(
+            "INSERT INTO samples (project_id, path, found) VALUES (?1, ?2, 1)",
+            rusqlite::params![id, text(sample)],
+        )
+        .unwrap();
+    }
+    drop(c);
+    Library::open_read_only(&db).unwrap()
+}
+
+#[test]
+fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
+    use mo_app::backup::{PlanState, SongView, song_list, songs_left_out, with_songs_left_out};
+    let root = fixtures("backup-screen-songs-picked");
+    let music = root.join("music");
+    let save1 = music.join("Song").join("Song.flp");
+    let save2 = music.join("Song").join("Song_2.flp");
+    let bounce = music.join("Song").join("Song bounce.wav");
+    let other = music.join("Other").join("Other.flp");
+    let snare = music.join("Samples").join("Snare.wav");
+    let kick = root.join("elsewhere").join("Kick.wav");
+    let only = root.join("elsewhere").join("Only.wav");
+    // In the song's own folder: a pad "Other" names by its name, and a preset (not a sound of the song's).
+    let pad = music.join("Song").join("Pad.wav");
+    let preset = music.join("Song").join("Lead.fxp");
+    for (p, b) in [
+        (&pad, &b"pad"[..]),
+        (&preset, b"preset"),
+        (&save1, b"save1"),
+        (&save2, b"save2"),
+        (&bounce, b"bounce"),
+        (&other, b"other"),
+        (&snare, b"snare"),
+        (&kick, b"kick"),
+        (&only, b"only"),
+    ] {
+        write(p, b);
+    }
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = two_songs(&root, [&save1, &save2], &other, &kick, &only, &snare);
+    let stop = AtomicBool::new(false);
+    let mut settings = Settings {
+        drive: Some(backup.clone()),
+        folders: vec![Folder { path: music.clone(), mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let titles: Vec<&str> = prepared.picks.iter().map(|p| p.title.as_str()).collect();
+    assert_eq!(titles, ["Other", "Song"], "every song in the folders, A to Z");
+    let now = chrono::Local::now().naive_local();
+    let list = song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), now);
+    assert_eq!(list.line, "All 2 songs go");
+    assert!(list.all_on);
+
+    // "Song" unticked: its saves, its bounce and the sample only it uses stay out; the sample "Other" uses too, and
+    // the one in the folders, still go.
+    settings.set_songs([1], false);
+    let (files, bytes) = songs_left_out(&prepared, &settings.skip_songs);
+    assert_eq!(files, 4, "two saves, the bounce and the sample only it uses");
+    let picked = with_songs_left_out(&prepared, &settings.skip_songs);
+    assert_eq!(picked.plan.copy_bytes(), prepared.plan.copy_bytes() - bytes);
+    let going: Vec<&Path> = picked.plan.copy.iter().map(|f| f.path.as_path()).collect();
+    for out in [&save1, &save2, &bounce, &only] {
+        assert!(!going.contains(&out.as_path()), "{} stays out", out.display());
+        assert!(
+            picked.plan.left_out.iter().any(|s| s.file.path == *out && s.why == LeftOut::SongOff),
+            "{} is left out as a song you unticked",
+            out.display()
+        );
+    }
+    for goes in [&other, &kick, &snare, &pad, &preset] {
+        assert!(going.contains(&goes.as_path()), "{} still goes", goes.display());
+    }
+    let list = song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), now);
+    assert_eq!(list.line, "1 of 2 songs left out");
+    assert!(!list.all_on && list.some_on);
+    let off = SongView { only_off: true, ..SongView::default() };
+    let list = song_list(&settings, PlanState::Ready(&prepared), &off, now);
+    assert_eq!(list.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Song"]);
+    let search = SongView { search: "oth".to_owned(), ..SongView::default() };
+    let list = song_list(&settings, PlanState::Ready(&prepared), &search, now);
+    assert_eq!(list.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Other"]);
+
+    // The run takes only "Other": one zip, and only it counts as backed up.
+    settings.format = Format::Zips;
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    assert_eq!(ran.went.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3]);
+    let zips: Vec<_> = fs::read_dir(backup.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(zips.len(), 1, "{zips:?}");
+
+    // Both unticked: the sample they share stays out too; the one in the folders still goes.
+    settings.set_songs([3], false);
+    let picked = with_songs_left_out(&prepared, &settings.skip_songs);
+    let going: Vec<&Path> = picked.plan.copy.iter().map(|f| f.path.as_path()).collect();
+    assert!(!going.contains(&kick.as_path()) && going.contains(&snare.as_path()));
+    assert!(picked.songs.is_empty() && picked.newest.is_empty());
+
+    // Ticked again: nothing is copied, the plan is borrowed as it is.
+    settings.set_songs([1, 3], true);
+    assert!(matches!(with_songs_left_out(&prepared, &settings.skip_songs), std::borrow::Cow::Borrowed(_)));
+}

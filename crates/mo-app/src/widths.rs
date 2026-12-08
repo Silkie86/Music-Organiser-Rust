@@ -90,6 +90,10 @@ pub const PARTS: &[Part] = &[
     part("songs.status", 150.0, 70.0, 320.0),
     part("songs.saved", 90.0, 90.0, 220.0),
     part("songs.time", 40.0, 36.0, 140.0),
+    // The Backup page's song list: its height, dragged by its bottom edge, and its columns.
+    part("backup.songs", 320.0, 160.0, 1200.0),
+    part("backup.saved", 90.0, 70.0, 220.0),
+    part("backup.size", 72.0, 48.0, 180.0),
 ];
 
 /// The file in the data folder where the CLAP plugin keeps its parts' widths (`mo-plugin`'s `widths`), written whole
