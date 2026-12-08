@@ -4,7 +4,7 @@
 // (mo_app::backup), mo-ui/src/backup.rs fills it.
 import { ListView } from "std-widgets.slint";
 import { Fit } from "../list.slint";
-import { Theme, Type, Space, StudioButton, ActionKey, MenuButton, MenuItem, Segmented, FolderRow, PageHeader, Caps, Well, Panel, Groove, ProgressLine, EmptyState, NoticeStrip, ListLine, CutText, Icons, InfoTip } from "../studio.slint";
+import { Theme, AppKeys, Type, Space, StudioButton, ActionKey, MenuButton, MenuItem, Segmented, FolderRow, PageHeader, Caps, Well, Panel, Groove, ProgressLine, EmptyState, NoticeStrip, ListLine, CutText, Icons, InfoTip, SearchBox, ToggleChip, TickBox, TickSquare, ColumnHead, RowSeam, Widths } from "../studio.slint";
 
 export struct BackupFolderLine {
     path: string,
@@ -12,6 +12,17 @@ export struct BackupFolderLine {
     size: string,
     // 0 Whole, 1 Slimmed.
     mode: int,
+}
+
+// A song on the song list (Solomon, 8 Dec 2026: pick which songs are backed up).
+export struct BackupSongLine {
+    title: string,
+    // When its newest save was written.
+    saved: string,
+    // The room it takes on its own: what unticking it saves.
+    size: string,
+    // Ticked: it goes.
+    on: bool,
 }
 
 export struct LeftOutLine {
@@ -50,6 +61,24 @@ export global BackupData {
     in property <string> of-all;
     in property <float> goes-part;
     in property <[LeftOutLine]> left-out;
+    // The song list: the songs in the folders, as the search and the Unticked chip show them; how many go of all of
+    // them ("212 of 230 songs go"), empty until what goes is worked out; and whether every song shown is ticked, or
+    // some are.
+    in property <[BackupSongLine]> songs;
+    in property <string> songs-line;
+    in property <bool> songs-all-on;
+    in property <bool> songs-some-on;
+    in-out property <string> songs-search;
+    in property <bool> songs-only-off;
+    // The column the list goes by ("Song", "Saved", "Size"), and whether the other way round.
+    in property <string> songs-sort: "Song";
+    in property <bool> songs-reversed;
+    // A line ticked or unticked (its number in `songs`); every song shown ticked (true) or unticked.
+    callback song-ticked(int);
+    callback songs-all(bool);
+    callback songs-searched(string);
+    callback songs-only-off-toggled();
+    callback songs-sort-picked(string);
     // Shown instead of the totals while they're worked out, or when they can't be.
     in property <string> plan-note: "Add a folder to see what goes";
     // The backup drive's older versions (Solomon, 3 Nov 2026: kept for ever, with a way to remove them): the room they
@@ -195,7 +224,12 @@ export component BackupPage inherits Rectangle {
                     for g[i] in BackupData.gone: gone-file := ListLine {
                         height: 48px;
                         tip: "Show it on the backup";
-                        clicked => { BackupData.gone-show(i); }
+                        // A right press picks the line for a menu (it has none): no showing then.
+                        clicked => {
+                            if !AppKeys.picking-for-menu {
+                                BackupData.gone-show(i);
+                            }
+                        }
                         HorizontalLayout {
                             width: 100%;
                             height: 100%;
@@ -320,6 +354,165 @@ export component BackupPage inherits Rectangle {
                             StudioButton {
                                 text: "Add my DAW and sample folders";
                                 clicked => { BackupData.add-library-folders(); }
+                            }
+                        }
+                    }
+                    // The songs in the folders, each ticked to go (Solomon, 8 Dec 2026). Once what goes is worked out.
+                    if BackupData.songs-line != "": VerticalLayout {
+                        spacing: Space.xs;
+                        HorizontalLayout {
+                            spacing: Space.xs;
+                            Caps { text: "SONGS"; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                InfoTip { text: "Untick a song to leave it out: its saves, the sounds in its own folder, and samples only it uses from outside your folders. A sample a ticked song uses, and everything in a Whole folder, still go. New songs are ticked. Size: the room unticking it saves."; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: BackupData.songs-line;
+                                color: Theme.muted;
+                                font-size: Type.meta;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Panel {
+                            VerticalLayout {
+                                padding: Space.sm;
+                                spacing: Space.xs;
+                                HorizontalLayout {
+                                    spacing: Space.sm;
+                                    SearchBox {
+                                        hint: "Search songs";
+                                        text <=> BackupData.songs-search;
+                                        edited(t) => { BackupData.songs-searched(t); }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ToggleChip {
+                                            text: "Unticked";
+                                            tip: "Show only the songs you left out";
+                                            on: BackupData.songs-only-off;
+                                            clicked => { BackupData.songs-only-off-toggled(); }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-left: Space.sm;
+                                    padding-right: Space.sm;
+                                    spacing: Space.md;
+                                    // Every song shown, ticked or unticked in one go.
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TickBox {
+                                            width: 16px;
+                                            height: 16px;
+                                            checked: BackupData.songs-all-on;
+                                            partly: BackupData.songs-some-on && !BackupData.songs-all-on;
+                                            asks: true;
+                                            tip: BackupData.songs-all-on ? "Untick every song shown" : "Tick every song shown";
+                                            toggled(on) => { BackupData.songs-all(on); }
+                                        }
+                                    }
+                                    name-head := ColumnHead {
+                                        horizontal-stretch: 1;
+                                        text: "SONG";
+                                        on: BackupData.songs-sort == "Song";
+                                        up: !BackupData.songs-reversed;
+                                        clicked => { BackupData.songs-sort-picked("Song"); }
+                                    }
+                                    ColumnHead {
+                                        width: Widths.backup-saved;
+                                        part: "backup.saved";
+                                        resizing(w) => { Widths.backup-saved = w; }
+                                        // Never so wide the name column beside it gets under 120 px.
+                                        most: self.width + max(0px, name-head.width - 120px);
+                                        right: true;
+                                        text: "SAVED";
+                                        on: BackupData.songs-sort == "Saved";
+                                        up: BackupData.songs-reversed;
+                                        clicked => { BackupData.songs-sort-picked("Saved"); }
+                                    }
+                                    ColumnHead {
+                                        width: Widths.backup-size;
+                                        part: "backup.size";
+                                        resizing(w) => { Widths.backup-size = w; }
+                                        most: self.width + max(0px, name-head.width - 120px);
+                                        right: true;
+                                        text: "SIZE";
+                                        tip: "The room it takes on its own: what unticking it saves";
+                                        on: BackupData.songs-sort == "Size";
+                                        up: BackupData.songs-reversed;
+                                        clicked => { BackupData.songs-sort-picked("Size"); }
+                                    }
+                                }
+                                if BackupData.songs.length == 0 && (BackupData.songs-search != "" || BackupData.songs-only-off): Text {
+                                    text: "No songs match";
+                                    color: Theme.muted;
+                                    font-size: Type.body;
+                                    horizontal-alignment: center;
+                                }
+                                song-list := ListView {
+                                    // As tall as you make it, and no taller than its songs.
+                                    height: min(Widths.backup-songs, BackupData.songs.length * 32px);
+                                    for song[i] in BackupData.songs: song-line := ListLine {
+                                        height: 32px;
+                                        // A right press picks the line for a menu (it has none): no tick then.
+                                        clicked => {
+                                            if !AppKeys.picking-for-menu {
+                                                BackupData.song-ticked(i);
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            height: 100%;
+                                            padding-left: Space.sm;
+                                            padding-right: Space.sm;
+                                            spacing: Space.md;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                TickSquare {
+                                                    done: song.on;
+                                                    clicked => { BackupData.song-ticked(i); }
+                                                }
+                                            }
+                                            CutText {
+                                                horizontal-stretch: 1;
+                                                over: song-line.resting;
+                                                mouse: song-line.mouse;
+                                                text: song.title;
+                                                color: song.on ? Theme.text : Theme.faint;
+                                                font-size: Type.body;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: Widths.backup-saved;
+                                                text: song.saved;
+                                                color: Theme.muted;
+                                                font-family: Theme.number-font;
+                                                font-size: Type.meta;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: Widths.backup-size;
+                                                text: song.size;
+                                                color: song.on ? Theme.muted : Theme.faint;
+                                                font-family: Theme.number-font;
+                                                font-size: Type.meta;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                // The list's bottom edge, while it holds more songs than it shows: drag it taller or
+                                // shorter (it's as tall as you made it then).
+                                if BackupData.songs.length * 32px > Widths.backup-songs: RowSeam {
+                                    part: "backup.songs";
+                                    below: true;
+                                    now: song-list.height;
+                                    resizing(h) => { Widths.backup-songs = h; }
+                                }
                             }
                         }
                     }
