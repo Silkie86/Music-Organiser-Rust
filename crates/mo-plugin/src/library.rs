@@ -13,7 +13,7 @@ use mo_app::sounds::{self, Filters, LikeFavourites, Order, SoundChips, SoundCoun
 use mo_sounds::Sound;
 use mo_sounds::index::SoundIndex;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A sound's own tempo, as the library knows it.
 pub fn own_tempo(sound: &Sound) -> crate::audition::Own {
@@ -89,6 +89,9 @@ pub struct Library {
     from: Option<(PathBuf, usize)>,
     /// How close each sound is to your favourites, once worked out (or why it couldn't be).
     like: Mutex<Like>,
+    /// This library with the copies the app's Hide duplicates found, once looked up ([`with_known_copies`]): None
+    /// when there are none to look up (the app hasn't looked for any), or for the one that has them already.
+    copied: OnceLock<Option<Arc<Library>>>,
 }
 
 /// Sounds like your favourites, in the plugin: worked out once, the first time they're asked for.
@@ -114,7 +117,26 @@ impl Library {
         let tags = list.tags();
         // By the year each sound was added (the plugin doesn't read which songs use a sound).
         let years = list.year_counts(mo_app::sound_dates::DateBy::Changed);
-        Library { list, types, tags, years, from: None, like: Mutex::default() }
+        Library { list, types, tags, years, from: None, like: Mutex::default(), copied: OnceLock::new() }
+    }
+
+    /// This library with Hide duplicates' `copies` (of the same sounds, in the same order): what's worked out for its
+    /// list is shared, not copied. Sounds like your favourites come along once known; still being worked out, the
+    /// new one works them out itself when asked.
+    fn with_copies(&self, copies: Arc<mo_app::sounds::Copies>) -> Library {
+        let like = match self.like() {
+            Like::Reading => Like::NotYet,
+            like => like,
+        };
+        Library {
+            list: self.list.with_copies(copies),
+            types: self.types.clone(),
+            tags: self.tags.clone(),
+            years: self.years.clone(),
+            from: self.from.clone(),
+            like: Mutex::new(like),
+            copied: OnceLock::from(None),
+        }
     }
 
     /// The places in the list of the sounds `asked` lets through, in its order, and how many each filter choice would
@@ -298,6 +320,34 @@ pub fn read() -> Read {
     read
 }
 
+/// `read` with the copies the app's Hide duplicates found among its sounds, as the app found them (the plugin never
+/// looks for more), and only where each file is unchanged since: None when there are none to look up, or `read` has
+/// them already. Looked up once for each read, whichever window asks (a second asker waits for the first's answer), and
+/// kept in its place for the windows opened later.
+///
+/// Slow: it asks the disk about every sound that may be a copy, seconds for a big library and more for drives not
+/// used lately (Solomon, 29 Nov: with it before the list, the list took a minute to show in Bitwig). Off the panel's
+/// thread, after the list is on show.
+pub fn with_known_copies(read: &Arc<Library>) -> Option<Arc<Library>> {
+    let copied = read.copied.get_or_init(|| {
+        let (sounds_db, _) = read.from.as_ref()?;
+        let started = std::time::Instant::now();
+        let kept_at = sounds_db.with_file_name(mo_sounds::copies::FILE_NAME);
+        // A pool of its own for work that waits on disks, so the other lists' work isn't held up behind it.
+        let copies = mo_app::background::on_bulk_pool(|| {
+            let same = mo_sounds::copies::known(read.list.sounds(), &kept_at)?;
+            Some(read.list.copies_in(&same))
+        })?;
+        let library = Arc::new(read.with_copies(copies));
+        let found = library.list.copies().unwrap_or(0);
+        crate::log::took("Library", &format!("Found the {found} duplicates the app knows"), started);
+        Some(library)
+    });
+    let copied = copied.clone()?;
+    KEPT.swap(read, &copied);
+    Some(copied)
+}
+
 /// Whether the app's Sounds page shows silent sounds (its Hide silent sounds turned off), as its settings file says:
 /// read without changing it; hidden when it can't be read, as the app starts. Reads a file: off the panel's thread.
 pub fn shows_silent() -> bool {
@@ -332,16 +382,12 @@ pub fn read_from(sounds_db: &Path) -> Read {
         Ok(_) => return Read::Not("The sound library isn't one this plugin can read".into()),
         Err(e) => return Read::Not(format!("Couldn't open the sound library: {e}")),
     };
-    // One read, then the file is let go (`db` drops here).
+    // One read, then the file is let go (`db` drops here). The copies Hide duplicates leaves out come after, as
+    // looking them up asks every drive about each file that may be one ([`with_known_copies`]): the list shows first.
     match db.all(chrono::Local::now().naive_local()) {
         Ok(sounds) => {
             let analysed = mo_sounds::count_clap_could_hear(&sounds, mo_sounds::compact::grow::new_since(&copy));
-            // The copies the app's Hide duplicates found, read as they are (the plugin never looks for more).
-            let same = mo_sounds::copies::known(&sounds, &sounds_db.with_file_name(mo_sounds::copies::FILE_NAME));
             let mut library = Library::new(sounds);
-            if let Some(same) = &same {
-                library.list.set_copies(same);
-            }
             library.from = Some((sounds_db.to_path_buf(), analysed));
             Read::Ready(Arc::new(library))
         }
@@ -474,6 +520,48 @@ mod tests {
     fn a_line_says_what_the_app_knows() {
         assert_eq!(facts(&sound(1, "a.wav", "Kick", false)), "Kick");
         assert_eq!(facts(&Sound::new(1, "a.wav")), "");
+    }
+
+    #[test]
+    fn the_copies_the_app_found_come_after_the_list() {
+        // Not in the system's temp folder: the list leaves sounds there out.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/mo-plugin-copies-{}/Samples", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let analysed =
+            Some(mo_sounds::SoundAnalysis { seconds: 1.0, sample_rate: 44100, channel_count: 1, ..Default::default() });
+        let file = |id: i64, name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut s = Sound::new(id, &path.to_string_lossy());
+            s.analysis = analysed.clone();
+            s
+        };
+        let sounds =
+            vec![file(1, "a.wav", b"the same"), file(2, "b.wav", b"the same"), file(3, "c.wav", b"another one")];
+        let sounds_db = dir.join("sounds.db");
+        let kept_at = sounds_db.with_file_name(mo_sounds::copies::FILE_NAME);
+        // The app's Hide duplicates has looked for them.
+        let found = mo_sounds::copies::find(&sounds, &kept_at, &std::sync::atomic::AtomicBool::new(false), |_| {});
+        assert_eq!(found.unwrap().copies(), 1);
+
+        let mut read = Library::new(sounds);
+        read.from = Some((sounds_db.clone(), 0));
+        let read = Arc::new(read);
+        // The list comes without them, then with them, looked up once.
+        assert_eq!(read.list.copies(), None);
+        let copied = with_known_copies(&read).expect("the copies the app found");
+        assert_eq!(copied.list.copies(), Some(1));
+        assert_eq!(copied.list.len(), read.list.len());
+        assert!(Arc::ptr_eq(&copied, &with_known_copies(&read).unwrap()));
+        assert!(with_known_copies(&copied).is_none());
+
+        // Before the app has looked for copies there's nothing to look up.
+        let mut none = Library::new(vec![Sound::new(9, "x.wav")]);
+        none.from = Some((dir.join("elsewhere").join("sounds.db"), 0));
+        assert!(with_known_copies(&Arc::new(none)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
