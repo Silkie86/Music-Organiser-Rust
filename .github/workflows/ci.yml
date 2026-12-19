@@ -175,6 +175,12 @@ jobs:
         run: cargo test ${{ needs.scope.outputs.test }}
       - name: Tests (and the crates that use them)
         if: needs.scope.outputs.rust == 'true' && runner.os == 'Linux'
+        # Two test builds at once, not four: with four, a run that rebuilds every crate (a Cargo.lock change, 19 Dec,
+        # #823) ran the 16 GB runner out of memory three times ("The runner has received a shutdown signal" while
+        # compiling mo-ui, mo-app and mo-plugin's tests together). Main's run on 8 Dec already moved 2 GB out to swap.
+        # Set on this step only: the cache key, which counts CARGO_* settings made before it, stays the same.
+        env:
+          CARGO_BUILD_JOBS: 2
         run: cargo test ${{ needs.scope.outputs.check }}
       # What the build took, so the next job that runs out of something isn't a guess: the disk, and how much memory
       # had to be moved out to the disk to make room (a lot means the machine was short of memory).
