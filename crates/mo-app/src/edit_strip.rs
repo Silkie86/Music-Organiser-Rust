@@ -1105,6 +1105,11 @@ fn took_made(host: &dyn Host, made: Made) {
     let (longer_or_shorter, held) = {
         let mut s = host.strip().borrow_mut();
         let Some(o) = s.sound.as_mut() else { return };
+        // Made of edits that aren't the ones now (an undo whose make came back after a redo put the edit on show
+        // back): the edit on show is already the right one (the whole-app review of 19 Dec, ES-1).
+        if made.edits != o.edits.now {
+            return;
+        }
         let was = o.made.as_ref().map(|m| m.audio.len());
         let changed = was.is_some_and(|n| n != made.audio.len());
         if changed || o.pick.is_some_and(|(_, to)| to > seconds + 1e-6) {

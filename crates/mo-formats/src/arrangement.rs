@@ -390,7 +390,9 @@ pub(crate) fn unreadable(view: &'static str, what: &str) -> Arrangement {
 /// on the first.
 pub(crate) fn instrument_parts(lane: &PreviewLane, name: &str) -> Vec<(String, Vec<PreviewClip>)> {
     let part_of = |c: &PreviewClip, n: &PreviewNote| -> String {
-        if c.parts.len() > 1 { c.parts.get(usize::from(n.part)).cloned().unwrap_or_default() } else { String::new() }
+        // Every clip with parts names them, one part or many: a pattern that plays one channel is that channel's (the
+        // whole-app review of 19 Dec, GM-2: patterns of one channel each all went on one track).
+        c.parts.get(usize::from(n.part)).cloned().unwrap_or_default()
     };
     let mut names: Vec<String> = Vec::new();
     for c in &lane.clips {
@@ -457,5 +459,50 @@ mod signature_tests {
         assert_eq!(fades_within(-1.0, f64::NAN, 4.0), (0.0, 0.0));
         assert_eq!(fades_within(1.0, 1.0, -4.0), (0.0, 0.0));
         assert_eq!(fades_within(1.0, f64::INFINITY, f64::NAN), (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod instrument_parts_tests {
+    use super::{LaneKind, PreviewClip, PreviewLane, PreviewNote, instrument_parts};
+
+    fn clip(parts: &[&str], notes: &[u16]) -> PreviewClip {
+        PreviewClip {
+            parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+            notes: notes.iter().map(|&part| PreviewNote { part, length: 1.0, ..PreviewNote::default() }).collect(),
+            length: 4.0,
+            ..PreviewClip::default()
+        }
+    }
+
+    fn tracks(clips: Vec<PreviewClip>) -> Vec<(String, usize)> {
+        let mut lane = PreviewLane::new("Track 1", LaneKind::Instrument);
+        lane.clips = clips;
+        instrument_parts(&lane, "Track 1")
+            .into_iter()
+            .map(|(n, c)| (n, c.iter().map(|c| c.notes.len()).sum()))
+            .collect()
+    }
+
+    #[test]
+    fn patterns_of_one_channel_each_get_a_track_each() {
+        // The whole-app review of 19 Dec, GM-2: they all went on one track named after the playlist track.
+        assert_eq!(
+            tracks(vec![clip(&["Kick"], &[0, 0]), clip(&["Bass"], &[0])]),
+            [("Kick".into(), 2), ("Bass".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_channel_in_one_and_in_several_channel_patterns_stays_on_one_track() {
+        let t = tracks(vec![clip(&["Kick", "Snare"], &[0, 1]), clip(&["Kick"], &[0])]);
+        assert_eq!(t, [("Kick".into(), 2), ("Snare".into(), 1)]);
+    }
+
+    #[test]
+    fn one_channel_all_along_keeps_the_tracks_name() {
+        assert_eq!(tracks(vec![clip(&["Kick"], &[0]), clip(&["Kick"], &[0])]), [("Track 1".into(), 2)]);
+        // A clip with no parts is the lane's own.
+        assert_eq!(tracks(vec![clip(&[], &[0])]), [("Track 1".into(), 1)]);
     }
 }
