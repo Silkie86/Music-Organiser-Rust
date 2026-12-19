@@ -43,6 +43,9 @@ use crate::{
 /// The page's rows, filters and what they let through, kept on the window's thread.
 struct Page {
     songs: Songs,
+    /// The key of the song whose board card is being carried: a drop gives the status to it, found by its key, as the
+    /// list may be made again under the card (the whole-app review of 19 Dec, BG-3).
+    carried: Option<String>,
     filters: Filters,
     /// The column the list goes by: a click on its heading.
     listed: Listed,
@@ -81,6 +84,7 @@ const BOARD_CARDS: usize = 60;
 impl Default for Page {
     fn default() -> Page {
         Page {
+            carried: None,
             songs: Songs::default(),
             filters: Filters::default(),
             listed: Listed::default(),
@@ -742,6 +746,11 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 crate::presets::songs_caught_up(&app);
             });
         }
+        // A first look that found no projects: the page stops saying it's looking, and says where folders are added
+        // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
+        if updated.first_look && live.is_empty() && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| say_empty(&app.global::<SongsData>(), true));
+        }
         if closing || (updated.is_empty() && !renumbered && !gave.any && !minutes_found) {
             continue;
         }
@@ -1256,9 +1265,24 @@ fn wire_list(app: &AppWindow) {
     });
     // The board: a card dragged to another column, or its guess's arrow, gives its song that status; its x puts the
     // guess away for this save; "Show all" and "Show more" show more of a column.
+    data.on_board_carry(|row| {
+        PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            p.carried = usize::try_from(row).ok().and_then(|i| p.songs.rows.get(i)).map(|r| r.song.key.clone());
+        });
+    });
     let weak = app.as_weak();
     data.on_board_move(move |row, status| {
-        if let (Some(app), Ok(row)) = (weak.upgrade(), usize::try_from(row)) {
+        let Some(app) = weak.upgrade() else { return };
+        // A carried card's song where it is in the list now (none: it went while carried, so nothing changes).
+        let row = PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            match p.carried.take() {
+                Some(key) => p.songs.rows.iter().position(|r| r.song.key == key),
+                None => usize::try_from(row).ok(),
+            }
+        });
+        if let Some(row) = row {
             give(&app, Some(row), "status", &status);
         }
     });
@@ -1289,6 +1313,8 @@ fn wire_list(app: &AppWindow) {
     // The board switched on: filled now (it isn't while it's away).
     let weak = app.as_weak();
     data.on_board_shown(move || {
+        // A card let go (dropped or not) is carried no more.
+        PAGE.with(|p| p.borrow_mut().carried = None);
         if let Some(app) = weak.upgrade() {
             fill_board(&app);
         }

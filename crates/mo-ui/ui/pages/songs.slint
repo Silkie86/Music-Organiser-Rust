@@ -325,6 +325,8 @@ export global SongsData {
     callback board-shown();
     // A card dragged to another column, or its guess's arrow pressed: the song at that row gets that status.
     callback board-move(int, string);
+    // A card is picked up: its song (at that row now) is the one a drop moves, wherever the list puts it meanwhile.
+    callback board-carry(int);
     // A card's x: its guess is put away for this save.
     callback board-put-away(int);
     // A column's "Show more", by its place; -1 for the Idea column's "Show all" (or back to the last year).
@@ -811,6 +813,7 @@ component SongsBoard inherits Rectangle {
                         picked: card.row == SongsData.selected;
                         lifted: root.dragging && root.drag-row == card.row;
                         drag-started => {
+                            SongsData.board-carry(card.row);
                             root.dragging = true;
                             root.drag-row = card.row;
                             root.drag-name = card.name;
@@ -821,10 +824,12 @@ component SongsBoard inherits Rectangle {
                             root.drag-y = self.pointer-at.y - cols.absolute-position.y;
                         }
                         dropped => {
-                            root.dragging = false;
+                            // The column under it is read while it's still carried (`drag-to` is -1 once it isn't:
+                            // the whole-app review of 19 Dec, BG-1, every drop was thrown away).
                             if (root.drag-to >= 0 && root.drag-to != root.drag-from) {
                                 SongsData.board-move(card.row, SongsData.board-columns[root.drag-to].status);
                             }
+                            root.dragging = false;
                             // What changed while it was carried.
                             SongsData.board-shown();
                         }

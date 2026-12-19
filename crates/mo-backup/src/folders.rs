@@ -86,6 +86,11 @@ pub struct Gathered {
 }
 
 impl Gathered {
+    /// The listed folders that were there: each as listed, and where it really is (one that's off too).
+    pub fn named(&self) -> &[(PathBuf, PathBuf)] {
+        &self.named
+    }
+
     /// The files found, by the folder they're in ([`InFolders`]). Puts them in order once: call it inside the app's
     /// low-priority pool, never on the window's thread.
     pub fn in_folders(&self) -> InFolders<'_> {

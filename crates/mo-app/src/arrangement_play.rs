@@ -217,7 +217,11 @@ pub fn voices(a: &Arrangement) -> Vec<Voice> {
                 let placed = lengthen_steps(placed, end, Some(&|_| STEP_LONGEST));
                 let entry = by_name.entry(name.clone()).or_insert_with(|| {
                     order.push(name.clone());
-                    (lane.colour, lane.detail.clone(), Vec::new())
+                    // A part's own lane line isn't its plugin: on an FL playlist track it's the names of the patterns
+                    // there ("Drums + 3 more"), which would pick the part's sound (the whole-app review of 19 Dec,
+                    // GM-1). Its name alone says.
+                    let detail = if clip.parts.is_empty() { lane.detail.clone() } else { String::new() };
+                    (lane.colour, detail, Vec::new())
                 });
                 entry.2.extend(placed);
             }

@@ -171,7 +171,9 @@ fn write(path: &Path, channels: &[Vec<f32>], rate: u32) -> Result<(), String> {
     if path.exists() {
         return Err(format!("{} is there already: not written over", path.display()));
     }
-    mo_audio::write_wav(path, channels, rate, 24).map_err(|e| format!("{}: {e:?}", path.display()))
+    // 32-bit float, so a stretch that peaks over full scale isn't clipped flat in what you hear (the whole-app review
+    // of 19 Dec, SR-4): a phase vocoder's peaks rise above the original's.
+    mo_audio::write_wav(path, channels, rate, 32).map_err(|e| format!("{}: {e:?}", path.display()))
 }
 
 #[cfg(test)]
