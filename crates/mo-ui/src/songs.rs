@@ -1265,7 +1265,6 @@ fn wire_list(app: &AppWindow) {
     });
     // The board: a card dragged to another column, or its guess's arrow, gives its song that status; its x puts the
     // guess away for this save; "Show all" and "Show more" show more of a column.
-    let weak = app.as_weak();
     data.on_board_carry(|row| {
         PAGE.with(|p| {
             let mut p = p.borrow_mut();
