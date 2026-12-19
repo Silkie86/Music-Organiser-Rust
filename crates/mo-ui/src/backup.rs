@@ -74,6 +74,9 @@ struct Section {
     /// its order.
     song_view: SongView,
     song_ids: Vec<u64>,
+    /// A choice changed while a backup ran: it was stopped, and starts again with the change once it has stopped (the
+    /// whole-app review of 19 Dec, BK-3: a folder turned off during a run went on being copied).
+    again: bool,
 }
 
 /// A job for the planner: the ask's number, the settings then, the library's file, and what stops it.
@@ -124,6 +127,19 @@ fn write_waiting() {
 
 /// A run's end, handed from its thread: what it did and the drive it went to. The window's thread takes it; as the
 /// app closes, [`finish_up`] does.
+/// The fingerprints of the songs' saves the last plans read, so a plan doesn't read an unchanged save again to find
+/// its copies (the whole-app review of 6 Nov, E1-5): kept here between plans and in their store between starts, taken
+/// from it by the first plan. Shared by the planner and a run, which works out what goes afresh as it starts.
+static PRINTS: Mutex<Option<Arc<Prints>>> = Mutex::new(None);
+
+/// The kept fingerprints, opened from their store the first time.
+fn prints() -> Arc<Prints> {
+    let mut kept = PRINTS.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(kept.get_or_insert_with(|| {
+        Arc::new(song_room::prints_in(&mo_app::paths::data_dir().join(BACKUP_PRINTS), "Backup"))
+    }))
+}
+
 static FINISHED: Mutex<Option<(Ran, Option<PathBuf>)>> = Mutex::new(None);
 static FINISHED_READY: Condvar = Condvar::new();
 
@@ -149,7 +165,7 @@ pub fn finish_up() {
         match finished.take() {
             Some((ran, drive)) => {
                 drop(finished);
-                ended(ran, drive);
+                ended(ran, drive, false);
             }
             None => log::warning("Backup", "The backup didn't stop in time: its record may be a run behind"),
         }
@@ -176,10 +192,8 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let weak = app.as_weak();
     // What the backup holds as last read, so each look only reads again what changed on the drive.
     let mut holdings = Holdings::default();
-    // The fingerprints of the songs' saves the last plans read, so a plan doesn't read an unchanged save again to find
-    // its copies (the whole-app review of 6 Nov, E1-5): kept here between plans and in their store between starts,
-    // taken from it by the first plan. After a plan that broke they're forgotten, in case what was kept is why.
-    let mut prints: Option<Prints> = None;
+    // The fingerprints of the songs' saves (`PRINTS`): after a plan that broke they're forgotten, in case what was
+    // kept is why.
     let planner = Newest::start("Backup plan", move |(asked, settings, library, stop): Job| {
         let room = settings.drive.as_ref().and_then(|d| {
             mo_space::app_files::drive_space(d).map(|r| (d.clone(), DriveRoom { free: r.free, total: r.total }))
@@ -191,10 +205,10 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
             // store of prints breaks as it's opened.
             let planned = background::guarded(|| {
-                let prints: &Prints = prints.get_or_insert_with(|| song_room::prints_in(&store, "Backup"));
+                let prints = prints();
                 background::on_bulk_pool(|| {
                     let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                    backup::prepare(&lib, &settings, Some(prints), &stop).map(Arc::new)
+                    backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
                 })
             });
             broke = planned.is_err();
@@ -202,7 +216,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         });
         if broke {
             // Let go of the store first, so it can be removed.
-            prints = None;
+            *PRINTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
             mo_space::prints::forget(&store);
         }
         let ready = match &result {
@@ -307,27 +321,26 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     // file is).
     let weak = app.as_weak();
     data.on_song_ticked(move |row| {
-        // Not while a backup runs: it goes by the ticks it started with.
+        // A backup running starts again with the change.
         let id = SECTION.with(|s| {
             let s = s.borrow();
-            usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied()).filter(|_| s.running.is_none())
+            usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied())
         });
         if let Some(id) = id {
             keep(|s| {
                 let on = s.song_on(id);
                 s.set_songs([id], !on);
             });
+            run_again(&weak);
             show(&weak);
         }
     });
     let weak = app.as_weak();
     data.on_songs_all(move |on| {
-        let ids = SECTION.with(|s| {
-            let s = s.borrow();
-            if s.running.is_some() { Vec::new() } else { s.song_ids.clone() }
-        });
+        let ids = SECTION.with(|s| s.borrow().song_ids.clone());
         if !ids.is_empty() {
             keep(|s| s.set_songs(ids, on));
+            run_again(&weak);
             show(&weak);
         }
     });
@@ -406,7 +419,8 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     data.on_run(move || start_run(&weak));
     data.on_stop(|| {
         SECTION.with(|s| {
-            let s = s.borrow();
+            let mut s = s.borrow_mut();
+            s.again = false;
             for stop in [&s.running, &s.removing].into_iter().flatten() {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -529,7 +543,8 @@ pub(crate) fn pick_folder(title: &'static str, then: impl FnOnce(PathBuf) + 'sta
     }
 }
 
-/// Changes the settings and keeps them. A backup already running goes on with the settings it started with.
+/// Changes the settings and keeps them. A backup already running goes on with the settings it started with: call
+/// [`run_again`] after a change that alters what goes.
 fn keep(edit: impl FnOnce(&mut Settings)) {
     let (path, text) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
@@ -543,7 +558,23 @@ fn keep(edit: impl FnOnce(&mut Settings)) {
 fn change(weak: &Weak<AppWindow>, edit: impl FnOnce(&mut Settings)) {
     keep(edit);
     replan();
+    run_again(weak);
     show(weak);
+}
+
+/// What goes has changed: a backup running stops, and starts again with the change as soon as it has stopped (files
+/// it already copied are checked again quickly, from the backup's record). Off means off at once, not after hours.
+fn run_again(weak: &Weak<AppWindow>) {
+    let stopping = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(stop) = s.running.clone() else { return false };
+        s.again = true;
+        stop.store(true, Ordering::Relaxed);
+        true
+    });
+    if stopping {
+        set_busy(weak, "Starting again with your change…", 0.0);
+    }
 }
 
 /// Asks the planner to work out what goes for the settings as they are now.
@@ -568,13 +599,16 @@ fn replan() {
 }
 
 fn start_run(weak: &Weak<AppWindow>) {
-    let Some((prepared, settings, stop)) = SECTION.with(|s| {
+    let Some((library, settings, stop)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         // Not while older versions are being removed: one job on the drive at a time.
         if s.running.is_some() || s.removing.is_some() {
             return None;
         }
-        let prepared = s.prepared.clone()?;
+        // Something to back up: a drive, and a folder that's on.
+        if s.settings.drive.is_none() || !s.settings.any_on() {
+            return None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         s.running = Some(stop.clone());
         // The run changes the drive: a question about its older versions would be out of date, and a look for gone
@@ -582,18 +616,13 @@ fn start_run(weak: &Weak<AppWindow>) {
         s.older_ask = None;
         s.drive_busy.store(true, Ordering::Relaxed);
         s.plan_stop.store(true, Ordering::Relaxed);
-        Some((prepared, s.settings.clone(), stop))
+        Some((s.library.clone(), s.settings.clone(), stop))
     }) else {
         return;
     };
-    // Less what the songs you unticked leave out (the run leaves them out on its own thread).
-    let (off_files, off_bytes) = backup::songs_left_out(&prepared, &settings.skip_songs);
-    let files = prepared.plan.copy.len().saturating_sub(off_files);
-    set_busy(
-        weak,
-        &Progress::Copying { files, bytes: prepared.plan.copy_bytes().saturating_sub(off_bytes) }.line(),
-        0.0,
-    );
+    // The run looks through the folders and songs first, so what has changed since the page's plan was made (a new
+    // save, a new song, a folder turned off) goes as it is now (the whole-app review of 19 Dec, BK-2).
+    set_busy(weak, &Progress::Looking.line(), 0.0);
     // The question about older versions goes from the page at once.
     show(weak);
     let run_weak = weak.clone();
@@ -607,7 +636,15 @@ fn start_run(weak: &Weak<AppWindow>) {
         // A run that breaks part way still ends here, so the page lets go of it and says so, instead of staying busy
         // with Run and Stop doing nothing (the panic hook has logged what broke).
         let ran = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| {
-            background::on_copy_pool(|| backup::run(&prepared, &settings, &stop, &progress))
+            let prints = prints();
+            let prepared = background::on_bulk_pool(|| {
+                let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
+                backup::prepare(&lib, &settings, Some(&prints), &stop)
+            });
+            match prepared {
+                Ok(prepared) => background::on_copy_pool(|| backup::run(&prepared, &settings, &stop, &progress)),
+                Err(why) => backup::Ran::not_looked(Local::now().naive_local(), &why),
+            }
         }))
         .unwrap_or_else(|_| backup::Ran::broke(Local::now().naive_local()));
         *FINISHED.lock().unwrap_or_else(PoisonError::into_inner) = Some((ran, settings.drive.clone()));
@@ -615,7 +652,8 @@ fn start_run(weak: &Weak<AppWindow>) {
         let _ = slint::invoke_from_event_loop(move || {
             // Taken here, unless the app is closing and took it first.
             let Some((ran, drive)) = FINISHED.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-            let reread = ended(ran, drive);
+            let again = SECTION.with(|s| std::mem::take(&mut s.borrow_mut().again));
+            let reread = ended(ran, drive, again);
             set_busy(&weak, "", 0.0);
             // The drive's room and what's new have changed (the planner measures the room again).
             replan();
@@ -623,6 +661,10 @@ fn start_run(weak: &Weak<AppWindow>) {
                 reread_older();
             }
             show(&weak);
+            // A choice changed while it ran: it goes again, with the change.
+            if again {
+                start_run(&weak);
+            }
         });
     });
     if let Err(e) = started {
@@ -641,9 +683,9 @@ fn start_run(weak: &Weak<AppWindow>) {
 
 /// A run has ended: its line and the songs that went are kept (written on the writer's thread). Whether the older
 /// versions should be read again.
-fn ended(ran: Ran, drive: Option<PathBuf>) -> bool {
+fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
     let last = ran.last;
-    if !last.ok {
+    if !last.ok && !again {
         log::warning("Backup", &last.line);
     }
     let (settings, songs, reread) = SECTION.with(|s| {
@@ -663,7 +705,10 @@ fn ended(ran: Ran, drive: Option<PathBuf>) -> bool {
             }
             _ => None,
         };
-        s.settings.last_run = Some(last);
+        // A run stopped only to start again with a change isn't the last backup: the one it starts is.
+        if !again {
+            s.settings.last_run = Some(last);
+        }
         ((s.settings_file.clone(), s.settings.to_text()), songs, reread)
     });
     if let Some((path, text)) = songs {

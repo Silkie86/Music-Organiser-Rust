@@ -321,7 +321,7 @@ export component BackupPage inherits Rectangle {
                             // How the folders go, behind its "i" (Solomon, 24 Nov 2026: explanations in tooltips).
                             VerticalLayout {
                                 alignment: center;
-                                InfoTip { text: "All backed up together. Whole: everything goes. Slimmed: How much decides. Off: stays on the list, not backed up."; }
+                                InfoTip { text: "All backed up together. Whole: everything goes. Slimmed: How much decides. Off: stays on the list, not backed up, not even the samples your songs use from it (what the backup already has of it stays there). A change while a backup runs starts it again with the change."; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -365,7 +365,7 @@ export component BackupPage inherits Rectangle {
                             Caps { text: "SONGS"; vertical-alignment: center; }
                             VerticalLayout {
                                 alignment: center;
-                                InfoTip { text: "Untick a song to leave it out: its saves, the sounds in its own folder, and samples only it uses from outside your folders. A sample a ticked song uses, and everything in a Whole folder, still go. New songs are ticked. Size: the room unticking it saves."; }
+                                InfoTip { text: "Untick a song to leave it out: its saves, the sounds in its own folder, and samples only it uses from outside your folders. A sample a ticked song uses, and everything in a Whole folder, still go. New songs are ticked. Size: the room unticking it saves. A change while a backup runs starts it again with the change."; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                             Text {

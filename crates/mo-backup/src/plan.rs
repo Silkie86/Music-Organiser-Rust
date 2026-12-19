@@ -123,6 +123,8 @@ pub enum LeftOut {
     /// own folder, and the samples only it uses from outside your folders. The plan itself never leaves one out for
     /// this: the app does, after it, from the songs you picked.
     SongOff,
+    /// A file in a folder you turned off (Solomon, 19 Dec 2026: Off means off), a sample a song elsewhere uses too.
+    FolderOff,
 }
 
 impl LeftOut {
@@ -135,6 +137,7 @@ impl LeftOut {
             LeftOut::MidSittingSave => "Big save from the middle of a sitting",
             LeftOut::OlderBigSave => "Older big save",
             LeftOut::UnusedSound => "Big sound no project uses",
+            LeftOut::FolderOff => "In a folder that's off",
             LeftOut::NotMilestone => "Not one of the song's milestones",
             LeftOut::SongOff => "A song you unticked",
         }
@@ -352,7 +355,12 @@ impl Listed {
     /// Whether this path is turned off: the nearest listed folder it's in is Off (what the backup keeps of it stays,
     /// and isn't called gone).
     pub fn off(&self, path: &Path) -> bool {
-        folders_above(&key(&path.to_string_lossy())).find_map(|f| self.0.get(f)) == Some(&Mode::Off)
+        self.off_key(&key(&path.to_string_lossy()))
+    }
+
+    /// The same for a path key (from [`mo_space::key`]).
+    fn off_key(&self, k: &str) -> bool {
+        folders_above(k).find_map(|f| self.0.get(f)) == Some(&Mode::Off)
     }
 
     /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
@@ -460,6 +468,11 @@ struct Context<'a> {
 impl Context<'_> {
     fn left_out(&self, k: &str, path: &str, size: u64) -> Option<LeftOut> {
         let rules = self.rules;
+        // A folder that's off: nothing in it goes, whatever the level or a song says (the walk leaves its files out;
+        // this keeps out anything added after it).
+        if self.listed.off_key(k) {
+            return Some(LeftOut::FolderOff);
+        }
         // Full, a milestone, or a file in a Whole folder: it goes, whatever the level says.
         if rules.level == Level::Full || self.milestone_saves.contains(k) || self.listed.whole_key(k) {
             return None;

@@ -480,3 +480,116 @@ fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
     settings.set_songs([1, 3], true);
     assert!(matches!(with_songs_left_out(&prepared, &settings.skip_songs), std::borrow::Cow::Borrowed(_)));
 }
+
+/// Whether a file of this name is anywhere on the backup (as a plain file).
+fn on_backup(backup: &Path, name: &str) -> bool {
+    fn walk(dir: &Path, name: &str) -> bool {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() { walk(&p, name) } else { p.file_name().is_some_and(|n| n == name) }
+        })
+    }
+    walk(backup, name)
+}
+
+#[test]
+fn a_sample_in_a_folder_thats_off_stays_out_though_a_song_uses_it() {
+    // Solomon, 19 Dec 2026: "turning off folders doesn't actually stop them being backed up". A song in a folder
+    // that's on used a sample in one that's off, and the sample still went.
+    let root = fixtures("backup-screen-off-sample");
+    let music = root.join("music");
+    let save1 = music.join("Song").join("Song.flp");
+    let save2 = music.join("Song").join("Song_2.flp");
+    let samples = root.join("samples");
+    let kick = samples.join("Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    for format in [Format::Folders, Format::Zips] {
+        let settings = Settings {
+            drive: Some(backup.clone()),
+            folders: vec![
+                Folder { path: music.clone(), mode: Mode::Slimmed },
+                Folder { path: samples.clone(), mode: Mode::Off },
+            ],
+            format,
+            level: Level::Full,
+            ..Settings::default()
+        };
+        let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+        assert!(!prepared.plan.copy.iter().any(|f| f.path == kick), "{format:?}: the sample stays out");
+        assert!(
+            prepared.plan.left_out.iter().any(|s| s.file.path == kick && s.why == LeftOut::FolderOff),
+            "{format:?}: and is shown as left out, so nothing is hidden"
+        );
+        assert!(prepared.plan.copy.iter().any(|f| f.path == save2), "the song itself still goes");
+        run(&prepared, &settings, &stop, &|_| {});
+        assert!(!on_backup(&backup, "Kick.wav"), "{format:?}: nothing of the folder that's off reaches the drive");
+    }
+}
+
+#[test]
+fn a_sample_in_a_folder_thats_off_stays_out_when_named_through_a_link() {
+    // The folder that's off is listed by its link; the project names where the sample really is.
+    let root = fixtures("backup-screen-off-linked");
+    let music = root.join("music");
+    let save1 = music.join("Song").join("Song.flp");
+    let save2 = music.join("Song").join("Song_2.flp");
+    let real = root.join("I").join("Samples");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&real.join("Kick.wav"), b"kick");
+    let linked = root.join("Samples");
+    folder_link(&real, &linked);
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &real.join("Kick.wav"));
+    let settings = Settings {
+        drive: Some(backup),
+        folders: vec![
+            Folder { path: music.clone(), mode: Mode::Slimmed },
+            Folder { path: linked.clone(), mode: Mode::Off },
+        ],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &AtomicBool::new(false)).unwrap();
+    assert!(!prepared.plan.copy.iter().any(|f| f.path.ends_with("Kick.wav")), "{:?}", prepared.plan.copy);
+}
+
+#[test]
+fn a_save_in_a_folder_thats_off_adds_nothing_to_its_song() {
+    // A song with a save in a folder that's on and one in a folder that's off: the one that's off doesn't bring its
+    // samples along (the whole-app review of 19 Dec, BK-4).
+    let root = fixtures("backup-screen-off-save");
+    let music = root.join("music");
+    let save1 = music.join("Song").join("Song.flp");
+    let old = music.join("Song").join("Old");
+    let save2 = old.join("Song_2.flp");
+    let kick = old.join("Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    // Only save2 names the kick.
+    let lib = library(&root, &save1, &save2, &kick);
+    let settings = Settings {
+        drive: Some(backup),
+        folders: vec![
+            Folder { path: music.clone(), mode: Mode::Slimmed },
+            Folder { path: old.clone(), mode: Mode::Off },
+        ],
+        level: Level::Full,
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &AtomicBool::new(false)).unwrap();
+    let going: Vec<&Path> = prepared.plan.copy.iter().map(|f| f.path.as_path()).collect();
+    assert!(going.contains(&save1.as_path()), "{going:?}");
+    assert!(!going.contains(&save2.as_path()) && !going.contains(&kick.as_path()), "{going:?}");
+    assert_eq!(prepared.newest.len(), 1);
+    assert_eq!(prepared.newest[0].1, save1, "the save that's off can't be the song's newest");
+}

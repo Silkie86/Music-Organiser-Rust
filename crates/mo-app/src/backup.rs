@@ -615,15 +615,19 @@ pub fn prepare(
     let measured: Result<Vec<Measured>, ()> = songs
         .par_iter()
         .map(|song| {
-            // The song's own saves, or (when only copies of them are in the folders) the copies.
-            let own = song.saves().any(|v| have.contains(&case::key(&v.path)));
+            // The song's own saves, or (when only copies of them are in the folders) the copies: only those the walk
+            // found. A save in a folder that's off, or not on the list (Bitwig's numbered project folders, a copied
+            // project folder), adds nothing: not its samples, and it can't be the newest that decides the milestones
+            // (Solomon, 19 Dec 2026: turning a folder off didn't stop it going).
+            let walked = |v: &&mo_library::Save| have.contains(&case::key(&v.path));
+            let own = song.saves().any(|v| walked(&v));
             let picked: Vec<&mo_library::Save> =
-                if own { song.saves().collect() } else { song.copies.iter().collect() };
+                if own { song.saves().filter(walked).collect() } else { song.copies.iter().filter(walked).collect() };
             let saves = song_saves(picked.iter().copied());
             let opens = opens_of(song, own);
             let mut used: Vec<PathBuf> = Vec::new();
             let mut used_text: Vec<String> = Vec::new();
-            for v in song.saves().chain(&song.copies) {
+            for v in song.saves().chain(&song.copies).filter(walked) {
                 for s in samples.get(&v.id).into_iter().flatten() {
                     used_text.push(s.clone());
                     if let Some(p) = sample_file(s, &v.folder) {
@@ -645,6 +649,7 @@ pub fn prepare(
         .collect::<Result<_, ()>>();
     keep_prints(prints, measured.is_ok(), "Backup");
     let mut measured: Vec<Measured> = measured.map_err(|()| "Stopped".to_owned())?;
+    let named = gathered.named().to_vec();
     let mut files = gathered.files;
 
     // The samples the songs use, wherever they are: one outside the folders is added, so a song's backup is whole.
@@ -672,6 +677,30 @@ pub fn prepare(
             rest.starts_with('/').then(|| format!("{listed}{rest}"))
         })
     };
+    // A file follows the nearest folder on the list it's in (a Slimmed one inside a Whole one keeps its choice).
+    let listed = plan::Listed::new(&settings.folders);
+    // Every listed folder by where it really is, deepest first, so a sample named by another spelling (a link, a
+    // folder Space moved) is still known to be in a folder that's off.
+    let mut real_listed: Vec<(String, String)> = named
+        .iter()
+        .map(|(listed, real)| (mo_space::key(&real.to_string_lossy()), mo_space::key(&listed.to_string_lossy())))
+        .collect();
+    real_listed.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
+    let as_listed = |real: &str| {
+        real_listed.iter().find_map(|(r, listed)| {
+            let rest = real.strip_prefix(r.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{listed}{rest}"))
+        })
+    };
+    // A sample in a folder you turned off stays out, though a song in a folder that's on uses it: Off means off
+    // (Solomon, 19 Dec 2026). Asked by its own spelling, through a listed link, and by where it really is.
+    let is_off = |k: &str, real: Option<&str>| {
+        listed.off(Path::new(k))
+            || through_listed(k).is_some_and(|l| listed.off(Path::new(&l)))
+            || real.and_then(as_listed).is_some_and(|l| listed.off(Path::new(&l)))
+    };
+    let mut off_samples: HashSet<String> = HashSet::new();
+    let mut off_entries: Vec<FileEntry> = Vec::new();
     for m in &mut measured {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Stopped".to_owned());
@@ -685,16 +714,27 @@ pub fn prepare(
                 *p = files[i].path.clone();
                 continue;
             }
-            if not_there.contains(&k) {
+            if not_there.contains(&k) || off_samples.contains(&k) {
                 continue;
             }
             let Some(meta) = fs::metadata(&*p).ok().filter(fs::Metadata::is_file) else {
                 not_there.insert(k);
                 continue;
             };
+            let entry = |path: &Path| FileEntry {
+                path: path.to_path_buf(),
+                size: meta.len(),
+                modified: meta.modified().map(|t| chrono::DateTime::<Local>::from(t).naive_local()).unwrap_or_default(),
+            };
             let real = mo_space::real_path(&p.to_string_lossy()).map(|r| mo_space::key(&r));
             if let Some(&i) = real.as_ref().and_then(|r| by_key.get(r)) {
                 *p = files[i].path.clone();
+                continue;
+            }
+            // Shown as left out, so you can see it stayed out (nothing hidden).
+            if is_off(&k, real.as_deref()) {
+                off_entries.push(entry(p));
+                off_samples.insert(k);
                 continue;
             }
             // Known by where it really is too, so another save naming that place finds this one.
@@ -702,11 +742,7 @@ pub fn prepare(
                 by_key.insert(real, files.len());
             }
             by_key.insert(k, files.len());
-            files.push(FileEntry {
-                path: p.clone(),
-                size: meta.len(),
-                modified: meta.modified().map(|t| chrono::DateTime::<Local>::from(t).naive_local()).unwrap_or_default(),
-            });
+            files.push(entry(p));
         }
     }
     let all_bytes = files.iter().map(|f| f.size).fold(0, u64::saturating_add);
@@ -715,9 +751,11 @@ pub fn prepare(
         measured.iter().map(|m| SongInfo { report: &m.report, saves: &m.saves, milestones: &m.milestones }).collect();
     // The plan reads dates as the songs were measured: a save is real, or not, the same in both.
     let rules = Rules { level: settings.level, dates: compact.dates, ..Rules::default() };
-    // A file follows the nearest folder on the list it's in (a Slimmed one inside a Whole one keeps its choice).
-    let listed = plan::Listed::new(&settings.folders);
-    let plan = plan::plan(files, &infos, &used, Folders { backup: &backup, listed: &listed }, rules);
+    let mut plan = plan::plan(files, &infos, &used, Folders { backup: &backup, listed: &listed }, rules);
+    if !off_entries.is_empty() {
+        plan.left_out.extend(off_entries.into_iter().map(|file| plan::Skipped { file, why: LeftOut::FolderOff }));
+        plan.left_out.sort_by(|a, b| b.file.size.cmp(&a.file.size).then_with(|| a.file.path.cmp(&b.file.path)));
+    }
 
     // Each song's files that go: its saves, the samples it uses, and (when it has a folder to itself) the rest of it.
     // Files in whole folders, and sounds (stored once, shared by every song), stay out of the zips: they go as plain
@@ -919,6 +957,13 @@ pub struct Ran {
 }
 
 impl Ran {
+    /// A run that couldn't work out what goes (the library couldn't be read, it was stopped while looking): nothing
+    /// went.
+    pub fn not_looked(when: NaiveDateTime, why: &str) -> Ran {
+        let line = if why == "Stopped" { "Stopped before anything was copied".to_owned() } else { why.to_owned() };
+        Ran { last: LastRun { when, ok: false, line }, went: Vec::new(), kept_older: 0 }
+    }
+
     /// A run that broke part way, at `when`: nothing counts as gone, so the next run checks everything again.
     pub fn broke(when: NaiveDateTime) -> Ran {
         let line = "The backup stopped part way on something it didn't expect (the log says what). The next run checks it all again."
@@ -1286,6 +1331,7 @@ pub fn left_out_title(why: LeftOut) -> &'static str {
         LeftOut::UnusedSound => "Big unused sounds",
         LeftOut::NotMilestone => "Not a milestone",
         LeftOut::SongOff => "Songs you unticked",
+        LeftOut::FolderOff => "Samples in folders that are off",
     }
 }
 
