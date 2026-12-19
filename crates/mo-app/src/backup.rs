@@ -520,14 +520,16 @@ fn sample_file(sample: &str, save_folder: &str) -> Option<PathBuf> {
     }
 }
 
-/// The save `song` opens, among the saves measured: its own (`own`), or when only copies of its saves are in the folders,
-/// the copy of that save (none when the library can't tell which copy it is).
-fn opens_of(song: &Song, own: bool) -> Option<&str> {
+/// The save `song` opens, among the saves measured (`picked`, the ones the walk found): its own (`own`), or when only
+/// copies of its saves are in the folders, the copy of that save. None when that save wasn't found (in a folder that's
+/// off, say), or the library can't tell which copy it is.
+fn opens_of<'a>(song: &'a Song, own: bool, picked: &[&'a mo_library::Save]) -> Option<&'a str> {
     if own {
-        return Some(&song.latest.path);
+        let latest = case::key(&song.latest.path);
+        return picked.iter().any(|v| case::key(&v.path) == latest).then_some(song.latest.path.as_str());
     }
     let id = file_id(&song.latest)?;
-    song.copies.iter().find(|c| file_id(c).is_some_and(|c| c == id)).map(|c| c.path.as_str())
+    picked.iter().find(|c| file_id(c).is_some_and(|c| c == id)).map(|c| c.path.as_str())
 }
 
 /// What the library knows of each save's size, for finding big changes. A save the reader couldn't read says
@@ -624,7 +626,7 @@ pub fn prepare(
             let picked: Vec<&mo_library::Save> =
                 if own { song.saves().filter(walked).collect() } else { song.copies.iter().filter(walked).collect() };
             let saves = song_saves(picked.iter().copied());
-            let opens = opens_of(song, own);
+            let opens = opens_of(song, own, &picked);
             let mut used: Vec<PathBuf> = Vec::new();
             let mut used_text: Vec<String> = Vec::new();
             for v in song.saves().chain(&song.copies).filter(walked) {
@@ -727,13 +729,21 @@ pub fn prepare(
                 modified: meta.modified().map(|t| chrono::DateTime::<Local>::from(t).naive_local()).unwrap_or_default(),
             };
             let real = mo_space::real_path(&p.to_string_lossy()).map(|r| mo_space::key(&r));
-            if let Some(&i) = real.as_ref().and_then(|r| by_key.get(r)) {
+            // Where it really is, or that place as a listed folder names it (the one that's on, of two links to one
+            // place): a file the walk found goes from there.
+            let walked = real
+                .as_ref()
+                .and_then(|r| by_key.get(r).or_else(|| as_listed(r).and_then(|l| by_key.get(&l))))
+                .copied();
+            if let Some(i) = walked {
                 *p = files[i].path.clone();
                 continue;
             }
-            // Shown as left out, so you can see it stayed out (nothing hidden).
+            // Shown as left out, so you can see it stayed out (nothing hidden); once, by whatever spelling.
             if is_off(&k, real.as_deref()) {
-                off_entries.push(entry(p));
+                if real.as_ref().is_none_or(|r| off_samples.insert(r.clone())) {
+                    off_entries.push(entry(p));
+                }
                 off_samples.insert(k);
                 continue;
             }
@@ -1799,11 +1809,16 @@ mod tests {
             key: "night drive".to_owned(),
             copies: vec![save(r"E:\Copy", "Night Drive_2", 200), save(r"E:\Copy", "Night Drive_3", 300)],
         };
-        assert_eq!(opens_of(&song, true), Some(r"D:\Songs\Night Drive_3.flp"));
-        assert_eq!(opens_of(&song, false), Some(r"E:\Copy\Night Drive_3.flp"));
+        let own: Vec<&mo_library::Save> = song.saves().collect();
+        let copies: Vec<&mo_library::Save> = song.copies.iter().collect();
+        assert_eq!(opens_of(&song, true, &own), Some(r"D:\Songs\Night Drive_3.flp"));
+        assert_eq!(opens_of(&song, false, &copies), Some(r"E:\Copy\Night Drive_3.flp"));
+        // Only a save the walk found (one in a folder that's off isn't).
+        assert_eq!(opens_of(&song, true, &own[1..]), None);
+        assert_eq!(opens_of(&song, false, &copies[..1]), None);
         // A save the library can't tell apart from others has no copy it can name.
-        let unknown = Song { latest: mo_library::Save { note_count: -1, ..song.latest.clone() }, ..song };
-        assert_eq!(opens_of(&unknown, false), None);
+        let unknown = Song { latest: mo_library::Save { note_count: -1, ..song.latest.clone() }, ..song.clone() };
+        assert_eq!(opens_of(&unknown, false, &copies), None);
     }
 
     #[test]

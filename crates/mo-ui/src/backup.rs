@@ -215,9 +215,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             planned.and_then(|plan| plan)
         });
         if broke {
-            // Let go of the store first, so it can be removed.
-            *PRINTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            mo_space::prints::forget(&store);
+            // Let go of the store first, so it can be removed; not while a run still reads it (the next plan that
+            // breaks tries again).
+            let kept = PRINTS.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if kept.is_none_or(|p| Arc::strong_count(&p) == 1) {
+                mo_space::prints::forget(&store);
+            }
         }
         let ready = match &result {
             Some(Ok(p)) => Some(Arc::clone(p)),
@@ -315,6 +318,8 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         // What goes doesn't depend on the format: kept and shown, not worked out again.
         let format = if i == 1 { backup::Format::Zips } else { backup::Format::Folders };
         keep(|s| s.format = format);
+        // A backup running starts again in the new format.
+        run_again(&weak);
         show(&weak);
     });
     // The song list: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
@@ -568,6 +573,10 @@ fn run_again(weak: &Weak<AppWindow>) {
     let stopping = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let Some(stop) = s.running.clone() else { return false };
+        // Already stopping because you pressed Stop: it stays stopped.
+        if stop.load(Ordering::Relaxed) && !s.again {
+            return false;
+        }
         s.again = true;
         stop.store(true, Ordering::Relaxed);
         true
@@ -598,15 +607,16 @@ fn replan() {
     }
 }
 
+/// Whether a run can start: a drive, a folder that's on, and no removal of older versions going.
+fn can_run(s: &Section) -> bool {
+    s.settings.drive.is_some() && s.settings.any_on() && s.removing.is_none()
+}
+
 fn start_run(weak: &Weak<AppWindow>) {
     let Some((library, settings, stop)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         // Not while older versions are being removed: one job on the drive at a time.
-        if s.running.is_some() || s.removing.is_some() {
-            return None;
-        }
-        // Something to back up: a drive, and a folder that's on.
-        if s.settings.drive.is_none() || !s.settings.any_on() {
+        if s.running.is_some() || !can_run(&s) {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -615,7 +625,11 @@ fn start_run(weak: &Weak<AppWindow>) {
         // files still going stops.
         s.older_ask = None;
         s.drive_busy.store(true, Ordering::Relaxed);
-        s.plan_stop.store(true, Ordering::Relaxed);
+        // With the plan made, what may still be going is its look for gone files on the drive: it stops. A plan still
+        // being worked out goes on (the page shows it; it doesn't look on a drive that's busy).
+        if s.prepared.is_some() {
+            s.plan_stop.store(true, Ordering::Relaxed);
+        }
         Some((s.library.clone(), s.settings.clone(), stop))
     }) else {
         return;
@@ -652,7 +666,11 @@ fn start_run(weak: &Weak<AppWindow>) {
         let _ = slint::invoke_from_event_loop(move || {
             // Taken here, unless the app is closing and took it first.
             let Some((ran, drive)) = FINISHED.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-            let again = SECTION.with(|s| std::mem::take(&mut s.borrow_mut().again));
+            // Started again only when it can be (every folder turned off: it just ends, and says how it went).
+            let again = SECTION.with(|s| {
+                let mut s = s.borrow_mut();
+                std::mem::take(&mut s.again) && can_run(&s)
+            });
             let reread = ended(ran, drive, again);
             set_busy(&weak, "", 0.0);
             // The drive's room and what's new have changed (the planner measures the room again).
