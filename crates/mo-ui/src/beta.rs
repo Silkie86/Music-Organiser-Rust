@@ -125,7 +125,7 @@ pub fn connect(app: &AppWindow, folder: &Path, live: bool, feed: Feed) {
     // An installed copy nobody has marked the full list in shows testers their short list (Solomon, 27 Nov 2026).
     // The screenshots show the full list, and so does a marks file that couldn't be read: it may hold Solomon's marks.
     // (One look beside the app, as the update card's; the marks file was just read here too.)
-    let tester = read && beta::for_tester(crate::update::installed(), &marks);
+    let tester = read && beta::for_tester(crate::update::installed_copy(), &marks);
     let steps = beta::steps_for(tester);
     let done = steps.iter().filter(|s| marks.current(s).is_some()).count();
     if live {

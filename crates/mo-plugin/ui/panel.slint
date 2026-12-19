@@ -347,6 +347,12 @@ export component Panel inherits Window {
     // panel used (mo-plugin's window.rs, `key_in`): a text box with the keys moves its cursor with it, and the Galaxy
     // turns with it.
     public function step(by: int) {
+        // The Galaxy shows: Up and Down go to the next star that way, as on the map (after a click on Edit or the
+        // strip the keys come here: the whole-app review of 19 Dec, EP-1).
+        if (root.view == 0 && root.galaxy) {
+            root.sky-arrow(by * 2);
+            return;
+        }
         if (root.view == 0 && !root.galaxy && root.sounds.length > 0) {
             let to = root.picked < 0 ? 0 : clamp(root.picked + by, 0, root.sounds.length - 1);
             if (to != root.picked) {
@@ -401,7 +407,12 @@ export component Panel inherits Window {
     // Left (-1) stops the sound, Right (+1) plays the picked line again from its start, in the Sounds list (Solomon,
     // 25 Nov). Asked only for an arrow nothing in the panel used, as `step` is.
     public function side(by: int) {
-        if (root.view != 0 || root.galaxy) {
+        // Left and Right too, in the Galaxy.
+        if (root.view == 0 && root.galaxy) {
+            root.sky-arrow(by);
+            return;
+        }
+        if (root.view != 0) {
             return;
         }
         if (by < 0) {

@@ -433,7 +433,8 @@ impl Outside {
         let real = real_path(&text(at)).map(PathBuf::from);
         let inside = in_old_copy(at)
             || in_bitwig_project(at)
-            || real.as_deref().is_some_and(|r| in_old_copy(r) || in_bitwig_project(r));
+            || in_passing_place(at)
+            || real.as_deref().is_some_and(|r| in_old_copy(r) || in_bitwig_project(r) || in_passing_place(r));
         if let Ok(mut o) = self.own.lock() {
             o.insert(at.to_path_buf(), inside);
         }
@@ -649,6 +650,33 @@ pub fn fixed_from(stem: &str) -> Option<&str> {
 }
 
 /// Whether a folder is in (or is) a folder a move left behind as "… (old copy)".
+/// Whether a file is somewhere that isn't kept: a Temp folder (Windows or the system may clear it, and a zip opened
+/// in Explorer is unpacked there), the Recycle Bin, a network drive or a drive that can be taken out. Never an
+/// original a project's own copy may go to the Recycle Bin for: the fixed song would lose its only sound (the
+/// whole-app review of 19 Dec, SF-1; rule 2).
+fn in_passing_place(path: &Path) -> bool {
+    let k = key(&text(path));
+    let mut temps: Vec<PathBuf> = vec![std::env::temp_dir()];
+    for var in ["TEMP", "TMP", "LOCALAPPDATA", "WINDIR"] {
+        if let Some(v) = std::env::var_os(var) {
+            let v = PathBuf::from(v);
+            temps.push(if var == "LOCALAPPDATA" || var == "WINDIR" { v.join("Temp") } else { v });
+        }
+    }
+    let under = |folder: &Path| {
+        let f = key(&text(folder));
+        f.len() > 1 && k.strip_prefix(f.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if temps.iter().any(|t| under(t) || real_path(&text(t)).is_some_and(|r| under(Path::new(&r)))) {
+        return true;
+    }
+    if path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("$recycle.bin")) {
+        return true;
+    }
+    let real = real_path(&text(path)).unwrap_or_else(|| text(path));
+    crate::clean::on_network(&text(path)) || crate::clean::on_network(&real) || crate::clean::on_removable(&real)
+}
+
 fn in_old_copy(folder: &Path) -> bool {
     folder.components().any(|c| c.as_os_str().to_string_lossy().ends_with(crate::folder_move::OLD_SUFFIX))
 }
@@ -873,6 +901,12 @@ fn still_a_copy(
     if in_a_project(&real_library) || (sample && (anothers(library) || anothers(&real_library))) {
         return stays("What the fixed project uses instead is a project's copy too, so this one stays.");
     }
+    if in_passing_place(library) || in_passing_place(&real_library) {
+        return stays(
+            "What the fixed project uses instead is in a Temp folder, the Recycle Bin, or on a network or removable \
+             drive, where it may not stay, so this copy stays.",
+        );
+    }
     let library_meta =
         fs::metadata(&real_library).map_err(|_| "The Library file can't be looked at now.".to_owned())?;
     if same_file(&meta, &library_meta) {
@@ -951,7 +985,15 @@ fn best<'a>(copy: &Path, same: &[&'a PathBuf]) -> Option<&'a PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_name, fixed_from};
+    use super::{first_name, fixed_from, in_passing_place};
+
+    #[test]
+    fn an_original_in_temp_or_the_recycle_bin_is_in_passing() {
+        // The whole-app review of 19 Dec, SF-1: Free binned a copy whose original was in Temp.
+        assert!(in_passing_place(&std::env::temp_dir().join("Temp1_pack.zip").join("Kick.wav")));
+        assert!(in_passing_place(std::path::Path::new("/mnt/d/$Recycle.Bin/S-1-5/Kick.wav")));
+        assert!(!in_passing_place(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Kick.wav").as_path()));
+    }
     use std::path::Path;
 
     #[test]

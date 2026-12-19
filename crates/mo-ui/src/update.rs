@@ -152,6 +152,13 @@ pub(crate) fn installed() -> bool {
     std::env::current_exe().is_ok_and(|e| update::installed(&e))
 }
 
+/// Whether this is a tester's copy: put in by the installer on Windows, or run from its app bundle on a Mac (the
+/// whole-app review of 19 Dec, MC-1: a Mac tester was shown Solomon's full checklist). Not for updates: only the
+/// Windows installer's copy updates itself.
+pub(crate) fn installed_copy() -> bool {
+    std::env::current_exe().is_ok_and(|e| update::installed(&e) || mo_dawlink::scripts::mac_app_contents(&e).is_some())
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

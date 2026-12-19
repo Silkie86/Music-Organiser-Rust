@@ -6,9 +6,9 @@
 # anyone with a DAW can try: no launcher, no drive letters, no Claude, no test projects.
 
 == Start
-tester.install | Install DAWmate with the setup and open it from the Start menu | It installs without an administrator question and opens in a few seconds | 1) Run the DAWmate setup you were sent (if Windows shows a blue box, click More info, then Run anyway). 2) Keep the folders it suggests unless you'd like your data elsewhere. 3) Finish, then open DAWmate from the Start menu
+tester.install | Install DAWmate and open it | It installs without an administrator question and opens in a few seconds | Windows: 1) Run the DAWmate setup you were sent (if Windows shows a blue box, click More info, then Run anyway). 2) Keep the folders it suggests unless you'd like your data elsewhere. 3) Finish, then open DAWmate from the Start menu. Mac: drag DAWmate into Applications and open it from there
 tester.folders | In Settings > Folders, add the folders where your projects and your samples are | Songs lists your projects within a minute and Sounds fills with your samples | 1) Click Settings at the bottom left, then Folders. 2) Under Projects press Add a folder... and pick the folder your DAW saves songs in (DAWmate already looks in the usual FL Studio, Bitwig and Studio One folders). 3) Under Samples press Add a folder... and pick your sample folders. 4) Click Songs and Sounds and watch them fill
-tester.close | Use the app for a while, then close it | It closes at once and opens again next time as you left it | Use a few pages for five minutes or so, close DAWmate with the window's X, then open it again from the Start menu
+tester.close | Use the app for a while, then close it | It closes at once and opens again next time as you left it | Use a few pages for five minutes or so, close DAWmate (the window's X on Windows, Cmd+Q on a Mac), then open it again
 
 == Songs
 tester.songs | Open Songs, search for a song and pick a few chips | The list fills at once and the search and chips narrow it | 1) Click Songs on the left. 2) Type part of a song's name in the search box. 3) Click a few chips under it (a DAW, a year, a key) and watch the list get shorter
