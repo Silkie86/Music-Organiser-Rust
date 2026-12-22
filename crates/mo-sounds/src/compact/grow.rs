@@ -18,6 +18,7 @@
 //! only on the app's own library in this version's format. What to keep comes from [`crate::scan::plan`]; the
 //! listening ([`crate::analyse`]) is done before, off the window's thread, so each write is short.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::PoisonError;
 
@@ -30,7 +31,7 @@ use super::{
 };
 use crate::SoundsError;
 use crate::analyse::Analysed;
-use crate::scan::OnDrive;
+use crate::scan::{OnDrive, READS};
 
 /// The key in `copy_info` that holds the highest number a sound has been given: new ones are numbered after it, so a
 /// forgotten sound's number is never given again.
@@ -71,37 +72,41 @@ pub fn note_unread_tried(sounds_db: &Path, reads: i64) -> Result<(), SoundsError
     })
 }
 
-/// The key in `copy_info` that holds which reader ([`mo_audio::READS`]) has listened again to the sounds the app hears
-/// better than it did ([`crate::scan::heard_better`]), and the one that holds how far that has got while it isn't done:
-/// the path of the last one listened to.
-const HEARD_AGAIN: &str = "heard_again";
-const HEARD_AGAIN_TO: &str = "heard_again_to";
+/// The key in `copy_info` that holds the sound files that couldn't be reached at the last scan though their drive was
+/// there ([`unreached`]), a line each: at how many scans running, and the path in lower case.
+const UNREACHED: &str = "unreached";
 
-/// How far listening again to the sounds the app hears better than it did has got ([`HEARD_AGAIN`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HeardAgain {
-    /// The reader all of them have been listened to with; 0 when never noted.
-    pub reads: i64,
-    /// Since then, the last one listened to, when that was stopped part way.
-    pub to: Option<String>,
-}
+/// The most files noted so: when more can't be reached, it's their drive's doing, not the files'.
+pub const MOST_UNREACHED: usize = 1000;
 
-/// How far listening again has got in the library at `copy` ([`HeardAgain`]).
-pub fn heard_again(copy: &Path) -> Result<HeardAgain, SoundsError> {
+/// The files the library at `copy` has noted as ones that couldn't be reached (by path, in lower case as SQLite
+/// compares paths), and at how many scans running.
+pub fn unreached(copy: &Path) -> Result<HashMap<String, u32>, SoundsError> {
     let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(WAIT)?;
-    Ok(HeardAgain { reads: info_value(&conn, HEARD_AGAIN)?.unwrap_or(0), to: info_text(&conn, HEARD_AGAIN_TO)? })
+    let text = info_text(&conn, UNREACHED)?.unwrap_or_default();
+    let file = |line: &str| {
+        let (times, path) = line.split_once(' ')?;
+        Some((path.to_owned(), times.parse().ok()?))
+    };
+    Ok(text.split('\n').filter_map(file).collect())
 }
 
-/// Notes how far listening again has got in the app's own sound library beside `sounds_db`.
-pub fn note_heard_again(sounds_db: &Path, got: &HeardAgain) -> Result<(), SoundsError> {
+/// Notes the files that couldn't be reached ([`unreached`]) in the app's own sound library beside `sounds_db`, in place
+/// of those noted before: none when there are more than [`MOST_UNREACHED`].
+pub fn note_unreached(sounds_db: &Path, files: &HashMap<String, u32>) -> Result<(), SoundsError> {
+    let mut lines: Vec<String> = files
+        .iter()
+        .filter(|(path, _)| files.len() <= MOST_UNREACHED && !path.contains('\n'))
+        .map(|(path, times)| format!("{times} {path}"))
+        .collect();
+    lines.sort_unstable();
+    let text = lines.join("\n");
     write_small(sounds_db, |tx| {
-        set_info(tx, HEARD_AGAIN, got.reads)?;
-        match &got.to {
-            Some(to) => set_info(tx, HEARD_AGAIN_TO, to)?,
-            None => {
-                tx.execute("DELETE FROM copy_info WHERE key = ?1", [HEARD_AGAIN_TO])?;
-            }
+        if text.is_empty() {
+            tx.execute("DELETE FROM copy_info WHERE key = ?1", [UNREACHED])?;
+        } else {
+            set_info(tx, UNREACHED, text)?;
         }
         Ok(Ok(()))
     })
@@ -116,21 +121,30 @@ fn folder_key(folder: &str) -> String {
     format!("{FOLDER}{}", mo_formats::case::key(folder.replace('\\', "/").trim_end_matches('/')))
 }
 
-/// A folder's drives as `copy_info` holds them, a line each: the first number, since when its sounds have been gone (0
-/// when they aren't), and the drive.
+/// A folder's drives as `copy_info` holds them, a line each: the first number, since when some of its sounds have been
+/// gone (0 when none are) and how many, the reader they've been listened to with, the drive ("-" for one with no name),
+/// and how far listening again has got.
 fn drives_text(drives: &[OnDrive]) -> String {
-    let line =
-        |d: &OnDrive| format!("{} {} {}", d.from, d.gone_since.unwrap_or(0), d.drive.as_deref().unwrap_or_default());
+    let line = |d: &OnDrive| {
+        let (drive, since) = (d.drive.as_deref().unwrap_or("-"), d.gone_since.unwrap_or(0));
+        let to = d.heard_to.as_deref().filter(|to| !to.contains('\n')).unwrap_or_default();
+        format!("{} {since} {} {} {drive} {to}", d.from, d.gone, d.reads)
+    };
     drives.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The drives `text` holds; none for a text of another shape.
 fn drives_in(text: &str) -> Vec<OnDrive> {
     let drive = |line: &str| {
-        let mut parts = line.splitn(3, ' ');
-        let from = parts.next()?.parse().ok()?;
-        let gone_since = Some(parts.next()?.parse().ok()?).filter(|since| *since != 0);
-        Some(OnDrive { drive: parts.next().filter(|d| !d.is_empty()).map(str::to_owned), from, gone_since })
+        let mut parts = line.splitn(6, ' ');
+        Some(OnDrive {
+            from: parts.next()?.parse().ok()?,
+            gone_since: Some(parts.next()?.parse().ok()?).filter(|since| *since != 0),
+            gone: parts.next()?.parse().ok()?,
+            reads: parts.next()?.parse().ok()?,
+            drive: Some(parts.next()?).filter(|d| *d != "-").map(str::to_owned),
+            heard_to: parts.next().filter(|to| !to.is_empty()).map(str::to_owned),
+        })
     };
     text.split('\n').map(drive).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
@@ -158,6 +172,23 @@ pub fn note_folders(sounds_db: &Path, notes: &[(String, Vec<OnDrive>)]) -> Resul
         for (folder, drives) in notes {
             set_info(tx, &folder_key(folder), drives_text(drives))?;
         }
+        Ok(Ok(()))
+    })
+}
+
+/// Notes how far listening again to the sounds the app hears better now ([`crate::scan::heard_better`]) has got in the
+/// app's own sound library beside `sounds_db`, for those of the sample folder `folder` first found on the drive noted
+/// from the number `from`: as far as the path `to`, or all of them.
+pub fn note_heard_again(sounds_db: &Path, folder: &str, from: i64, to: Option<&str>) -> Result<(), SoundsError> {
+    write_small(sounds_db, |tx| {
+        let key = folder_key(folder);
+        let mut drives = info_text(tx, &key)?.map(|t| drives_in(&t)).unwrap_or_default();
+        let Some(d) = drives.iter_mut().find(|d| d.from == from) else { return Ok(Ok(())) };
+        d.heard_to = to.map(str::to_owned);
+        if to.is_none() {
+            d.reads = READS;
+        }
+        set_info(tx, &key, drives_text(&drives))?;
         Ok(Ok(()))
     })
 }

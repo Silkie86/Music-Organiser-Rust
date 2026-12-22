@@ -121,6 +121,8 @@ pub struct KnownSound {
 /// A sound the library could listen to, as [`SoundsDb::heard_files`] gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeardSound {
+    /// Its number, as [`KnownSound::id`].
+    pub id: i64,
     pub path: String,
     pub is_loop: bool,
     /// Its key (tonic, minor), when that was read from its file's name.
@@ -406,7 +408,7 @@ impl SoundsDb {
         }
         let _turn = turns::long_turn();
         let mut st = self.conn.prepare(
-            "SELECT path, is_loop, iif(key_source = 'file name', key_tonic, NULL), key_minor FROM sounds
+            "SELECT path, is_loop, iif(key_source = 'file name', key_tonic, NULL), key_minor, id FROM sounds
              WHERE error IS NULL AND seconds IS NOT NULL",
         )?;
         let rows = st.query_map([], |r| {
@@ -420,7 +422,7 @@ impl SoundsDb {
                 _ => None,
             };
             let key = whole(2).and_then(|t| i32::try_from(t).ok()).map(|tonic| (tonic, whole(3) == Some(1)));
-            Ok(HeardSound { path, is_loop: whole(1) == Some(1), key })
+            Ok(HeardSound { id: whole(4).unwrap_or(0), path, is_loop: whole(1) == Some(1), key })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
