@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use mo_formats::bitwig::OnTrack;
 use mo_formats::fl::song::{FlChannel, FlPlugin, FlSong, FlStretch};
 use mo_formats::presets::{PresetBlob, fxp, vstpreset};
 use mo_formats::{MidiClip, NoteAttribute, NoteEvent, PluginKind};
@@ -343,6 +344,41 @@ fn an_fl_songs_sounds_get_their_channels_parts_and_effects_their_inserts() {
     assert_eq!((out[0].blob.data.len(), out[0].size), (0, 3));
 }
 
+fn on_track(number: usize, name: &str) -> Option<OnTrack> {
+    Some(OnTrack { number, name: name.into() })
+}
+
+/// The 21 Dec review's ZN#1: Bitwig names a track after its first device, so two Serum tracks are both "Serum". Their
+/// notes were taken together, and both got one part.
+#[test]
+fn two_bitwig_tracks_of_one_name_each_have_their_own_part() {
+    let clip = |keys: [u8; 3]| {
+        let mut clip = MidiClip { name: "Serum 1".into(), ppq: 960, ..MidiClip::default() };
+        clip.track("Serum").extend((0..16).map(|i| note(i * 480, 400, keys[i as usize % 3])));
+        clip
+    };
+    let synth = |preset: &str| PresetBlob {
+        kind: PluginKind::Instrument,
+        ..PresetBlob::new(&format!("Serum - {preset}"), "Serum", ".fxb", vec![1])
+    };
+    let clips = [(on_track(0, "Serum"), clip([33, 36, 40])), (on_track(1, "Serum"), clip([84, 86, 88]))];
+    let presets = || {
+        vec![
+            (on_track(0, "Serum"), synth("A")),
+            (on_track(1, "Serum"), synth("B")),
+            // A third one nobody plays, and one the project doesn't say a track for.
+            (on_track(2, "Serum"), synth("C")),
+            (None, synth("D")),
+        ]
+    };
+    let out = list::from_bitwig_parts(presets(), &clips, &Thresholds::default());
+    assert_eq!((out[0].guess.role, out[1].guess.role), (Some(Role::Bass), Some(Role::Lead)));
+    assert_eq!(out.iter().map(|p| p.plays_nothing).collect::<Vec<_>>(), [false, false, true, true]);
+    assert!(out.iter().all(|p| p.track == "Serum"));
+    // The same settings playing other notes: a fix to one's part isn't a fix to the other's.
+    assert_ne!(out[0].hash, out[1].hash);
+}
+
 #[test]
 fn a_bitwig_tracks_presets_share_its_part() {
     let mut first = MidiClip { name: "Bass 2 1".into(), ppq: 960, ..MidiClip::default() };
@@ -355,7 +391,12 @@ fn a_bitwig_tracks_presets_share_its_part() {
         PresetBlob::new("Bass - Squeal", "Serum", ".fxb", vec![1]),
         PresetBlob::new("Pads - Omnisphere", "Omnisphere", ".vstpreset", vec![1]),
     ];
-    let out = list::from_bitwig_parts(presets, &[first, second], &Thresholds::default());
+    let on = [on_track(1, "Bass 2"), on_track(1, "Bass 2"), on_track(0, "Bass"), on_track(2, "Pads")];
+    let out = list::from_bitwig_parts(
+        on.into_iter().zip(presets).collect(),
+        &[(on_track(1, "Bass 2"), first), (on_track(0, "Bass"), second)],
+        &Thresholds::default(),
+    );
     assert_eq!(out.iter().map(|p| p.track.as_str()).collect::<Vec<_>>(), ["Bass 2", "Bass 2", "Bass", "Pads"]);
     assert_eq!((out[0].guess.role, out[1].guess.role), (Some(Role::Bass), Some(Role::Bass)));
     assert!(out[0].guess.reason.contains("transpose"), "{}", out[0].guess.reason);
@@ -372,14 +413,15 @@ fn a_huge_bitwig_note_doesnt_lose_the_save() {
     first.track("Bass").push(note(i64::MAX - 10, i64::MAX, 36));
     let mut second = MidiClip { name: "Bass 2".into(), ppq: 960, ..MidiClip::default() };
     second.track("Bass").push(note(i64::MAX, 400, 36));
-    let presets = vec![PresetBlob::new("Bass - Deep", "Pigments", ".vstpreset", vec![1])];
-    let out = list::from_bitwig_parts(presets, &[first, second], &Thresholds::default());
+    let bass = || on_track(0, "Bass");
+    let presets = vec![(bass(), PresetBlob::new("Bass - Deep", "Pigments", ".vstpreset", vec![1]))];
+    let out = list::from_bitwig_parts(presets, &[(bass(), first), (bass(), second)], &Thresholds::default());
     assert_eq!(out.len(), 1);
 }
 
 #[test]
 fn a_bitwig_project_whose_notes_couldnt_be_read_says_so_on_each_sound() {
-    let presets = vec![PresetBlob::new("Keys - Pigments", "Pigments", ".vstpreset", vec![1])];
+    let presets = vec![(on_track(0, "Keys"), PresetBlob::new("Keys - Pigments", "Pigments", ".vstpreset", vec![1]))];
     let out = list::notes_unread(list::from_bitwig_parts(presets, &[], &Thresholds::default()));
     assert!(!out[0].plays_nothing);
     assert!(out[0].guess.reason.starts_with("Its notes couldn't be read"), "{}", out[0].guess.reason);

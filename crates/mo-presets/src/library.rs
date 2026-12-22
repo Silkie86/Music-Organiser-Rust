@@ -199,28 +199,40 @@ fn list_dir(dir: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>, Vec<PathBuf>)
 }
 
 /// Where plugins and DAWs keep presets you saved, on this computer, that are there: the VST3 preset folders, and
-/// Bitwig's (Documents\Bitwig Studio, as the C# app looks).
-pub fn default_folders() -> Vec<PathBuf> {
+/// Bitwig's (Documents\Bitwig Studio, as the C# app looks). `documents` is the Documents folder as the system says it
+/// is (`mo_app::bitwig_convert::documents`): on Windows it may have been moved, to OneDrive or another drive.
+pub fn default_folders(documents: Option<&Path>) -> Vec<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let common = std::env::var_os("CommonProgramFiles").map(PathBuf::from);
+    let mut out = usual_folders(std::env::consts::OS, documents, home.as_deref(), common.as_deref());
+    out.retain(|p| p.is_dir());
+    out
+}
+
+/// Where the preset folders are on this kind of system (`os`, as [`std::env::consts::OS`] says it), there or not. The
+/// Documents folder in the home folder is looked in too, for what stayed there when Documents was moved.
+fn usual_folders(os: &str, documents: Option<&Path>, home: Option<&Path>, common: Option<&Path>) -> Vec<PathBuf> {
+    let old = home.map(|h| h.join("Documents"));
+    let mut places: Vec<&Path> = documents.into_iter().collect();
+    places.extend(old.as_deref().filter(|old| Some(*old) != documents));
     let mut out = Vec::new();
-    if let Some(home) = &home {
-        if cfg!(windows) {
-            out.push(home.join("Documents").join("VST3 Presets"));
-            out.push(home.join("Documents").join("Bitwig Studio"));
-        } else if cfg!(target_os = "macos") {
-            out.push(home.join("Library").join("Audio").join("Presets"));
-            out.push(home.join("Documents").join("Bitwig Studio"));
-        } else {
-            out.push(home.join(".vst3").join("presets"));
-            out.push(home.join("Bitwig Studio"));
+    match os {
+        "windows" => {
+            for documents in places {
+                out.push(documents.join("VST3 Presets"));
+                out.push(documents.join("Bitwig Studio"));
+            }
+            out.extend(common.map(|c| c.join("VST3 Presets")));
+        }
+        "macos" => {
+            out.extend(home.map(|h| h.join("Library").join("Audio").join("Presets")));
+            out.extend(places.iter().map(|documents| documents.join("Bitwig Studio")));
+        }
+        _ => {
+            out.extend(home.map(|h| h.join(".vst3").join("presets")));
+            out.extend(home.map(|h| h.join("Bitwig Studio")));
         }
     }
-    if cfg!(windows)
-        && let Some(common) = std::env::var_os("CommonProgramFiles")
-    {
-        out.push(PathBuf::from(common).join("VST3 Presets"));
-    }
-    out.retain(|p| p.is_dir());
     out
 }
 
@@ -330,5 +342,36 @@ mod tests {
         assert_eq!(daw_of("/x/Song.bwproject"), Some("Bitwig Studio"));
         assert_eq!(daw_of("/x/Song.song"), None);
         assert!(read_save("/x/Song.song", &Thresholds::default()).is_none());
+    }
+
+    /// The 21 Dec review's ZN#0: with Documents moved (to OneDrive, or another drive), the presets in it weren't found.
+    #[test]
+    fn presets_are_looked_for_where_documents_really_is() {
+        let folders = |os: &str, documents: Option<&str>| -> Vec<String> {
+            usual_folders(os, documents.map(Path::new), Some(Path::new("/u/me")), Some(Path::new("/common")))
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect()
+        };
+        assert_eq!(
+            folders("windows", Some("/i/Documents")),
+            [
+                "/i/Documents/VST3 Presets",
+                "/i/Documents/Bitwig Studio",
+                // What stayed in the old place is still found.
+                "/u/me/Documents/VST3 Presets",
+                "/u/me/Documents/Bitwig Studio",
+                "/common/VST3 Presets",
+            ]
+        );
+        // Not moved: each folder once.
+        let usual = ["/u/me/Documents/VST3 Presets", "/u/me/Documents/Bitwig Studio", "/common/VST3 Presets"];
+        assert_eq!(folders("windows", Some("/u/me/Documents")), usual);
+        assert_eq!(folders("windows", None), usual);
+        assert_eq!(
+            folders("macos", Some("/u/me/Documents")),
+            ["/u/me/Library/Audio/Presets", "/u/me/Documents/Bitwig Studio"]
+        );
+        assert_eq!(folders("linux", Some("/u/me/Documents")), ["/u/me/.vst3/presets", "/u/me/Bitwig Studio"]);
     }
 }

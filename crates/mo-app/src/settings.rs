@@ -382,8 +382,9 @@ pub fn sample_folder_state(folder: &str, state: Option<&ScanState>, today: Naive
 /// The line under the Folders tab's title.
 pub const FOLDERS_NOTE: &str = "The folders the app looks in, and at the bottom the one it puts exports in. Adding \
     or removing one never moves or deletes anything on disk, and a project folder taken off keeps its songs listed. \
-    The Songs page looks through a new project folder straight away and lists its saves once they're read, and Sounds \
-    looks through a new sample folder for sounds straight away.";
+    The Songs page looks through a new project folder straight away and lists its saves once they're read, Sounds \
+    looks through a new sample folder for sounds straight away, and MIDI reads a new folder of MIDI files straight \
+    away, or when you first open its page.";
 
 /// The folder picker's title for a list.
 pub fn pick_title(list: FolderList) -> &'static str {
@@ -396,8 +397,8 @@ pub fn pick_title(list: FolderList) -> &'static str {
 }
 
 /// What a folder change to `list` did, in words: none when it changed nothing worth saying. A project folder says
-/// when Songs takes it up, as the tab's line does (review X1-1), and a sample folder that Sounds looks through it now,
-/// when it does (`scanning`, review X2-4).
+/// when Songs takes it up, as the tab's line does (review X1-1), a sample folder that Sounds looks through it now,
+/// when it does (`scanning`, review X2-4), and a MIDI folder when MIDI reads it (the 19 December 2026 review's ZL-1).
 pub fn folder_change_note(
     list: FolderList,
     added: bool,
@@ -420,6 +421,13 @@ pub fn folder_change_note(
         Ok(true) => Some(match (added, songs) {
             (true, false) if list == FolderList::Samples && scanning => {
                 format!("Added {folder}. Sounds is looking through it for new sounds: its row says how far it is.")
+            }
+            (true, false) if list == FolderList::Midi && scanning => {
+                format!("Added {folder}. MIDI is reading it: its row says how far it is.")
+            }
+            // Its page hasn't been opened yet, and reads every folder then.
+            (true, false) if list == FolderList::Midi => {
+                format!("Added {folder}. MIDI reads it when you open its page.")
             }
             (true, false) => format!("Added {folder}."),
             (true, true) => {
@@ -1493,7 +1501,7 @@ mod tests {
     #[test]
     fn folder_changes_are_said_plainly() {
         let samples = FolderList::Samples;
-        // A sample folder says Sounds looks through it now, when it does (review X2-4); a MIDI folder says no more.
+        // A sample folder says Sounds looks through it now, when it does (review X2-4).
         assert_eq!(
             folder_change_note(samples, true, r"E:\Songs", Ok(true), true).as_deref(),
             Some(r"Added E:\Songs. Sounds is looking through it for new sounds: its row says how far it is.")
@@ -1503,7 +1511,17 @@ mod tests {
             Some(r"Added E:\Songs.")
         );
         let midi = FolderList::Midi;
-        assert_eq!(folder_change_note(midi, true, r"E:\Packs", Ok(true), false).as_deref(), Some(r"Added E:\Packs."));
+        // A MIDI folder says when it's read: now, or as the page is first opened (the 19 December 2026 review's ZL-1).
+        assert_eq!(
+            folder_change_note(midi, true, r"E:\Packs", Ok(true), true).as_deref(),
+            Some(r"Added E:\Packs. MIDI is reading it: its row says how far it is.")
+        );
+        assert_eq!(
+            folder_change_note(midi, true, r"E:\Packs", Ok(true), false).as_deref(),
+            Some(r"Added E:\Packs. MIDI reads it when you open its page.")
+        );
+        let plugins = FolderList::Plugins;
+        assert_eq!(folder_change_note(plugins, true, r"E:\VST3", Ok(true), false).as_deref(), Some(r"Added E:\VST3."));
         assert_eq!(
             folder_change_note(samples, true, r"E:\Songs", Ok(false), false).as_deref(),
             Some(r"E:\Songs is already on the list.")

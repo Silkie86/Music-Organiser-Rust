@@ -265,6 +265,16 @@ impl Project {
     pub fn presets(&self) -> Vec<PresetBlob> {
         extract_presets(&self.doc, &self.names)
     }
+
+    /// [`Project::midi`], each clip with the track it's on.
+    pub fn midi_on_tracks(&self) -> Vec<(Option<OnTrack>, MidiClip)> {
+        midi_on_tracks(&self.doc, &self.names)
+    }
+
+    /// [`Project::presets`], each with the track it's on.
+    pub fn presets_on_tracks(&self) -> Vec<(Option<OnTrack>, PresetBlob)> {
+        presets_on_tracks(&self.doc, &self.names)
+    }
 }
 
 /// Reads what's in a Bitwig project. A file that isn't one is listed with what's wrong with it, not an error; only a
@@ -759,6 +769,18 @@ pub struct TrackNames {
     master: Option<ObjId>,
 }
 
+/// The track something in a project is on. Two tracks can have the same name (Bitwig names a track after its first
+/// device, so two Serum tracks are both "Serum"): the number says which one it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTrack {
+    /// The track's place among the project's tracks, from 0. It's the same for everything read from one [`Project`].
+    pub number: usize,
+    pub name: String,
+}
+
+/// What something that isn't on a track is said to be on.
+const NO_TRACK: &str = "Project";
+
 impl TrackNames {
     /// Names a track, or renames it in its place when it's named already.
     fn set(&mut self, t: ObjId, name: String) {
@@ -780,11 +802,12 @@ impl TrackNames {
         self.names.get(*self.at.get(&t)?).map(|(_, name)| name.as_str())
     }
 
-    /// The name of the track `o` is on, or "Project".
-    fn of(&self, doc: &Document, o: ObjId) -> &str {
-        doc.ancestor(o, |p, _| self.at.contains_key(&p))
-            .and_then(|t| self.names.get(*self.at.get(&t)?))
-            .map_or("Project", |(_, name)| name)
+    /// The track `o` is on, when it's on one.
+    fn track_of(&self, doc: &Document, o: ObjId) -> Option<OnTrack> {
+        let track = doc.ancestor(o, |p, _| self.at.contains_key(&p))?;
+        let number = *self.at.get(&track)?;
+        let (_, name) = self.names.get(number)?;
+        Some(OnTrack { number, name: name.clone() })
     }
 }
 
@@ -841,18 +864,23 @@ pub fn track_names(doc: &Document) -> TrackNames {
 /// decode cleanly. A muted note is left out, as in FL Studio's (MIDI has none); a muted clip is still one, as an FL
 /// pattern muted in the playlist is: a part you muted in the song is still a part.
 pub fn extract_midi(doc: &Document, names: &TrackNames) -> Vec<MidiClip> {
+    midi_on_tracks(doc, names).into_iter().map(|(_, clip)| clip).collect()
+}
+
+/// [`extract_midi`], each clip with the track it's on.
+fn midi_on_tracks(doc: &Document, names: &TrackNames) -> Vec<(Option<OnTrack>, MidiClip)> {
     if doc.root.is_none() || doc.body_error.is_some() {
         return Vec::new();
     }
     // Each clip's track and notes, in the order the clips are first reached.
-    let mut clips: Vec<(String, Vec<NoteEvent>)> = Vec::new();
+    let mut clips: Vec<(Option<OnTrack>, Vec<NoteEvent>)> = Vec::new();
     let mut clip_at: HashMap<ObjId, usize> = HashMap::new();
     for lane in ids(doc).filter(|&o| doc.obj(o).class == CLS_KEY_LANE) {
         let Some(pitch) = doc.obj(lane).num(F_PITCH) else { continue };
         let clip = doc.ancestor(lane, |_, a| a.class == CLS_CLIP).or(doc.obj(lane).parent.map(|(p, _)| p));
         let Some(clip) = clip else { continue };
         let at = *clip_at.entry(clip).or_insert_with(|| {
-            clips.push((names.of(doc, lane).to_owned(), Vec::new()));
+            clips.push((names.track_of(doc, lane), Vec::new()));
             clips.len() - 1
         });
         let Some((_, notes)) = clips.get_mut(at) else { continue };
@@ -879,16 +907,17 @@ pub fn extract_midi(doc: &Document, names: &TrackNames) -> Vec<MidiClip> {
 
     let mut out = Vec::new();
     let mut per_track: HashMap<String, u32> = HashMap::new();
-    for (track, mut notes) in clips {
+    for (on, mut notes) in clips {
         if notes.is_empty() {
             continue;
         }
+        let track = on.as_ref().map_or(NO_TRACK, |t| t.name.as_str());
         let n = per_track.entry(track.to_lowercase()).or_insert(0);
         *n += 1;
         let mut clip = MidiClip { name: format!("{track} {n}"), ppq: PPQ, ..MidiClip::default() };
         notes.sort_by_key(|x| (x.start, x.key));
-        clip.track(&track).extend(notes);
-        out.push(clip);
+        clip.track(track).extend(notes);
+        out.push((on, clip));
     }
     out
 }
@@ -916,6 +945,11 @@ fn zip_entries(doc: &Document) -> Option<Zip<'_>> {
 /// plugin), and says what its plugin is as its device does ([`device_kind`]). Read even from a file whose objects
 /// didn't all decode, as far as they did.
 pub fn extract_presets(doc: &Document, names: &TrackNames) -> Vec<PresetBlob> {
+    presets_on_tracks(doc, names).into_iter().map(|(_, preset)| preset).collect()
+}
+
+/// [`extract_presets`], each with the track it's on.
+fn presets_on_tracks(doc: &Document, names: &TrackNames) -> Vec<(Option<OnTrack>, PresetBlob)> {
     let Some(mut zip) = zip_entries(doc) else { return Vec::new() };
     // The device each state belongs to, by its file's name (letter case aside): the first that names it.
     let mut owners: HashMap<String, ObjId> = HashMap::new();
@@ -946,12 +980,13 @@ pub fn extract_presets(doc: &Document, names: &TrackNames) -> Vec<PresetBlob> {
             Some(&owner) => {
                 let o = doc.obj(owner);
                 let (plugin, preset) = (o.str(F_DEVICE_NAME), o.str(F_DEVICE_PRESET));
-                let track = names.of(doc, owner);
+                let on = names.track_of(doc, owner);
+                let track = on.as_ref().map_or(NO_TRACK, |t| t.name.as_str());
                 let shown =
                     if preset.is_empty() { format!("{track} - {plugin}") } else { format!("{track} - {preset}") };
-                PresetBlob { kind: device_kind(o), ..PresetBlob::new(&shown, plugin, ext, data) }
+                (on, PresetBlob { kind: device_kind(o), ..PresetBlob::new(&shown, plugin, ext, data) })
             }
-            None => PresetBlob::new(stem, "Unknown plugin", ext, data),
+            None => (None, PresetBlob::new(stem, "Unknown plugin", ext, data)),
         });
     }
     presets

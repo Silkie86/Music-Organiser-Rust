@@ -2213,7 +2213,10 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
-        crate::arrangement_play::for_song(&r.song.key);
+        crate::arrangement_play::for_song(mo_app::arrangement_play::PickedFor {
+            key: r.song.key.clone(),
+            saves: r.song.saves().chain(&r.song.copies).map(|s| s.id).collect(),
+        });
         crate::arrangement::show_song(app, Some(&r.song.latest.path), r.song.latest.file_missing);
     });
     READER.with(|slot| {

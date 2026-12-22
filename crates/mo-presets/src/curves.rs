@@ -183,13 +183,17 @@ pub const SHAPE_BEATS: f64 = 4.0;
 /// Goes up by one whenever this file finds other curves in the same saves (its filters and shapes; rule 7).
 const CURVES_VERSION: i64 = 2;
 
+/// Goes up by one whenever this file keeps something else of the same Bitwig curve files, so only those are read again
+/// and not every song. 1: whether the app wrote the file (22 Dec 2026).
+const CURVE_FILES: u32 = 1;
+
 /// What reads a save's curves: this file's version and its DAW reader's (for Bitwig, its clip or curve reader's and
 /// the decoder's, as the project reader's version follows it), so a change to any of them reads it again.
 fn read_version(path: &str) -> i64 {
     let reader = match SourceKind::of(path) {
         Some(SourceKind::FlKnobMoves) => mo_formats::fl::VERSION,
         Some(SourceKind::BitwigClip) => automation::VERSION * 1000 + bitwig::VERSION,
-        Some(SourceKind::BitwigCurve) => curve::VERSION * 1000 + bitwig::VERSION,
+        Some(SourceKind::BitwigCurve) => CURVE_FILES * 1_000_000 + curve::VERSION * 1000 + bitwig::VERSION,
         Some(SourceKind::PluginShape) if vital::is_shape_file(path) => vital::VERSION,
         Some(SourceKind::PluginShape) if duck::is_shape_file(path) => duck::VERSION,
         Some(SourceKind::PluginShape) => serum::VERSION,
@@ -358,7 +362,9 @@ pub fn found_in(path: &str, raw: Vec<u8>, modified: i64) -> Vec<Found> {
         } else if kind == Some(SourceKind::BitwigCurve) {
             let Some(c) = curve::read(raw) else { return Vec::new() };
             let points: Vec<(f64, f64, f64)> = c.points.iter().map(|p| (p.x, p.y, p.bend)).collect();
-            let source = place.source(SourceKind::BitwigCurve, &c.name, "", "", 0.0);
+            // A curve file has no device: that column says whether the app wrote the file ([`CurvesDb::curves`]).
+            let writer = if by_app(&c.creator) { CREATOR } else { "" };
+            let source = place.source(SourceKind::BitwigCurve, &c.name, writer, "", 0.0);
             found(shape(&points, 1.0), c.beat_length.unwrap_or(4.0), source).into_iter().collect()
         } else if kind == Some(SourceKind::PluginShape) {
             let shapes = if vital::is_shape_file(path) {
@@ -1075,15 +1081,21 @@ impl CurvesDb {
     }
 
     fn curves(&self, only: Option<&str>) -> Result<Vec<Curve>, CurvesError> {
+        // Every curve made in the editor (there are few): a file in Bitwig's library with the very same curve in it is
+        // one you saved there, so it's another place of that curve and not a second one in the list.
+        let made = self.made(None)?;
+        // Asked for one of them: its file is kept under the file's own shape.
+        let filed_as = only.and_then(|id| made.iter().find(|m| m.id == id)).map(|m| shape_id(&m.points));
+        let mut made_files: Vec<Vec<CurveSource>> = made.iter().map(|_| Vec::new()).collect();
         // The save's date from curve_reads, the kind and song from the path (rule 23). Without the points: they're
         // read once for each curve below, not for every place.
         let mut st = self.conn.prepare(
             "SELECT s.id, c.path, c.name, c.device, c.setting, c.at, c.length, c.shape, r.modified \
              FROM curve_places c JOIN curve_shapes s ON s.n = c.shape JOIN curve_reads r ON r.path = c.path \
-             WHERE ?1 IS NULL OR s.id = ?1 ORDER BY r.modified DESC, c.path, c.at",
+             WHERE ?1 IS NULL OR s.id = ?1 OR s.id = ?2 ORDER BY r.modified DESC, c.path, c.at",
         )?;
         type Row = (String, Option<SourceKind>, CurveSource, f64, i64);
-        let rows = st.query_map([only], |r| {
+        let rows = st.query_map(params![only, filed_as], |r| {
             let path: String = r.get(1)?;
             Ok((
                 r.get::<_, String>(0)?,
@@ -1102,44 +1114,67 @@ impl CurvesDb {
                 r.get::<_, i64>(7)?,
             ))
         })?;
-        let mut by_id: BTreeMap<String, Vec<(CurveSource, f64, Option<String>)>> = BTreeMap::new();
         let mut points_of = self.conn.prepare("SELECT points FROM curve_shapes WHERE n = ?1")?;
+        let mut points_of = |shape: i64| -> rusqlite::Result<Option<Vec<curve::CurvePoint>>> {
+            let text = points_of.query_row([shape], |r| text_at(r, 0)).optional()?.flatten();
+            Ok(text.as_deref().and_then(parse_points))
+        };
+        /// A place a curve was found, as it is there.
+        struct FoundAt {
+            source: CurveSource,
+            length: f64,
+            shape: i64,
+            /// A curve file the app itself wrote ([`save_to_bitwig`]).
+            by_app: bool,
+        }
+        let mut by_id: BTreeMap<String, Vec<FoundAt>> = BTreeMap::new();
         for row in rows {
             let (id, kind, mut source, length, shape): Row = row?;
             // A file of a kind a newer app reads is passed over.
             let Some(kind) = kind else { continue };
             source.kind = kind;
-            let found = by_id.entry(id).or_default();
-            // The curve's points are its newest place's: the first of its places here.
-            let points = if found.is_empty() {
-                points_of.query_row([shape], |r| text_at(r, 0)).optional()?.flatten()
-            } else {
-                None
-            };
-            found.push((source, length, points));
+            let mut wrote_it = false;
+            if kind == SourceKind::BitwigCurve {
+                wrote_it = by_app(&std::mem::take(&mut source.device));
+                if !made.is_empty()
+                    && let Some(points) = points_of(shape)?
+                    && let saved = made_id(&points, length)
+                    && let Some((_, files)) = made.iter().zip(&mut made_files).find(|(m, _)| m.id == saved)
+                {
+                    files.push(source);
+                    continue;
+                }
+            }
+            by_id.entry(id).or_default().push(FoundAt { source, length, shape, by_app: wrote_it });
         }
         let yours = self.yours(only)?;
-        let made = self.made(only)?;
-        let mut out: Vec<Curve> = by_id
-            .into_iter()
-            .filter_map(|(id, found)| {
-                let (first, length, points) = found.first()?;
-                let points = parse_points(points.as_deref()?)?;
-                let made = made_name(first);
-                let length_beats = *length;
-                let (name, hidden) = yours.get(&id).cloned().unwrap_or((None, false));
-                Some(Curve {
-                    name: name.unwrap_or(made),
-                    id,
-                    points,
-                    length_beats,
-                    hidden,
-                    sources: found.into_iter().map(|(s, _, _)| s).collect(),
-                })
-            })
-            .collect();
-        // The curves made in the editor: each its own curve, found in no file.
-        out.extend(made.into_iter().map(|m| {
+        let mut out: Vec<Curve> = Vec::new();
+        for (id, found) in by_id {
+            if only.is_some_and(|only| only != id) {
+                continue;
+            }
+            // The curve's name, length and points are its newest place's. A file the app wrote only decides them when
+            // the curve is nowhere else now: one saved to Bitwig at half speed has another name and twice the length,
+            // and the curve it was made from stays as it is.
+            let Some(first) = found.iter().find(|f| !f.by_app).or(found.first()) else { continue };
+            let Some(points) = points_of(first.shape)? else { continue };
+            let made = made_name(&first.source);
+            let length_beats = first.length;
+            let (name, hidden) = yours.get(&id).cloned().unwrap_or((None, false));
+            out.push(Curve {
+                name: name.unwrap_or(made),
+                id,
+                points,
+                length_beats,
+                hidden,
+                sources: found.into_iter().map(|f| f.source).collect(),
+            });
+        }
+        // The curves made in the editor, each its own curve, with the files of it you saved in Bitwig's library.
+        for (m, files) in made.into_iter().zip(made_files) {
+            if only.is_some_and(|only| only != m.id) {
+                continue;
+            }
             let (name, hidden) = yours.get(&m.id).cloned().unwrap_or((None, false));
             let source = CurveSource {
                 kind: SourceKind::Made,
@@ -1151,15 +1186,15 @@ impl CurvesDb {
                 at: 0.0,
                 modified: m.made,
             };
-            Curve {
+            out.push(Curve {
                 name: name.unwrap_or(m.name),
                 id: m.id,
                 points: m.points,
                 length_beats: m.length,
                 hidden,
-                sources: vec![source],
-            }
-        }));
+                sources: std::iter::once(source).chain(files).collect(),
+            });
+        }
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         Ok(out)
     }
@@ -1306,6 +1341,11 @@ fn parse_points(text: &str) -> Option<Vec<curve::CurvePoint>> {
 
 /// Who a curve file says made it, as Bitwig's browser shows it: the app's name.
 pub const CREATOR: &str = "DAWmate";
+
+/// Whether a curve file's creator is the app, under the name it has now or the one it had before.
+fn by_app(creator: &str) -> bool {
+    creator == CREATOR || creator == "Music Organiser"
+}
 
 /// `c` as a Bitwig curve file's bytes (`.bwcurve`), as [`file`] writes it: what a drag out of the plugin carries.
 pub fn curve_bytes(c: &Curve) -> Result<Vec<u8>, String> {
@@ -1629,6 +1669,59 @@ mod tests {
         );
         let old = CurvesDb::open_read_only(&dir.join(FILE_NAME)).unwrap();
         assert_eq!(old.list().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 21 Dec review's ZO#4: the file 'Save to Bitwig's curves' made at half speed took over the name and length
+    /// of the curve it was made from.
+    #[test]
+    fn a_curve_saved_to_bitwig_at_half_speed_leaves_its_original_as_it_was() {
+        let dir = temp_dir("half-speed");
+        let library = dir.join("Library");
+        let found = library_curve(&dir, "a.bwcurve", "Wobble", &[0.0, 1.0, 0.0, 1.0]);
+        let mut db = CurvesDb::open(&dir.join(FILE_NAME)).unwrap();
+        db.scan(std::slice::from_ref(&found), &Progress::default()).unwrap();
+        let wobble = db.list().unwrap().remove(0);
+        let saved = save_to_bitwig(&at_speed(&wobble, 0.5), &library).unwrap();
+        // The newest place of the shape, as a file saved after the song is.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&saved).unwrap().set_modified(later).unwrap();
+        let both = [found.clone(), saved.to_string_lossy().into_owned()];
+        db.scan(&both, &Progress::default()).unwrap();
+        let list = db.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].name.as_str(), list[0].length_beats, list[0].sources.len()), ("Wobble", 4.0, 2));
+        assert!(list[0].sources.iter().all(|s| s.device.is_empty()), "who wrote it isn't a device to show");
+        // Once it's nowhere else, the file is what there is.
+        db.scan(&both[1..], &Progress::default()).unwrap();
+        let list = db.list().unwrap();
+        assert_eq!((list[0].name.as_str(), list[0].length_beats), ("Wobble (half speed)", 8.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 21 Dec review's ZO#5: a curve made in the editor and then saved to Bitwig's curves was listed twice.
+    #[test]
+    fn a_made_curve_saved_to_bitwig_is_one_curve_in_both_places() {
+        let dir = temp_dir("made-and-saved");
+        let other = library_curve(&dir, "a.bwcurve", "Other", &[0.0, 1.0, 0.0]);
+        let mut db = CurvesDb::open(&dir.join(FILE_NAME)).unwrap();
+        // Bent, at a third of a bar and not to full height: nothing a file could keep only roughly is lost on the way.
+        let points = [p(0.0, 0.1, 0.0), p(1.0 / 3.0, 0.7, 0.3), p(1.0, 0.1, 0.0)];
+        let made = db.save_made("Riser", &points, 8.0, 5).unwrap();
+        let saved = save_to_bitwig(&made, &dir.join("Library")).unwrap().to_string_lossy().into_owned();
+        db.scan(&[other.clone(), saved.clone()], &Progress::default()).unwrap();
+        let list = db.list().unwrap();
+        assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Other", "Riser"]);
+        let kinds: Vec<SourceKind> = list[1].sources.iter().map(|s| s.kind).collect();
+        assert_eq!((list[1].id.as_str(), &kinds[..]), (&*made.id, &[SourceKind::Made, SourceKind::BitwigCurve][..]));
+        // Asked for on its own, or as it's renamed, it's the same.
+        assert_eq!(db.get(&made.id).unwrap().as_ref(), Some(&list[1]));
+        assert_eq!(db.rename(&made.id, "Mine").unwrap().unwrap().sources, list[1].sources);
+        assert_eq!(db.get(&list[0].id).unwrap().as_ref(), Some(&list[0]));
+        // The curve in the app taken away, the file in Bitwig's library is still found.
+        assert!(db.remove_made(&made.id).unwrap());
+        let list = db.list().unwrap();
+        assert_eq!((list.len(), list[1].name.as_str(), list[1].sources.len()), (2, "Riser", 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

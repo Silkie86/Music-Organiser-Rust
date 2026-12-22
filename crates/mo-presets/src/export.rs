@@ -2,6 +2,10 @@
 //! into `<export folder>\<song's save name>\Presets`, each named "Plugin - Name (Where).ext". Exporting again writes
 //! the same names over the last export, so exporting one plugin after another builds one folder without copies.
 //!
+//! Two saves can have the same name in different folders ("Demo.flp" in two project folders). A small text file in
+//! the folder ([`FROM_FILE`]) says which save it's for, so the second one gets a folder of its own ("Demo (2)") and
+//! never writes over the first one's presets.
+//!
 //! Each sound's name is worked out among all its save's sounds, so it's the same whichever of them are exported: the
 //! second of two "Serum" channels is "Serum 2.fxp" even when it's exported on its own, and never takes the first one's
 //! file (the C# app named only what was exported, so it did).
@@ -92,9 +96,83 @@ pub struct Exported {
     pub warning: Option<String>,
 }
 
-/// The folder a save's presets go to: `<root>\<save's name>\Presets`.
+/// The folder a save's presets go to: `<root>\<save's name>\Presets`, unless another save of the same name has it
+/// ([`own_folder`]).
 pub fn folder_for(export_root: &Path, save: &str) -> PathBuf {
-    export_root.join(names::safe_file_name(paths::stem(paths::file_name(save)))).join("Presets")
+    numbered_folder(export_root, save, 1)
+}
+
+/// The `n`th folder for saves of this name: `<save's name>\Presets`, then `<save's name> (2)\Presets`...
+fn numbered_folder(export_root: &Path, save: &str, n: usize) -> PathBuf {
+    let name = names::safe_file_name(paths::stem(paths::file_name(save)));
+    export_root.join(if n < 2 { name } else { format!("{name} ({n})") }).join("Presets")
+}
+
+/// The text file in an export folder that says which save its presets are from.
+pub const FROM_FILE: &str = "Exported from.txt";
+
+/// How many folders for saves of one name are looked through before giving up.
+const MOST_FOLDERS: usize = 1_000;
+
+/// Whether an export folder's note names this save. Its first line is the save's path; letter case doesn't count on
+/// Windows, as it doesn't there.
+fn is_from(note: &str, save: &str) -> bool {
+    let from = note.trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim();
+    if cfg!(windows) { from.to_lowercase() == save.trim().to_lowercase() } else { from == save.trim() }
+}
+
+/// Finds this save's own export folder and makes it: the one whose note ([`FROM_FILE`]) names the save, else the
+/// first one that's free, where the note is written. A folder that another save has is passed over, and so is one
+/// whose note can't be read.
+///
+/// A folder with no note was made before there were notes, so nothing says which save it's from: it's only taken
+/// when nothing in it would be replaced by something else ([`would_replace`]).
+///
+/// Gives the folder, and whether the note was written now.
+fn own_folder(chosen: &[(&PresetBlob, String)], save: &str, export_root: &Path) -> io::Result<(PathBuf, bool)> {
+    for n in 1..=MOST_FOLDERS {
+        let folder = numbered_folder(export_root, save, n);
+        std::fs::create_dir_all(&folder)?;
+        let note = folder.join(FROM_FILE);
+        match std::fs::read(&note) {
+            Ok(text) if is_from(&String::from_utf8_lossy(&text), save) => return Ok((folder, false)),
+            Ok(_) => continue,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+            Err(_) => {}
+        }
+        if would_replace(&folder, chosen) {
+            continue;
+        }
+        // Only ever a new file: when another export wrote its note here meanwhile, this folder is that one's.
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&note) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let text = format!(
+            "{save}\r\n\r\nThe presets here are from this song. Another song with the same name gets a folder of its \
+             own, so neither replaces the other's presets.\r\n"
+        );
+        if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&note);
+            return Err(e);
+        }
+        return Ok((folder, true));
+    }
+    Err(io::Error::other("there are too many export folders with this song's name"))
+}
+
+/// Whether writing these presets into `folder` would put one in the place of a file with other settings in it. One
+/// with the very same settings is no loss, nor is its Bitwig preset beside it, which is made from them.
+fn would_replace(folder: &Path, chosen: &[(&PresetBlob, String)]) -> bool {
+    chosen.iter().any(|(p, name)| match std::fs::read(folder.join(name)) {
+        Ok(there) => there != p.data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            folder.join(bitwig_name(name, &safe_extension(&p.extension))).exists()
+        }
+        Err(_) => true,
+    })
 }
 
 /// Writes presets for the save at `save` (its path, for the folder's name) into the export folder, each with a Bitwig
@@ -125,8 +203,7 @@ fn write_all(
     if chosen.is_empty() && !failed.is_empty() {
         return Err(io::Error::other(failed.join("; ")));
     }
-    let folder = folder_for(export_root, save);
-    std::fs::create_dir_all(&folder)?;
+    let (folder, noted_now) = own_folder(&chosen, save, export_root)?;
     let mut files = Vec::new();
     // Each template's file, read once for the whole export.
     let mut template_bytes: HashMap<PathBuf, Result<Vec<u8>, String>> = HashMap::new();
@@ -165,6 +242,10 @@ fn write_all(
         files.iter().filter_map(|f| std::fs::metadata(folder.join(f)).and_then(|m| m.modified()).ok()).max()
     {
         clear_half_written(&folder, now);
+    }
+    // Nothing of this save's went in, so the folder isn't its own: the note this export wrote goes again.
+    if files.is_empty() && noted_now {
+        let _ = std::fs::remove_file(folder.join(FROM_FILE));
     }
     if files.is_empty() && !failed.is_empty() {
         return Err(io::Error::other(failed.join("; ")));
