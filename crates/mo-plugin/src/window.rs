@@ -1208,12 +1208,11 @@ impl Shown {
         });
     }
 
-    /// A click on a MIDI part plays it as a loop with the app's SoundFont, at the DAW's tempo, through the track; a
-    /// click on the one playing stops it (the same rule as a sound's line, which has no waveform here).
     /// The DAW's knobs turned ([`crate::knobs`]): a list's line picked (and played) as a click on it would, the Sounds
-    /// like slider moved, a switch shown as it now is.
-    fn knobs(&self) {
-        let (knobs, panel) = (&self.instance.knobs, &self.panel);
+    /// like slider moved, a switch shown as it now is. While the DAW is exporting a line is picked and not played: the
+    /// song's own automation turns the knobs too, and a play here counts as a click by hand
+    /// ([`crate::audition::Player::set_exporting`]).
+    fn knobs(knobs: &crate::knobs::Knobs, panel: &Panel, player: &crate::audition::Player) {
         let lines = [
             (Knob::Sound, panel.get_sounds().row_count()),
             (Knob::Part, panel.get_parts().row_count()),
@@ -1223,7 +1222,7 @@ impl Shown {
             knobs.set_lines(knob, count);
         }
         let count = |knob| lines.iter().find(|(k, _)| *k == knob).map_or(0, |(_, n)| *n);
-        let player = &self.instance.player;
+        let plays = !player.exporting();
         for knob in knobs.turned() {
             let value = knobs.get(knob);
             let line = crate::knobs::line_at(value, count(knob)).and_then(|at| i32::try_from(at).ok());
@@ -1234,13 +1233,17 @@ impl Shown {
                     panel.set_picked(at);
                     panel.set_sounds_show_top(top(at));
                     panel.set_sounds_show_ask(panel.get_sounds_show_ask().wrapping_add(1));
-                    panel.invoke_play(at, 0.0);
+                    if plays {
+                        panel.invoke_play(at, 0.0);
+                    }
                 }
                 (Knob::Part, Some(at)) if at != panel.get_midi_picked() => {
                     panel.set_midi_picked(at);
                     panel.set_parts_show_top(top(at));
                     panel.set_parts_show_ask(panel.get_parts_show_ask().wrapping_add(1));
-                    panel.invoke_midi_play(at);
+                    if plays {
+                        panel.invoke_midi_play(at);
+                    }
                 }
                 (Knob::Preset, Some(at)) if at != panel.get_preset_picked() => {
                     panel.set_preset_picked(at);
@@ -1633,6 +1636,8 @@ impl Shown {
         }
     }
 
+    /// A click on a MIDI part plays it as a loop with the app's SoundFont, at the DAW's tempo, through the track; a
+    /// click on the one playing stops it (the same rule as a sound's line, which has no waveform here).
     fn fill_in_midi_play(&self) {
         let player = Arc::clone(&self.instance.player);
         let slots = Arc::clone(&self.slots);
@@ -2172,7 +2177,7 @@ impl Shown {
         self.panel.set_tree_narrow(size.width < TREE_NARROW);
         crate::widths::tick(&self.panel, &self.widths_seen);
         self.follow_tempo();
-        self.knobs();
+        Shown::knobs(&self.instance.knobs, &self.panel, &self.instance.player);
         if let Some(read) = take(&self.slots.library) {
             match read {
                 Read::Ready(library) => {
@@ -3874,6 +3879,38 @@ mod tests {
         pick_star(&panel, &lines, &knobs, at(11));
         assert_eq!((panel.get_picked(), panel.get_sounds_show_ask()), (0, 2));
         assert_eq!(lines.row_at(at(11)), None);
+    }
+
+    #[test]
+    fn a_knob_turned_in_an_export_picks_its_line_and_plays_nothing() {
+        use clack_plugin::events::event_types::ParamValueEvent;
+        use clack_plugin::events::{Pckn, io::EventBuffer};
+        let (panel, _window) = test_panel();
+        panel.set_sounds(ModelRc::new(VecModel::from(vec![SoundLine::default(); 3])));
+        panel.set_parts(ModelRc::new(VecModel::from(vec![crate::PartLine::default(); 3])));
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let told = Rc::clone(&played);
+        panel.on_play(move |row, _| told.borrow_mut().push((Knob::Sound, row)));
+        let told = Rc::clone(&played);
+        panel.on_midi_play(move |row| told.borrow_mut().push((Knob::Part, row)));
+        let (knobs, player) = (crate::knobs::Knobs::default(), crate::audition::Player::default());
+        // The DAW turns both, and the panel's timer runs.
+        let turned = |value: f64| {
+            let mut turns = EventBuffer::new();
+            for knob in [Knob::Sound, Knob::Part] {
+                let id = clack_plugin::utils::ClapId::new(knob as u32);
+                turns.push(&ParamValueEvent::new(0, id, Pckn::match_all(), value));
+            }
+            knobs.exchange(&turns.as_input(), &mut EventBuffer::new().as_output(), &player, None);
+            Shown::knobs(&knobs, &panel, &player);
+            (panel.get_picked(), panel.get_midi_picked(), played.take())
+        };
+        assert_eq!(turned(0.5), (1, 1, vec![(Knob::Sound, 1), (Knob::Part, 1)]));
+        // An export: the song's automation turns them. The lines follow, and nothing plays into the file.
+        player.set_exporting(true);
+        assert_eq!(turned(1.0), (2, 2, Vec::new()));
+        player.set_exporting(false);
+        assert_eq!(turned(0.0), (0, 0, vec![(Knob::Sound, 0), (Knob::Part, 0)]));
     }
 
     #[test]

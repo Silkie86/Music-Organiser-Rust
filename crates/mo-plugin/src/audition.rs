@@ -421,7 +421,8 @@ pub struct Song {
 
 /// What the panel asks the audio thread to do.
 pub enum Ask {
-    Play(Box<Voice>),
+    /// Plays this, picked by hand: the pick with this number ([`Player::set_exporting`] goes by it).
+    Play(Box<Voice>, u64),
     /// Plays this in place of the loop playing, from the same place in it ([`Player::swap_made`]). With nothing
     /// playing, the DAW stopped while it was made (or the loop was let go): it's kept for the DAW's next play in the
     /// old one's place, and never starts by itself ([`Playing::take_the_cue`]).
@@ -445,8 +446,9 @@ struct Counts {
     /// The number of the loop kept for the DAW's next play ([`Playing::cued`]); 0 for none. Written before the loop
     /// counts as ended, and cleared after it counts as playing again, so whoever sees one always sees the other.
     cued: AtomicU64,
-    /// The DAW is writing its song to a file, not playing it ([`Player::set_exporting`]).
-    exporting: AtomicBool,
+    /// While the DAW is writing its song to a file, as far as it has said: the number of the first pick made since it
+    /// said so. 0 while it plays live ([`Player::set_exporting`]).
+    exporting: AtomicU64,
     /// Where the sound playing is in its whole file ([`Voice::place`]), as an `f32`'s bits.
     place: AtomicU32,
     /// How many of the DAW's frames into its sound it is (for a sound played from memory, from that sound's start),
@@ -512,8 +514,8 @@ impl Playing {
         {
             self.waiting = Some(back);
         }
-        if self.counts.exporting.load(Ordering::Acquire) {
-            self.sit_out();
+        let since = self.counts.exporting.load(Ordering::Acquire);
+        if since != 0 && self.sit_out(since) {
             left.fill(0.0);
             right.fill(0.0);
             return;
@@ -529,7 +531,7 @@ impl Playing {
         // An ask is taken only while there's room to hand back the sound it replaces and the one cued.
         while self.waiting.is_none() && self.done.slots() >= 2 {
             match self.asks.pop() {
-                Ok(Ask::Play(voice)) => self.start(voice),
+                Ok(Ask::Play(voice, _)) => self.start(voice),
                 Ok(Ask::Swap(mut voice)) => match &self.now {
                     Some(old) => {
                         voice.take_place_of(old);
@@ -693,10 +695,12 @@ impl Playing {
         self.hand_back(gone);
     }
 
-    /// The DAW is writing its song to a file: nothing of the plugin's own may get into it. What plays ends as if the
-    /// DAW had stopped (a loop is kept for the DAW's next play), the song playing starts nothing, and what's picked
-    /// meanwhile goes back unplayed. Notes on end here even with no room to hand anything back.
-    fn sit_out(&mut self) {
+    /// The DAW is writing its song to a file, it said as pick `since` was next: nothing may start by itself in it. What
+    /// plays ends as if the DAW had stopped (a loop is kept for the DAW's next play), the song playing starts nothing, a
+    /// loop made again waits in the kept one's place, and a sound picked before the DAW said so goes back unplayed. Notes
+    /// on end here even with no room to hand anything back. Whether it's still so: a sound picked since is a click made
+    /// by hand, so it starts, and the DAW's word is let go ([`Player::set_exporting`]).
+    fn sit_out(&mut self, since: u64) -> bool {
         // Nothing is playing for the plugin: once it's over, the DAW's next play is a new one.
         self.was_playing = false;
         all_off(&mut self.sounding, &mut self.sent, 0);
@@ -705,7 +709,14 @@ impl Playing {
         }
         while self.waiting.is_none() && self.done.slots() >= 2 {
             match self.asks.pop() {
-                Ok(Ask::Play(voice) | Ask::SwapAt(voice, _)) => {
+                Ok(Ask::Play(voice, pick)) if pick >= since => {
+                    // Let go here, as the sound starts, and not by whoever hands it over: a block filled in between
+                    // would start the loop kept. If the DAW has just said it again, what it says now stands.
+                    let _ = self.counts.exporting.compare_exchange(since, 0, Ordering::AcqRel, Ordering::Acquire);
+                    self.start(voice);
+                    return false;
+                }
+                Ok(Ask::Play(voice, _) | Ask::SwapAt(voice, _)) => {
                     self.let_cue_go();
                     self.pass_by(voice);
                 }
@@ -715,6 +726,7 @@ impl Playing {
                 Err(_) => break,
             }
         }
+        true
     }
 
     /// The sound playing now ends (the DAW stopped, or it played to its end). A loop is cued, to play again when the
@@ -974,9 +986,20 @@ impl Player {
     }
 
     /// The DAW begins or ends writing its song to a file (an export, a bounce; the DAW says so on its main thread).
-    /// Meanwhile the plugin plays nothing: a loop it kept for the DAW's play would be mixed into the song.
+    /// Meanwhile nothing starts by itself: a loop kept for the DAW's play would be mixed into the song.
+    ///
+    /// A sound picked by hand from here on does play, and ends it as the DAW's word that it's over would. Nothing makes
+    /// a DAW give that word (a cancelled export, one told of late), and a plugin that waited for it would be silent till
+    /// it was loaded again. It stays on through the track's audio stopping and starting: a DAW may do both between
+    /// saying so and the export itself.
     pub fn set_exporting(&self, on: bool) {
-        self.counts.exporting.store(on, Ordering::Release);
+        let since = if on { self.picks.load(Ordering::Acquire) + 1 } else { 0 };
+        self.counts.exporting.store(since, Ordering::Release);
+    }
+
+    /// Whether the DAW is writing its song to a file, as far as it has said and nothing was picked by hand since.
+    pub fn exporting(&self) -> bool {
+        self.counts.exporting.load(Ordering::Acquire) != 0
     }
 
     /// Whether the Loop switch is on.
@@ -1320,7 +1343,7 @@ impl Player {
     /// made, so it's handed over here and now, on the panel's thread: how that went. It's the newest pick: a file
     /// still being read, or a loop still being made, for an older one doesn't start after it.
     pub fn play_shared(&self, audio: Arc<mo_audio::AudioData>, name: String, from: f64, till: Option<f64>) -> Played {
-        self.picks.fetch_add(1, Ordering::AcqRel);
+        let number = self.picks.fetch_add(1, Ordering::AcqRel) + 1;
         lock(&self.next).take();
         let rate = self.rate.load(Ordering::Acquire);
         if rate == 0 {
@@ -1328,7 +1351,7 @@ impl Player {
         }
         let voice = Voice::shared(audio, rate).till(till).starting(from);
         let mut shared = lock(&self.shared);
-        self.hand_over_shared(&mut shared, Box::new(voice), name, Ask::Play)
+        self.hand_over_shared(&mut shared, Box::new(voice), name, |voice| Ask::Play(voice, number))
     }
 
     /// Plays `audio` straight from memory in place of the `n`th sound handed over, itself played from memory and
@@ -1411,7 +1434,7 @@ impl Player {
         if self.picks.load(Ordering::Acquire) != number {
             return None;
         }
-        Some(self.hand_over_held(voice, name, if swap { Ask::Swap } else { Ask::Play }))
+        Some(self.hand_over_held(voice, name, |voice| if swap { Ask::Swap(voice) } else { Ask::Play(voice, number) }))
     }
 
     /// Hands `voice` to the audio thread with the ask `ask` makes of it. The hand-overs' lock ([`Player::shared`]) is
@@ -1500,7 +1523,14 @@ mod tests {
         /// In place of what plays, from its place, when `swap`.
         fn hand_over_as(&self, voice: Box<Voice>, name: String, swap: bool) -> Played {
             let _handing = lock(&self.shared);
-            self.hand_over_held(voice, name, if swap { Ask::Swap } else { Ask::Play })
+            let newest = self.picks.load(Ordering::Acquire);
+            self.hand_over_held(voice, name, |voice| if swap { Ask::Swap(voice) } else { Ask::Play(voice, newest) })
+        }
+
+        /// Clicked now, and handed over at once.
+        fn click(&self, voice: Box<Voice>, name: String) -> Played {
+            let number = self.picks.fetch_add(1, Ordering::AcqRel) + 1;
+            self.hand_over_pick(number, voice, name, false).expect("the newest pick")
         }
     }
 
@@ -2029,14 +2059,15 @@ mod tests {
         playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
         // The export starts the song: nothing of the plugin's plays or is sent.
         player.set_exporting(true);
+        assert!(player.exporting());
         (l, r) = (vec![9.0; 2], vec![9.0; 2]);
         for beat in 0..20 {
             playing.fill_in_song(&mut l, &mut r, song(true, f64::from(beat)));
             assert_eq!((&l, &r), (&vec![0.0; 2], &vec![0.0; 2]));
             assert!(playing.sent().is_empty());
         }
-        // Something clicked meanwhile isn't played, and more of them than the queue back has room for free nothing
-        // on the audio thread.
+        // Something picked before the DAW said so, and still being read then, isn't played; and more of them than the
+        // queue back has room for free nothing on the audio thread.
         for i in 0..20 {
             let hit = number(player.hand_over(voice(100), "hit".into()));
             playing.fill_in_song(&mut l, &mut r, song(true, f64::from(20 + i)));
@@ -2044,6 +2075,7 @@ mod tests {
             assert_eq!(player.stands(hit), Stands::Over, "the panel sees it's over");
         }
         assert_eq!(player.stands(n), Stands::Over, "a newer pick took its place");
+        assert!(player.exporting());
         // One still playing as an export begins ends there, its note with it, and is kept for the DAW's next play.
         player.set_exporting(false);
         let part = Voice::notes_only(4, &[(0.0, 1.0, 60, 1.0)], 4).always_looped();
@@ -2059,6 +2091,156 @@ mod tests {
         playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
         assert_eq!(player.stands(n), Stands::Plays);
         assert_eq!(playing.sent().len(), 1);
+    }
+
+    #[test]
+    fn a_daw_that_never_says_the_export_is_over_doesnt_silence_what_is_clicked() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let a_loop = |value: f32| Box::new(Voice::new(&[vec![value; 2]], 4, 4).looped());
+        let of = |value: f32| vec![value * LEVEL; 2];
+        let kept = number(player.click(a_loop(0.1), "loop".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(l, of(0.1));
+        // The DAW says it's exporting, and never that it's done: its play doesn't start the loop kept.
+        player.set_exporting(true);
+        for beat in 0..4 {
+            playing.fill_in_song(&mut l, &mut r, song(true, f64::from(beat)));
+            assert_eq!(l, of(0.0));
+        }
+        playing.fill_in_song(&mut l, &mut r, song(false, 4.0));
+        assert_eq!(player.stands(kept), Stands::Kept);
+        // A one-shot clicked plays, from its first block and with nothing of the loop kept, though the song plays.
+        let hit = number(player.click(Box::new(Voice::new(&[vec![0.5; 4]], 4, 4)), "hit".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 8.0));
+        assert_eq!((&l, &r), (&of(0.5), &of(0.5)));
+        assert_eq!((player.stands(hit), player.stands(kept)), (Stands::Plays, Stands::Over));
+        assert!(!player.exporting(), "the DAW's word is let go");
+        playing.fill_in_song(&mut l, &mut r, song(true, 9.0));
+        assert_eq!(l, of(0.5));
+        // From then on all is as before: a loop clicked is kept as the DAW stops, and starts with its next play.
+        let next = number(player.click(a_loop(0.2), "next".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 12.0));
+        assert_eq!(l, of(0.2));
+        playing.fill_in_song(&mut l, &mut r, song(false, 13.0));
+        assert_eq!((l.clone(), player.stands(next)), (of(0.0), Stands::Kept));
+        playing.fill_in_song(&mut l, &mut r, song(true, 16.0));
+        assert_eq!((l.clone(), player.stands(next)), (of(0.2), Stands::Plays));
+        // The next export is heard of as the first was: what plays ends, and nothing starts by itself.
+        player.set_exporting(true);
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!((l.clone(), player.stands(next)), (of(0.0), Stands::Kept));
+        // With the song stopped a click plays too, a play from memory as well (the Edit strip's).
+        let edit = in_memory(4, vec![0.4; 4], None);
+        let edit = number(player.play_shared(edit, "edit".into(), 0.0, None));
+        playing.fill_in_song(&mut l, &mut r, song(false, 0.0));
+        assert_eq!((l.clone(), player.stands(edit), player.exporting()), (of(0.4), Stands::Plays, false));
+    }
+
+    #[test]
+    fn only_a_click_made_since_ends_an_export_not_what_the_plugin_makes_again() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let part = |value: f32| Box::new(Voice::new(&[vec![value; 2]], 4, 4).always_looped());
+        player.click(part(0.1), "part".into());
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        player.set_exporting(true);
+        playing.fill_in_song(&mut l, &mut r, song(true, 1.0));
+        // The song's tempo changes in the export: the part is made again for it, a newer pick than the DAW's word, and
+        // waits in the kept one's place.
+        let again = player.picks.fetch_add(1, Ordering::AcqRel) + 1;
+        let again = number(player.hand_over_pick(again, part(0.3), "part".into(), true).unwrap());
+        playing.fill_in_song(&mut l, &mut r, song(true, 2.0));
+        assert_eq!((l.clone(), player.stands(again), player.exporting()), (vec![0.0; 2], Stands::Kept, true));
+        // Loop and Stop start nothing, so they end nothing either.
+        player.set_loop(true);
+        playing.fill_in_song(&mut l, &mut r, song(true, 3.0));
+        assert_eq!((l.clone(), player.exporting()), (vec![0.0; 2], true));
+        player.set_exporting(false);
+        playing.fill_in_song(&mut l, &mut r, song(false, 0.0));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(l, vec![0.3 * LEVEL; 2], "the one made again plays with the DAW's next play");
+        player.set_exporting(true);
+        player.stop();
+        playing.fill_in_song(&mut l, &mut r, song(true, 1.0));
+        assert_eq!((l, player.stands(again), player.exporting()), (vec![0.0; 2], Stands::Over, true));
+    }
+
+    #[test]
+    fn a_pick_still_being_made_as_an_export_begins_stays_out_of_it() {
+        let player = Arc::new(Player::default());
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        // Made on its own thread, once let go; how it went comes back.
+        let clicks = |value: f32, held: Option<std::sync::mpsc::Receiver<()>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let make: Made = Box::new(move || {
+                if let Some(held) = held {
+                    let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+                }
+                let audio =
+                    mo_audio::AudioData { sample_rate: 4, channels: vec![vec![value; 4]], ..Default::default() };
+                Ok((MadeLoop::Sound(audio), None))
+            });
+            player.play_made("part".into(), make, move |played| {
+                let _ = tx.send(played);
+            });
+            rx
+        };
+        let answer = |rx: std::sync::mpsc::Receiver<Played>| {
+            number(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap())
+        };
+        let (go, held) = std::sync::mpsc::channel();
+        let told = clicks(0.1, Some(held));
+        player.set_exporting(true);
+        go.send(()).unwrap();
+        let before = answer(told);
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!((l.clone(), player.stands(before)), (vec![0.0; 2], Stands::Over));
+        // One clicked during the export plays, from the bar it waits for as ever.
+        let since = answer(clicks(0.2, None));
+        playing.fill_in_song(&mut l, &mut r, song(true, 4.0));
+        assert_eq!((l.clone(), player.stands(since)), (vec![0.2 * LEVEL; 2], Stands::Plays));
+        // The DAW says it again (its next export) with another still being made: that one stays out too.
+        let (go, held) = std::sync::mpsc::channel();
+        let told = clicks(0.3, Some(held));
+        player.set_exporting(true);
+        go.send(()).unwrap();
+        let before = answer(told);
+        playing.fill_in_song(&mut l, &mut r, song(true, 8.0));
+        assert_eq!((l, player.stands(before), player.exporting()), (vec![0.0; 2], Stands::Over, true));
+    }
+
+    #[test]
+    fn a_click_plays_after_the_track_is_turned_off_and_on_in_an_export() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let a_loop = |value: f32| Box::new(Voice::new(&[vec![value; 2]], 4, 4).looped());
+        player.click(a_loop(0.1), "loop".into());
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        // A sound picked and still being read as the DAW says so and starts the track's audio afresh for the export: it
+        // stays out of the song.
+        let being_read = player.picks.fetch_add(1, Ordering::AcqRel) + 1;
+        player.set_exporting(true);
+        player.stop_all();
+        drop(playing);
+        assert_eq!(player.click(a_loop(0.3), "off".into()), Played::Not(NOT_STARTED.into()));
+        let mut playing = player.start(4);
+        let hit = player.hand_over_held(a_loop(0.4), "read".into(), |voice| Ask::Play(voice, being_read));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!((l.clone(), player.stands(number(hit))), (vec![0.0; 2], Stands::Over));
+        // A click plays, and is kept for the DAW's plays as ever.
+        let n = number(player.click(a_loop(0.2), "loop".into()));
+        for beat in [4.0, 8.0] {
+            playing.fill_in_song(&mut l, &mut r, song(true, beat));
+            assert_eq!((l.clone(), player.stands(n)), (vec![0.2 * LEVEL; 2], Stands::Plays));
+            playing.fill_in_song(&mut l, &mut r, song(false, beat));
+            assert_eq!((l.clone(), player.stands(n)), (vec![0.0; 2], Stands::Kept));
+        }
+        assert!(!player.exporting());
     }
 
     #[test]

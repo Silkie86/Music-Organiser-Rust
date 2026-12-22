@@ -647,8 +647,9 @@ impl PluginNotePortsImpl for MainThread<'_> {
     }
 }
 
-/// The DAW says when it writes its song to a file faster than it plays (an export, a bounce): the plugin is silent
-/// then ([`Player::set_exporting`]). An export made at the speed of the song isn't told apart from Play.
+/// The DAW says when it writes its song to a file faster than it plays (an export, a bounce): nothing starts by itself
+/// then ([`Player::set_exporting`]). An export made at the speed of the song isn't told apart from Play. CLAP doesn't say
+/// that a DAW must tell when it's over, so a sound picked by hand always plays.
 impl PluginRenderImpl for MainThread<'_> {
     fn has_hard_realtime_requirement(&self) -> bool {
         false
@@ -657,7 +658,11 @@ impl PluginRenderImpl for MainThread<'_> {
     fn set(&self, mode: RenderMode) -> Result<(), PluginError> {
         let exporting = mode == RenderMode::Offline;
         self.shared.instance.player.set_exporting(exporting);
-        let what = if exporting { "The DAW is exporting: nothing plays till it's done" } else { "The DAW plays live" };
+        let what = if exporting {
+            "The DAW is exporting: nothing starts by itself till it's done, or till a sound is picked"
+        } else {
+            "The DAW plays live"
+        };
         log::line("Audio", what);
         Ok(())
     }
