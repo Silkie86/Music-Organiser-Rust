@@ -1996,7 +1996,15 @@ fn backup_shots(
     save("backup-samples-away.png", USUAL)?;
     let (settings, overview) = page::sample(Sample::Trouble);
     page::show_overview(app, &overview, &settings, None, true);
-    save("backup-long-line.png", USUAL)?;
+    let cut = save("backup-long-line.png", USUAL)?;
+    // All of it on the mouse, which underlines it as it opens a list.
+    let (x, y) = LONG_LINE;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-long-line-tip.png", USUAL)? == cut {
+        return Err(format!("backup-long-line-tip.png: nothing at {x}, {y} shows the whole line").into());
+    }
+    hover(window, -1.0, -1.0);
 
     // The files behind a count, and the files gone from your folders.
     state(Sample::AtRest);
@@ -2077,6 +2085,8 @@ fn sample_song_view() -> mo_app::backup::SongView {
 /// On the Backup page: its Older versions' Remove, and the folder on the backup's own drive.
 const OLDER_REMOVE: (f32, f32) = (1353.0, 661.0);
 const SAME_DRIVE_LINE: (f32, f32) = (330.0, 627.0);
+/// And the line about a last backup that couldn't take everything.
+const LONG_LINE: (f32, f32) = (500.0, 164.0);
 
 /// Every place once more in a window as wide as Solomon's screen (3440 x 1369, the size of his F12 notes' pictures),
 /// saved as wide-<place>.png: a page that only looks right at 1440 across stretches its lines' columns a screen

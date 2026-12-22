@@ -6,7 +6,7 @@
 //
 // Words and numbers come from mo-app's `backup`, on `mo-ui`'s threads; nothing here asks a drive.
 import { Fit, ListBox, ListView } from "../list.slint";
-import { ActionKey, AppKeys, Caps, CloseButton, ColumnHead, CutText, EmptyState, Groove, HoverSense, Icons, InfoTip, ListLine, MenuButton, MenuItem, Meter, NoticeStrip, PageHeader, Panel, PanelDivider, ProgressLine, Seam, SearchBox, Segmented, SidePanel, Space, StateLamp, StudioButton, Theme, TickSquare, Tip, ToggleChip, Type, Well, Widths } from "../studio.slint";
+import { ActionKey, AppKeys, Caps, CloseButton, ColumnHead, CutText, EmptyState, Groove, HoverSense, Icons, InfoTip, LinkText, ListLine, MenuButton, MenuItem, Meter, NoticeStrip, PageHeader, Panel, PanelDivider, ProgressLine, Seam, SearchBox, Segmented, SidePanel, Space, StateLamp, StudioButton, Theme, TickSquare, Tip, ToggleChip, Type, Well, Widths } from "../studio.slint";
 
 // The card across the top.
 export struct BackupTop {
@@ -381,36 +381,21 @@ component TopLine inherits Rectangle {
     in property <bool> lists;
     callback clicked;
     height: 20px;
-    words := CutText {
-        x: 0;
-        y: 0;
+    if !root.lists: CutText {
         width: parent.width;
         height: parent.height;
-        own-mouse: !root.lists;
-        over: touch.has-hover && !touch.pressed;
-        anywhere: true;
+        own-mouse: true;
         live: true;
         text: root.text;
         color: root.tint;
         font-size: Type.body;
         vertical-alignment: center;
     }
-    // Underlined under the mouse, as `LinkText` is.
-    Rectangle {
+    if root.lists: LinkText {
         x: 0;
-        y: (parent.height + words.preferred-height) / 2 - 1px;
-        width: touch.width;
-        height: 1px;
-        background: touch.has-hover ? root.tint : transparent;
-    }
-    // Only as far as the words go.
-    touch := TouchArea {
-        x: 0;
-        y: 0;
-        width: min(words.preferred-width, parent.width);
-        height: parent.height;
-        enabled: root.lists;
-        mouse-cursor: pointer;
+        most: root.width;
+        text: root.text;
+        tint: root.tint;
         clicked => { root.clicked(); }
     }
 }

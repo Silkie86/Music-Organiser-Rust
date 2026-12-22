@@ -4,7 +4,7 @@
 import { AboutSlint } from "std-widgets.slint";
 import { Product } from "@product";
 import { Fit } from "../list.slint";
-import { Theme, CutText, AppKeys, Type, Space, StudioButton, SearchBox, HoverSense, InfoTip, Segmented, MenuChip, PageHeader, Caps, Well, Panel, TabBar, EmptyState, Dot, ToggleChip, FolderRow, WordBox, Icons, Tip } from "../studio.slint";
+import { Theme, CutText, AppKeys, Type, Space, StudioButton, SearchBox, HoverSense, InfoTip, Segmented, MenuChip, PageHeader, Caps, Well, Panel, TabBar, EmptyState, Dot, ToggleChip, MouseField, FolderRow, WordBox, Icons, Tip } from "../studio.slint";
 
 // One theme to pick, drawn as a little picture of it in its own colours.
 export struct ThemeCardInfo {
@@ -413,13 +413,13 @@ component ThemePicture inherits HoverSense {
         color: root.info.muted;
         font-size: Type.tiny;
     }
-    touch := TouchArea {
+    touch := MouseField {
         clicked => { root.picked(); }
     }
     // The theme's own words, on the mouse (Solomon, 24 Nov 2026: explanations in tooltips, not on the page).
     Tip {
         text: root.info.description;
-        hovering: root.hovered && !touch.pressed;
+        hovering: touch.resting;
         at-y: root.height + Space.xs;
     }
 }
