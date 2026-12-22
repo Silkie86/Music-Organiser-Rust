@@ -4983,7 +4983,7 @@ fn carry(app: &AppWindow, at: usize, spot: Spot) {
     let under_way = crate::drag::start(
         app,
         crate::drag::Drag {
-            make: Box::new(move || {
+            make: Box::new(move |_| {
                 let notes = part.notes(&mut None).map_err(|e| {
                     log::warning("MIDI", &format!("A dragged part's notes couldn't be read: {e}"));
                     format!("Its notes couldn't be read: {e}.")

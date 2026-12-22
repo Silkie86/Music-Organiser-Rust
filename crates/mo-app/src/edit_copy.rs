@@ -129,8 +129,20 @@ pub fn edit_to_keep(
     read_changed: Option<SystemTime>,
     edits: &[edit::Edit],
 ) -> Result<PathBuf, String> {
+    edit_to_drag(source, audio, read_changed, edits, &|| true)
+}
+
+/// [`edit_to_keep`] for a drag, which may be let go of while its copy is being made: once `wanted` says no, none is
+/// left behind (one made before stays, and is still given).
+pub fn edit_to_drag(
+    source: &Source,
+    audio: &mo_audio::AudioData,
+    read_changed: Option<SystemTime>,
+    edits: &[edit::Edit],
+    wanted: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
     let folder = crate::trim_copy::exports_now()?.join(FOLDER);
-    edit_in(source, audio, read_changed, edits, &folder)
+    edit_in(source, audio, read_changed, edits, &folder, wanted)
 }
 
 /// The file name of the copy of `source` with `edits`: its mark is of the part read (to the millisecond) and every
@@ -145,13 +157,14 @@ fn edit_text(source: &Source, edits: &[edit::Edit]) -> String {
     format!("{:?} {edits:?}", source.span.map(|(from, to)| (ms(from), ms(to))))
 }
 
-/// [`edit_to_keep`]'s work, with copies kept in `folder`.
+/// [`edit_to_drag`]'s work, with copies kept in `folder`.
 pub fn edit_in(
     source: &Source,
     audio: &mo_audio::AudioData,
     read_changed: Option<SystemTime>,
     edits: &[edit::Edit],
     folder: &Path,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     let original = &source.path;
     if edits.is_empty() {
@@ -172,11 +185,12 @@ pub fn edit_in(
     if there {
         return Ok(copy);
     }
+    still(wanted)?;
     let edited = edit::apply(audio, edits);
     if edited.is_empty() {
         return Err("The edits leave no sound to save.".to_owned());
     }
-    write_new(&edited, &copy, changed)?;
+    write_new(&edited, &copy, changed, wanted)?;
     Ok(copy)
 }
 
@@ -303,7 +317,7 @@ pub fn slices_in(
                 if slice.is_empty() {
                     return Err(format!("Slice {} has no sound in it.", i + 1));
                 }
-                write_new(&slice, &copy, changed)?;
+                write_new(&slice, &copy, changed, &|| true)?;
             }
         }
         made.push(copy);
@@ -346,17 +360,36 @@ fn unchanged_since(original: &Path, read_changed: Option<SystemTime>) -> Result<
 /// in the export folder set in Settings (looked up as trimmed copies look it up, at most every half minute:
 /// `crate::trim_copy::exports_now`); or why there's none. Reads the file: never on the window's thread.
 pub fn part_to_drag(original: &Path, from: f64, to: f64) -> Result<PathBuf, String> {
+    part_while(original, from, to, &|| true)
+}
+
+/// [`part_to_drag`] for a drag that may be let go of while its copy is being made: once `wanted` says no, none is left
+/// behind (one made before stays, and is still given). A press on the part that slips a few points starts a drag, and
+/// each slip left a copy, up to five minutes long, that nothing ever used (YD-2 of 19 Dec 2026).
+pub fn part_while(original: &Path, from: f64, to: f64, wanted: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     let folder = crate::trim_copy::exports_now()?.join(FOLDER);
-    part_in(original, from, to, &folder)
+    part_in(original, from, to, &folder, wanted)
+}
+
+/// Whether a copy is still wanted, asked before each long step of making it: the error only ends the work, as the
+/// drag it was for is over and nobody is told.
+fn still(wanted: &dyn Fn() -> bool) -> Result<(), String> {
+    if wanted() { Ok(()) } else { Err("The drag was let go of.".to_owned()) }
 }
 
 /// Copies are made one at a time: two drags of the same part (one let go of while its copy was still being made, and
 /// the next) would otherwise write the same file under the same name at once.
 static MAKING: Mutex<()> = Mutex::new(());
 
-/// [`part_to_drag`]'s work, with copies kept in `folder`. Only the part is read ([`mo_audio::read_span`]), however
+/// [`part_while`]'s work, with copies kept in `folder`. Only the part is read ([`mo_audio::read_span`]), however
 /// long the sound.
-pub fn part_in(original: &Path, from: f64, to: f64, folder: &Path) -> Result<PathBuf, String> {
+pub fn part_in(
+    original: &Path,
+    from: f64,
+    to: f64,
+    folder: &Path,
+    wanted: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
     let (from, to) = (from.min(to).max(0.0), from.max(to));
     if !from.is_finite() || !to.is_finite() || to - from < LEAST_PART_SECONDS {
         return Err("The part picked is too short to drag.".to_owned());
@@ -381,8 +414,9 @@ pub fn part_in(original: &Path, from: f64, to: f64, folder: &Path) -> Result<Pat
     if there {
         return Ok(copy);
     }
+    still(wanted)?;
     let part = read_part(original, from, to).map_err(|e| format!("Couldn't read {}: {e}", original.display()))?;
-    write_new(&part, &copy, changed)?;
+    write_new(&part, &copy, changed, wanted)?;
     Ok(copy)
 }
 
@@ -406,8 +440,14 @@ pub fn read_part(path: &Path, from: f64, to: f64) -> Result<mo_audio::AudioData,
 /// Writes `audio` to `copy` (its folder made if need be), dated `changed` (the original's date): 24-bit, or 32-bit
 /// float when it goes over full scale (so nothing is clipped). Written under a name of this program's own and then
 /// given its own ([`name_copy`]), so two programs making the same copy never write into one file, a half-made copy
-/// never takes the copy's name, and no copy is written over.
-fn write_new(audio: &mo_audio::AudioData, copy: &Path, changed: Option<SystemTime>) -> Result<(), String> {
+/// never takes the copy's name, and no copy is written over. One that isn't `wanted` any more never gets its name.
+fn write_new(
+    audio: &mo_audio::AudioData,
+    copy: &Path,
+    changed: Option<SystemTime>,
+    wanted: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    still(wanted)?;
     if let Some(folder) = copy.parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
     }
@@ -417,6 +457,7 @@ fn write_new(audio: &mo_audio::AudioData, copy: &Path, changed: Option<SystemTim
         .map_err(|e| e.to_string())
         .and_then(|()| check(&mine, audio))
         .and_then(|()| stamp(&mine, changed).map_err(|e| e.to_string()))
+        .and_then(|()| still(wanted))
         .and_then(|()| name_copy(&mine, copy).map_err(|e| e.to_string()));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&mine);
@@ -555,7 +596,7 @@ mod tests {
         let original = dir.join("Loop 128.wav");
         ramp(&original);
         let copies = dir.join("Edited sounds");
-        let copy = part_in(&original, 0.5, 0.25, &copies).unwrap();
+        let copy = part_in(&original, 0.5, 0.25, &copies, &|| true).unwrap();
         assert_eq!(copy.parent(), Some(copies.as_path()), "its folder made");
         let name = copy.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name, mo_sounds::trimmed::part_name(&original.to_string_lossy(), 0.25, 0.5));
@@ -567,7 +608,7 @@ mod tests {
         // Dated as its original, so it's fresh: dragged again, it's the same copy, not made again.
         std::fs::write(&copy, b"kept").unwrap();
         stamp(&copy, std::fs::metadata(&original).unwrap().modified().ok()).unwrap();
-        assert_eq!(part_in(&original, 0.25, 0.5, &copies).unwrap(), copy);
+        assert_eq!(part_in(&original, 0.25, 0.5, &copies, &|| true).unwrap(), copy);
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
         // Nothing half-made is left beside it.
         let names: Vec<String> = std::fs::read_dir(&copies)
@@ -578,16 +619,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // YD-2 of 19 Dec 2026: a press that slipped and was let go of at once left its copy behind for ever.
+    #[test]
+    fn a_drag_let_go_of_leaves_no_copy() {
+        use mo_audio::edit::Edit;
+        let dir = folder("let-go");
+        let original = dir.join("Loop 128.wav");
+        ramp(&original);
+        let copies = dir.join("Edited sounds");
+        let source = Source { path: original.clone(), span: None };
+        let ToEdit { audio, changed } = read_to_edit(&source).unwrap();
+        let edits = [Edit::Reverse(None)];
+        // Let go of before anything is made, and at every later moment it's asked.
+        for asked_most in 0..3 {
+            for a_part in [true, false] {
+                let asked = std::cell::Cell::new(0);
+                let wanted = || asked.replace(asked.get() + 1) < asked_most;
+                let made = if a_part {
+                    part_in(&original, 0.25, 0.5, &copies, &wanted)
+                } else {
+                    edit_in(&source, &audio, changed, &edits, &copies, &wanted)
+                };
+                assert!(made.is_err(), "{made:?}");
+                let left = std::fs::read_dir(&copies).map_or(0, Iterator::count);
+                assert_eq!(left, 0, "after {asked_most}: neither a copy nor a half-made one");
+            }
+        }
+        // One made before is given all the same, and stays.
+        let copy = part_in(&original, 0.25, 0.5, &copies, &|| true).unwrap();
+        assert_eq!(part_in(&original, 0.25, 0.5, &copies, &|| false).unwrap(), copy);
+        assert!(copy.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_part_too_short_or_past_the_end_or_of_no_file_is_refused() {
         let dir = folder("refused");
         let original = dir.join("Kick.wav");
         ramp(&original);
         let copies = dir.join("Edited sounds");
-        assert!(part_in(&original, 0.5, 0.505, &copies).is_err());
-        assert!(part_in(&original, 2.0, 3.0, &copies).unwrap_err().contains("past the end"));
-        assert!(part_in(&original, f64::NAN, 0.5, &copies).is_err());
-        assert!(part_in(&dir.join("gone.wav"), 0.1, 0.5, &copies).is_err());
+        assert!(part_in(&original, 0.5, 0.505, &copies, &|| true).is_err());
+        assert!(part_in(&original, 2.0, 3.0, &copies, &|| true).unwrap_err().contains("past the end"));
+        assert!(part_in(&original, f64::NAN, 0.5, &copies, &|| true).is_err());
+        assert!(part_in(&dir.join("gone.wav"), 0.1, 0.5, &copies, &|| true).is_err());
         assert!(!copies.exists(), "nothing made");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -615,7 +689,7 @@ mod tests {
         let dir = folder("loud");
         let original = dir.join("Loud.wav");
         mo_audio::write_wav(&original, &[vec![1.5; 1_000]], 1_000, 32).unwrap();
-        let copy = part_in(&original, 0.0, 0.5, &dir.join("Edited sounds")).unwrap();
+        let copy = part_in(&original, 0.0, 0.5, &dir.join("Edited sounds"), &|| true).unwrap();
         let part = mo_audio::read(&copy, 60.0).unwrap();
         assert!((part.channels[0][100] - 1.5).abs() < 1e-6, "not clipped");
         let _ = std::fs::remove_dir_all(&dir);
@@ -669,7 +743,7 @@ mod tests {
         assert_eq!(audio.len(), 1_000);
         let copies = dir.join("Edited sounds");
         let edits = [Edit::Reverse(None)];
-        let copy = edit_in(&source, &audio, changed, &edits, &copies).unwrap();
+        let copy = edit_in(&source, &audio, changed, &edits, &copies, &|| true).unwrap();
         assert_eq!(copy.parent(), Some(copies.as_path()), "its folder made");
         let name = copy.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("Loop 128 (edited "), "{name}");
@@ -681,25 +755,25 @@ mod tests {
         // The same edits again: the copy made before, as it is (not written again).
         std::fs::write(&copy, b"kept").unwrap();
         stamp(&copy, changed).unwrap();
-        assert_eq!(edit_in(&source, &audio, changed, &edits, &copies).unwrap(), copy);
+        assert_eq!(edit_in(&source, &audio, changed, &edits, &copies, &|| true).unwrap(), copy);
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
         // Other edits, or the same edits of a part: other copies.
-        let louder = edit_in(&source, &audio, changed, &[Edit::Normalise { peak_db: 0.0 }], &copies).unwrap();
+        let louder = edit_in(&source, &audio, changed, &[Edit::Normalise { peak_db: 0.0 }], &copies, &|| true).unwrap();
         assert_ne!(louder, copy);
         let part = Source { path: original.clone(), span: Some((0.25, 0.5)) };
         let part_audio = read_to_edit(&part).unwrap().audio;
         assert_eq!(part_audio.len(), 250);
-        let part_copy = edit_in(&part, &part_audio, changed, &edits, &copies).unwrap();
+        let part_copy = edit_in(&part, &part_audio, changed, &edits, &copies, &|| true).unwrap();
         assert!(part_copy != copy && part_copy != louder);
         assert_eq!(mo_audio::read(&part_copy, 60.0).unwrap().len(), 250);
         // A trim's copy is as long as the trim.
-        let trimmed = edit_in(&source, &audio, changed, &[Edit::Trim(Span::new(100, 300))], &copies).unwrap();
+        let trimmed = edit_in(&source, &audio, changed, &[Edit::Trim(Span::new(100, 300))], &copies, &|| true).unwrap();
         assert_eq!(mo_audio::read(&trimmed, 60.0).unwrap().len(), 200);
         // No edits: nothing to save.
-        assert!(edit_in(&source, &audio, changed, &[], &copies).is_err());
+        assert!(edit_in(&source, &audio, changed, &[], &copies, &|| true).is_err());
         // The file changed after it was read: no copy of the old sound under the new one's date.
         let earlier = changed.and_then(|c| c.checked_sub(std::time::Duration::from_secs(60)));
-        let stale = edit_in(&source, &audio, earlier, &[Edit::Reverse(Some(Span::new(0, 10)))], &copies);
+        let stale = edit_in(&source, &audio, earlier, &[Edit::Reverse(Some(Span::new(0, 10)))], &copies, &|| true);
         assert!(stale.as_ref().is_err_and(|e| e.contains("has changed")), "{stale:?}");
         // Nothing half made is left.
         let left: Vec<String> = std::fs::read_dir(&copies)
@@ -728,8 +802,8 @@ mod tests {
             stamp(&original, date(days)).unwrap();
             let ToEdit { audio, changed } = read_to_edit(&source).unwrap();
             let mut made = slices_in(&source, &audio, changed, "[]", &spans, &copies, &|_| {}).unwrap();
-            made.push(edit_in(&source, &audio, changed, &edits, &copies).unwrap());
-            made.push(part_in(&original, 0.25, 0.75, &copies).unwrap());
+            made.push(edit_in(&source, &audio, changed, &edits, &copies, &|| true).unwrap());
+            made.push(part_in(&original, 0.25, 0.75, &copies, &|| true).unwrap());
             made
         };
         let level = |copy: &PathBuf| mo_audio::read(copy, 60.0).unwrap().channels[0][250];

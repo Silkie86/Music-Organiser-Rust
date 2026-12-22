@@ -624,7 +624,7 @@ fn drag_out(app: &AppWindow, pick: mo_app::drag_out::Pick) {
     let under_way = crate::drag::start(
         app,
         crate::drag::Drag {
-            make: Box::new(move || {
+            make: Box::new(move |_| {
                 make()?.write(&std::env::temp_dir()).map_err(|e| format!("Couldn't write the MIDI file in Temp: {e}."))
             }),
             done: Box::new(|app, outcome| {

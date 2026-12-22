@@ -16,6 +16,7 @@
 //! and the same card.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mo_app::activity::Feed;
@@ -49,8 +50,9 @@ pub struct Drag {
     pub done: Done,
 }
 
-/// How a page makes what a drag carries (see [`Drag::make`]).
-pub type Make = Box<dyn FnOnce() -> Result<Payload, String> + Send>;
+/// How a page makes what a drag carries (see [`Drag::make`]). What it's given says whether that's still wanted: not
+/// once the drag has been let go of.
+pub type Make = Box<dyn FnOnce(&dyn Fn() -> bool) -> Result<Payload, String> + Send>;
 /// What a page does once its drag is over (see [`Drag::done`]).
 pub type Done = Box<dyn FnOnce(&AppWindow, Outcome)>;
 
@@ -60,6 +62,8 @@ struct Waiting {
     done: Done,
     /// The frames drawn when it started ([`crate::gpu::frames_drawn`]): any frame after that shows its thing dimmed.
     frames: u64,
+    /// What the drag carries is wanted for as long as this is here (`Make` is told so).
+    _wanted: Arc<()>,
 }
 
 /// The longest a drag waits for the frame that shows its thing dimmed, in case no frame comes (nothing else changed).
@@ -143,12 +147,15 @@ pub fn start(app: &AppWindow, drag: Drag) -> bool {
         (old.done)(app, Outcome::Cancelled);
     }
     let id = NEXT.with(|n| n.replace(n.get() + 1));
-    WAITING.with(|w| *w.borrow_mut() = Some(Waiting { id, done: drag.done, frames: crate::gpu::frames_drawn() }));
+    let wanted = Arc::new(());
+    let asked = Arc::downgrade(&wanted);
+    let waiting = Waiting { id, done: drag.done, frames: crate::gpu::frames_drawn(), _wanted: wanted };
+    WAITING.with(|w| *w.borrow_mut() = Some(waiting));
     let weak = app.as_weak();
     let make = drag.make;
     let started = mo_app::background::spawn("Drag out", move || {
         // A bug in the making is logged as a crash and ends the drag, rather than leaving it waiting for ever.
-        let made = mo_catch::catch_crash(std::panic::AssertUnwindSafe(make))
+        let made = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| make(&|| asked.strong_count() > 0)))
             .unwrap_or_else(|_| Err("Something went wrong making what's dragged.".to_owned()));
         let _ = weak.upgrade_in_event_loop(move |app| made_ready(&app, id, made));
     });
