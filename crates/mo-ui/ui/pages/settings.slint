@@ -414,7 +414,7 @@ component ThemePicture inherits HoverSense {
     // The theme's own words, on the mouse (Solomon, 24 Nov 2026: explanations in tooltips, not on the page).
     Tip {
         text: root.info.description;
-        hovering: root.hovered;
+        hovering: root.hovered && !touch.pressed;
         at-y: root.height + Space.xs;
     }
 }
@@ -841,14 +841,13 @@ component FoldersTab inherits VerticalLayout {
     }
 }
 
-// An action and its key: click the key to give it another.
-// An action and its key. A key that isn't the one it started with has a lit dot before it, and its Default button
-// stays in sight; the other lines show "No key" and "Default" only under the mouse or while listening, so the list
-// reads as actions and keys, not as three columns of buttons (the UX review of 10 Nov, C3).
+// An action and its key: click the key to give it another. A key that isn't the one it started with has a lit dot
+// before it, and its Default button stays in sight; the other lines show "No key" only under the mouse or while
+// listening, so the list reads as actions and keys, not as three columns of buttons (the UX review of 10 Nov, C3).
 component KeyLineRow inherits HoverSense {
     in property <KeyLineInfo> line;
     property <bool> listening: SettingsData.listening == root.line.id;
-    property <bool> pointed: self.hovered || no-key.hovered || default.hovered || root.listening;
+    property <bool> pointed: self.hovered || root.listening;
     height: 32px;
     border-radius: Theme.radius;
     background: self.pointed ? Theme.hover.transparentize(50%) : transparent;
@@ -865,7 +864,8 @@ component KeyLineRow inherits HoverSense {
             font-size: Type.body;
             vertical-alignment: center;
         }
-        default := HoverSense {
+        // Each button keeps its room while it's hidden, so the keys stay in one column.
+        Rectangle {
             horizontal-stretch: 0;
             width: default-button.min-width;
             default-button := StudioButton {
@@ -876,7 +876,7 @@ component KeyLineRow inherits HoverSense {
                 clicked => { SettingsData.default-key(root.line.id); }
             }
         }
-        no-key := HoverSense {
+        Rectangle {
             horizontal-stretch: 0;
             width: no-key-button.min-width;
             no-key-button := StudioButton {
@@ -1353,9 +1353,11 @@ export component SettingsPage inherits Rectangle {
             // Coming back to the Developer tab from a shorter tab, the page's height is still the other tab's for a
             // few frames, too short to be turned to where it was: until the Developer tab's own height comes, it's at
             // least tall enough for that place.
-            content-height: max(shown.preferred-height, self.restoring ? self.height - SettingsData.developer-scroll : 0px);
+            content-height: max(self.natural, self.restoring ? self.height - SettingsData.developer-scroll : 0px);
             property <bool> restoring;
-            property <length> natural: shown.preferred-height;
+            // To where the tab really ends, as SidePanel does: Slint measures what's inside an `if` or a `for` as if none
+            // of its lines wrapped, so with a DAW's facts on two lines the page stopped short of its last card.
+            property <length> natural: end.y;
             changed natural => {
                 self.restoring = false;
             }
@@ -1379,12 +1381,20 @@ export component SettingsPage inherits Rectangle {
                 self.content-y = self.tab == 4 ? SettingsData.developer-scroll : 0;
             }
             shown := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: list.width;
+                // With room to spare below `end`, as that same measure of it falls short: nothing gets squeezed.
+                height: self.preferred-height + 400px;
                 alignment: start;
                 if SettingsData.tab == 0: GeneralTab { }
                 if SettingsData.tab == 1: FoldersTab { }
                 if SettingsData.tab == 2: DawsTab { }
                 if SettingsData.tab == 3: ShortcutsTab { }
                 if SettingsData.tab == 4: DeveloperTab { }
+                end := Rectangle {
+                    height: 0px;
+                }
             }
         }
     }
