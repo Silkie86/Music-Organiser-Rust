@@ -163,15 +163,36 @@ pub fn shown(app: &AppWindow, arrangement: Option<Arc<Arrangement>>) {
         if SHOWN.load(Ordering::SeqCst) != shown {
             return;
         }
-        let voices = Arc::new(play::voices(&a));
+        // Always answered: Play may be waiting for it.
+        let voices = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| Arc::new(play::voices(&a))));
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                voices_matched(&app, shown, voices);
+            let Some(app) = weak.upgrade() else { return };
+            match voices {
+                Ok(voices) => voices_matched(&app, shown, voices),
+                Err(_) => not_matched(&app, shown),
             }
         });
     });
     if let Err(e) = started {
         log::warning("Arrangement", &format!("Couldn't match the song's instruments to sounds: {e}"));
+        not_matched(app, shown);
+    }
+}
+
+/// The instruments of the arrangement shown as `shown` couldn't be matched (the log says why): there's nothing to play,
+/// and a Play pressed meanwhile stops rather than waiting for ever.
+fn not_matched(app: &AppWindow, shown: u64) {
+    if SHOWN.load(Ordering::SeqCst) != shown {
+        return;
+    }
+    let waiting = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.voices = Some(Arc::default());
+        std::mem::take(&mut s.waiting)
+    });
+    show_voices(app);
+    if waiting {
+        stopped(app, Some("This song's MIDI couldn't be made ready to play.".into()));
     }
 }
 
@@ -371,7 +392,11 @@ fn start_at(app: &AppWindow, at: f64, from: f64) {
     let weak = app.as_weak();
     let started = background::spawn("Play the song's MIDI", move || {
         let wanted = move || ASKED.load(Ordering::SeqCst) == id;
-        let played = play_song(&a, &voices, &yours, at, found, chosen.as_deref(), id, &wanted);
+        // Always answered, so Play can't stay lit with nothing playing.
+        let played = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| {
+            play_song(&a, &voices, &yours, at, found, chosen.as_deref(), id, &wanted)
+        }))
+        .unwrap_or_else(|_| Err("Something went wrong making its sound.".into()));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
             if !wanted() {
