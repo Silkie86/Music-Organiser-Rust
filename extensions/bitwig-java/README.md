@@ -83,7 +83,7 @@ followed without restarting Bitwig. Reports already written in the first folder 
   and IDs, the Sampler and Note Transpose pitch, the popup browser, the settings, the remote controls, the last
   clicked parameter, parameter steps, origins and automation, the master recorder, the arranger (its timeline
   and clip launcher, the panel layout, the play start, the clip selected there and launcher clips' colours, for
-  `arrange`), the clips selected in the arranger and the clip launcher with their notes (for `notes`), where a file can go after each track (for `filetrack`) and Bitwig's
+  `arrange`), where a file can go after each track (for `filetrack`) and Bitwig's
   actions, the watch feed's parts (the notes each track plays, its level meters and the arranger's cue markers, each on its own), the command routes (the loopback's MIDI ports, the buttons the link made, and whether its own MIDI
   has come back, with how to set the loopback up when it hasn't), then whether the app can connect (port 19791)
   and whether the reports folder takes files. Each part
@@ -112,14 +112,6 @@ whether Bitwig's audio engine is on.) The rest is additions, which the app can i
 - `recorder` ✎ with `do`: `"start"`, `"stop"` or `"status"` (the default): Bitwig's master recorder, answering
   once it has started or stopped with `active` and `duration` (in milliseconds).
 - `selftest`: runs the self-check, writes it to the reports folder and answers with it, plus `file`.
-- `notes` (extension 3.15): the notes of the clips selected in Bitwig, for the Playground's Get chords from
-  Bitwig. It only reads, so it doesn't need changes allowed. The answer's `clips` has one entry for each clip
-  there is, the arranger's selected clip first, then the clip launcher's: `from` (`arranger` or `launcher`),
-  `track` (the name of its track), `onSelectedTrack` (whether that's Bitwig's selected track), `start` and
-  `length` (its loop, in beats), `cut` (true when it's longer than the 256 beats the link reads) and `notes`, by
-  start, then key, on every MIDI channel: `start` (beats from the clip's start, to the 16th note the link reads
-  it at), `length` (in beats), `key` and `velocity` (0 to 127). With no clip selected in either it fails: "No
-  clip is selected in Bitwig. Click your chord clip in the arranger or the clip launcher, then try again."
 - `arrange` ✎ with `track`, `slot` and `at` (optional, in beats): **an experiment** (extension 3.6), which only
   the live tests send. Bitwig's API can't put a clip on the arranger timeline, so the link copies a launcher
   clip and pastes it there, as a person would. Paste puts down whatever is on Bitwig's clipboard, which may be
@@ -228,8 +220,8 @@ whether Bitwig's audio engine is on.) The rest is additions, which the app can i
   (the app names each file it swaps in differently) rather than a fixed moment, before it launches.
 - From 3.16, `transport` says where Bitwig is playing, `stoptracks` stops tracks' launcher clips, and `clip` takes
   `replace` (swap a slot's clip for the file) and `launch`, for the Playground playing along with Bitwig.
-- From 3.15, `notes` answers with the notes of the clip selected in the arranger and in the clip launcher, for the
-  Playground's Get chords from Bitwig.
+- 3.15 to 3.33 had `notes` (the notes of the clips selected in the arranger and the clip launcher), for the
+  Playground's Get chords from Bitwig. No app sends it since the C# app was retired, so 3.34 took it out.
 - From 3.14, an effect after a pad's empty Sampler is one Bitwig calls `audio-effect`, as well as `audio_to_audio`.
   The 2026-10-19 live run showed Bitwig 6.1.5 calling devices `instrument` and `note-effect`, not the
   `note_to_audio` the link was written for, so a pad with an effect after its Sampler would have counted as taken.
@@ -272,6 +264,15 @@ press never runs the command, except a late `button` press, whose command Bitwig
 hears of it. `hello` says `loopback`:
 whether the link's own MIDI has come back, from the message it sends itself as Bitwig starts it and each time
 the app connects.
+
+New in 3.34: a kit (or a loop's slices) keeps to its own Drum Machine when something else is clicked in Bitwig while it
+loads. The link only sees the pads of the selected device, so `pads` could name another Drum Machine's pads, put samples
+on its free ones, or say pads failed that had their sample. It now looks at each step whether the kit's Drum Machine is
+still the selected device, goes back to it when it isn't, and answers `unsure` when it can't. Pads that keep arriving
+are waited for (up to 20 seconds in all) instead of 5 seconds for the whole kit. Stopping a part or an audition works
+after Save As too: `deleteclip`, `deletetrack` and `stoptracks` kept to a project (`onlyIn`) go by what the app put in
+there, by its ID, not by the project's name alone, and a song's looped bars go back as they were. `notes` is gone: for it, Bitwig told the
+extension every note of each clip selected, and nothing asked for them.
 
 New in 3.33: four small things from the 19 Nov review. The reports find the data folder the installer started on a
 new PC (LK-2, see Reports above). A swap (`insert` at `replace` with a file) only counts the device still at the same
@@ -376,7 +377,7 @@ what the feed costs with many tracks.
 - `LinkTest`: every scenario of the script's tests (`../bitwig/test/link.test.js`), under the same names, plus
   two apps at once and a connection that breaks.
 - `NewerApiTest`: link version 3's additions: track IDs, remote controls' `steps`, `stepNames`, `origin` and
-  `automated`, `clicked`, `recorder` and `notes` (with the stand-in's cursor clips and their note grids).
+  `automated`, `clicked` and `recorder`.
 - `ArrangerTest`: the `arrange` experiment, with the stand-in's arranger, clipboard and focused panel (copy and
   paste work in the panel in front, and carry the clip's colour): a clip copied into the arranger at bar 5 in
   its marking colour, the Arrange layout switched to and a hidden clip launcher and timeline shown, the

@@ -1,5 +1,5 @@
 //! A stand-in for the DAWmate link in Bitwig, for tests: no test reaches a real Bitwig (rule 11). It listens
-//! on a free port on this computer, greets each connection as extension 3.33 does, and answers `hello`, `newtrack`,
+//! on a free port on this computer, greets each connection as extension 3.34 does, and answers `hello`, `newtrack`,
 //! `insert`, `pads`, `clip`, `selectedtrack`, `transport`, `watch`, `stoptracks`, `deleteclip` and `deletetrack` the way the extension does, in its words (`extensions/bitwig-java`'s `Link.java`), on a made-up project:
 //! the C# app's stand-in's, "Night Drive", with Drums, Kick, Bass and Master. It handles one request at a time,
 //! whichever connection it came on, as the extension makes changes one at a time.
@@ -186,6 +186,9 @@ pub struct World {
     /// Brings another project to the front part way through the next request with this command, as if someone
     /// brought their own to the front just after the change began: (command, the project).
     pub switch_during: Option<(String, String)>,
+    /// The project [`World::switch_during`] brought to the front: the tracks shown stay the ones of the song before it,
+    /// but the app's clips and tracks aren't in it.
+    pub elsewhere: Option<String>,
     /// Whether a record job cut off by another project drops what it had changed, as an extension before 3.32 did
     /// (its answer then has no `putBackLater`).
     pub drops_put_back: bool,
@@ -205,6 +208,9 @@ pub struct World {
     /// Brings this project to the front once the next kit's samples are on their pads, before they're named: the link
     /// stops there, with the samples in.
     pub switch_while_filling: Option<String>,
+    /// Something else is clicked in Bitwig while the next kit goes in, and the link can't go back to its Drum Machine
+    /// (extension 3.34).
+    pub clicked_away: Option<ClickedAway>,
     /// Whether the link answers before Bitwig has named a device it added (its name "" in the answer).
     pub unnamed_devices: bool,
     /// Whether Bitwig is too slow to show a Drum Machine's pads to the link, which waits 5 seconds for them when it's
@@ -309,6 +315,9 @@ pub struct FakeTransport {
     pub play_start: f64,
 }
 
+/// From this version a stop or take-out of an audition finds it in a project saved under another name since.
+const NEW_NAME_FROM: &str = "3.34";
+
 /// What the link keeps while an audition clip plays with a song's bars ([`World::song_loop`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeSongLoop {
@@ -321,14 +330,14 @@ pub struct FakeSongLoop {
 }
 
 impl Default for World {
-    /// "Night Drive" open, changes allowed, extension 3.33 answering on Bitwig 6.1.5, and the C# stand-in's tracks:
+    /// "Night Drive" open, changes allowed, extension 3.34 answering on Bitwig 6.1.5, and the C# stand-in's tracks:
     /// Drums (a group), Kick (audio, with EQ+), Bass (an instrument: Serum, then a Compressor, selected) and the
     /// Master (with a Peak Limiter). The arranger's loop is off, over the first 4 bars, and Play starts at the start.
     /// 120 BPM in 4/4, with nothing recorded into the arranger.
     fn default() -> World {
         let hello = json!({
             "link": 3, "product": "Bitwig Studio", "version": "6.1.5", "api": 23, "platform": "WINDOWS",
-            "port": PORT, "engine": true, "onlyIn": true, "runtime": "java", "extension": "3.33", "loopback": true,
+            "port": PORT, "engine": true, "onlyIn": true, "runtime": "java", "extension": "3.34", "loopback": true,
             "songLoop": true, "watch": WATCH_SECTIONS,
         });
         let mut serum = FakeDevice::new("Serum", "instrument");
@@ -362,6 +371,7 @@ impl Default for World {
             hang_up_on: Vec::new(),
             late: Vec::new(),
             switch_during: None,
+            elsewhere: None,
             drops_put_back: false,
             select_on: None,
             no_sample_names: false,
@@ -371,6 +381,7 @@ impl Default for World {
             switch_while_filling: None,
             unnamed_devices: false,
             slow_pads: false,
+            clicked_away: None,
             before_answer: Vec::new(),
             requests: Vec::new(),
             playing: false,
@@ -484,6 +495,15 @@ impl FakeDevice {
     }
 }
 
+/// When something else is clicked in Bitwig while a kit goes in ([`World::clicked_away`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickedAway {
+    /// Before its samples are dropped: nothing goes on any pad.
+    BeforeTheSamples,
+    /// While they load: they go on, but the link can't look at the pads any more, nor name them.
+    AfterTheSamples,
+}
+
 /// One of a Drum Machine's pads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FakePad {
@@ -566,6 +586,8 @@ impl World {
             ) => true,
             _ => return Err(format!("Unknown command: {}", js(cmd))),
         };
+        let renamed = self.under_its_new_name(map);
+        let map = renamed.as_ref().unwrap_or(map);
         self.check_allowed(map, changes)?;
         if let Some(select) = self.select_on.as_mut()
             && cmd.and_then(Value::as_str) == Some(select.command.as_str())
@@ -616,6 +638,38 @@ impl World {
         }
     }
 
+    /// As the link's `followNewName` (3.34): a stop or take-out of an audition's clip or track, kept to a project that
+    /// was saved under another name since, kept to its new name instead: what it names is in the project open, under the
+    /// name it came in with. None for any other request.
+    fn under_its_new_name(&self, request: &Map<String, Value>) -> Option<Map<String, Value>> {
+        let only = request.get("onlyIn").and_then(Value::as_str)?;
+        let elsewhere = self.elsewhere.as_ref() == Some(&self.project);
+        if only == self.project || elsewhere || !Hello::from_json(&self.greeting()).at_least(NEW_NAME_FROM) {
+            return None;
+        }
+        let track = |id: &Value| self.tracks.iter().find(|t| id.as_str() == Some(t.id.as_str()));
+        let audition_track =
+            |id: &Value| track(id).is_some_and(|t| self.audition_tracks.contains(&(t.id.clone(), t.name.clone())));
+        let here = match request.get("cmd").and_then(Value::as_str)? {
+            "deleteclip" => {
+                let slot = request.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok())?;
+                let (id, clip) = track(request.get("trackId")?).and_then(|t| Some((&t.id, t.clips.get(slot)?)))?;
+                self.auditions.iter().any(|(t, s, name)| t == id && *s == slot && name == sample_name(clip))
+            }
+            "deletetrack" => audition_track(request.get("trackId")?),
+            "stoptracks" => {
+                let ids = request.get("trackIds").and_then(Value::as_array)?;
+                !ids.is_empty() && ids.iter().all(audition_track)
+            }
+            _ => false,
+        };
+        here.then(|| {
+            let mut request = request.clone();
+            request.insert("onlyIn".into(), self.project.as_str().into());
+            request
+        })
+    }
+
     /// Refuses a request that may not go ahead now: one kept to another project than the one open (`onlyIn`, which
     /// only a link that says it honours it does), or a change while changes are off.
     fn check_allowed(&self, request: &Map<String, Value>, changes: bool) -> Result<(), String> {
@@ -644,6 +698,7 @@ impl World {
         if self.switch_during.as_ref().is_some_and(|(c, _)| c == cmd)
             && let Some((_, project)) = self.switch_during.take()
         {
+            self.elsewhere = Some(project.clone());
             self.project = project;
         }
         self.check_allowed(request, true)
@@ -1020,6 +1075,7 @@ impl World {
         if self.switch_during.as_ref().is_some_and(|(cmd, _)| cmd == "record")
             && let Some((_, project)) = self.switch_during.take()
         {
+            self.elsewhere = Some(project.clone());
             self.project = project;
             say("decided", "abandoned".into());
             say("after", json!({ "checked": false, "restoreFailed": null }));
@@ -1441,6 +1497,10 @@ impl World {
                 (track, device)
             }
         };
+        let clicked_away = self.clicked_away.take();
+        if clicked_away == Some(ClickedAway::BeforeTheSamples) {
+            return Err(super::send::OTHER_DEVICE.into());
+        }
         let loads: Vec<bool> = pads.iter().map(|&(_, path, _)| self.loads(path)).collect();
         let (mut filled, mut replaced, mut skipped, mut failed, mut taken) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1480,6 +1540,14 @@ impl World {
             self.project = project;
         }
         self.check_allowed(request, true)?;
+        // The link sees another device's pads by now, or none: it can't tell how the samples went, and names no pad.
+        if clicked_away == Some(ClickedAway::AfterTheSamples) {
+            let mut unsure = [filled, failed].concat();
+            unsure.sort_unstable();
+            return Ok(
+                json!({ "filled": [], "replaced": [], "skipped": skipped, "failed": [], "taken": taken, "unsure": unsure }),
+            );
+        }
         let machine = self.pads_of(track, device)?;
         for &(note, _, name) in &pads {
             if let Some(pad) = machine.get_mut(&note).filter(|_| !name.is_empty() && filled.contains(&note)) {

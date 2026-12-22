@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use mo_dawlink::bitwig::fake::{CHANGES_OFF, FakeBitwig, FakeDevice, World};
+use mo_dawlink::bitwig::fake::{CHANGES_OFF, ClickedAway, FakeBitwig, FakeDevice, World};
 use mo_dawlink::bitwig::{
     DRUM_MACHINE_KEY, DeviceId, Error, KIT_FAILED, KitSound, KitTarget, Mark, PART_FAILED, PART_IN, Pad, PadContents,
     SOUND_FAILED, SOUND_PLACE, SongLoop, drum_machine, kit_name, kit_pads, note_name, sending_kit, sending_part,
@@ -510,6 +510,43 @@ fn a_kit_stopped_after_its_sounds_went_on_says_they_may_be_there() {
         "The sounds may not be on the Drum Machine selected in Bitwig: Bitwig has \"Other Song\" open, not \"Night \
          Drive\", so the link stopped before changing anything there."
     );
+}
+
+#[test]
+fn a_click_elsewhere_while_a_kit_goes_in_isnt_told_as_sounds_that_didnt_load() {
+    let dir = fixtures("dawlink-kit-clicked-away");
+    let pads = kit_pads(&[
+        kit_sound("Kick", "Kick", &sound(&dir, "BD 01.wav")),
+        kit_sound("Snare", "Snare", &sound(&dir, "SD 02.wav")),
+    ]);
+    let target = KitTarget::NewDrumMachine(DeviceId::DRUM_MACHINE);
+    // While the samples load: they're on their pads, but the link couldn't look.
+    let bitwig = with(|w| w.clicked_away = Some(ClickedAway::AfterTheSamples));
+    let kit = bitwig.bitwig().send_kit("Kit #15", &pads, target).unwrap();
+    assert!(kit.drum_machine && !kit.went_in() && kit.failed.is_empty() && kit.filled.is_empty());
+    assert_eq!(kit.title(), "Kit #15 didn't go in cleanly");
+    assert_eq!(
+        kit.detail(),
+        "Another device was selected in Bitwig while the sounds loaded, so their pads couldn't be checked or named. The \
+         sounds should be on them."
+    );
+    // The same on the Drum Machine selected in Bitwig.
+    bitwig.world().clicked_away = Some(ClickedAway::AfterTheSamples);
+    let crash = [Pad { note: 49, path: text(&sound(&dir, "Crash.wav")), name: "Cymbal".into() }];
+    let kit = bitwig.bitwig().send_kit("Kit #16", &crash, KitTarget::Selected).unwrap();
+    assert_eq!(kit.title(), "Kit #16 didn't go in cleanly");
+
+    // Before they were dropped: nothing went on a pad, and the words say so.
+    bitwig.world().clicked_away = Some(ClickedAway::BeforeTheSamples);
+    let kit = bitwig.bitwig().send_kit("Kit #17", &pads, target).unwrap();
+    assert_eq!((kit.title().as_str(), notes(&kit.failed)), ("Kit #17 didn't go into Bitwig", vec![36, 38]));
+    assert_eq!(
+        kit.detail(),
+        "Another device was selected in Bitwig before the sounds were on their way, so none went on the new Drum Machine."
+    );
+    bitwig.world().clicked_away = Some(ClickedAway::BeforeTheSamples);
+    let refused = bitwig.bitwig().send_kit("Kit #18", &crash, KitTarget::Selected).unwrap_err();
+    assert!(refused.to_string().ends_with("Select the Drum Machine and send the kit again."), "{refused}");
 }
 
 #[test]
