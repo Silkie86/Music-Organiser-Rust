@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::automation::{
     FlAutomation, FlControl, FlPoint, MixerSettings, OnOff, TARGET_INSERT_PAN, TARGET_INSERT_VOLUME,
-    TARGET_SLOT_ON_OFF, automation_points, place_automation, place_edit_events,
+    TARGET_SLOT_ON_OFF, automation_points, has_shaped_lines, place_automation, place_edit_events,
 };
 use super::events::*;
 use super::notes;
@@ -229,6 +229,8 @@ pub struct FlInsert {
     pub fader: Option<i32>,
     /// FL's pan value, when the file says: 0 is the centre.
     pub pan: Option<i32>,
+    /// Muted in FL's mixer (its light is off), so nothing sounds through it.
+    pub muted: bool,
 }
 
 /// A mixer insert's fader where FL leaves it.
@@ -240,6 +242,10 @@ impl FlInsert {
         self.fader.is_some_and(|f| f != INSERT_FADER_DEFAULT) || self.pan.is_some_and(|p| p != 0)
     }
 }
+
+/// In an insert's flags (event 236, the u32 at 4): set while the insert's light is on. FL 25.2.5 clears it on the muted
+/// insert of the recipe saves (05: 0x44, beside 0x4C on the others and 0x0C on the master).
+const INSERT_ON: u32 = 0x08;
 
 /// An FL project's song.
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +273,13 @@ pub struct FlSong {
     pub muted_tracks: Vec<FlTrack>,
     /// Each automation clip's own curve by its channel, in beats from the clip's start, before it's placed.
     pub curves: BTreeMap<u32, Vec<FlPoint>>,
+    /// The automation clips playing a line that isn't a plain straight one in FL (bent by its tension, or of another
+    /// kind: stepped, say), by name: their points are read, but they're joined by straight lines
+    /// (`automation::has_shaped_lines`). Not those that switch something on and off, which jump here too.
+    pub shaped_lines: Vec<String>,
+    /// The playlist holds something this app couldn't read ([`PLAYLIST_UNREAD`], which [`notes::trouble`] says): the
+    /// patterns are laid out one after another, and what the song really plays isn't known.
+    pub playlist_unread: bool,
     /// Said when the song places more notes ([`TOO_MANY_NOTES`]) or automation points ([`TOO_MANY_POINTS`]) than can
     /// be held: those up to there are kept.
     pub warning: Option<&'static str>,
@@ -406,20 +419,72 @@ fn item_offset(d: &[u8], at: usize) -> f64 {
     if i > 0 && i < 1_000_000_000 { i as f64 } else { 0.0 }
 }
 
-/// The clips in a playlist event. FL 9 onwards writes 32-byte items (60 from FL 21, 80 from FL 25, 88 from FL 26):
-/// u32 position, u16 pattern base (20480), u16 item index, u32 length, u16 slot at 12, u16 flags at 18 (0x2000 is
-/// muted), start offset at 24; from FL 21, an audio clip's fade in at 36 and fade out at 44 ([`item_fade`]). FL 9 and
-/// FL 6 to 8 lay theirs out differently (below). Older layouts aren't read.
-pub(super) fn playlist_items(d: &[u8]) -> Vec<PlaylistItem> {
-    let mut items = Vec::new();
-    for size in [88, 80, 60, 32] {
-        if d.is_empty() || !d.len().is_multiple_of(size) {
-            continue;
+/// What a playlist event holds, as far as it could be read.
+#[derive(Debug, Default)]
+pub(super) struct PlaylistItems {
+    pub items: Vec<PlaylistItem>,
+    /// It holds something, but laid out as no FL Studio this app knows does, so nothing of it was read. Not the same as
+    /// an empty playlist: what the song plays isn't known.
+    pub unread: bool,
+    /// Some of its clips are damaged (or it's cut short), so those are left out (rule 9: read on, with a warning).
+    pub damaged: bool,
+}
+
+/// Said when a save's playlist couldn't be read ([`PlaylistItems::unread`]).
+pub const PLAYLIST_UNREAD: &str = "Its playlist is saved in a way the app doesn't know yet, so its patterns are laid \
+     out one after another instead, and its audio and automation clips are left out.";
+/// Said when some of a save's playlist is damaged ([`PlaylistItems::damaged`]).
+pub const PLAYLIST_DAMAGED: &str = "Part of its playlist is damaged, so the clips there are left out.";
+
+/// What's wrong with a song's playlist, for its warnings ([`notes::trouble`] gives it with the notes' own).
+pub(super) fn playlist_trouble(flp: &Flp<'_>) -> Option<&'static str> {
+    let read = playlist_items(&flp.events.iter().find(|e| e.id == EV_PLAYLIST)?.data);
+    if read.unread { Some(PLAYLIST_UNREAD) } else { read.damaged.then_some(PLAYLIST_DAMAGED) }
+}
+
+/// The clips in a playlist event. FL 9 onwards writes 32-byte items (60 from FL 21, 80 from FL 25, 88 from FL 26,
+/// [`new_items`]); FL 9 and FL 6 to 8 lay theirs out differently ([`fl9_items`], [`fl6_items`]). Older layouts aren't
+/// read. The event doesn't say which it is, so it's the first one every item fits; with a damaged item in it, the one
+/// most of them fit, by far (a layout that isn't the save's fits a few at most, by chance).
+pub(super) fn playlist_items(d: &[u8]) -> PlaylistItems {
+    if d.is_empty() {
+        return PlaylistItems::default();
+    }
+    type Layout = (usize, fn(&[u8], usize) -> (Vec<PlaylistItem>, usize));
+    const LAYOUTS: [Layout; 6] =
+        [(88, new_items), (80, new_items), (60, new_items), (32, new_items), (32, fl9_items), (28, fl6_items)];
+    let whole = |size: usize| d.len().is_multiple_of(size);
+    for (size, read) in LAYOUTS.into_iter().filter(|l| whole(l.0)) {
+        let (items, bad) = read(d, size);
+        if bad == 0 {
+            return PlaylistItems { items, ..PlaylistItems::default() };
         }
-        if !d.chunks_exact(size).all(|r| u16_at(r, 4) as u32 == PATTERN_BASE) {
-            continue;
+    }
+    let mut best: Option<(Vec<PlaylistItem>, usize)> = None;
+    for (size, read) in LAYOUTS {
+        let (items, mut bad) = read(d, size);
+        // Cut short part-way through an item.
+        bad += usize::from(!whole(size));
+        let fits_better = |b: &(Vec<PlaylistItem>, usize)| bad * b.0.len() < b.1 * items.len();
+        if items.len() > bad && best.as_ref().is_none_or(fits_better) {
+            best = Some((items, bad));
         }
-        items.extend(d.chunks_exact(size).map(|r| PlaylistItem {
+    }
+    match best {
+        Some((items, _)) => PlaylistItems { items, unread: false, damaged: true },
+        None => PlaylistItems { unread: true, ..PlaylistItems::default() },
+    }
+}
+
+/// FL 9's and newer FL's items of `size` bytes: u32 position, u16 pattern base (20480), u16 item index, u32 length,
+/// u16 slot at 12, u16 flags at 18 (0x2000 is muted), start offset at 24; from FL 21, an audio clip's fade in at 36 and
+/// fade out at 44 ([`item_fade`]). And how many aren't that.
+fn new_items(d: &[u8], size: usize) -> (Vec<PlaylistItem>, usize) {
+    let is_item = |r: &&[u8]| u16_at(r, 4) as u32 == PATTERN_BASE;
+    let items: Vec<PlaylistItem> = d
+        .chunks_exact(size)
+        .filter(is_item)
+        .map(|r| PlaylistItem {
             index: u16_at(r, 6) as u32,
             at: u32_at(r, 0) as i64,
             length: u32_at(r, 8) as i64,
@@ -428,106 +493,111 @@ pub(super) fn playlist_items(d: &[u8]) -> Vec<PlaylistItem> {
             slot: u16_at(r, 12) as i64,
             fade_in: item_fade(r, 36),
             fade_out: item_fade(r, 44),
-        }));
-        break;
+        })
+        .collect();
+    let bad = d.len() / size - items.len();
+    (items, bad)
+}
+
+/// FL 9's: 32-byte items with 0 and 0x6000 where newer FL has the pattern, and the playlist row, counted from 999
+/// down, at 12. Each row plays one pattern there: row 999 − n is pattern n (checked against FL 25's re-save of funk
+/// step_8). FL 25 gives each pattern played a track, in pattern order from track 1, so the slot is the one newer FL
+/// saves for that track. FL 9.0 to 9.5 (and 11.1) often mix those rows with newer FL's clips (the pattern base and
+/// the pattern or channel) in one event: 902 of Solomon's saves, whose playlists read empty before. Each record is
+/// told apart on its own. The clips' slots count down from 98 (198 in FL 11.1), with pattern n mostly on track n,
+/// so in a mixed save each row's pattern n goes on track n too, counted from the same top as the clips. And how many
+/// aren't either.
+fn fl9_items(d: &[u8], size: usize) -> (Vec<PlaylistItem>, usize) {
+    let mut items = Vec::new();
+    let (mut rows, mut bad) = (0, 0);
+    for r in d.chunks_exact(size) {
+        let (kind, index, row) = (u16_at(r, 4) as u32, u16_at(r, 6) as u32, u16_at(r, 12) as u32);
+        let is_row = kind == 0 && index == 0x6000 && row > 0 && row <= 999;
+        if !is_row && (kind != PATTERN_BASE || row > 999) {
+            bad += 1;
+            continue;
+        }
+        rows += usize::from(is_row);
+        items.push(PlaylistItem {
+            index: if is_row { PATTERN_BASE + 999 - row } else { index },
+            at: u32_at(r, 0) as i64,
+            length: u32_at(r, 8) as i64,
+            offset: item_offset(r, 24),
+            muted: u16_at(r, 18) & 0x2000 != 0,
+            // A row's is set below.
+            slot: if is_row { -1 } else { row as i64 },
+            fade_in: 0.0,
+            fade_out: 0.0,
+        });
     }
-    // FL 9: 32-byte items with 0 and 0x6000 where newer FL has the pattern, and the playlist row, counted from 999
-    // down, at 12. Each row plays one pattern there: row 999 − n is pattern n (checked against FL 25's re-save of funk
-    // step_8). FL 25 gives each pattern played a track, in pattern order from track 1, so the slot is the one newer FL
-    // saves for that track. FL 9.0 to 9.5 (and 11.1) often mix those rows with newer FL's clips (the pattern base and
-    // the pattern or channel) in one event: 902 of Solomon's saves, whose playlists read empty before. Each record is
-    // told apart on its own. The clips' slots count down from 98 (198 in FL 11.1), with pattern n mostly on track n,
-    // so in a mixed save each row's pattern n goes on track n too, counted from the same top as the clips.
-    if items.is_empty() && !d.is_empty() && d.len().is_multiple_of(32) {
-        let mut rows = 0;
-        for r in d.as_chunks::<32>().0 {
-            let (kind, index, row) = (u16_at(r, 4) as u32, u16_at(r, 6) as u32, u16_at(r, 12) as u32);
-            let is_row = kind == 0 && index == 0x6000 && row > 0 && row <= 999;
-            if !is_row && (kind != PATTERN_BASE || row > 999) {
-                // Not FL 9's: perhaps FL 6 to 8's, whose 28-byte items fill a whole number of 32 bytes too.
-                items.clear();
-                break;
-            }
-            rows += usize::from(is_row);
-            items.push(PlaylistItem {
-                index: if is_row { PATTERN_BASE + 999 - row } else { index },
-                at: u32_at(r, 0) as i64,
-                length: u32_at(r, 8) as i64,
-                offset: item_offset(r, 24),
-                muted: u16_at(r, 18) & 0x2000 != 0,
-                // A row's is set below.
-                slot: if is_row { -1 } else { row as i64 },
-                fade_in: 0.0,
-                fade_out: 0.0,
-            });
+    if !items.is_empty() && rows == items.len() {
+        let order: Vec<u32> = items.iter().map(|i| i.index).collect::<BTreeSet<_>>().into_iter().collect();
+        for item in &mut items {
+            item.slot = 499 - order.partition_point(|&i| i < item.index) as i64;
         }
-        if !items.is_empty() && rows == items.len() {
-            let order: Vec<u32> = items.iter().map(|i| i.index).collect::<BTreeSet<_>>().into_iter().collect();
-            for item in &mut items {
-                item.slot = 499 - order.partition_point(|&i| i < item.index) as i64;
-            }
-        } else if rows > 0 {
-            // The top that fits the clips and puts every row's pattern on a track (as the song's tracks count it).
-            let pattern = |i: &PlaylistItem| (i.index - PATTERN_BASE) as i64;
-            let highest = items.iter().map(|i| if i.slot < 0 { pattern(i) - 1 } else { i.slot }).max().unwrap_or(0);
-            let top = top_slot("", highest);
-            for item in items.iter_mut().filter(|i| i.slot < 0) {
-                item.slot = top + 1 - pattern(item);
-            }
-        }
-    }
-    // FL 6 to 8: 28-byte items laid out like FL 9's, but with the start offset at 20 (a float, −1 = none) and the row
-    // split around a constant byte 13: pattern n plays on row 999 − n. Audio and automation clips have the pattern base
-    // and their channel instead, on rows counted down from 98 below the patterns (checked on Solomon's FL 7 saves);
-    // a pattern clip has the pattern base and its pattern, and goes with that pattern's row. Each pattern gets a track,
-    // as for FL 9, and each row of audio or automation clips one after them.
-    if items.is_empty() && !d.is_empty() && d.len().is_multiple_of(28) {
-        let mut rows = Vec::new();
-        for r in d.as_chunks::<28>().0 {
-            let (kind, mut index, row) = (u16_at(r, 4) as u32, u16_at(r, 6) as u32, u16_at(r, 12) as u32);
-            // The row is byte 12 with byte 14 above it (byte 13 is always 0x78 and byte 15 a flag): 3 and so 768 up
-            // for pattern rows, 0 for clips (a census of 1,052,189 records in Solomon's saves, 2026-11-02), so
-            // pattern n is on row 999 − n, as in FL 9.
-            let slot = byte_at(r, 12) as u32 | (byte_at(r, 14) as u32) << 8;
-            // FL 6.0 writes 0x5000 where FL 6.0.4 to 8 write 0x6000 (checked on Solomon's 2006 saves).
-            if kind == 0 && (index == 0x5000 || index == 0x6000) && byte_at(r, 13) == 0x78 && slot > 0 && slot < 999 {
-                index = PATTERN_BASE + 999 - slot;
-            } else if kind != PATTERN_BASE || index == PATTERN_BASE {
-                // A clip has the pattern base and its pattern (above it) or channel (below), as newer FL's.
-                return Vec::new();
-            }
-            items.push(PlaylistItem {
-                index,
-                at: u32_at(r, 0) as i64,
-                length: u32_at(r, 8) as i64,
-                offset: item_offset(r, 20),
-                muted: false,
-                slot: 0,
-                fade_in: 0.0,
-                fade_out: 0.0,
-            });
-            rows.push(row);
-        }
-        let keys: Vec<u32> = items
-            .iter()
-            .zip(&rows)
-            .map(
-                |(i, &row)| {
-                    if i.index > PATTERN_BASE { i.index } else { PATTERN_BASE + 1000 + (u16::MAX as u32 - row) }
-                },
-            )
-            .collect();
-        let order: Vec<u32> = keys.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
-        for (item, key) in items.iter_mut().zip(keys) {
-            item.slot = 499 - order.partition_point(|&k| k < key) as i64;
+    } else if rows > 0 {
+        // The top that fits the clips and puts every row's pattern on a track (as the song's tracks count it).
+        let pattern = |i: &PlaylistItem| (i.index - PATTERN_BASE) as i64;
+        let highest = items.iter().map(|i| if i.slot < 0 { pattern(i) - 1 } else { i.slot }).max().unwrap_or(0);
+        let top = top_slot("", highest);
+        for item in items.iter_mut().filter(|i| i.slot < 0) {
+            item.slot = top + 1 - pattern(item);
         }
     }
-    items
+    (items, bad)
+}
+
+/// FL 6 to 8's: 28-byte items laid out like FL 9's, but with the start offset at 20 (a float, −1 = none) and the row
+/// split around a constant byte 13: pattern n plays on row 999 − n. Audio and automation clips have the pattern base
+/// and their channel instead, on rows counted down from 98 below the patterns (checked on Solomon's FL 7 saves);
+/// a pattern clip has the pattern base and its pattern, and goes with that pattern's row. Each pattern gets a track,
+/// as for FL 9, and each row of audio or automation clips one after them. And how many aren't any of those.
+fn fl6_items(d: &[u8], size: usize) -> (Vec<PlaylistItem>, usize) {
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut bad = 0;
+    for r in d.chunks_exact(size) {
+        let (kind, mut index, row) = (u16_at(r, 4) as u32, u16_at(r, 6) as u32, u16_at(r, 12) as u32);
+        // The row is byte 12 with byte 14 above it (byte 13 is always 0x78 and byte 15 a flag): 3 and so 768 up
+        // for pattern rows, 0 for clips (a census of 1,052,189 records in Solomon's saves, 2026-11-02), so
+        // pattern n is on row 999 − n, as in FL 9.
+        let slot = byte_at(r, 12) as u32 | (byte_at(r, 14) as u32) << 8;
+        // FL 6.0 writes 0x5000 where FL 6.0.4 to 8 write 0x6000 (checked on Solomon's 2006 saves).
+        if kind == 0 && (index == 0x5000 || index == 0x6000) && byte_at(r, 13) == 0x78 && slot > 0 && slot < 999 {
+            index = PATTERN_BASE + 999 - slot;
+        } else if kind != PATTERN_BASE || index == PATTERN_BASE {
+            // A clip has the pattern base and its pattern (above it) or channel (below), as newer FL's.
+            bad += 1;
+            continue;
+        }
+        items.push(PlaylistItem {
+            index,
+            at: u32_at(r, 0) as i64,
+            length: u32_at(r, 8) as i64,
+            offset: item_offset(r, 20),
+            muted: false,
+            slot: 0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+        });
+        rows.push(row);
+    }
+    let keys: Vec<u32> = items
+        .iter()
+        .zip(&rows)
+        .map(|(i, &row)| if i.index > PATTERN_BASE { i.index } else { PATTERN_BASE + 1000 + (u16::MAX as u32 - row) })
+        .collect();
+    let order: Vec<u32> = keys.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    for (item, key) in items.iter_mut().zip(keys) {
+        item.slot = 499 - order.partition_point(|&k| k < key) as i64;
+    }
+    (items, bad)
 }
 
 /// Each channel's clips across the song: one per pattern placed in the playlist (the first arrangement), holding the
 /// channel's notes in that part of the pattern, timed from the clip's start. With nothing in the playlist (no pattern,
-/// audio or automation clip), patterns play one after another, each rounded up to whole bars.
+/// audio or automation clip), or one that couldn't be read ([`PLAYLIST_UNREAD`]), patterns play one after another, each
+/// rounded up to whole bars.
 fn place_clips(
     flp: &Flp<'_>,
     raw_notes: &[(u32, &Event<'_>)],
@@ -809,6 +879,25 @@ fn song_plugin(internal: &str, data: &[u8], shown: &str, sounds: bool) -> FlPlug
 }
 
 impl FlSong {
+    /// The muted mixer insert that silences a channel feeding `insert`, if one does: that insert, or a bus all its
+    /// sound goes on through (each insert sending to one other insert only). Never the master, which silences the whole
+    /// song.
+    pub fn silenced_by(&self, insert: u32) -> Option<&FlInsert> {
+        let mut at = insert;
+        let mut seen = BTreeSet::new();
+        // Inserts sending to each other in a ring would go round for ever.
+        while at != 0 && seen.insert(at) {
+            if let Some(muted) = self.inserts.iter().find(|i| i.index == at && i.muted) {
+                return Some(muted);
+            }
+            at = match self.routes.get(&at).map(Vec::as_slice) {
+                Some(&[next]) => next,
+                _ => return None,
+            };
+        }
+        None
+    }
+
     /// Finds samples saved under FL's user data folder from where the project lives (see [`UserData`]).
     pub fn resolve_samples(&mut self, project: &Path) {
         let mut user_data = UserData::new(project);
@@ -861,12 +950,16 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
     let mut plugin_name = String::new();
     let mut insert_names: BTreeMap<u32, String> = BTreeMap::new();
     let mut insert_routes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    // Whether each insert's light is on, from its flags.
+    let mut lit: BTreeMap<u32, bool> = BTreeMap::new();
     let mut effects: BTreeMap<u32, Vec<FlPlugin>> = BTreeMap::new();
     // The effect added last, until its slot's closing event says which slot it's in.
     let mut unslotted: Option<(u32, usize)> = None;
     let mut mixer_settings: Option<&[u8]> = None;
     let mut links: Vec<(u32, u32)> = Vec::new();
     let mut curves: HashMap<u32, Vec<FlPoint>> = HashMap::new();
+    // The automation clips (by channel) whose curve isn't all plain straight lines.
+    let mut shaped: BTreeSet<u32> = BTreeSet::new();
 
     for e in &flp.events {
         tracks.read(e, flp);
@@ -923,6 +1016,11 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
                 {
                     insert_names.insert(at, name);
                 }
+                if let Some(at) = rack.insert()
+                    && e.data.len() >= 8
+                {
+                    lit.insert(at, u32_at(&e.data, 4) & INSERT_ON != 0);
+                }
             }
             EV_INSERT_ROUTES if rack.in_mixer() => {
                 if let Some(at) = rack.insert() {
@@ -972,7 +1070,10 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
                 }
             }
             EV_CHANNEL_FX => _ = if e.int() & 0x2 != 0 { reversed.insert(c) } else { reversed.remove(&c) },
-            EV_AUTOMATION_POINTS => _ = curves.insert(c, automation_points(&e.data)),
+            EV_AUTOMATION_POINTS => {
+                curves.insert(c, automation_points(&e.data));
+                _ = if has_shaped_lines(&e.data) { shaped.insert(c) } else { shaped.remove(&c) };
+            }
             EV_CHANNEL_NAME_OLD | EV_PLUGIN_NAME => _ = names.entry(c).or_insert_with(|| flp.text(&e.data)),
             EV_SAMPLE_PATH => {
                 let sample = flp.text(&e.data);
@@ -984,13 +1085,20 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
         }
     }
 
-    let items = playlist.map(playlist_items).unwrap_or_default();
+    let PlaylistItems { items, unread: playlist_unread, .. } = playlist.map(playlist_items).unwrap_or_default();
     tracks.count_from(&items, &flp.version);
     let mixer = MixerSettings::new(mixer_settings);
     // An automation clip switched off in the Channel Rack doesn't play, like a muted one.
     links.retain(|(clip, _)| !off.contains(clip));
     let (mut automation, mut too_many_points, placed_points) =
         place_automation(&links, &curves, &names, &items, &tracks, &mixer, flp.ppq);
+    let slides = |a: &FlAutomation| !matches!(a.control, FlControl::OnOff | FlControl::InsertSlotOnOff);
+    let shaped_lines: Vec<String> = shaped
+        .iter()
+        .filter_map(|c| names.get(c))
+        .filter(|name| automation.iter().any(|a| a.name == **name && slides(a)))
+        .cloned()
+        .collect();
     // Knob moves recorded into patterns play wherever the pattern does, like an automation clip.
     let (recorded, edit_events, too_many_recorded) =
         place_edit_events(&edit_events, &names, &items, &tracks, &mixer, flp.ppq, placed_points);
@@ -1080,8 +1188,20 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
         .filter(|a| a.control == FlControl::InsertSlotOnOff)
         .filter_map(|a| Some((a.insert?, a.slot?)))
         .collect();
-    let numbers: BTreeSet<u32> =
-        effects.keys().chain(insert_names.keys()).copied().chain(channels.iter().map(|c| c.insert)).collect();
+    // Muted inserts. Only from FL 12, whose flags are known to be these, and only when some insert's light is on: a
+    // save that sets it on none doesn't use the bit, and would come out silent.
+    let muted: BTreeSet<u32> = if flp.major >= 12 && lit.values().any(|&on| on) {
+        lit.iter().filter(|(_, on)| !**on).map(|(&i, _)| i).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let numbers: BTreeSet<u32> = effects
+        .keys()
+        .chain(insert_names.keys())
+        .chain(&muted)
+        .copied()
+        .chain(channels.iter().map(|c| c.insert))
+        .collect();
     let inserts = numbers
         .into_iter()
         .map(|i| FlInsert {
@@ -1103,6 +1223,7 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
                 .collect(),
             fader: mixer.value(i, 0, TARGET_INSERT_VOLUME),
             pan: mixer.value(i, 0, TARGET_INSERT_PAN),
+            muted: muted.contains(&i),
         })
         .collect();
     FlSong {
@@ -1118,6 +1239,8 @@ pub fn read_song_with(flp: &Flp<'_>, sounds: bool) -> FlSong {
         edit_events,
         muted_tracks: muted_tracks.into_iter().collect(),
         curves: curves.into_iter().collect(),
+        shaped_lines,
+        playlist_unread,
         warning: if too_many { Some(TOO_MANY_NOTES) } else { too_many_points.then_some(TOO_MANY_POINTS) },
     }
 }
@@ -1272,7 +1395,7 @@ pub fn extract_channels(flp: &Flp<'_>) -> Vec<MidiChannel> {
         }
     }
 
-    let items = playlist.map(playlist_items).unwrap_or_default();
+    let items = playlist.map(playlist_items).unwrap_or_default().items;
     tracks.count_from(&items, &flp.version);
     let known = seen_channels;
     let signature = super::arrangement::signature(flp);
@@ -1338,13 +1461,67 @@ mod tests {
         // Pattern 1 on a row, pattern 2 as a clip on track 2: 98 down in FL 9, 198 down in FL 11.1.
         for (clip_slot, top) in [(97, 98), (197, 198)] {
             let d = [record(0, 0x6000, 998), record(20480, 20482, clip_slot)].concat();
-            let slots: Vec<(u32, i64)> = playlist_items(&d).iter().map(|i| (i.index, i.slot)).collect();
+            let slots: Vec<(u32, i64)> = playlist_items(&d).items.iter().map(|i| (i.index, i.slot)).collect();
             assert_eq!(slots, [(20481, top), (20482, clip_slot as i64)]);
         }
         // A row's pattern above the clips' top moves the top up, so it still gets its own track.
         let d = [record(0, 0x6000, 999 - 150), record(20480, 20482, 97)].concat();
-        let slots: Vec<i64> = playlist_items(&d).iter().map(|i| i.slot).collect();
+        let slots: Vec<i64> = playlist_items(&d).items.iter().map(|i| i.slot).collect();
         assert_eq!(slots, [199 - 150, 97]);
+    }
+
+    /// ZF#1 of the whole-app review of Dec 2026: a playlist this app can't make out was taken for an empty one.
+    #[test]
+    fn a_playlist_that_cant_be_read_says_so_and_a_damaged_clip_is_left_out() {
+        let new = |size: usize, index: u16, at: u32| {
+            let mut r = vec![0u8; size];
+            r[..4].copy_from_slice(&at.to_le_bytes());
+            r[4..6].copy_from_slice(&20480u16.to_le_bytes());
+            r[6..8].copy_from_slice(&index.to_le_bytes());
+            r[8..12].copy_from_slice(&384u32.to_le_bytes());
+            r
+        };
+        let read = |d: &[u8]| {
+            let p = playlist_items(d);
+            (p.items.iter().map(|i| (i.index, i.at)).collect::<Vec<_>>(), p.unread, p.damaged)
+        };
+        assert_eq!(read(&[]), (vec![], false, false), "nothing in it is an empty playlist");
+        for size in [32, 60, 80, 88] {
+            let mut clips: Vec<Vec<u8>> = (0..5).map(|n| new(size, 20481 + n, u32::from(n) * 384)).collect();
+            let all: Vec<(u32, i64)> = (0..5).map(|n| (20481 + n, i64::from(n) * 384)).collect();
+            assert_eq!(read(&clips.concat()), (all.clone(), false, false), "{size}");
+            // One damaged, and one cut short part-way through.
+            clips[2][4..8].fill(0xAB);
+            let left: Vec<(u32, i64)> = all.iter().copied().filter(|c| c.0 != 20483).collect();
+            assert_eq!(read(&clips.concat()), (left.clone(), false, true), "{size}");
+            let cut = clips.concat();
+            assert_eq!(read(&cut[..cut.len() - 5]), (left[..3].to_vec(), false, true), "{size}");
+        }
+        // FL 9's rows and FL 6 to 8's, each with a damaged one among them.
+        let row = |size: usize, marker: u8| {
+            let mut r = vec![0u8; size];
+            r[6..8].copy_from_slice(&0x6000u16.to_le_bytes());
+            r[8..12].copy_from_slice(&384u32.to_le_bytes());
+            // Row 998 is pattern 1: byte 12, and its high byte at 13 (FL 9) or 14 (FL 6 to 8, with 0x78 at 13).
+            r[12] = 0xE6;
+            r[if marker == 0 { 13 } else { 14 }] = 3;
+            if marker != 0 {
+                r[13] = marker;
+            }
+            r
+        };
+        for (size, marker) in [(32, 0), (28, 0x78)] {
+            let mut rows = vec![row(size, marker); 4];
+            assert_eq!(read(&rows.concat()), (vec![(20481, 0); 4], false, false), "{size}");
+            rows[1][4..8].fill(0xAB);
+            assert_eq!(read(&rows.concat()), (vec![(20481, 0); 3], false, true), "{size}");
+        }
+        // A size no FL Studio so far writes, though clips laid out alike start each record: not an empty playlist.
+        for size in [64, 96, 104, 120, 160, 176] {
+            let clips: Vec<Vec<u8>> = (0..6).map(|n| new(size, 20481 + n, u32::from(n) * 384)).collect();
+            assert_eq!(read(&clips.concat()), (vec![], true, false), "{size}");
+        }
+        assert_eq!(read(&[7; 100]), (vec![], true, false));
     }
 
     #[test]

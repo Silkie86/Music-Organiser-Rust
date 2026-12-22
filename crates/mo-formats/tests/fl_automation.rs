@@ -207,3 +207,28 @@ fn a_sample_on_a_channel_automation_switches_on_is_played() {
     let info = mo_formats::fl::read_bytes(&fl_studio_25_switched_and_mixer(false));
     assert!(info.unplayed.is_empty(), "{:?}", info.unplayed);
 }
+
+/// The whole-app review of Dec 2026, ZG#5: a line that's bent or stepped in FL is drawn straight, which has to be said.
+#[test]
+fn an_automation_clip_whose_lines_arent_plain_straight_ones_is_named() {
+    let plain = fl_studio_25_automation(false, false);
+    assert!(read_song(&plain).shaped_lines.is_empty());
+    // The volume clip's points: 0, then 1 four beats on. A tension on the second, then a kind of line of its own.
+    let points = automation_points(&[(0.0, 0.0), (4.0, 1.0)]);
+    let at = plain.windows(points.len()).position(|w| w == points).expect("the volume clip's points");
+    let second = at + 21 + 24;
+    let with = |field: usize, bytes: [u8; 4]| {
+        let mut save = plain.clone();
+        save[second + field..second + field + 4].copy_from_slice(&bytes);
+        read_song(&save).shaped_lines
+    };
+    assert_eq!(with(16, 0.5f32.to_le_bytes()), ["Snare - Channel volume"]);
+    assert_eq!(with(20, 0x0200_0002u32.to_le_bytes()), ["Snare - Channel volume"]);
+    // What FL 25.2.5 writes on a new clip's last point (recipe save 03) is a plain line.
+    assert!(with(20, 0x0200_0000u32.to_le_bytes()).is_empty());
+    // The clip switched off in the Channel Rack plays nothing.
+    let mut off = fl_studio_25_automation(false, true);
+    let at = off.windows(points.len()).position(|w| w == points).expect("the volume clip's points");
+    off[at + 21 + 24 + 16..at + 21 + 24 + 20].copy_from_slice(&0.5f32.to_le_bytes());
+    assert!(read_song(&off).shaped_lines.is_empty());
+}

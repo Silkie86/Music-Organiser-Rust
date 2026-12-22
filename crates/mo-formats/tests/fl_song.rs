@@ -366,3 +366,65 @@ fn a_pattern_not_in_a_playlist_of_audio_clips_does_not_play() {
     let names: Vec<(u32, &str)> = song.inserts.iter().map(|i| (i.index, i.name.as_str())).collect();
     assert_eq!(names, [(0, ""), (1, "Drums")]);
 }
+
+/// The whole-app review of Dec 2026, ZF#1: a playlist the app can't make out was taken for an empty one, so the song
+/// read as one that plays its patterns in a row, with no warning, and its samples as never played.
+#[test]
+fn a_playlist_that_cant_be_read_is_said_and_isnt_an_empty_one() {
+    use std::path::Path;
+    // Its Kick is a sample that a clip in the playlist may play.
+    let bytes = fl_studio_project_with(Some(&[7u8; 100]));
+    let unread = read_song(&bytes);
+    assert!(unread.playlist_unread);
+    let info = fl::read_bytes(&bytes);
+    assert!(info.warnings.iter().any(|w| w == song::PLAYLIST_UNREAD), "{:?}", info.warnings);
+    assert!(info.unplayed.is_empty(), "{:?}", info.unplayed);
+    // Its patterns are still laid out in a row, so there's something to see and to hear.
+    assert_eq!(channels(&bytes), channels(&fl_studio_project()));
+    for view in mo_formats::arrangement::read_bytes(Path::new("x.flp"), &bytes) {
+        assert!(view.notes.iter().any(|n| n == song::PLAYLIST_UNREAD), "{}: {:?}", view.view, view.notes);
+        assert!(!view.notes.iter().any(|n| n.contains("pattern mode")), "{}: {:?}", view.view, view.notes);
+    }
+    assert_eq!(mo_formats::shape::read_bytes(Path::new("x.flp"), &bytes[..]), None, "no arrangement to measure");
+
+    // One with nothing in it, or no playlist at all, is as before: nothing is wrong with it.
+    for empty in [fl_studio_project(), fl_studio_project_with(Some(&[]))] {
+        assert!(!read_song(&empty).playlist_unread);
+        assert!(fl::read_bytes(&empty).warnings.is_empty());
+    }
+    // One damaged clip among good ones is left out, and said.
+    let mut clips = [0u32, 384, 768].map(|at| playlist_item(at, 1, 384, -1));
+    clips[1][4..8].fill(0xAB);
+    let damaged = fl_studio_project_with(Some(&clips.concat()));
+    let read = read_song(&damaged);
+    assert!(!read.playlist_unread);
+    assert_eq!(read.channels[0].clips.iter().map(|c| c.start).collect::<Vec<_>>(), [0, 768]);
+    let info = fl::read_bytes(&damaged);
+    assert!(info.warnings.iter().any(|w| w == song::PLAYLIST_DAMAGED), "{:?}", info.warnings);
+}
+
+/// Solomon's recipe save 05 (FL 25.2.5): insert 3 is muted, and nothing else is.
+#[test]
+fn the_inserts_muted_in_fls_mixer_and_what_they_silence() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recipe/fl/MO Recipe 05 mixer.flp");
+    let mut song = read_song(&std::fs::read(path).expect("the recipe save"));
+    assert_eq!(song.inserts.iter().filter(|i| i.muted).map(|i| i.index).collect::<Vec<_>>(), [3]);
+    // Nothing plays through it there.
+    assert!(song.channels.iter().all(|c| song.silenced_by(c.insert).is_none()));
+
+    let silenced = |song: &song::FlSong, insert| song.silenced_by(insert).map(|i| i.index);
+    assert_eq!(silenced(&song, 3), Some(3));
+    // Insert 5 goes on to 4, which goes on to 3 only. Insert 6 is only sent there, beside the master. 7 and 8 go to
+    // each other in a ring.
+    song.routes =
+        [(3, vec![0]), (4, vec![3]), (5, vec![4]), (6, vec![0, 3]), (7, vec![8]), (8, vec![7])].into_iter().collect();
+    let all: Vec<_> = [4, 5, 6, 7, 8, 0].map(|i| silenced(&song, i)).to_vec();
+    assert_eq!(all, [Some(3), Some(3), None, None, None, None]);
+}
+
+/// An FL project's insert flags only say what's muted where some insert's light is on.
+#[test]
+fn a_save_that_sets_no_inserts_light_has_none_muted() {
+    let song = read_song(&fl_studio_25_audio_only());
+    assert!(song.inserts.iter().all(|i| !i.muted));
+}

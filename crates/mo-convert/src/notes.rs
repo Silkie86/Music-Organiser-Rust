@@ -11,6 +11,68 @@ pub const ENVELOPE_LEFT_OUT: &str = "its volume envelope (ADSR) isn't carried ov
 pub const PLAYS_NOTHING: &str =
     "the FL Studio playlist never plays it, so its track is here with its sound but no clips";
 
+/// The same, in a song where a channel with no sound of its own plays notes ([`no_sound_of_its_own`]): that may be a
+/// Layer, playing them on this one, so it isn't said that nothing plays it.
+pub const PLAYS_NOTHING_ITSELF: &str = "the FL Studio playlist has no notes of its own for it (a Layer in the song may \
+     play it), so its track is here with its sound but no clips";
+
+/// What's said of a channel with neither a plugin nor a sample whose notes the playlist plays, in `clips` clips. A Layer
+/// is one: it plays its notes on other channels. Which ones it plays isn't read yet, so its notes are left out, and said
+/// so.
+pub fn no_sound_of_its_own(clips: usize) -> String {
+    let which = if clips == 1 { "its clip of notes is".to_owned() } else { format!("its {clips} clips of notes are") };
+    format!(
+        "{which} left out, as it has no plugin or sample of its own. If it's a Layer, the channels it plays are silent \
+         here where it plays them: copy its notes to their tracks"
+    )
+}
+
+/// What's said of a mixer insert muted in FL, whose channels' tracks (`names`) are muted.
+pub fn muted_insert(insert: &FlInsert, names: &[&str]) -> String {
+    let tracks = if names.len() == 1 { "the track of" } else { "the tracks of" };
+    format!("Mixer: {} is muted in FL Studio, so {tracks} {} muted", insert_label(insert), are(names))
+}
+
+/// Said when FL's master is muted, which would leave the whole song silent.
+pub const MASTER_MUTED: &str = "Mixer: the master is muted in FL Studio; it isn't here";
+
+/// What's said of settings (by the name of the automation clip that moves each first, with the bar it starts in) that
+/// aren't automated from the start of the song and whose value before that isn't known here. `None` when none.
+pub fn before_first_automation(settings: &[(&str, u64)]) -> Option<String> {
+    let named: Vec<String> = settings.iter().map(|(name, bar)| format!("\"{name}\" (bar {bar})")).collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "Automation: until the bar it starts in, what these move may be set differently than in FL Studio: {}",
+            some_of(&named)
+        )
+    })
+}
+
+/// What's said of automation clips with lines that aren't plain straight ones in FL. `None` when none.
+pub fn shaped_lines(clips: &[&str]) -> Option<String> {
+    let named: Vec<String> = clips.iter().map(|name| format!("\"{name}\"")).collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "Automation: bent or stepped lines aren't carried over yet, so these have straight ones: {}",
+            some_of(&named)
+        )
+    })
+}
+
+/// Up to eight of a list, then how many more: "a, b and 3 more".
+fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let more = names.len().saturating_sub(SHOWN);
+    let first = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{first} and {more} more") } else { first }
+}
+
+/// A list, and "is" or "are" by how many it names.
+fn are(names: &[&str]) -> String {
+    let list: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    format!("{} {}", some_of(&list), if names.len() == 1 { "is" } else { "are" })
+}
+
 /// What's said of a channel switched off in FL's Channel Rack, whose `tracks` tracks are muted.
 pub fn switched_off(tracks: usize) -> String {
     let which = if tracks > 1 { "its tracks are" } else { "its track is" };
@@ -80,12 +142,7 @@ pub fn not_carried(a: &FlAutomation, song: &FlSong) -> String {
 /// plugin's setting, which aren't carried: up to
 /// eight by name, then how many more. `None` when none.
 pub fn edit_events(patterns: &[(u32, String)]) -> Option<String> {
-    const SHOWN: usize = 8;
-    let (first, more) = (patterns.iter().take(SHOWN), patterns.len().saturating_sub(SHOWN));
-    let mut names = first.map(|(_, name)| format!("\"{name}\"")).collect::<Vec<_>>().join(", ");
-    if more > 0 {
-        names.push_str(&format!(" and {more} more"));
-    }
+    let names = some_of(&patterns.iter().map(|(_, name)| format!("\"{name}\"")).collect::<Vec<_>>());
     let s = if patterns.len() == 1 { "" } else { "s" };
     (!patterns.is_empty()).then(|| {
         format!(
@@ -145,6 +202,16 @@ mod tests {
     }
 
     #[test]
+    fn long_lists_name_eight_and_say_how_many_more() {
+        let names: Vec<(&str, u64)> = (1..=10).map(|bar| ("Cutoff", bar)).collect();
+        let said = before_first_automation(&names).unwrap();
+        assert!(said.ends_with("\"Cutoff\" (bar 8) and 2 more"), "{said}");
+        assert_eq!(before_first_automation(&[]), None);
+        assert_eq!(shaped_lines(&[]), None);
+        assert!(shaped_lines(&["Sweep", "Wobble"]).unwrap().ends_with("straight ones: \"Sweep\", \"Wobble\""));
+    }
+
+    #[test]
     fn inserts_are_named_the_c_sharp_way() {
         let insert = |index, name: &str| FlInsert {
             index,
@@ -152,6 +219,7 @@ mod tests {
             effects: Vec::new(),
             fader: Some(10_000),
             pan: None,
+            muted: false,
         };
         assert_eq!(insert_label(&insert(0, "Master")), "the master");
         assert_eq!(insert_label(&insert(4, "")), "insert 4");
