@@ -198,7 +198,7 @@ pub fn run_on(
         meter: Meter::new(prepared, &news, &choices, progress),
         news: &news,
         room: &room,
-        ranks: ranks(prepared, settings),
+        ranks: ranks(prepared, &choices),
         stays_out: StaysOut::of(prepared, &choices),
         choices,
         failed: HashSet::new(),
@@ -265,14 +265,13 @@ const USED: u8 = 1;
 const REST: u8 = 2;
 
 /// Each file's rank, by place in the plan.
-fn ranks(prepared: &Prepared, settings: &Settings) -> Vec<Rank> {
+fn ranks(prepared: &Prepared, choices: &Choices) -> Vec<Rank> {
     let copy = &prepared.plan.copy;
     let mut ranks: Vec<Rank> = copy
         .iter()
         .map(|f| (if daw_of(&f.path.to_string_lossy()).is_some() { SAVES } else { REST }, u32::MAX))
         .collect();
-    let off: HashSet<u64> = prepared.picks.iter().filter(|p| !p.goes(settings)).map(|p| p.id).collect();
-    for (n, song) in (0u32..).zip(prepared.parts.iter().filter(|s| !off.contains(&s.id))) {
+    for (n, song) in (0u32..).zip(prepared.parts.iter().filter(|s| choices.song_goes(s.id))) {
         for (stage, files) in [(SAVES, &song.saves), (USED, &song.uses)] {
             for &i in files {
                 if let Some(rank) = ranks.get_mut(i) {
@@ -294,7 +293,7 @@ struct Before {
 
 impl Before {
     fn of(prepared: &Prepared, settings: &Settings, choices: &Choices, backup: &Path, holdings: &Holdings) -> Before {
-        let songs = prepared.songs.iter().filter(|s| settings.song_on(s.id));
+        let songs = prepared.songs.iter().filter(|s| choices.song_goes(s.id));
         match settings.format {
             Format::Folders => {
                 let has: HashSet<u64> = holdings.zips().iter().filter_map(|z| z.song).collect();
@@ -439,11 +438,11 @@ impl<'a> Going<'a> {
     /// packs), and sounds (samples, multisamples, wavetables: `plan::goes_plain`), stored once.
     fn zips(&mut self) -> Result<(), End> {
         let prepared = self.prepared;
-        // A song you unticked gets no zip; of a ticked one, only what goes.
+        // A song that stays out gets no zip; one that goes, only what goes of it.
         let mut songs: Vec<(&SongFiles, Vec<usize>)> = prepared
             .songs
             .iter()
-            .filter(|s| self.settings.song_on(s.id))
+            .filter(|s| self.choices.song_goes(s.id))
             .map(|s| (s, s.files.iter().copied().filter(|&i| self.choices.goes(i)).collect::<Vec<usize>>()))
             .filter(|(_, files)| !files.is_empty())
             .collect();
@@ -713,9 +712,8 @@ impl<'a> Going<'a> {
     fn songs_on_it(&self) -> String {
         let goes = |list: &[usize]| list.iter().copied().filter(|&i| self.choices.goes(i)).collect::<Vec<usize>>();
         let all_on = |list: &[usize]| list.iter().all(|&i| self.on_backup(i));
-        let off: HashSet<u64> = self.prepared.picks.iter().filter(|p| !p.goes(self.settings)).map(|p| p.id).collect();
         let (mut of, mut on, mut whole) = (0, 0, 0);
-        for song in self.prepared.parts.iter().filter(|s| !off.contains(&s.id)) {
+        for song in self.prepared.parts.iter().filter(|s| self.choices.song_goes(s.id)) {
             let saves = goes(&song.saves);
             if saves.is_empty() {
                 continue;

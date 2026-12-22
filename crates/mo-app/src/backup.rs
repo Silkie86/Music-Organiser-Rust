@@ -422,7 +422,8 @@ impl Settings {
         self.folders.iter().any(|f| f.mode != Mode::Off)
     }
 
-    /// Whether the song with this id ([`song_id`]) is ticked: it goes.
+    /// Whether the song with this id ([`song_id`]) is ticked. What goes is asked of [`Choices::song_goes`]: one in a
+    /// Whole folder goes unticked too.
     pub fn song_on(&self, id: u64) -> bool {
         !self.skip_songs.contains(&id)
     }
@@ -693,8 +694,8 @@ pub struct Prepared {
     /// Every song in the folders, for the song list, A to Z.
     pub picks: Vec<SongPick>,
     /// The files that go that are songs' own (their saves, what's in a folder of their own, and samples outside your
-    /// folders that only songs use), by the songs that have them. A file goes out only when every song that has it
-    /// is unticked ([`Choices`]), so a sample two songs use stays while either is ticked.
+    /// folders that only songs use), by the songs that have them. A file stays out only when every song that has it
+    /// does ([`Choices`]), so a sample two songs use goes while either does.
     pub owned: Vec<Owned>,
     /// The folders outside the list your songs use samples from, in order. All of what's used from them is in the plan,
     /// whatever your ticks ([`Choices`] has those), but for one that isn't plugged in ([`OutsideFolder::away`]).
@@ -824,7 +825,7 @@ impl SongPick {
     }
 }
 
-/// Files that go only because of some songs: they stay out once all those songs are unticked.
+/// Files that go only because of some songs: they stay out once all those songs do ([`Choices::song_goes`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owned {
     /// The songs that have them ([`song_id`]), smallest first.

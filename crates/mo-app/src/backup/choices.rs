@@ -1,7 +1,7 @@
 //! Your ticks (which songs go, which folders outside the list) laid over a plan. The plan isn't made again for a tick,
 //! nor copied: each of its files is only asked whether it goes, so a tick shows at once however big the plan is.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 
 use mo_backup::plan::{LeftOut, Listed};
@@ -16,21 +16,26 @@ pub struct Choices {
     /// By place in [`Prepared::outside`]: how many samples the songs that go use from it that aren't plugged in, and
     /// whether the folder is off, so they'd stay out plugged in too.
     away: Vec<(usize, bool)>,
+    /// The songs that stay out, by id ([`super::song_id`]).
+    songs_off: HashSet<u64>,
 }
 
 impl Choices {
     pub fn of(prepared: &Prepared, settings: &Settings) -> Choices {
+        // Not every song you unticked: one in a Whole folder is shown as going whatever its tick says, so what it uses
+        // from elsewhere goes too, and what's missing of that is said.
+        let songs_off: HashSet<u64> = prepared.picks.iter().filter(|p| !p.goes(settings)).map(|p| p.id).collect();
         let mut out = vec![None; prepared.plan.copy.len()];
-        for group in prepared.owned.iter().filter(|g| unticked(&g.songs, &settings.skip_songs)) {
+        for group in prepared.owned.iter().filter(|g| all_off(&g.songs, &songs_off)) {
             for &i in &group.files {
                 out[i] = Some(LeftOut::SongOff);
             }
         }
         // A folder outside the list that's off: nothing from it goes, whichever song uses it (as with a folder on the
-        // list, #823). What only songs you unticked use stays out because of that, so what's left here is what the songs
-        // that go miss.
+        // list, #823). What only songs that stay out use stays out because of that, so what's left here is what the
+        // songs that go miss.
         let off: Vec<bool> = prepared.outside.iter().map(|f| !settings.outside_on(f)).collect();
-        let used = |songs: &&Vec<u64>| !unticked(songs, &settings.skip_songs);
+        let used = |songs: &&Vec<u64>| !all_off(songs, &songs_off);
         let away = prepared.outside.iter().zip(&off).map(|(f, off)| (f.away.iter().filter(used).count(), *off));
         let away = away.collect();
         if off.contains(&true) {
@@ -40,7 +45,7 @@ impl Choices {
                 }
             }
         }
-        Choices { out, away }
+        Choices { out, away, songs_off }
     }
 
     /// Whether the file at this place in the plan goes.
@@ -51,6 +56,11 @@ impl Choices {
     /// Why the file at this place in the plan stays out; `None` when it goes.
     pub fn why(&self, i: usize) -> Option<LeftOut> {
         self.out.get(i).copied().flatten()
+    }
+
+    /// Whether a song of the plan goes: ticked, or in a Whole folder ([`super::SongPick::goes`]).
+    pub fn song_goes(&self, id: u64) -> bool {
+        !self.songs_off.contains(&id)
     }
 
     /// The places in the plan of the files that go.
@@ -70,9 +80,9 @@ impl Choices {
     }
 }
 
-/// Whether what these songs have stays out: every one of them is unticked.
-fn unticked(songs: &[u64], skip: &BTreeSet<u64>) -> bool {
-    !skip.is_empty() && songs.iter().all(|id| skip.contains(id))
+/// Whether what these songs have stays out: every one of them does.
+fn all_off(songs: &[u64], off: &HashSet<u64>) -> bool {
+    !off.is_empty() && songs.iter().all(|id| off.contains(id))
 }
 
 /// What your choices say of any path: the nearest folder on the list decides, then the folders outside it.
