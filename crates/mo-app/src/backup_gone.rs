@@ -15,12 +15,18 @@ use mo_formats::paths::file_name;
 use mo_library::scan::{daw_of, is_autosave_dir, is_autosave_file};
 use mo_space::size::size_text;
 
-use crate::backup::Prepared;
+use crate::backup::{Prepared, Settings};
 use crate::songs::{plural, thousands};
 
-/// The files the backup at `backup` keeps that are gone from the folders this plan walked. Reads the backup drive,
-/// only what changed since the look that filled `holdings` (keep one between looks).
-pub fn find(prepared: &Prepared, backup: &Path, holdings: &mut Holdings, stop: &AtomicBool) -> io::Result<Vec<Gone>> {
+/// The files the backup at `backup` keeps that are gone from the folders this plan walked for `settings`. Reads the
+/// backup drive, only what changed since the look that filled `holdings` (keep one between looks).
+pub fn find(
+    prepared: &Prepared,
+    settings: &Settings,
+    backup: &Path,
+    holdings: &mut Holdings,
+    stop: &AtomicBool,
+) -> io::Result<Vec<Gone>> {
     let present: Vec<&Path> = prepared
         .plan
         .copy
@@ -31,7 +37,7 @@ pub fn find(prepared: &Prepared, backup: &Path, holdings: &mut Holdings, stop: &
     // A folder that's off and isn't there counts as one that isn't there: another drive may have taken its letter.
     let missing: Vec<&Path> =
         prepared.missing.iter().chain(prepared.off.iter().filter(|f| !f.is_dir())).map(PathBuf::as_path).collect();
-    let listed = mo_backup::plan::Listed::new(&prepared.made_for.0);
+    let listed = crate::backup::listed(settings, prepared);
     gone::find(backup, &present, &missing, &listed, holdings, stop)
 }
 

@@ -475,7 +475,7 @@ fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
     let titles: Vec<&str> = prepared.picks.iter().map(|p| p.title.as_str()).collect();
     assert_eq!(titles, ["Other", "Song"], "every song in the folders, A to Z");
     let now = chrono::Local::now().naive_local();
-    let list = song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), now);
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
     assert_eq!(list.line, "All 2 songs go");
     assert!(list.all_on);
 
@@ -496,14 +496,14 @@ fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
     for goes in [&other, &kick, &snare, &pad, &preset] {
         assert!(going.contains(&goes.as_path()), "{} still goes", goes.display());
     }
-    let list = song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), now);
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
     assert_eq!(list.line, "1 of 2 songs left out");
     assert!(!list.all_on && list.some_on);
     let off = SongView { only_off: true, ..SongView::default() };
-    let list = song_list(&settings, PlanState::Ready(&prepared), &off, now);
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &off, now);
     assert_eq!(list.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Song"]);
     let search = SongView { search: "oth".to_owned(), ..SongView::default() };
-    let list = song_list(&settings, PlanState::Ready(&prepared), &search, now);
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &search, now);
     assert_eq!(list.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Other"]);
 
     // The run takes only "Other": one zip, and only it counts as backed up.
@@ -742,7 +742,7 @@ fn a_song_in_a_whole_folder_always_goes_whatever_its_tick() {
     settings.set_songs([1], false);
     let prepared = prepare(&lib, &settings, None, &stop).unwrap();
     let now = chrono::Local::now().naive_local();
-    let list = song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), now);
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
     assert!(list.rows[0].on && list.rows[0].always);
     assert_eq!(list.line, "The 1 song goes");
     assert!(song_goes(&settings, 1, &save2));
@@ -941,7 +941,7 @@ fn a_run_says_how_far_it_is_live() {
         .iter()
         .filter_map(|p| match p {
             Progress::Going(live) => Some(live),
-            Progress::Looking => None,
+            Progress::Looking | Progress::Looked(_) => None,
         })
         .collect();
     assert_eq!((live[0].files_done, live[0].files_of, live[0].bytes_of), (0, 3, (5 << 20) + 10));
@@ -1006,4 +1006,276 @@ fn a_settings_file_that_cant_be_read_is_never_lost() {
     s.save(&file).unwrap();
     assert_eq!(Settings::load(&file).skip_songs, s.skip_songs);
     assert_eq!(fs::read(root.join("backup.txt.unread/mine.txt")).unwrap(), b"mine");
+}
+
+/// BK-8: the saves of a song the backup holds are listed newest first, and one comes back with its samples into a new
+/// folder, from either format, with nothing of yours touched.
+#[test]
+fn a_song_comes_back_from_the_backup() {
+    use mo_app::backup::{get_back, new_folder, saves_on_backup};
+    use mo_backup::gone::Holdings;
+    use std::time::{Duration, SystemTime};
+    let root = fixtures("backup-screen-get-back");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    let dated = |path: &Path, bytes: &[u8], secs: u64| {
+        write(path, bytes);
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    };
+    let to = root.join("projects");
+    let data = root.join("app");
+    for d in [&to, &data] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let elsewhere = Elsewhere { free: None };
+    for (n, format) in [Format::Folders, Format::Zips].into_iter().enumerate() {
+        dated(&save1, b"save1", 1_700_000_000);
+        dated(&save2, b"old 2", 1_740_000_000);
+        write(&kick, b"kick");
+        let backup = root.join(format!("backup-{n}"));
+        fs::create_dir_all(&backup).unwrap();
+        let _ = fs::remove_file(root.join("library.db"));
+        let lib = library(&root, &save1, &save2, &kick);
+        let settings = Settings {
+            drive: Some(backup.clone()),
+            format,
+            level: Level::Full,
+            folders: vec![Folder { path: music.clone(), mode: Mode::Slimmed }],
+            ..Settings::default()
+        };
+        let go = || run(&prepare(&lib, &settings, None, &stop).unwrap(), &settings, &stop, &|_| {});
+        assert!(go().finished);
+        dated(&save2, b"save2", 1_750_000_000);
+        let ran = go();
+        assert!(ran.finished && ran.kept_older == 1, "{ran:?}");
+        // Gone from your folders since, the lot.
+        for f in [&save1, &save2, &kick] {
+            fs::remove_file(f).unwrap();
+        }
+
+        let mut holdings = Holdings::default();
+        let song = saves_on_backup(&lib, &backup, 1, &mut holdings, None, &stop).unwrap();
+        assert_eq!((song.title.as_str(), song.line.as_str()), ("Song", "FL Studio · 1 sample"));
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let lines: Vec<(String, String, bool)> =
+            song.lines(now).into_iter().map(|l| (l.name, l.when[l.when.len() - 4..].to_owned(), l.older)).collect();
+        let want = [("Song_2", "2025", false), ("Song_2", "2025", true), ("Song", "2023", false)];
+        assert_eq!(lines, want.map(|(n, w, o)| (n.to_owned(), w.to_owned(), o)), "{format:?}");
+        assert_eq!(song.goes_in(&song.saves[0]), music.join("Song").parent().unwrap());
+
+        let mut back = |at: usize| {
+            let save = &song.saves[at];
+            get_back(&lib, &backup, &song, save, &to, &data, &mut holdings, &elsewhere, &|_, _| {}, &stop)
+        };
+        let folder = new_folder(&to, "Song");
+        let newest = back(0).unwrap();
+        assert_eq!((newest.line().as_str(), &newest.back.folder), ("Song_2 is back, with 1 sample", &folder));
+        assert_eq!(fs::read(folder.join("Song_2.flp")).unwrap(), b"save2");
+        assert_eq!(fs::read(folder.join("Samples/Kick.wav")).unwrap(), b"kick");
+        let older = back(1).unwrap();
+        assert_eq!(
+            older.back.folder,
+            to.join(if n == 0 { "Song (from backup) (2)" } else { "Song (from backup) (4)" })
+        );
+        assert_eq!(fs::read(&older.back.save).unwrap(), b"old 2");
+        // The first save uses no samples.
+        assert_eq!(back(2).unwrap().line(), "Song is back");
+        fs::remove_dir_all(to.join("Song (from backup) (3)")).unwrap();
+        assert!(!save1.exists() && !save2.exists() && !kick.exists(), "never put back in place by itself");
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0, "its notes are gone");
+        // With the drive away it says so.
+        let away = root.join(format!("away-{n}"));
+        fs::rename(&backup, &away).unwrap();
+        assert_eq!(back(0).unwrap_err(), format!("backup-{n} isn't plugged in"));
+    }
+}
+
+/// Part 8: the page's top card says one state at a time, in short words, and each folder's line what goes and what's
+/// new (BK-11, BK-13, BK-16).
+#[test]
+fn the_page_says_where_the_backup_stands() {
+    use mo_app::backup::{DriveRoom, Facts, PlanState, Progress, Ran, RowMark, State, look, overview};
+    use mo_backup::gone::Holdings;
+    use std::sync::Mutex;
+    let root = fixtures("backup-screen-status");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    let packs = root.join("packs");
+    write(&packs.join("Old.fxp"), b"old preset");
+    let away = root.join("away");
+    write(&away.join("Gone.fxp"), &[7u8; 2000]);
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    let elsewhere = Elsewhere { free: None };
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(12, 0, 0).unwrap();
+    let mut settings = Settings::default();
+    let facts = |settings: &Settings, there| {
+        let facts = Facts { settings, there, room: None, plan: PlanState::Waiting, news: None, running: None, now };
+        let s = overview(&facts).status;
+        (s.state, s.head, s.line, s.can_run, s.why_not)
+    };
+    let said = |state, head: &str, line: &str, why: &str| {
+        (state, head.to_owned(), line.to_owned(), why.is_empty(), why.to_owned())
+    };
+    assert_eq!(
+        facts(&settings, None),
+        said(
+            State::NoDrive,
+            "No backup drive yet",
+            "Pick a drive for the copy of your music",
+            "Pick a backup drive first"
+        )
+    );
+    settings.drive = Some(backup.clone());
+    assert_eq!(
+        facts(&settings, Some(true)),
+        said(State::NoFolders, "Not backed up yet", "Add a folder to back up", "Add a folder first")
+    );
+    settings.folders = [&music, &packs, &away]
+        .map(|p| Folder { path: p.clone(), mode: if *p == music { Mode::Slimmed } else { Mode::Whole } })
+        .to_vec();
+    assert_eq!(facts(&settings, Some(true)), said(State::Looking, "Not backed up yet", "Looking for what's new…", ""));
+    assert_eq!(
+        facts(&settings, Some(false)),
+        said(
+            State::NotThere,
+            "backup isn't plugged in",
+            "Plug it in, or pick another drive",
+            "backup isn't plugged in"
+        )
+    );
+
+    // Never backed up: everything is new. A drive too small says so, before anything is copied.
+    let mut prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let mut holdings = Holdings::default();
+    let mut news = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
+    let room = |free| Some(DriveRoom { free, total: 1 << 40 });
+    let over = |s: &Settings, p: &Prepared, news: Option<&mo_app::backup::News>, free, running: Option<&Progress>| {
+        let there = Some(true);
+        overview(&Facts { settings: s, there, room: room(free), plan: PlanState::Ready(p), news, running, now })
+    };
+    let first = over(&settings, &prepared, Some(&news), 1 << 30, None);
+    assert_eq!((first.status.state, first.status.line.as_str()), (State::New, "5 files to back up"));
+    assert_eq!((first.status.right.number.as_str(), first.total.as_str()), ("1.98 KB", "1.98 KB"));
+    assert_eq!(first.status.free, "1 GB free");
+    let full = over(&settings, &prepared, Some(&news), 1 << 20, None).status;
+    assert_eq!((full.state, full.head.as_str(), full.can_run), (State::NoRoom, "Not enough room on backup", false));
+    assert!(full.line.ends_with(" short") && full.bar.short > 0.0, "{full:?}");
+
+    // While it runs, each line says how far it is.
+    let told = Mutex::new(Vec::new());
+    let ran = run(&prepared, &settings, &stop, &|p| told.lock().unwrap().push(p));
+    let told = told.into_inner().unwrap();
+    let looked = told.iter().find_map(|p| if let Progress::Looked(n) = p { Some(n.clone()) } else { None });
+    assert_eq!(looked.as_deref(), Some(&news), "the page is told what's new as the run finds it");
+    let last = told.last().unwrap();
+    let running = over(&settings, &prepared, Some(&news), 1 << 30, Some(last));
+    assert_eq!((running.status.head.as_str(), running.status.line.as_str()), ("Backing up, 100%", "5 of 5 new files"));
+    assert_eq!((running.folders[2].new.as_str(), running.folders[2].all_there), ("1.95 KB", true));
+    assert!(!running.status.can_run);
+    settings.note_run(&backup, &Ran { last: mo_app::backup::LastRun { when: now, ..ran.last.clone() }, ..ran });
+
+    // All of it there; then one folder is off, one isn't plugged in, and there's a new save.
+    news = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
+    let done = over(&settings, &prepared, Some(&news), 1 << 30, None);
+    assert_eq!((done.status.state, done.status.head.as_str()), (State::AllBackedUp, "Backed up today 12:00"));
+    assert_eq!(done.status.bar.done, 1.0);
+    assert!(done.folders.iter().chain(&done.outside).all(|r| r.all_there && r.new.is_empty()));
+    fs::rename(&away, root.join("away-now")).unwrap();
+    settings.folders[1].mode = Mode::Off;
+    write(&save2, b"save2 again");
+    let old = overview(&Facts {
+        settings: &settings,
+        there: Some(true),
+        room: None,
+        plan: PlanState::Old(&prepared),
+        news: Some(&news),
+        running: None,
+        now,
+    });
+    assert!(
+        old.updating && old.folders[0].size == "10 bytes",
+        "the plan from before is still shown: {:?}",
+        old.folders
+    );
+    prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    news = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
+    let view = over(&settings, &prepared, Some(&news), 1 << 30, None);
+    assert_eq!((view.status.state, view.status.line.as_str()), (State::New, "1 new file since then"));
+    let [song, off, gone] = view.folders.as_slice() else { panic!() };
+    assert_eq!((song.new.as_str(), song.size.as_str(), song.all_there), ("+11 bytes", "16 bytes", false));
+    assert_eq!((off.on, off.note.as_str(), off.size.as_str()), (false, "Off", ""));
+    assert_eq!(off.tip, "10 bytes of it is still on the backup from before");
+    assert_eq!((gone.mark, gone.size.as_str()), (RowMark::Unplugged, "1.95 KB"));
+    assert_eq!((view.outside[0].note.as_str(), view.outside[0].on), ("1 sample", true));
+
+    // A try that fails is said apart from the last backup.
+    settings.note_run(&backup, &Ran::not_looked(now, "Stopped"));
+    let tried = over(&settings, &prepared, Some(&news), 1 << 30, None).status;
+    assert_eq!(tried.head, "Backed up today 12:00");
+    assert_eq!(tried.trouble, "Today 12:00: Stopped before anything was copied");
+    // Unplugged, what's kept from the last look is said.
+    settings.note_held(&backup, 5 << 30);
+    let unplugged = Facts {
+        settings: &settings,
+        there: Some(false),
+        room: None,
+        plan: PlanState::Ready(&prepared),
+        news: None,
+        running: None,
+        now,
+    };
+    let left = overview(&unplugged).status.left;
+    assert_eq!((left.number.as_str(), left.words.as_str()), ("5 GB", "on the backup, today 12:00"));
+}
+
+/// The song list says which songs have a save that isn't on the backup, and the files behind a count can be listed
+/// (BK-14).
+#[test]
+fn the_song_list_says_which_songs_have_a_new_save() {
+    use mo_app::backup::{PlanState, SongOrder, SongState, SongView, left_out_files, look, new_files, song_list};
+    use mo_backup::gone::Holdings;
+    let root = fixtures("backup-screen-song-states");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    let mut settings = Settings {
+        drive: Some(backup),
+        folders: vec![Folder { path: music, mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let mut holdings = Holdings::default();
+    let news = look(&prepared, &settings, &mut holdings, &Elsewhere { free: None }, &stop).unwrap();
+    let now = chrono::Local::now().naive_local();
+    let only_new = SongView { only_new: true, order: SongOrder::of("Backed up"), ..SongView::default() };
+    let list = song_list(&settings, PlanState::Ready(&prepared), Some(&news), &only_new, now);
+    assert_eq!((list.of, list.new_saves, list.left_out, list.rows.len()), (1, 1, 0, 1));
+    assert_eq!(list.rows[0].state, SongState::NewSave);
+    assert!(list.rows[0].saved.ends_with(" 2025"), "{}", list.rows[0].saved);
+    let (files, of) = new_files(&prepared, &settings, &news, 2);
+    assert_eq!((files.len(), of, files[0].bytes), (2, 3, 5));
+
+    settings.set_songs([1], false);
+    let list = song_list(&settings, PlanState::Old(&prepared), Some(&news), &only_new, now);
+    assert_eq!((list.new_saves, list.left_out, list.rows.len()), (0, 1, 0));
+    let (files, of) = left_out_files(&prepared, &settings, LeftOut::SongOff, 10);
+    let names: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+    assert_eq!((of, names), (3, vec![save1, save2, kick]));
 }

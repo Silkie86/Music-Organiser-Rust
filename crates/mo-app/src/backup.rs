@@ -11,10 +11,13 @@
 //!
 //! Your music folders are only ever read; the backup drive is only written to by `mo-backup`, with its checks.
 
+mod add;
 mod choices;
+mod get_back;
 mod live;
 mod news;
 mod run;
+mod status;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -36,10 +39,16 @@ use mo_space::song::{CompactSettings, Compare, DEFAULT_KEEP_BACKUPS, SongSave, S
 use rayon::prelude::*;
 
 use crate::song_room::{Others, keep_prints, song_saves};
+pub use add::{ToAdd, to_add};
 pub use choices::{Choices, listed, song_goes};
+pub use get_back::{OnBackup, Returned, SaveLine, get_back, new_folder, saves_on_backup};
 pub use live::{Live, RowDone, RowState, Telling};
 pub use news::{Count, News, Numbers, SongState, look};
 pub use run::{Problem, Progress, Ran, not_there, run, run_on};
+pub use status::{
+    Bar, Facts, Figure, FileLine, LeftOutWords, Overview, Row, RowMark, State, Status, left_out_files, new_files,
+    overview,
+};
 
 /// The settings file's name, in the app's folder.
 pub const SETTINGS_FILE: &str = "backup.txt";
@@ -110,6 +119,9 @@ pub struct Settings {
     /// The folders outside the list your songs use samples from that you ticked or unticked. One you haven't goes,
     /// unless it's on the backup's own drive ([`Settings::outside_on`]).
     pub outside: BTreeMap<PathBuf, bool>,
+    /// The folders on the list that are off and were Whole before: Whole again when they're ticked
+    /// ([`Settings::set_on`]).
+    pub whole_when_on: BTreeSet<PathBuf>,
     /// The last run that didn't get to its end (stopped, a full drive, one pulled out), when it's later than
     /// [`Settings::last_run`]: said apart, so a try that failed never hides when your music was last backed up (BK-16).
     pub last_try: Option<LastRun>,
@@ -222,6 +234,9 @@ impl Settings {
                     }
                 }
                 "last-on" if !value.is_empty() => s.last_on = Some(PathBuf::from(value)),
+                "whole-when-on" if !value.is_empty() => {
+                    s.whole_when_on.insert(PathBuf::from(value));
+                }
                 "holds" => s.on_backup = value.trim().parse().ok(),
                 "outside" => {
                     if let Some((on, folder)) = value.split_once('\t')
@@ -262,6 +277,12 @@ impl Settings {
                 out.push_str(&format!("outside\t{}\t{folder}\n", if *on { "on" } else { "off" }));
             }
         }
+        for folder in &self.whole_when_on {
+            let folder = folder.to_string_lossy();
+            if !folder.contains(['\n', '\r']) {
+                out.push_str(&format!("whole-when-on\t{folder}\n"));
+            }
+        }
         for (key, run) in [("last", &self.last_run), ("tried", &self.last_try)] {
             let Some(r) = run else { continue };
             let line = r.line.replace(['\t', '\n', '\r'], " ");
@@ -294,6 +315,19 @@ impl Settings {
         if ran.holds.is_some() {
             self.on_backup = ran.holds;
         }
+    }
+
+    /// Notes how much is on this backup now, as just looked at. Whether that's news to keep.
+    pub fn note_held(&mut self, drive: &Path, bytes: u64) -> bool {
+        // What's kept is about another backup: how that one ended stays known till this one has a run of its own.
+        if self.last_on.is_none() && self.last_run.is_none() && self.last_try.is_none() {
+            self.last_on = Some(drive.to_path_buf());
+        }
+        let new = self.last_is_here(Some(drive)) && self.on_backup != Some(bytes);
+        if new {
+            self.on_backup = Some(bytes);
+        }
+        new
     }
 
     /// Whether what's kept of the last run is about this backup, not one picked before.
@@ -344,7 +378,8 @@ impl Settings {
         write_whole(path, &self.to_text())
     }
 
-    /// Adds a folder (slimmed at first). One already on the list isn't added twice.
+    /// Adds a folder (slimmed at first). One already on the list by that name isn't added twice; ask [`to_add`] first,
+    /// which knows the same place by another name.
     pub fn add_folder(&mut self, path: PathBuf) {
         let k = case::key(&path.to_string_lossy());
         if !self.folders.iter().any(|f| case::key(&f.path.to_string_lossy()) == k) {
@@ -355,7 +390,8 @@ impl Settings {
     /// Takes a folder off the list (nothing is deleted anywhere).
     pub fn remove_folder(&mut self, index: usize) {
         if index < self.folders.len() {
-            self.folders.remove(index);
+            let gone = self.folders.remove(index);
+            self.whole_when_on.remove(&gone.path);
         }
     }
 
@@ -382,7 +418,23 @@ impl Settings {
 
     pub fn set_mode(&mut self, index: usize, mode: Mode) {
         if let Some(f) = self.folders.get_mut(index) {
+            if mode == Mode::Off && f.mode == Mode::Whole {
+                self.whole_when_on.insert(f.path.clone());
+            } else if mode != Mode::Off {
+                self.whole_when_on.remove(&f.path);
+            }
             f.mode = mode;
+        }
+    }
+
+    /// Ticks or unticks a folder on the list: off, or as it was before it was turned off.
+    pub fn set_on(&mut self, index: usize, on: bool) {
+        let Some(f) = self.folders.get(index) else { return };
+        match (on, f.mode) {
+            (true, Mode::Off) if self.whole_when_on.contains(&f.path) => self.set_mode(index, Mode::Whole),
+            (true, Mode::Off) => self.set_mode(index, Mode::Slimmed),
+            (false, Mode::Whole | Mode::Slimmed) => self.set_mode(index, Mode::Off),
+            _ => {}
         }
     }
 }
@@ -1229,7 +1281,25 @@ pub enum PlanState<'a> {
     Waiting,
     Working,
     Ready(&'a Prepared),
+    /// It's worked out again after a change: what it was before that, shown until the new one is there (BK-13).
+    Old(&'a Prepared),
     Failed(&'a str),
+}
+
+impl<'a> PlanState<'a> {
+    /// The plan to show: the one that's right now, or the one before it.
+    pub fn plan(self) -> Option<&'a Prepared> {
+        match self {
+            PlanState::Ready(p) | PlanState::Old(p) => Some(p),
+            PlanState::Waiting | PlanState::Working | PlanState::Failed(_) => None,
+        }
+    }
+
+    /// [`PlanState::plan`], but one called ready that was made for other choices than these isn't shown as theirs.
+    fn plan_for(self, settings: &Settings) -> Option<&'a Prepared> {
+        let other = |p: &Prepared| p.made_for.0 != settings.folders || p.made_for.1 != settings.level;
+        self.plan().filter(|p| !matches!(self, PlanState::Ready(_)) || !other(p))
+    }
 }
 
 /// The backup drive's room, as the drive card shows it.
@@ -1274,6 +1344,8 @@ pub struct PageLines {
     /// Why, the note under it, and its size.
     pub left_out: Vec<(String, String, String)>,
     pub plan_note: String,
+    /// What goes is from before your last change, while it's worked out again.
+    pub updating: bool,
 }
 
 /// The words a left-out reason is shown with on the card.
@@ -1304,26 +1376,22 @@ fn left_out_count(why: LeftOut, files: usize) -> String {
     crate::song_panel::count_of(files, what)
 }
 
-/// Makes the section's words from the settings, the drive's room and the plan. `prepared` is only used when it was
-/// made for the same folder list.
+/// Makes the section's words from the settings, the drive's room and the plan.
 pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<'_>, now: NaiveDateTime) -> PageLines {
-    let ready = match plan {
-        PlanState::Ready(p)
-            if p.made_for.0 == settings.folders
-                && p.made_for.1 == settings.level
-                && p.folder_bytes.len() == settings.folders.len() =>
-        {
-            Some(p)
-        }
-        _ => None,
+    let ready = plan.plan_for(settings);
+    // By its path: the plan before a change may have had other folders.
+    let bytes_of_folder = |f: &Folder| {
+        let p = ready?;
+        let at =
+            p.made_for.0.iter().position(|m| m.path == f.path && (m.mode == Mode::Off) == (f.mode == Mode::Off))?;
+        p.folder_bytes.get(at).copied()
     };
     let folders = settings
         .folders
         .iter()
-        .enumerate()
-        .map(|(i, f)| FolderLine {
+        .map(|f| FolderLine {
             path: f.path.display().to_string(),
-            size: match ready.map(|p| p.folder_bytes[i]) {
+            size: match bytes_of_folder(f) {
                 // Nothing of it is walked: no size to give.
                 _ if f.mode == Mode::Off => String::new(),
                 _ if ready.is_some_and(|p| p.in_backup.contains(&f.path)) => IN_BACKUP.to_owned(),
@@ -1393,6 +1461,7 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         goes_part,
         left_out,
         plan_note,
+        updating: matches!(plan, PlanState::Old(_)),
     }
 }
 
@@ -1406,14 +1475,17 @@ pub enum SongOrder {
     Saved,
     /// Biggest first.
     Size,
+    /// Those with a save that isn't on the backup yet first, then those that are, then those left out.
+    BackedUp,
 }
 
 impl SongOrder {
-    /// The order a column's heading picks ("Song", "Saved", "Size").
+    /// The order a column's heading picks ("Song", "Saved", "Size", "Backed up").
     pub fn of(column: &str) -> SongOrder {
         match column {
             "Saved" => SongOrder::Saved,
             "Size" => SongOrder::Size,
+            "Backed up" => SongOrder::BackedUp,
             _ => SongOrder::Title,
         }
     }
@@ -1423,6 +1495,7 @@ impl SongOrder {
             SongOrder::Title => "Song",
             SongOrder::Saved => "Saved",
             SongOrder::Size => "Size",
+            SongOrder::BackedUp => "Backed up",
         }
     }
 }
@@ -1434,6 +1507,8 @@ pub struct SongView {
     pub search: String,
     /// Only the songs you unticked.
     pub only_off: bool,
+    /// Only the songs with a save that isn't on the backup yet.
+    pub only_new: bool,
     pub order: SongOrder,
     /// The other way round.
     pub reversed: bool,
@@ -1444,7 +1519,7 @@ pub struct SongView {
 pub struct SongRow {
     pub id: u64,
     pub title: String,
-    /// When its newest save was written: "3 Aug" this year, "3 Aug 2019" before.
+    /// When its newest save was written: "today 02:14", "3 Aug" this year, "3 Aug 2019" before.
     pub saved: String,
     /// The room it takes on its own ("" for none).
     pub size: String,
@@ -1452,6 +1527,8 @@ pub struct SongRow {
     pub on: bool,
     /// It lies in a Whole folder, so it always goes: there's nothing to tick.
     pub always: bool,
+    /// Whether its newest save is on the backup ("New save", or a tick).
+    pub state: SongState,
 }
 
 /// The song list, as shown.
@@ -1463,20 +1540,34 @@ pub struct SongList {
     /// Every song shown is ticked; some are.
     pub all_on: bool,
     pub some_on: bool,
+    /// Every song in the folders, whatever the list shows; those with a save that isn't on the backup yet; and those
+    /// left out: for "Search 214 songs", "New save 5" and "Left out 2".
+    pub of: usize,
+    pub new_saves: usize,
+    pub left_out: usize,
 }
 
-/// The song list from the plan, the songs you unticked and what the list shows. `prepared` is only used when it was
-/// made for the same folder list and level, as [`page_lines`] uses it.
-pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now: NaiveDateTime) -> SongList {
-    let ready = match plan {
-        PlanState::Ready(p) if p.made_for.0 == settings.folders && p.made_for.1 == settings.level => p,
-        _ => return SongList::default(),
+/// The song list from the plan, the songs you unticked, what of it is new (`news`: none until it has been looked at),
+/// and what the list shows.
+pub fn song_list(
+    settings: &Settings,
+    plan: PlanState<'_>,
+    news: Option<&News>,
+    view: &SongView,
+    now: NaiveDateTime,
+) -> SongList {
+    let Some(ready) = plan.plan_for(settings) else { return SongList::default() };
+    let state = |p: &SongPick| match news {
+        Some(news) => news.song(p, settings),
+        None if !p.goes(settings) => SongState::Off,
+        None => SongState::Unknown,
     };
     let words: Vec<String> = view.search.split_whitespace().map(case::key).collect();
     let mut picks: Vec<&SongPick> = ready
         .picks
         .iter()
         .filter(|p| !view.only_off || !p.goes(settings))
+        .filter(|p| !view.only_new || state(p) == SongState::NewSave)
         .filter(|p| {
             let title = case::key(&p.title);
             words.iter().all(|w| title.contains(w.as_str()))
@@ -1487,12 +1578,20 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
         SongOrder::Title => {}
         SongOrder::Saved => picks.sort_by_key(|p| std::cmp::Reverse(p.newest)),
         SongOrder::Size => picks.sort_by_key(|p| std::cmp::Reverse(p.bytes)),
+        SongOrder::BackedUp => picks.sort_by_cached_key(|p| match state(p) {
+            SongState::NewSave => 0,
+            SongState::Unknown => 1,
+            SongState::BackedUp => 2,
+            SongState::Off => 3,
+        }),
     }
     if view.reversed {
         picks.reverse();
     }
-    let date = |d: NaiveDateTime| {
-        if d.year() == now.year() { d.format("%-d %b").to_string() } else { d.format("%-d %b %Y").to_string() }
+    let date = |d: NaiveDateTime| match (now.date() - d.date()).num_days() {
+        0 | 1 => when_text(d, now),
+        _ if d.year() == now.year() => d.format("%-d %b").to_string(),
+        _ => d.format("%-d %b %Y").to_string(),
     };
     let rows: Vec<SongRow> = picks
         .iter()
@@ -1503,6 +1602,7 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
             size: if p.bytes == 0 { String::new() } else { size_text(p.bytes) },
             on: p.goes(settings),
             always: p.always,
+            state: state(p),
         })
         .collect();
     let on = ready.picks.iter().filter(|p| p.goes(settings)).count();
@@ -1512,7 +1612,15 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
         n if on == n => format!("All {} go", crate::songs::plural(n, "song")),
         n => format!("{} of {} left out", thousands(n - on), crate::songs::plural(n, "song")),
     };
-    SongList { all_on: !rows.is_empty() && rows.iter().all(|r| r.on), some_on: rows.iter().any(|r| r.on), rows, line }
+    SongList {
+        all_on: !rows.is_empty() && rows.iter().all(|r| r.on),
+        some_on: rows.iter().any(|r| r.on),
+        rows,
+        line,
+        of: ready.picks.len(),
+        new_saves: ready.picks.iter().filter(|p| state(p) == SongState::NewSave).count(),
+        left_out: ready.picks.len() - on,
+    }
 }
 
 /// The song panel's "Backed up" line for a song you unticked on the Backup page.
@@ -1719,6 +1827,19 @@ mod tests {
         assert_eq!(s.folders.len(), 2);
         s.set_mode(1, Mode::Whole);
         assert_eq!(s.folders[1].mode, Mode::Whole);
+        // Off and on again, through its file too: as it was.
+        s.set_on(1, false);
+        s.set_on(0, false);
+        assert!(!s.any_on());
+        let dir = std::env::temp_dir().join(format!("mo-backup-on-again-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        s.save(&dir.join(SETTINGS_FILE)).unwrap();
+        s = Settings::load(&dir.join(SETTINGS_FILE));
+        fs::remove_dir_all(&dir).unwrap();
+        s.set_on(0, true);
+        s.set_on(1, true);
+        assert_eq!((s.folders[0].mode, s.folders[1].mode), (Mode::Slimmed, Mode::Whole));
+        assert!(s.whole_when_on.is_empty());
         s.remove_folder(0);
         s.remove_folder(9);
         assert_eq!(s.folders.len(), 1);

@@ -16,6 +16,10 @@
 //!   (`sound-likeness-<hash>.rows.<number>-<number>.mo-part`, or `sound-prints-…` for the analyser's fingerprints), an
 //!   hour old. The finished files (`sound-likeness-<hash>.rows`, `sound-prints-<hash>.rows`) are replaced by the code
 //!   that writes them, when the numbers change.
+//! - What a crash left of a song being got back from the backup: the files the app's own notes of it name
+//!   (`backup-get-back-<number>-<number>.txt` in the data folder), in the folder it was putting together
+//!   ("<song> (from backup).mo-part", [`mo_backup::get_back::sweep`]), then the notes, untouched for an hour. While that
+//!   folder's drive isn't plugged in, the notes wait. Never a whole folder: anything else in it stays.
 //! - Beside the first data folder (`%LOCALAPPDATA%`): what a crash left of the two files a data folder move writes
 //!   there (`MusicOrganiser-folder.txt.<number>-<number>.mo-part`, `MusicOrganiser-moving.txt.…`), an hour old. That
 //!   folder holds every app's data, so nothing else in it is ever looked at.
@@ -340,6 +344,10 @@ pub fn sweep(places: &Places, now: SystemTime, bin: &dyn Bin) -> Tidied {
     // "Sounds like this" was still writing its file of numbers when the app stopped (its own name, only while it's
     // written). The finished file is its own to replace (`mo_sounds::index`'s `kept`).
     done.add(remove_older(&places.data, mo_sounds::index::is_half_kept_name, WRITING, now, false));
+    // A song being got back from the backup when the app stopped: its half-made folder, by the app's notes of it.
+    let quiet = now.duration_since(SystemTime::now()).map_or(WRITING, |ahead| WRITING.saturating_sub(ahead));
+    let half = mo_backup::get_back::sweep(&places.data, quiet);
+    done.add(Tidied { removed: half.files, bytes: half.bytes, failed: half.failed, ..Tidied::default() });
     if let Some(beside) = &places.beside_first {
         done.add(remove_older(beside, is_move_part, WRITING, now, false));
     }
@@ -419,7 +427,6 @@ pub fn sweep(places: &Places, now: SystemTime, bin: &dyn Bin) -> Tidied {
     // A Record take the plugin was still saving when the DAW stopped (DF-5) is mended, never thrown away: it's his
     // audio (the 19 Nov review's DA-1). Only one with nothing saved in it goes. Only the app's own take names.
     if let Some(takes) = real_folder(&places.data, &[RECORDINGS]) {
-        let quiet = now.duration_since(SystemTime::now()).map_or(WRITING, |ahead| WRITING.saturating_sub(ahead));
         done.add(Tidied { takes: mo_audio::record::mend_parts(&takes, quiet, is_half_recorded), ..Tidied::default() });
     }
     if let Some(notes) = real_folder(&places.data, &[crate::note::FOLDER]) {
@@ -1128,6 +1135,27 @@ mod tests {
             sample_folders: Vec::new(),
             installed: true,
         }
+    }
+
+    #[test]
+    fn a_song_half_got_back_goes_by_its_notes_and_nothing_else_does() {
+        let dir = test_folder("got-back");
+        let places = test_places(&dir);
+        let half = dir.join("projects").join("Song (from backup).mo-part");
+        let whole = dir.join("projects").join("Song (from backup)").join("Song.flp");
+        for f in [&half.join("Song.flp"), &half.join("Samples").join("Kick.wav"), &whole] {
+            fresh(f);
+        }
+        let notes = places.data.join("backup-get-back-12-0.txt");
+        fresh(&notes);
+        let text = format!("folder\t{}\nfile\tSong.flp\nfile\tSamples/Kick.wav\n", half.display());
+        fs::write(&notes, text).unwrap();
+        let bin = TestBin(dir.join("bin"));
+        assert_eq!(sweep(&places, SystemTime::now(), &bin).removed, 0, "it may be under way in another copy");
+        let done = sweep(&places, SystemTime::now() + Duration::from_secs(2 * 3600), &bin);
+        assert_eq!((done.removed, done.failed), (3, 0));
+        assert!(!half.exists() && !notes.exists() && whole.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

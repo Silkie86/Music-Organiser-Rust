@@ -36,6 +36,8 @@ use crate::songs::plural;
 pub enum Progress {
     /// Finding out what goes and what's new.
     Looking,
+    /// What it found new, of the plan it was given: once, before it copies anything.
+    Looked(Arc<News>),
     Going(Live),
 }
 
@@ -43,14 +45,14 @@ impl Progress {
     /// How far along, 0 to 1, when that's known.
     pub fn done(&self) -> f32 {
         match self {
-            Progress::Looking => 0.0,
+            Progress::Looking | Progress::Looked(_) => 0.0,
             Progress::Going(live) => live.done(),
         }
     }
 
     pub fn line(&self) -> String {
         match self {
-            Progress::Looking => "Looking for what's new…".to_owned(),
+            Progress::Looking | Progress::Looked(_) => "Looking for what's new…".to_owned(),
             Progress::Going(live) => {
                 let mut line = format!(
                     "Backing up, {:.0}% · {} of {} new files · {}",
@@ -175,6 +177,8 @@ pub fn run_on(
             News::default()
         }
     };
+    let news = Arc::new(news);
+    progress(Progress::Looked(Arc::clone(&news)));
     if let (Some(needs), Some(free)) = (news.room_needed(prepared, &choices, settings), drives.free(backup))
         && needs > free
     {

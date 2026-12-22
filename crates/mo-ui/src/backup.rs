@@ -1,22 +1,23 @@
 //! Fills the Backup page from `mo_app::backup` and answers its buttons. Everything slow (walking the folders,
 //! reading the library, the backup itself, reading and removing older versions) runs on low-priority threads (rule
 //! 21); the window only ever shows what they send back (rule 12). Working out what goes is redone after every change,
-//! newest ask first, and then the files the backup keeps that are gone from your folders are looked for (not while a
-//! backup runs: it's writing what's looked at); the drive's older versions are read again when the drive changes and
-//! after a run that kept some, or a removal.
+//! newest ask first, with what was worked out before still shown until then; then what of it is new, and the files the
+//! backup keeps that are gone from your folders (not while a backup runs: it's writing what's looked at). A run works
+//! out what goes for itself and hands that to the page, so it's never done twice at once. The drive's older versions
+//! are read again when the drive changes and after a run that kept some, or a removal.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
-    self, BackedUp, DriveRoom, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList, SongOrder, SongView,
-    level_at, library_folders, page_lines, song_list,
+    self, BackedUp, DriveRoom, Facts, News, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList,
+    SongOrder, SongView, level_at, library_folders, page_lines, song_list,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -26,6 +27,7 @@ use mo_backup::folders::Mode;
 use mo_backup::gone::Holdings;
 use mo_backup::older::{self, Kept, Run};
 use mo_library::Library;
+use mo_space::folder_move::SystemDrives;
 use mo_space::prints::Prints;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
@@ -42,11 +44,22 @@ struct Section {
     library: PathBuf,
     /// The drive's room, and the drive it was measured on.
     room: Option<(PathBuf, DriveRoom)>,
+    /// Whether the drive was there when it was last asked, and which.
+    there: Option<(PathBuf, bool)>,
+    /// What goes, as last worked out; `old` once a change has made it out of date (it's still shown until the next
+    /// one is there, BK-13).
     prepared: Option<Arc<Prepared>>,
+    old: bool,
+    /// When it was worked out.
+    planned: Option<Instant>,
+    /// What of `prepared` is new, and the drive that was asked.
+    news: Option<(PathBuf, Arc<News>)>,
     failed: Option<String>,
     /// Counts the asks, so a plan made for an older folder list is dropped.
     asked: u64,
     running: Option<Arc<AtomicBool>>,
+    /// Where that run is.
+    progress: Option<Progress>,
     /// Set while a backup runs, so the planner doesn't look for gone files on the drive it's writing.
     drive_busy: Arc<AtomicBool>,
     /// Stops the plan being worked out (and the look for gone files after it) when a newer one is asked for, or a
@@ -79,8 +92,25 @@ struct Section {
     again: bool,
 }
 
-/// A job for the planner: the ask's number, the settings then, the library's file, and what stops it.
-type Job = (u64, Settings, PathBuf, Arc<AtomicBool>);
+/// A job for the planner.
+struct Job {
+    /// The ask's number.
+    asked: u64,
+    /// The settings then.
+    settings: Settings,
+    /// The library's file.
+    library: PathBuf,
+    stop: Arc<AtomicBool>,
+    /// What goes, when that's still right and only the backup drive has to be looked at (after a run, say).
+    plan: Option<Arc<Prepared>>,
+}
+
+/// Held while what goes is worked out, so the planner and a run never do it at once: twice the work and twice the
+/// memory, and the one done first would make the other forget the fingerprints it had just asked for (`Prints::keep`).
+static WORKING_OUT: Mutex<()> = Mutex::new(());
+
+/// How old what's shown may be before it's worked out again as the page is opened.
+const PLAN_KEEPS: Duration = Duration::from_secs(10 * 60);
 
 /// A job for the older versions' reader: the ask's number, the drive, and what stops it.
 type OlderJob = (u64, PathBuf, Arc<AtomicBool>);
@@ -194,25 +224,31 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let mut holdings = Holdings::default();
     // The fingerprints of the songs' saves (`PRINTS`): after a plan that broke they're forgotten, in case what was
     // kept is why.
-    let planner = Newest::start("Backup plan", move |(asked, settings, library, stop): Job| {
-        let room = settings.drive.as_ref().and_then(|d| {
-            mo_space::app_files::drive_space(d).map(|r| (d.clone(), DriveRoom { free: r.free, total: r.total }))
-        });
+    let planner = Newest::start("Backup plan", move |Job { asked, settings, library, stop, plan }: Job| {
+        let Some(drive) = settings.drive.clone() else { return };
+        let there = drive.is_dir();
+        let room = mo_space::app_files::drive_space(&drive)
+            .filter(|_| there)
+            .map(|r| (drive.clone(), DriveRoom { free: r.free, total: r.total }));
         let store = mo_app::paths::data_dir().join(BACKUP_PRINTS);
         let mut broke = false;
+        let only_look = plan.is_some();
         // Nothing to walk yet: only the drive's room is wanted.
-        let result = settings.any_on().then(|| {
-            // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
-            // store of prints breaks as it's opened.
-            let planned = background::guarded(|| {
-                let prints = prints();
-                background::on_bulk_pool(|| {
-                    let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                    backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
-                })
-            });
-            broke = planned.is_err();
-            planned.and_then(|plan| plan)
+        let result = plan.map(Ok).or_else(|| {
+            settings.any_on().then(|| {
+                // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
+                // store of prints breaks as it's opened.
+                let planned = background::guarded(|| {
+                    let _one = WORKING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+                    let prints = prints();
+                    background::on_bulk_pool(|| {
+                        let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
+                        backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
+                    })
+                });
+                broke = planned.is_err();
+                planned.and_then(|plan| plan)
+            })
         });
         if broke {
             // Let go of the store first, so it can be removed; not while a run still reads it (the next plan that
@@ -227,23 +263,25 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             _ => None,
         };
         let plan_weak = weak.clone();
+        let on = drive.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let planned = SECTION.with(|s| {
                 let mut s = s.borrow_mut();
                 if s.asked != asked {
+                    // Not freed here: a plan of 200,000 files takes long enough to be felt (BK-20).
+                    background::free_later(result);
                     return true;
                 }
                 s.room = room;
+                s.there = Some((on, there));
                 match result {
-                    Some(Ok(p)) => {
-                        s.prepared = Some(p);
-                        s.failed = None;
-                    }
+                    Some(Ok(p)) if !only_look => s.take_plan(p),
+                    Some(Ok(_)) => {}
                     Some(Err(e)) => {
-                        s.prepared = None;
+                        s.drop_plan();
                         s.failed = Some(e);
                     }
-                    None => {}
+                    None => s.drop_plan(),
                 }
                 s.prepared.is_some()
             });
@@ -253,14 +291,28 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             }
             show(&plan_weak);
         });
-        // Then the files the backup keeps that are gone from the folders just walked: slower (the backup's record and
-        // every song zip are read), so the plan is shown first. Not while a backup is writing them: the plan asked for
-        // after it looks.
-        let (Some(prepared), Some(drive)) = (ready, settings.drive.clone()) else { return };
+        // Then what's new, and the files the backup keeps that are gone from the folders just walked: slower (the
+        // backup's record and every song zip are read), so the plan is shown first. Not while a backup is writing them:
+        // the look asked for after it does.
+        let Some(prepared) = ready.filter(|_| there) else { return };
         if drive_busy.load(Ordering::Relaxed) {
             return;
         }
-        let warning = match background::on_bulk_pool(|| backup_gone::find(&prepared, &drive, &mut holdings, &stop)) {
+        match background::on_bulk_pool(|| backup::look(&prepared, &settings, &mut holdings, &SystemDrives, &stop)) {
+            Ok(news) => {
+                let (weak, on) = (weak.clone(), drive.clone());
+                let _ = slint::invoke_from_event_loop(move || {
+                    if SECTION.with(|s| s.borrow().asked == asked) {
+                        take_news(&on, Arc::new(news));
+                        show(&weak);
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return,
+            Err(e) => log::warning("Backup", &format!("Couldn't look for what's new: {e}")),
+        }
+        let found = background::on_bulk_pool(|| backup_gone::find(&prepared, &settings, &drive, &mut holdings, &stop));
+        let warning = match found {
             Ok(gone) => backup_gone::warning(&gone),
             // A newer plan is on its way, and looks again.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return,
@@ -318,8 +370,10 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         // What goes doesn't depend on the format: kept and shown, not worked out again.
         let format = if i == 1 { backup::Format::Zips } else { backup::Format::Folders };
         keep(|s| s.format = format);
-        // A backup running starts again in the new format.
-        run_again(&weak);
+        // A backup running starts again in the new format. What's new does depend on it.
+        if !run_again(&weak) {
+            look_again();
+        }
         show(&weak);
     });
     // The song list: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
@@ -387,7 +441,9 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let weak = app.as_weak();
     data.on_add_folder(move || {
         let weak = weak.clone();
-        pick_folder("Pick a folder to back up", move |path| change(&weak, |s| s.add_folder(path)));
+        pick_folder("Pick a folder to back up", move |path| {
+            add_folders(&weak, true, move || Ok(vec![path]));
+        });
     });
     let weak = app.as_weak();
     data.on_pick_drive(move || {
@@ -407,17 +463,9 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let weak = app.as_weak();
     data.on_add_library_folders(move || {
         let library = SECTION.with(|s| s.borrow().library.clone());
-        let weak = weak.clone();
-        let started = background::spawn("Backup folders", move || {
-            let found = Library::open_read_only(&library).and_then(|lib| library_folders(&lib));
-            let _ = slint::invoke_from_event_loop(move || match found {
-                Ok(list) => change(&weak, |s| list.into_iter().for_each(|p| s.add_folder(p))),
-                Err(e) => log::warning("Backup", &format!("Couldn't read your folders from the library: {e}")),
-            });
+        add_folders(&weak, false, move || {
+            Library::open_read_only(&library).and_then(|lib| library_folders(&lib)).map_err(|e| e.to_string())
         });
-        if let Err(e) = started {
-            log::error("Backup", &format!("Couldn't start reading your folders: {e}"));
-        }
     });
     let weak = app.as_weak();
     data.on_run(move || start_run(&weak));
@@ -485,7 +533,7 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
     let data = app.global::<BackupData>();
     let idle = data.get_busy().is_empty();
     match id {
-        "backup.now" if idle && !data.get_goes().is_empty() => data.invoke_run(),
+        "backup.now" if idle && data.get_can_run() => data.invoke_run(),
         "backup.stop" if !idle => data.invoke_stop(),
         _ => return false,
     }
@@ -493,14 +541,21 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
 }
 
 /// The page is on show: the first time, its folders are walked to work out what goes, and the drive's older versions
-/// are read. They're read again each time it's shown after a read that failed (the drive may be plugged in now).
+/// are read. They're read again each time it's shown after a read that failed (the drive may be plugged in now), and
+/// so is what goes, when that was a while ago (you've saved songs since).
 pub fn shown() {
-    let (first, failed) = SECTION.with(|s| {
+    let (first, failed, old, away) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        (!std::mem::replace(&mut s.shown, true), matches!(s.kept, Some((_, Err(_)))))
+        let first = !std::mem::replace(&mut s.shown, true);
+        let idle = s.running.is_none();
+        let old = idle && (s.failed.is_some() || s.planned.is_some_and(|t| t.elapsed() > PLAN_KEEPS));
+        let away = idle && matches!(s.there, Some((_, false)));
+        (first, matches!(s.kept, Some((_, Err(_)))), old, away)
     });
-    if first {
+    if first || old {
         replan();
+    } else if away {
+        look_again();
     }
     if first || failed {
         reread_older();
@@ -561,14 +616,48 @@ fn keep(edit: impl FnOnce(&mut Settings)) {
 /// Changes the settings, keeps them, and works out what goes again.
 fn change(weak: &Weak<AppWindow>, edit: impl FnOnce(&mut Settings)) {
     keep(edit);
-    replan();
-    run_again(weak);
+    // A run that starts again works it out for itself, and hands it on.
+    if run_again(weak) {
+        SECTION.with(|s| s.borrow_mut().old = true);
+    } else {
+        replan();
+    }
     show(weak);
+}
+
+/// Adds folders to the list: those that `found` finds, less the ones on it already under another name and (unless you
+/// `picked` them) those in a folder you turned off. Off the window's thread, as it asks the drives.
+fn add_folders(
+    weak: &Weak<AppWindow>,
+    picked: bool,
+    found: impl FnOnce() -> Result<Vec<PathBuf>, String> + Send + 'static,
+) {
+    let list = SECTION.with(|s| s.borrow().settings.folders.clone());
+    let weak = weak.clone();
+    let started = background::spawn("Backup folders", move || {
+        let found = found().map(|found| backup::to_add(&list, found, picked));
+        let _ = slint::invoke_from_event_loop(move || match found {
+            Ok(found) => {
+                let line = found.line();
+                if !line.is_empty() {
+                    log::info("Backup", &line);
+                }
+                if !found.add.is_empty() {
+                    change(&weak, |s| found.add.into_iter().for_each(|p| s.add_folder(p)));
+                }
+            }
+            Err(e) => log::warning("Backup", &format!("Couldn't read your folders from the library: {e}")),
+        });
+    });
+    if let Err(e) = started {
+        log::error("Backup", &format!("Couldn't start reading your folders: {e}"));
+    }
 }
 
 /// What goes has changed: a backup running stops, and starts again with the change as soon as it has stopped (files
 /// it already copied are checked again quickly, from the backup's record). Off means off at once, not after hours.
-fn run_again(weak: &Weak<AppWindow>) {
+/// Whether one does.
+fn run_again(weak: &Weak<AppWindow>) -> bool {
     let stopping = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let Some(stop) = s.running.clone() else { return false };
@@ -583,26 +672,103 @@ fn run_again(weak: &Weak<AppWindow>) {
     if stopping {
         set_busy(weak, "Starting again with your change…", 0.0);
     }
+    stopping
 }
 
-/// Asks the planner to work out what goes for the settings as they are now.
+/// Asks the planner to work out what goes for the settings as they are now. What it was before is shown until then.
 fn replan() {
+    ask_planner(false);
+}
+
+/// Asks the planner to look at the backup drive again: whether it's there, its room, what's new and what's gone. What
+/// goes is still right (or, when it isn't, is worked out again first).
+fn look_again() {
+    ask_planner(true);
+}
+
+fn ask_planner(only_look: bool) {
     let job = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         s.asked += 1;
-        s.prepared = None;
         s.failed = None;
         // The plan being worked out now is for older choices: it stops.
         s.plan_stop.store(true, Ordering::Relaxed);
         s.plan_stop = Arc::new(AtomicBool::new(false));
-        s.settings.drive.is_some().then(|| (s.asked, s.settings.clone(), s.library.clone(), s.plan_stop.clone()))
+        let plan = s.prepared.clone().filter(|_| only_look && !s.old);
+        s.old |= plan.is_none();
+        s.settings.drive.is_some().then(|| Job {
+            asked: s.asked,
+            settings: s.settings.clone(),
+            library: s.library.clone(),
+            stop: s.plan_stop.clone(),
+            plan,
+        })
     });
     if let Some(job) = job {
         PLANNER.with(|p| {
             if let Some(p) = p.borrow().as_ref() {
-                p.ask(job);
+                p.ask_freeing_later(job);
             }
         });
+    }
+}
+
+impl Section {
+    /// Shows a plan just worked out. The one before is let go off the window's thread (BK-20).
+    fn take_plan(&mut self, plan: Arc<Prepared>) {
+        self.drop_plan();
+        self.prepared = Some(plan);
+        self.planned = Some(Instant::now());
+    }
+
+    fn drop_plan(&mut self) {
+        background::free_later((self.prepared.take(), self.news.take()));
+        self.old = false;
+        self.planned = None;
+        self.failed = None;
+    }
+
+    /// What goes, as the page shows it now.
+    fn plan(&self) -> PlanState<'_> {
+        match (&self.prepared, &self.failed) {
+            _ if self.settings.drive.is_none() || !self.settings.any_on() => PlanState::Waiting,
+            (_, Some(why)) => PlanState::Failed(why),
+            (Some(p), None) if self.old => PlanState::Old(p),
+            (Some(p), None) => PlanState::Ready(p),
+            (None, None) => PlanState::Working,
+        }
+    }
+
+    /// Of what's kept about a drive, only that of the one picked now.
+    fn here<'a, T>(&self, kept: &'a Option<(PathBuf, T)>) -> Option<&'a T> {
+        kept.as_ref().filter(|(d, _)| Some(d) == self.settings.drive.as_ref()).map(|(_, t)| t)
+    }
+
+    /// Everything the page's words are made from.
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            settings: &self.settings,
+            there: self.here(&self.there).copied(),
+            room: self.here(&self.room).copied(),
+            plan: self.plan(),
+            // Looked up for the other format, it isn't what a run would copy now.
+            news: self.here(&self.news).map(|n| &**n).filter(|n| n.format == self.settings.format),
+            running: self.progress.as_ref().filter(|_| self.running.is_some()),
+            now: Local::now().naive_local(),
+        }
+    }
+}
+
+/// Keeps what's new of the plan shown, looked up on this drive, and how much that holds for when it isn't plugged in.
+fn take_news(drive: &Path, news: Arc<News>) {
+    let holds = news.known().then_some(news.holds);
+    let changed = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        background::free_later(s.news.replace((drive.to_path_buf(), news)));
+        holds.is_some_and(|bytes| s.settings.note_held(drive, bytes))
+    });
+    if changed {
+        keep(|_| {});
     }
 }
 
@@ -612,7 +778,7 @@ fn can_run(s: &Section) -> bool {
 }
 
 fn start_run(weak: &Weak<AppWindow>) {
-    let Some((library, settings, stop)) = SECTION.with(|s| {
+    let Some((library, settings, stop, asked)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         // Not while older versions are being removed: one job on the drive at a time.
         if s.running.is_some() || !can_run(&s) {
@@ -620,16 +786,17 @@ fn start_run(weak: &Weak<AppWindow>) {
         }
         let stop = Arc::new(AtomicBool::new(false));
         s.running = Some(stop.clone());
+        s.progress = Some(Progress::Looking);
         // The run changes the drive: a question about its older versions would be out of date, and a look for gone
         // files still going stops.
         s.older_ask = None;
         s.drive_busy.store(true, Ordering::Relaxed);
-        // With the plan made, what may still be going is its look for gone files on the drive: it stops. A plan still
-        // being worked out goes on (the page shows it; it doesn't look on a drive that's busy).
-        if s.prepared.is_some() {
-            s.plan_stop.store(true, Ordering::Relaxed);
-        }
-        Some((s.library.clone(), s.settings.clone(), stop))
+        // So does a plan being worked out: the run makes its own and hands it to the page (RA#0, ZW#1). What the
+        // planner still sends is out of date.
+        s.plan_stop.store(true, Ordering::Relaxed);
+        s.asked += 1;
+        s.failed = None;
+        Some((s.library.clone(), s.settings.clone(), stop, s.asked))
     }) else {
         return;
     };
@@ -642,9 +809,29 @@ fn start_run(weak: &Weak<AppWindow>) {
     let started = background::spawn("Backup", move || {
         let weak = run_weak;
         let progress_weak = weak.clone();
+        let drive = settings.drive.clone().unwrap_or_default();
         let progress = move |p: Progress| {
             let weak = progress_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || set_busy(&weak, &p.line(), p.done()));
+            let drive = drive.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                // Stopped to start again with a change: the page says so until it does.
+                if SECTION.with(|s| s.borrow().again) {
+                    return;
+                }
+                set_busy(&weak, &p.line(), p.done());
+                let looked = match &p {
+                    // Of the run's own plan, which the page has by now.
+                    Progress::Looked(news) if SECTION.with(|s| s.borrow().asked == asked && !s.borrow().old) => {
+                        take_news(&drive, Arc::clone(news));
+                        true
+                    }
+                    _ => false,
+                };
+                SECTION.with(|s| s.borrow_mut().progress = Some(p));
+                if looked {
+                    show(&weak);
+                }
+            });
         };
         // A run that breaks part way still ends here, so the page lets go of it and says so, instead of staying busy
         // with Run and Stop doing nothing (the panic hook has logged what broke).
@@ -656,12 +843,34 @@ fn start_run(weak: &Weak<AppWindow>) {
             let prints = prints();
             // On the copying pool, as the copying is: the shared one can be busy for minutes with a scan, and a
             // backup you asked for would sit there looking (ZA#8).
-            let prepared = background::on_copy_pool(|| {
-                let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                backup::prepare(&lib, &settings, Some(&prints), &stop)
-            });
+            let prepared = {
+                let _one = WORKING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+                background::on_copy_pool(|| {
+                    let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
+                    backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
+                })
+            };
             match prepared {
-                Ok(prepared) => background::on_copy_pool(|| backup::run(&prepared, &settings, &stop, &progress)),
+                Ok(prepared) => {
+                    let (plan, weak) = (Arc::clone(&prepared), weak.clone());
+                    let _ = slint::invoke_from_event_loop(move || {
+                        // Not when a choice changed meanwhile: the run is about to start again.
+                        let shown = SECTION.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let right = s.asked == asked && !s.again;
+                            if right {
+                                s.take_plan(plan)
+                            } else {
+                                background::free_later(plan)
+                            }
+                            right
+                        });
+                        if shown {
+                            show(&weak);
+                        }
+                    });
+                    background::on_copy_pool(|| backup::run(&prepared, &settings, &stop, &progress))
+                }
                 Err(why) => backup::Ran::not_looked(Local::now().naive_local(), &why),
             }
         }))
@@ -678,16 +887,18 @@ fn start_run(weak: &Weak<AppWindow>) {
             });
             let reread = ended(ran, drive, again);
             set_busy(&weak, "", 0.0);
-            // The drive's room and what's new have changed (the planner measures the room again).
-            replan();
             if reread {
                 reread_older();
             }
-            show(&weak);
-            // A choice changed while it ran: it goes again, with the change.
+            // A choice changed while it ran: it goes again, with the change. It works out what goes and what's new
+            // itself: the planner doing so too was the same work twice at once (RA#0).
             if again {
                 start_run(&weak);
+            } else {
+                // The drive's room and what's new have changed.
+                look_again();
             }
+            show(&weak);
         });
     });
     if let Err(e) = started {
@@ -695,11 +906,12 @@ fn start_run(weak: &Weak<AppWindow>) {
         SECTION.with(|s| {
             let mut s = s.borrow_mut();
             s.running = None;
+            s.progress = None;
             s.drive_busy.store(false, Ordering::Relaxed);
         });
         set_busy(weak, "", 0.0);
-        // The look for gone files that was stopped is asked for again.
-        replan();
+        // The look that was stopped is asked for again.
+        look_again();
         show(weak);
     }
 }
@@ -714,6 +926,7 @@ fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
     let (settings, songs, reread) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         s.running = None;
+        s.progress = None;
         s.drive_busy.store(false, Ordering::Relaxed);
         // The older versions as read are still right unless the run kept more, or they weren't read from this drive
         // (or couldn't be).
@@ -831,17 +1044,10 @@ fn set_busy(weak: &Weak<AppWindow>, text: &str, done: f32) {
 fn show(weak: &Weak<AppWindow>) {
     let Some(app) = weak.upgrade() else { return };
     let now = Local::now().naive_local();
-    let (lines, older, songs, view): (PageLines, OlderCard, SongList, SongView) = SECTION.with(|s| {
+    let (lines, older, songs, view, why_not): (PageLines, OlderCard, SongList, SongView, String) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        let state = match (&s.prepared, &s.failed) {
-            (Some(p), _) => PlanState::Ready(p),
-            (None, Some(why)) => PlanState::Failed(why),
-            _ if s.settings.drive.is_none() || !s.settings.any_on() => PlanState::Waiting,
-            _ => PlanState::Working,
-        };
-        let songs = song_list(&s.settings, state, &s.song_view, now);
-        // The room of the drive picked now, not of one picked before.
-        let room = s.room.as_ref().filter(|(d, _)| Some(d) == s.settings.drive.as_ref()).map(|(_, r)| *r);
+        let facts = s.facts();
+        let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
         // And its older versions, not another drive's.
         let kept = match (&s.kept, &s.settings.drive) {
             (Some((d, Ok(kept))), Some(drive)) if d == drive => KeptState::Ready(kept),
@@ -853,11 +1059,20 @@ fn show(weak: &Weak<AppWindow>) {
             ask: s.older_ask.as_ref().map(|(_, a)| a.question.clone()).unwrap_or_default(),
             done: s.older_done.clone(),
         };
-        let lines = page_lines(&s.settings, room, state, now);
+        let mut lines = page_lines(&s.settings, facts.room, facts.plan, now);
+        let status = backup::overview(&facts).status;
+        lines.last_line = match (facts.running, s.settings.drive.is_some()) {
+            // The run says so itself, above.
+            (Some(_), _) | (None, false) => lines.last_line,
+            (None, true) if status.trouble.is_empty() => format!("{} · {}", status.head, status.line),
+            (None, true) => format!("{} · {}\n{}", status.head, status.line, status.trouble),
+        };
         s.song_ids = songs.rows.iter().map(|r| r.id).collect();
-        (lines, older, songs, s.song_view.clone())
+        (lines, older, songs, s.song_view.clone(), status.why_not)
     });
     show_lines(&app, lines);
+    app.global::<BackupData>().set_can_run(why_not.is_empty());
+    app.global::<BackupData>().set_run_why(why_not.into());
     show_older(&app, older);
     show_songs(&app, &songs, &view);
     // The song panel's "Backed up" line follows the drive and the last run.
@@ -871,11 +1086,8 @@ fn show_song_list(weak: &Weak<AppWindow>) {
     let now = Local::now().naive_local();
     let (songs, view) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        let state = match &s.prepared {
-            Some(p) => PlanState::Ready(p),
-            None => PlanState::Waiting,
-        };
-        let songs = song_list(&s.settings, state, &s.song_view, now);
+        let facts = s.facts();
+        let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
         s.song_ids = songs.rows.iter().map(|r| r.id).collect();
         (songs, s.song_view.clone())
     });
@@ -1033,6 +1245,7 @@ pub fn show_lines(app: &AppWindow, lines: PageLines) {
     data.set_goes(lines.goes.into());
     data.set_of_all(lines.of_all.into());
     data.set_goes_part(lines.goes_part);
+    data.set_updating(lines.updating);
     let left: Vec<LeftOutLine> = lines
         .left_out
         .into_iter()
@@ -1053,7 +1266,7 @@ pub fn sample_lines() -> PageLines {
 /// The made-up plan's song list, as it first shows.
 pub fn sample_songs() -> SongList {
     let (settings, prepared) = sample();
-    song_list(&settings, PlanState::Ready(&prepared), &SongView::default(), Local::now().naive_local())
+    song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), Local::now().naive_local())
 }
 
 const GB: u64 = 1 << 30;

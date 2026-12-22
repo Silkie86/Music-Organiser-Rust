@@ -60,6 +60,11 @@ export global BackupData {
     in property <string> goes;
     in property <string> of-all;
     in property <float> goes-part;
+    // What goes is from before your last change, while it's worked out again.
+    in property <bool> updating;
+    // Whether Back up now does anything, and when it doesn't, why (its tooltip).
+    in property <bool> can-run: true;
+    in property <string> run-why;
     in property <[LeftOutLine]> left-out;
     // The song list: the songs in the folders, as the search and the Unticked chip show them; how many go of all of
     // them ("212 of 230 songs go"), empty until what goes is worked out; and whether every song shown is ticked, or
@@ -189,10 +194,9 @@ export component BackupPage inherits Rectangle {
                             if BackupData.busy == "": StudioButton {
                                 text: "Back up now";
                                 main: true;
-                                tip: BackupData.run-key.what;
+                                tip: BackupData.can-run ? BackupData.run-key.what : BackupData.run-why;
                                 key: BackupData.run-key.key;
-                                // Only once what goes is worked out.
-                                enabled: BackupData.goes != "";
+                                enabled: BackupData.can-run;
                                 clicked => { BackupData.run(); }
                             }
                             if BackupData.busy != "": StudioButton {
@@ -554,7 +558,7 @@ export component BackupPage inherits Rectangle {
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: "of " + BackupData.of-all + " in your folders";
+                                    text: "of " + BackupData.of-all + " in your folders" + (BackupData.updating ? " · updating…" : "");
                                     color: Theme.muted;
                                     font-size: Type.meta;
                                     vertical-alignment: bottom;

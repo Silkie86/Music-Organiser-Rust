@@ -47,9 +47,10 @@ pub struct RowDone {
 }
 
 /// What a line shows while a backup runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowState {
     /// Nothing new in it.
+    #[default]
     Nothing,
     Waiting,
     Copying,
