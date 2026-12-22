@@ -16,7 +16,7 @@
 //!
 //! The hits come from [`hits`]. A sound with none comes out as the bed alone.
 
-use crate::Stretch;
+use crate::{Stretch, clean};
 
 /// How the drum stretch is set: see the module notes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,11 +34,6 @@ impl Default for DrumOptions {
     fn default() -> Self {
         Self { hit_ms: 40.0, low_hz: 120.0, redraw: 1.0 }
     }
-}
-
-/// A sample as it's stretched: one that isn't a number (a damaged file) is silence.
-fn clean(x: f32) -> f32 {
-    if x.is_finite() { x } else { 0.0 }
 }
 
 /// Where the hits are in `sound` (one channel, at `rate`): the samples their attacks start at, in order. A hit is a
@@ -72,7 +67,10 @@ pub fn hits(sound: &[f32], rate: f32) -> Vec<usize> {
         // 12 dB up on the level just before, and no quieter than 40 dB under the loudest moment (nor near silence).
         if levels[k] - before > 12.0 && levels[k] > (loudest - 40.0).max(-90.0) {
             let top = (k..(k + 3).min(levels.len())).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap_or(k);
-            found.push(attack_start(sound, k.saturating_sub(1) * hop, (top + 1) * hop, rate));
+            // Each step is two hops long and starts in the middle of the one before. So a rise that's over within step
+            // `k` itself (a very short click) is in its second half, past the usual end.
+            let more = if top == k { hop } else { 0 };
+            found.push(attack_start(sound, k.saturating_sub(1) * hop, (top + 1) * hop, more, rate));
             k = top + gap;
         } else {
             k += 1;
@@ -84,17 +82,28 @@ pub fn hits(sound: &[f32], rate: f32) -> Vec<usize> {
 
 /// The first sample of an attack found between `from` and `to`: where the sound first jumps by a fifth of the
 /// attack's biggest jump, half a millisecond before it.
-fn attack_start(sound: &[f32], from: usize, to: usize, rate: usize) -> usize {
-    let span = sound.get(from..to.min(sound.len())).unwrap_or_default();
-    let jumps = || span.windows(2).map(|w| (clean(w[1]) - clean(w[0])).abs());
-    let most = jumps().fold(0.0f32, f32::max);
-    let first = jumps().position(|j| j >= most * 0.2).unwrap_or(0);
+///
+/// The `more` samples after `to` are for a very short click, which was put up to 7 ms early, at the first bump of
+/// whatever it lay over. They only count when the click is there: a jump five times any before `to`, and twice any in
+/// the 30 ms before `from` (a buzzy bass note jumps as far once every wave). Any other hit's start stays where it is.
+fn attack_start(sound: &[f32], from: usize, to: usize, more: usize, rate: usize) -> usize {
+    let jumps = |from: usize, to: usize| {
+        let span = sound.get(from..to.min(sound.len())).unwrap_or_default();
+        span.windows(2).map(|w| (clean(w[1]) - clean(w[0])).abs())
+    };
+    let biggest = |from: usize, to: usize| jumps(from, to).fold(0.0f32, f32::max);
+    let (mut to, mut most) = (to, biggest(from, to));
+    let click = biggest(from, to + more);
+    if most < click * 0.2 && biggest(from.saturating_sub(rate * 3 / 100), from) < click * 0.5 {
+        (to, most) = (to + more, click);
+    }
+    let first = jumps(from, to).position(|j| j >= most * 0.2).unwrap_or(0);
     (from + first).saturating_sub(rate / 2000)
 }
 
 /// A two-pole filter (one biquad), run forward.
 #[derive(Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b: [f32; 3],
     a: [f32; 2],
 }
@@ -102,7 +111,7 @@ struct Biquad {
 impl Biquad {
     /// A Butterworth low or high pass at `freq` Hz (Q = 1/√2): two in a row make a Linkwitz-Riley crossover, whose
     /// low and high parts add back up to the sound with every frequency as loud as it was.
-    fn butterworth(freq: f32, rate: f32, high: bool) -> Self {
+    pub(crate) fn butterworth(freq: f32, rate: f32, high: bool) -> Self {
         let w = 2.0 * std::f32::consts::PI * (freq / rate).clamp(1e-5, 0.49);
         let (sin, cos) = w.sin_cos();
         let alpha = sin / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
@@ -115,7 +124,7 @@ impl Biquad {
         Self { b: [b[0] / a0, b[1] / a0, b[2] / a0], a: [-2.0 * cos / a0, (1.0 - alpha) / a0] }
     }
 
-    fn run(&self, sound: &[f32]) -> Vec<f32> {
+    pub(crate) fn run(&self, sound: &[f32]) -> Vec<f32> {
         let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         sound
             .iter()
@@ -378,6 +387,43 @@ mod tests {
         }
     }
 
+    /// A click of half a millisecond or so, wherever it falls against the finder's steps and whatever it lies over.
+    #[test]
+    fn a_very_short_click_is_found_where_it_is() {
+        for (click, under) in [(20, "tone"), (40, "tone"), (20, "noise"), (40, "noise")] {
+            for place in 0..234 {
+                let at = 20_000 + place;
+                let mut seed = 5u32;
+                let mut noise = move || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+                };
+                let sound: Vec<f32> = (0..30_000)
+                    .map(|i| {
+                        let low = if under == "tone" { 0.2 * (i as f32 * 0.0627).sin() } else { 0.01 * noise() };
+                        if (at..at + click).contains(&i) { low + 0.8 * noise() } else { low }
+                    })
+                    .collect();
+                let found = hits(&sound, RATE);
+                let near = found.iter().map(|h| h.abs_diff(at)).min().unwrap_or(usize::MAX);
+                assert!(near < 45, "a {click}-sample click over a {under} at {at} was found at {found:?}");
+            }
+        }
+    }
+
+    /// A damaged sample is silence, and nothing else changes: as it was, everything after it was lost.
+    #[test]
+    fn a_damaged_sample_is_silence() {
+        let mut sound = drums();
+        let length = sound.len() * 5 / 4;
+        sound[60_000] = 0.0;
+        let want = to_length(&[&sound], RATE, length, DrumOptions::default()).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, 1e13, -1e13] {
+            sound[60_000] = bad;
+            assert!(to_length(&[&sound], RATE, length, DrumOptions::default()).unwrap() == want, "{bad}");
+        }
+    }
+
     #[test]
     fn the_crossover_adds_back_up() {
         let tone: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.004).sin() + (i as f32 * 0.3).sin() * 0.5).collect();
@@ -404,7 +450,7 @@ mod tests {
             assert!(b.ghost_db < a.ghost_db - 0.5 || b.ghost_db < 0.5, "{ratio}x ghost: {b:?} vs {a:?}");
             // Sharpness is a rough measure (the steepest 1 ms climb): close to the original's is what counts.
             assert!((0.75..1.35).contains(&b.sharpness), "{ratio}x sharpness: {b:?} vs {a:?}");
-            assert!(b.timing_ms <= a.timing_ms + 0.5, "{ratio}x timing: {b:?} vs {a:?}");
+            assert!(b.timing_ms <= a.timing_ms + 0.5 && b.timing_ms < 1.0, "{ratio}x timing: {b:?} vs {a:?}");
             assert!(b.distance_db < a.distance_db + 0.5, "{ratio}x distance: {b:?} vs {a:?}");
             assert!(ours[0].iter().all(|s| s.is_finite() && s.abs() < 3.0));
         }

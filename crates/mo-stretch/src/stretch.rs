@@ -14,6 +14,7 @@
 //! Changed: the random numbers used past a 2x stretch come from our own small generator (the original's is the C++
 //! standard library's), so they differ from the original's but are the same every run.
 
+use crate::clean;
 use crate::stft::{Stft, cmax, cmin};
 use rustfft::num_complex::Complex32;
 use std::f32::consts::PI;
@@ -159,11 +160,13 @@ impl Stretch {
     }
 
     /// Windows of `block` samples, a new one every `interval` samples. At least 1 channel, a block of at least 4
-    /// samples and an interval of at least 1 (smaller is taken as that); `interval` is at most `block`.
+    /// samples and an interval of at least 1 (smaller is taken as that); `interval` is at most `block` and at least a
+    /// 64th of it (the default's is a quarter: a window hundreds of intervals long is too narrow to work out, and
+    /// trying never ended).
     pub fn with_sizes(channels: usize, block: usize, interval: usize) -> Self {
         let channels = channels.max(1);
         let block = block.max(4);
-        let interval = interval.clamp(1, block);
+        let interval = interval.clamp(block.div_ceil(64), block);
         let mut stft = Stft::new(channels, block, interval, interval + 1);
         stft.reset(0.1);
         let bands = stft.bands();
@@ -263,7 +266,7 @@ impl Stretch {
     }
 
     /// A rough guess at the sound's lowest note (a share of the sample rate), used to find its formants; 0 has it
-    /// guessed from the sound.
+    /// guessed from the sound. One under the second band's (about 11 Hz with the default windows) is taken as that.
     pub fn set_formant_base(&mut self, base_freq: f32) {
         self.formant_base_freq = base_freq;
     }
@@ -285,7 +288,7 @@ impl Stretch {
         let mut total_energy = 0.0f32;
         for (c, input) in inputs.iter().enumerate().take(self.channels) {
             for i in start..input_samples {
-                let s = input[i];
+                let s = clean(input[i]);
                 total_energy += s * s;
                 self.tmp[i - start + pad_start] = s;
             }
@@ -350,6 +353,7 @@ impl Stretch {
         let mut total_energy = 0.0f32;
         for input in inputs.iter().take(channels) {
             for &s in &input[..input_samples] {
+                let s = clean(s);
                 total_energy += s * s;
             }
         }
@@ -368,7 +372,7 @@ impl Stretch {
                 }
                 for c in 0..channels {
                     for o in 0..output_samples {
-                        outputs[c][o] = if input_samples > 0 { inputs[c][o % input_samples] } else { 0.0 };
+                        outputs[c][o] = if input_samples > 0 { clean(inputs[c][o % input_samples]) } else { 0.0 };
                     }
                 }
                 self.copy_input(inputs, &mut prev_copied, input_samples);
@@ -837,10 +841,13 @@ impl Stretch {
                 self.formant_metric[b] += bin.input_energy;
             }
         }
-        self.freq_estimate = self.stft.freq_to_band(self.formant_base_freq);
-        if self.formant_base_freq <= 0.0 {
-            self.freq_estimate = self.estimate_frequency();
-        }
+        self.freq_estimate = if self.formant_base_freq > 0.0 {
+            // No lower than a band up: a note under the first band's gave the outline below a fall under 0, and every
+            // sample came out as not a number.
+            self.stft.freq_to_band(self.formant_base_freq).max(1.0)
+        } else {
+            self.estimate_frequency()
+        };
 
         // An outline over the peaks (as wide as the notes are apart), then one under that, to smooth it.
         let mut decay = 1.0 - 1.0 / (self.freq_estimate * 0.5 + 1.0);
@@ -983,6 +990,78 @@ mod tests {
         let mut out = vec![1.0f32; 4000];
         assert!(!stretch.exact(&[&short], short.len(), &mut [&mut out], 4000));
         assert!(out.iter().all(|&s| s == 0.0), "a sound too short comes back silent");
+    }
+
+    /// The shortest sound, as [`to_length`]'s notes give it: 0.12 s x (1 + speed) / 2.
+    #[test]
+    fn the_shortest_sound_is_as_the_notes_say() {
+        for speed in [0.25f32, 0.8, 1.0, 1.5, 2.0, 4.0] {
+            let shortest = 0.12 * (1.0 + speed) / 2.0;
+            for (seconds, enough) in [(shortest - 0.002, false), (shortest + 0.002, true)] {
+                let sound = sine(440.0, seconds);
+                let out = to_length(&[&sound], RATE, (sound.len() as f32 / speed) as usize, 0.0);
+                assert_eq!(out.is_some(), enough, "{seconds} s at {speed}x as fast");
+            }
+        }
+    }
+
+    /// A damaged sample is silence, and nothing else changes: as it was, everything after it was lost.
+    #[test]
+    fn a_damaged_sample_is_silence() {
+        let mut sound = sine(330.0, 1.0);
+        sound[20_000] = 0.0;
+        let length = sound.len() * 5 / 4;
+        let want = to_length(&[&sound], RATE, length, 0.0).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e13, -1e13] {
+            sound[20_000] = bad;
+            assert!(to_length(&[&sound], RATE, length, 0.0).unwrap() == want, "{bad}");
+        }
+
+        // In silence too, which is passed on as it is once it's gone on for a while.
+        let mut silence = vec![0.0f32; 40_000];
+        silence[35_000] = f32::NAN;
+        let mut stretch = Stretch::new(1, RATE);
+        let mut out = vec![1.0f32; 400];
+        for piece in silence.chunks(400) {
+            stretch.process(&[piece], piece.len(), &mut [&mut out], 400);
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+    }
+
+    /// As it was, a block of 4600 with a step of 10 never came back.
+    #[test]
+    fn a_tiny_interval_is_held_to_a_64th_of_the_block() {
+        for (block, interval, want) in [(4000, 10, 63), (5000, 10, 79), (20_000, 1, 313), (4, 1, 1), (4800, 1200, 1200)]
+        {
+            assert_eq!(Stretch::with_sizes(1, block, interval).interval_samples(), want, "{block} by {interval}");
+        }
+        // And it still stretches there.
+        let tone = sine(440.0, 0.5);
+        let mut out = vec![0.0f32; tone.len()];
+        assert!(Stretch::with_sizes(1, 2000, 1).exact(&[&tone], tone.len(), &mut [&mut out], tone.len()));
+        assert!((0.85..1.15).contains(&(rms(&out) / rms(&tone))));
+    }
+
+    /// The lowest note given for the formants, down to nothing: as it was, one under 3.6 Hz gave no sound at all.
+    #[test]
+    fn a_formant_base_near_nothing_still_sounds() {
+        let sound: Vec<f32> = sine(220.0, 1.0).iter().zip(sine(660.0, 1.0)).map(|(a, b)| a + 0.4 * b).collect();
+        let with = |base: f32| {
+            let mut stretch = Stretch::new(1, RATE);
+            stretch.set_transpose_semitones(3.0, 0.0);
+            stretch.set_formant_semitones(2.0, true);
+            stretch.set_formant_base(base);
+            let mut out = vec![0.0f32; sound.len()];
+            assert!(stretch.exact(&[&sound], sound.len(), &mut [&mut out], sound.len()));
+            out
+        };
+        for base in [1e-30f32, 1e-5, 5e-5, 8.1e-5, 1e-4, 220.0 / RATE] {
+            let out = with(base);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() < 4.0), "{base}");
+            assert!(rms(&out) > 0.1 * rms(&sound), "{base}: {} against {}", rms(&out), rms(&sound));
+        }
+        // Nothing, and not a number, have it guessed.
+        assert!(with(f32::NAN) == with(0.0));
     }
 
     /// Past 2x the phases get a little chance; with it, and squashed to a quarter, nothing goes wrong.

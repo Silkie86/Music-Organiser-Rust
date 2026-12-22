@@ -15,9 +15,21 @@ mod stretch;
 
 pub use stretch::Stretch;
 
+/// The loudest a sample is taken to be, in full scales (80 dB over it): far past any sound, even one that goes over.
+const LOUDEST: f32 = 1e4;
+
+/// A sample as it's stretched and scored: one that isn't a number, is endless or is louder than [`LOUDEST`] (a damaged
+/// file) is silence. As it was, one such sample left everything after it as not a number: the stretcher works each
+/// window out from the one before.
+fn clean(x: f32) -> f32 {
+    // Not a number is never under anything, so it goes too.
+    if x.abs() <= LOUDEST { x } else { 0.0 }
+}
+
 /// `channels` (one slice per channel, all as long) stretched to `length` samples, its pitch moved by `semitones`,
 /// with the original's default windows for `sample_rate`. Starts and ends as the sound does. `None` when the sound
-/// is too short for the windows: under about 0.12 s, more when it's squashed (0.18 s at 1.5x as fast).
+/// is too short for the windows: under about 0.12 s x (1 + speed) / 2, so 0.12 s at its own speed, 0.15 s at 1.5x as
+/// fast and 0.18 s at 2x.
 pub fn to_length(channels: &[&[f32]], sample_rate: f32, length: usize, semitones: f32) -> Option<Vec<Vec<f32>>> {
     let input_samples = channels.iter().map(|c| c.len()).min().unwrap_or(0);
     let mut out = vec![vec![0.0f32; length]; channels.len()];
