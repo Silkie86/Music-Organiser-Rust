@@ -140,7 +140,10 @@ pub fn after_error(error: &str, opened_again: bool) -> AfterError {
     let (up, drawn) =
         STEPS.with(|s| s.borrow().as_ref().map_or((Duration::ZERO, false), |s| (s.started.elapsed(), s.said)));
     let log = log::current().and_then(|l| l.path());
-    let after = what_after(error, log, drawn, crate::gpu::lost().is_some(), opened_again && up < STEADY);
+    let lost = crate::gpu::lost();
+    // The window's own error only says that it couldn't be drawn, not that the card is behind it.
+    let why = lost.map_or_else(|| error.to_owned(), |why| format!("The graphics card was lost: {why}"));
+    let after = what_after(&why, log, drawn, lost.is_some(), opened_again && up < STEADY);
     if after == AfterError::OpenAgain {
         log::info("App", "The graphics card was lost: the app opens again by itself once everything is written");
     }
