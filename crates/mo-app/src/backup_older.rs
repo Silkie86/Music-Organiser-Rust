@@ -12,6 +12,7 @@ use chrono::{Months, NaiveDateTime, NaiveTime};
 use mo_backup::older::{Kept, Removed, Run, Why, freed};
 use mo_space::size::size_text;
 
+use crate::backup::There;
 use crate::songs::{plural, thousands};
 
 /// What's known of the older versions on the backup drive.
@@ -58,9 +59,11 @@ pub struct Lines {
     pub choices: Vec<Choice>,
 }
 
-/// In their place when the backup drive isn't plugged in: "On J:, so not in reach now".
-pub fn away(backup: &std::path::Path) -> String {
-    format!("On {}, so not in reach now", crate::backup::drive_label(backup))
+/// In their place when the backup drive isn't plugged in: "On J:, so not in reach now". With the drive there but the
+/// backup's folder gone: "J:\\Backup isn't there any more".
+pub fn away(backup: &std::path::Path, there: There) -> String {
+    let gone = there.line(backup).filter(|_| there == There::NoFolder);
+    gone.unwrap_or_else(|| format!("On {}, so not in reach now", crate::backup::drive_label(backup)))
 }
 
 /// The runs a choice takes: those that began before the day it gives (`None`: every run). The start of that day, so a

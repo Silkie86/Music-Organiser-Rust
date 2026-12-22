@@ -438,7 +438,7 @@ pub(crate) fn go_to(app: &AppWindow, index: i32) {
         sounds::came_on_show(app);
     }
     if place == Place::Backup {
-        backup::shown();
+        backup::shown(app);
     }
     if place == Place::Plugins {
         plugins::shown(app);

@@ -25,7 +25,7 @@ use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
     self, BackedUp, DriveRoom, Facts, FilesCard, LeftOutWords, News, PlanState, Prepared, Problem, Progress, Ran,
-    Settings, SongOrder, SongView, State, bytes_of, level_at, library_folders, song_list, turn_to_work_out,
+    Settings, SongOrder, SongView, State, There, bytes_of, level_at, library_folders, song_list, turn_to_work_out,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -62,14 +62,22 @@ struct Section {
     library: PathBuf,
     /// The drive's room, and the drive it was measured on.
     room: Option<(PathBuf, DriveRoom)>,
-    /// Whether the drive was there when it was last asked, and which.
-    there: Option<(PathBuf, bool)>,
+    /// Whether the backup was there when it was last asked, and which.
+    there: Option<(PathBuf, There)>,
     /// What goes, as last worked out; `old` once a change has made it out of date (it's still shown until the next
     /// one is there, BK-13).
     prepared: Option<Arc<Prepared>>,
     old: bool,
     /// When it was worked out.
     planned: Option<Instant>,
+    /// It's being worked out now.
+    planning: bool,
+    /// How often the library took in new or changed saves, and how often it had when what's in `prepared` was asked
+    /// for: more since, and that's out of date too ([`songs_changed`]).
+    changes: u64,
+    planned_changes: u64,
+    /// It's worked out again for those soon ([`catch_up`]).
+    catching_up: bool,
     /// What of `prepared` is new, and the drive that was asked.
     news: Option<(PathBuf, Arc<News>)>,
     /// Why that drive couldn't be read, when the last look failed.
@@ -127,7 +135,7 @@ struct Section {
     problems: Option<(PathBuf, (Vec<Problem>, usize))>,
     /// What the page shows, which a run's progress only changes a part of.
     overview: Option<backup::Overview>,
-    /// The drive wasn't there: it's looked for again soon ([`watch_drive`]).
+    /// The drive wasn't plugged in: it's looked for again soon ([`watch_drive`]).
     watching: bool,
     /// When a run's progress was last put on the page.
     drawn: Option<Instant>,
@@ -166,10 +174,24 @@ struct Job {
     stop: Arc<AtomicBool>,
     /// What goes, when that's still right and only the backup drive has to be looked at (after a run, say).
     plan: Option<Arc<Prepared>>,
+    /// [`Section::changes`] then.
+    changes: u64,
+    /// A backup has just ended: its drive is looked at on the pool that copied, as the shared one can be busy for
+    /// minutes with a scan, and until then the page can't say what the backup did.
+    after_run: bool,
+}
+
+/// Runs a planner's job on the shared pool, or on the copying one ([`Job::after_run`]).
+fn on_pool<T: Send>(after_run: bool, work: impl FnOnce() -> T + Send) -> T {
+    if after_run { background::on_copy_pool(work) } else { background::on_bulk_pool(work) }
 }
 
 /// How old what's shown may be before it's worked out again as the page is opened.
 const PLAN_KEEPS: Duration = Duration::from_secs(10 * 60);
+
+/// The most often what goes is worked out again by itself for new saves, while the page stays on show: each time walks
+/// your folders.
+const CATCH_UP: Duration = Duration::from_secs(60);
 
 /// A job for the older versions' reader: the ask's number, the drive, and what stops it.
 type OlderJob = (u64, PathBuf, Arc<AtomicBool>);
@@ -307,11 +329,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let weak = app.as_weak();
     // The fingerprints of the songs' saves (`PRINTS`): after a plan that broke they're forgotten, in case what was
     // kept is why.
-    let planner = Newest::start("Backup plan", move |Job { asked, settings, library, stop, plan }: Job| {
+    let planner = Newest::start("Backup plan", move |job: Job| {
+        let Job { asked, settings, library, stop, plan, changes, after_run } = job;
         let Some(drive) = settings.drive.clone() else { return };
-        let there = drive.is_dir();
+        let there = There::of(&drive);
         let room = mo_space::app_files::drive_space(&drive)
-            .filter(|_| there)
+            .filter(|_| there == There::Here)
             .map(|r| (drive.clone(), DriveRoom { free: r.free, total: r.total }));
         let store = mo_app::paths::data_dir().join(BACKUP_PRINTS);
         let mut broke = false;
@@ -342,7 +365,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 // store of prints breaks as it's opened.
                 let planned = background::guarded(|| {
                     let prints = prints();
-                    background::on_bulk_pool(|| {
+                    on_pool(after_run, || {
                         // Its turn only once it runs: the pool can be busy for minutes with a scan, and a backup you
                         // ask for meanwhile would wait for that too (ZA#8).
                         let _turn = turn_to_work_out(&stop).ok_or("Stopped")?;
@@ -376,10 +399,11 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                     background::free_later(result);
                     return true;
                 }
+                s.planning = false;
                 s.room = room;
                 s.there = Some((on, there));
                 match result {
-                    Some(Ok(p)) if !only_look => s.take_plan(p),
+                    Some(Ok(p)) if !only_look => s.take_plan(p, changes),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
                         s.drop_plan();
@@ -396,18 +420,20 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             show(&plan_weak);
             list_again(&plan_weak);
             song_card::ask_if_unknown(&plan_weak);
+            // Saves made while it was worked out may not be in it.
+            catch_up(&plan_weak);
         });
         // Then what's new, and the files the backup keeps that are gone from the folders just walked: slower (the
         // backup's record and every song zip are read), so the plan is shown first. Not while a backup is writing them:
         // the look asked for after it does.
-        let Some(prepared) = ready.filter(|_| there) else { return };
+        let Some(prepared) = ready.filter(|_| there == There::Here) else { return };
         if drive_busy.load(Ordering::Relaxed) {
             return;
         }
         let Some(mut held) = holdings(&stop) else { return };
         // The guard itself stays on this thread.
         let holdings: &mut Holdings = &mut held;
-        match background::on_bulk_pool(|| backup::look(&prepared, &settings, holdings, &SystemDrives, &stop)) {
+        match on_pool(after_run, || backup::look(&prepared, &settings, holdings, &SystemDrives, &stop)) {
             Ok(news) => {
                 let (weak, on) = (weak.clone(), drive.clone());
                 let _ = slint::invoke_from_event_loop(move || {
@@ -435,11 +461,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                     });
                     if current {
                         show(&weak);
+                        list_again(&weak);
                     }
                 });
             }
         }
-        let found = background::on_bulk_pool(|| backup_gone::find(&prepared, &settings, &drive, holdings, &stop));
+        let found = on_pool(after_run, || backup_gone::find(&prepared, &settings, &drive, holdings, &stop));
         let warning = match found {
             Ok(gone) => backup_gone::warning(&gone),
             // A newer plan is on its way, and looks again.
@@ -467,6 +494,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     let reader = Newest::start("Backup older versions", move |(asked, drive, stop): OlderJob| {
         let room = mo_space::app_files::drive_space(&drive).map(|r| DriveRoom { free: r.free, total: r.total });
         let read = background::on_bulk_pool(|| older::read(&drive, &stop));
+        let read = read.map(Arc::new).map_err(|e| kept_error(&e, &drive));
         let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             SECTION.with(|s| {
@@ -478,7 +506,6 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 if let Some(room) = room {
                     s.room = Some((drive.clone(), room));
                 }
-                let read = read.map(Arc::new).map_err(|e| kept_error(&e, &drive));
                 s.kept = Some((drive, read));
             });
             show(&weak);
@@ -506,7 +533,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         replan();
         reread_older();
     } else if app.get_place() == Place::Backup.index() as i32 {
-        shown();
+        shown(app);
     }
 }
 
@@ -863,6 +890,14 @@ fn list_files(weak: &Weak<AppWindow>, what: Listed) {
             Listed::LeftOut(why) => s.left_out.iter().find(|l| l.why == why).cloned(),
             _ => None,
         };
+        let looking = |title: String| FilesCard { title, line: "Looking…".to_owned(), ..FilesCard::default() };
+        // What's new is being looked for (a backup has just ended, say): its list waits for that, and doesn't go on
+        // showing what was new before.
+        let state = s.overview.as_ref().map(|o| o.status.state);
+        if what == Listed::New && s.facts().news.is_none() && matches!(state, Some(State::Looking | State::Running)) {
+            s.files = Some((what, looking("New files".to_owned())));
+            return None;
+        }
         // Nothing behind it any more: an open list of it closes.
         let gone = match what {
             Listed::Trouble => made.is_none(),
@@ -881,7 +916,7 @@ fn list_files(weak: &Weak<AppWindow>, what: Listed) {
         // Until it's made: its name over an empty list, or the list before a change.
         if !same {
             let title = words.as_ref().map_or_else(|| "New files".to_owned(), |w| w.title.clone());
-            s.files = Some((what, FilesCard { title, line: "Looking…".to_owned(), ..FilesCard::default() }));
+            s.files = Some((what, looking(title)));
         }
         let news = s.facts().news.is_some().then(|| s.news.as_ref().map(|(_, n)| Arc::clone(n))).flatten();
         Some((s.files_asked, s.prepared.clone()?, s.settings.clone(), news, words))
@@ -945,7 +980,7 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
     let (busy, running, stoppable, drive, here, feed) = SECTION.with(|s| {
         let s = s.borrow();
         let stoppable = s.running.is_some() || s.removing.is_some() || s.card.stops().is_some();
-        let here = s.here(&s.there) != Some(&false);
+        let here = s.away().is_none();
         (s.busy().is_some(), s.running.is_some(), stoppable, s.settings.drive.clone(), here, s.feed.clone())
     });
     match id {
@@ -1003,20 +1038,24 @@ fn pick_drive(weak: &Weak<AppWindow>) {
 
 /// The page is on show: the first time, its folders are walked to work out what goes, and the drive's older versions
 /// are read. They're read again each time it's shown after a read that failed (the drive may be plugged in now), and
-/// so is what goes, when that was a while ago (you've saved songs since). The drive is looked at again when it wasn't
-/// there, couldn't be read or had too little room: you may have done something about it.
-pub fn shown() {
+/// so is what goes, when that was a while ago or you've saved songs since. The drive is looked at again when it (or the
+/// backup's folder) wasn't there, couldn't be read or had too little room: you may have done something about it.
+pub fn shown(app: &AppWindow) {
     let (first, failed, old, again) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let first = !std::mem::replace(&mut s.shown, true);
         let idle = s.running.is_none();
-        let old = idle && (s.failed.is_some() || s.planned.is_some_and(|t| t.elapsed() > PLAN_KEEPS));
-        let again = idle
-            && matches!(backup::overview(&s.facts()).status.state, State::NotThere | State::CantLook | State::NoRoom);
+        let expired = s.behind() || s.planned.is_some_and(|t| t.elapsed() > PLAN_KEEPS);
+        // One that's being worked out goes on: the page takes it when it's there.
+        let old = idle && !s.planning && (s.failed.is_some() || expired);
+        let state = backup::overview(&s.facts()).status.state;
+        let again = idle && matches!(state, State::NotThere | State::FolderGone | State::CantLook | State::NoRoom);
         (first, matches!(s.kept, Some((_, Err(_)))), old, again)
     });
     if first || old {
         replan();
+        // What was worked out before is out of date from now on: the page doesn't go on saying all is well.
+        show(&app.as_weak());
     } else if again {
         look_again();
     }
@@ -1027,15 +1066,53 @@ pub fn shown() {
     watch_drive();
 }
 
+/// The library has new or changed saves (you saved a song, or it caught up with your folders). What goes was worked out
+/// without them, so the page can't say everything is on the backup: on show, it says it's looking and what goes is
+/// worked out again soon; else that's done as the page is opened ([`shown`]). A backup works out what goes afresh.
+pub fn songs_changed(app: &AppWindow) {
+    let news = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let was_behind = s.behind();
+        s.changes += 1;
+        !was_behind && s.shown && s.running.is_none()
+    });
+    let weak = app.as_weak();
+    if news && crate::place() == Some(Place::Backup) {
+        show(&weak);
+        list_again(&weak);
+    }
+    catch_up(&weak);
+}
+
+/// Works out what goes again when the library has taken in saves since, at most every [`CATCH_UP`]. Only while the page
+/// is on show and no backup runs.
+fn catch_up(weak: &Weak<AppWindow>) {
+    if crate::place() != Some(Place::Backup) {
+        return;
+    }
+    let Some(wait) = SECTION.with(|s| s.borrow_mut().catch_up_in()) else { return };
+    if wait.is_zero() {
+        replan();
+        show(weak);
+        return;
+    }
+    let weak = weak.clone();
+    slint::Timer::single_shot(wait, move || {
+        SECTION.with(|s| s.borrow_mut().catching_up = false);
+        catch_up(&weak);
+    });
+}
+
 /// How often a backup drive that isn't there is looked for while the page is on show.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 /// The drive isn't plugged in: it's looked for every few seconds while the page is on show, so the page comes to life
-/// by itself once it is. Only one that isn't there is asked; one that is can sleep.
+/// by itself once it is. Only one that isn't there is asked; one that is can sleep, also when the backup's folder on it
+/// is gone.
 fn watch_drive() {
     let start = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        let start = !s.watching && s.shown && s.running.is_none() && s.here(&s.there) == Some(&false);
+        let start = !s.watching && s.shown && s.running.is_none() && s.away() == Some(There::NoDrive);
         s.watching |= start;
         start
     });
@@ -1047,7 +1124,7 @@ fn watch_drive() {
 fn look_for_drive() {
     let away = SECTION.with(|s| {
         let s = s.borrow();
-        let away = s.here(&s.there) == Some(&false) && s.running.is_none();
+        let away = s.away() == Some(There::NoDrive) && s.running.is_none();
         s.settings.drive.clone().filter(|_| away && crate::place() == Some(Place::Backup))
     });
     // Opening the page again looks for it, and starts this again.
@@ -1056,7 +1133,7 @@ fn look_for_drive() {
         return;
     };
     let started = background::spawn("Backup drive watch", move || {
-        let there = drive.is_dir();
+        let there = There::of(&drive) != There::NoDrive;
         let _ = slint::invoke_from_event_loop(move || {
             let same = SECTION.with(|s| {
                 let mut s = s.borrow_mut();
@@ -1095,10 +1172,10 @@ fn reread_older() {
     }
 }
 
-/// Why the older versions couldn't be read, as the card says it.
+/// Why the older versions couldn't be read, as the card says it. Asks the drive.
 fn kept_error(e: &std::io::Error, drive: &Path) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
-        backup_older::away(drive)
+        backup_older::away(drive, There::of(drive))
     } else {
         format!("Couldn't read them: {e}")
     }
@@ -1201,16 +1278,17 @@ fn run_again(weak: &Weak<AppWindow>) -> bool {
 
 /// Asks the planner to work out what goes for the settings as they are now. What it was before is shown until then.
 fn replan() {
-    ask_planner(false);
+    ask_planner(false, false);
 }
 
 /// Asks the planner to look at the backup drive again: whether it's there, its room, what's new and what's gone. What
 /// goes is still right (or, when it isn't, is worked out again first).
 fn look_again() {
-    ask_planner(true);
+    ask_planner(true, false);
 }
 
-fn ask_planner(only_look: bool) {
+/// `after_run`: see [`Job::after_run`].
+fn ask_planner(only_look: bool, after_run: bool) {
     let job = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         s.asked += 1;
@@ -1219,14 +1297,17 @@ fn ask_planner(only_look: bool) {
         // The plan being worked out now is for older choices: it stops.
         s.plan_stop.store(true, Ordering::Relaxed);
         s.plan_stop = Arc::new(AtomicBool::new(false));
-        let plan = s.prepared.clone().filter(|_| only_look && !s.old);
+        let plan = s.prepared.clone().filter(|_| only_look && !s.old && !s.behind());
         s.old |= plan.is_none();
+        s.planning = plan.is_none() && s.settings.drive.is_some();
         s.settings.drive.is_some().then(|| Job {
             asked: s.asked,
             settings: s.settings.clone(),
             library: s.library.clone(),
             stop: s.plan_stop.clone(),
             plan,
+            changes: s.changes,
+            after_run,
         })
     });
     if let Some(job) = job {
@@ -1245,11 +1326,35 @@ impl Section {
         self.song_rows = list.rows.iter().map(|r| r.id).collect();
     }
 
-    /// Shows a plan just worked out. The one before is let go off the window's thread (BK-20).
-    fn take_plan(&mut self, plan: Arc<Prepared>) {
+    /// Shows a plan just worked out, asked for when the library had taken in saves `changes` times. The one before is
+    /// let go off the window's thread (BK-20).
+    fn take_plan(&mut self, plan: Arc<Prepared>, changes: u64) {
         self.drop_plan();
+        // The folders outside the list it met are kept, for when the drive of one isn't plugged in.
+        if self.settings.outside_seen != plan.outside_seen {
+            self.settings.outside_seen.clone_from(&plan.outside_seen);
+            write_later(SETTINGS_SLOT, self.settings_file.clone(), self.settings.to_text());
+        }
         self.prepared = Some(plan);
         self.planned = Some(Instant::now());
+        self.planned_changes = changes;
+    }
+
+    /// The library has taken in saves since what goes was worked out.
+    fn behind(&self) -> bool {
+        self.changes != self.planned_changes
+    }
+
+    /// How long till what goes is worked out again for those saves, noting that it will be; `None` when it needn't, or
+    /// is already going to be.
+    fn catch_up_in(&mut self) -> Option<Duration> {
+        let due = self.behind() && self.prepared.is_some() && self.running.is_none();
+        if !due || self.planning || self.catching_up {
+            return None;
+        }
+        let wait = self.planned.map_or(Duration::ZERO, |t| CATCH_UP.saturating_sub(t.elapsed()));
+        self.catching_up = !wait.is_zero();
+        Some(wait)
     }
 
     fn drop_plan(&mut self) {
@@ -1265,7 +1370,8 @@ impl Section {
         match (&self.prepared, &self.failed) {
             _ if self.settings.drive.is_none() || !self.settings.any_on() => PlanState::Waiting,
             (_, Some(why)) => PlanState::Failed(why),
-            (Some(p), None) if self.old => PlanState::Old(p),
+            // While a backup runs, what's on show is what it copies.
+            (Some(p), None) if self.old || (self.behind() && self.running.is_none()) => PlanState::Old(p),
             (Some(p), None) => PlanState::Ready(p),
             (None, None) => PlanState::Working,
         }
@@ -1300,15 +1406,25 @@ impl Section {
         kept.as_ref().filter(|(d, _)| Some(d) == self.settings.drive.as_ref()).map(|(_, t)| t)
     }
 
+    /// Why the backup can't be reached, when it couldn't be when it was last asked.
+    fn away(&self) -> Option<There> {
+        self.here(&self.there).copied().filter(|there| *there != There::Here)
+    }
+
     /// Everything the page's words are made from.
     fn facts(&self) -> Facts<'_> {
+        let there = self.here(&self.there).copied();
         Facts {
             settings: &self.settings,
-            there: self.here(&self.there).copied(),
+            there,
             room: self.here(&self.room).copied(),
             plan: self.plan(),
-            // Looked up for the other format, it isn't what a run would copy now.
-            news: self.here(&self.news).map(|n| &**n).filter(|n| n.format == self.settings.format),
+            // Looked up for the other format, it isn't what a run would copy now; nor is it once the folder it was
+            // looked up in is gone.
+            news: self
+                .here(&self.news)
+                .map(|n| &**n)
+                .filter(|n| n.format == self.settings.format && there != Some(There::NoFolder)),
             look_failed: self.here(&self.look_failed).map(String::as_str),
             running: self.progress.as_ref().filter(|_| self.running.is_some()),
             now: Local::now().naive_local(),
@@ -1340,7 +1456,7 @@ fn can_run(s: &Section) -> bool {
 const DRAW_EVERY: Duration = Duration::from_millis(150);
 
 fn start_run(weak: &Weak<AppWindow>) {
-    let Some((library, settings, stop, asked, feed)) = SECTION.with(|s| {
+    let Some((library, settings, stop, asked, changes, feed)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         if s.running.is_some() || !can_run(&s) {
             return None;
@@ -1357,8 +1473,9 @@ fn start_run(weak: &Weak<AppWindow>) {
         // planner still sends is out of date.
         s.plan_stop.store(true, Ordering::Relaxed);
         s.asked += 1;
+        s.planning = false;
         s.failed = None;
-        Some((s.library.clone(), s.settings.clone(), stop, s.asked, s.feed.clone()))
+        Some((s.library.clone(), s.settings.clone(), stop, s.asked, s.changes, s.feed.clone()))
     }) else {
         return;
     };
@@ -1434,7 +1551,7 @@ fn start_run(weak: &Weak<AppWindow>) {
                             let mut s = s.borrow_mut();
                             let right = s.asked == asked && !s.again;
                             if right {
-                                s.take_plan(plan)
+                                s.take_plan(plan, changes)
                             } else {
                                 background::free_later(plan)
                             }
@@ -1481,7 +1598,7 @@ fn start_run(weak: &Weak<AppWindow>) {
                 start_run(&weak);
             } else {
                 // The drive's room and what's new have changed.
-                look_again();
+                ask_planner(true, true);
             }
             show(&weak);
             // The picked song's new save is on the backup now.
@@ -1529,6 +1646,11 @@ fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
             _ => None,
         };
         // A run stopped only to start again with a change isn't the last backup: the one it starts is.
+        // What was new before it isn't any more: the page says it's looking until that's looked up again, not that what
+        // it has just copied is still to go.
+        if !again {
+            background::free_later(s.news.take());
+        }
         if let Some(d) = drive.as_deref().filter(|_| ran.finished || !again) {
             s.settings.note_run(d, &ran);
             s.problems = Some((d.to_path_buf(), (ran.problems.clone(), ran.problems_of)));
@@ -1601,7 +1723,10 @@ fn start_removal(weak: &Weak<AppWindow>) {
                 }
                 backup_older::removed_line(r)
             }
-            Err(_) => "The backup drive isn't there, so nothing was removed".to_owned(),
+            Err(_) => {
+                let why = There::of(&drive).line(&drive);
+                format!("{}, so nothing was removed", why.unwrap_or_else(|| "The backup drive went away".to_owned()))
+            }
         };
         log::info("Backup", &format!("Older versions on {}: {line}", drive.display()));
         match &removed {
@@ -1770,6 +1895,52 @@ pub fn song_line(song: &mo_library::songs::Song, newest: chrono::NaiveDateTime) 
         if s.settings.drive.is_some() && !backup::song_goes(&s.settings, id, Path::new(&song.latest.path)) {
             return backup::SONG_OFF_LINE.to_owned();
         }
+        // Wherever it was backed up to isn't there now.
+        if let (Some(drive), Some(There::NoFolder)) = (&s.settings.drive, s.away()) {
+            return There::NoFolder.line(drive).unwrap_or_default();
+        }
         s.backed.song_line(s.settings.drive.as_deref(), id, newest, Local::now().naive_local())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use mo_backup::folders::Folder;
+
+    use super::*;
+
+    /// BACKUP2#0: with new saves since, the page can't go on saying everything is on the backup.
+    #[test]
+    fn new_saves_make_what_goes_out_of_date_until_its_worked_out_again() {
+        let mut s = Section::default();
+        s.settings.drive = Some(PathBuf::from("/backup"));
+        s.settings.folders = vec![Folder { path: PathBuf::from("/music"), mode: Mode::Slimmed }];
+        s.changes = 3;
+        assert_eq!(s.catch_up_in(), None, "nothing's worked out yet: opening the page does that");
+        s.take_plan(Arc::default(), 3);
+        assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none());
+
+        s.changes += 1;
+        assert!(matches!(s.plan(), PlanState::Old(_)));
+        let wait = s.catch_up_in().unwrap_or_default();
+        assert!(wait > CATCH_UP / 2 && wait <= CATCH_UP, "not straight after the last time: {wait:?}");
+        assert_eq!(s.catch_up_in(), None, "it's coming");
+        // Worked out longer ago: at once, unless that's being done already.
+        (s.catching_up, s.planned, s.planning) = (false, None, true);
+        assert_eq!(s.catch_up_in(), None);
+        s.planning = false;
+        assert_eq!(s.catch_up_in(), Some(Duration::ZERO));
+        // A backup works it out for itself, and shows what it copies.
+        s.running = Some(Arc::default());
+        assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none());
+        s.running = None;
+
+        // Asked for before the last save came in: that one may not be in it.
+        s.changes += 1;
+        s.take_plan(Arc::default(), 4);
+        assert!(matches!(s.plan(), PlanState::Old(_)) && s.catch_up_in().is_some());
+        s.catching_up = false;
+        s.take_plan(Arc::default(), 5);
+        assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none());
+    }
 }

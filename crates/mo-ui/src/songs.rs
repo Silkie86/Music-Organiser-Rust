@@ -883,6 +883,10 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         if (kept_now || updated.rechecked > 0) && !closing {
             let _ = weak.upgrade_in_event_loop(|app| crate::plugins::songs_changed(&app));
         }
+        // What a backup takes was worked out without them: also for a save not kept yet, which its folder has by now.
+        if (kept_now || updated.for_card() || updated.quiet > 0) && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::backup::songs_changed(&app));
+        }
         // A first look that found no projects: the page stops saying it's looking, and says where folders are added
         // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
         if updated.first_look && live.is_empty() && !closing {

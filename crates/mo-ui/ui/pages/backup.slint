@@ -36,6 +36,8 @@ export struct BackupTop {
     place: string,
     short-place: string,
     away: bool,
+    // The drive is there, but the backup's folder on it isn't.
+    lost: bool,
     running: bool,
     no-room: bool,
     // Whether Back up now does anything, and when it doesn't, why.
@@ -327,7 +329,7 @@ component DriveButtons inherits HorizontalLayout {
     if root.top.place != "": MenuButton {
         text: root.top.short-place;
         sign: root.top.away ? Icons.away : Icons.drive;
-        warning: root.top.away;
+        warning: root.top.away || root.top.lost;
         tip: root.top.place;
         enabled: !root.top.running;
         items: BackupData.drive-menu;
@@ -346,7 +348,7 @@ component DriveButtons inherits HorizontalLayout {
         icon: Icons.folder;
         tip: BackupData.reveal-key.what;
         key: BackupData.reveal-key.key;
-        enabled: root.top.place != "" && !root.top.away;
+        enabled: root.top.place != "" && !root.top.away && !root.top.lost;
         clicked => { BackupData.reveal(); }
     }
     Rectangle { width: Space.xs; }
@@ -669,7 +671,8 @@ component FolderLine inherits ListLine {
                 alignment: center;
                 Sign {
                     sign: Icons.tick;
-                    tint: Theme.ok;
+                    // From before your last change: not said for sure.
+                    tint: BackupData.updating ? Theme.faint : Theme.ok;
                 }
             }
         }
@@ -949,7 +952,7 @@ component SongList inherits ListBox {
                             alignment: center;
                             Sign {
                                 sign: Icons.tick;
-                                tint: Theme.ok;
+                                tint: BackupData.updating ? Theme.faint : Theme.ok;
                             }
                         }
                     }

@@ -27,6 +27,9 @@ pub(super) struct Card {
     /// Counts the reads of a song's saves, so one for a song picked before is dropped.
     asked: u64,
     looking: bool,
+    /// What's on the backup may have changed since `on` was read (a run or a removal ended): its saves may not be where
+    /// it says any more, so none is got back until they're read again.
+    out_of_date: bool,
     stop: Arc<AtomicBool>,
     /// The picked song's saves on the backup, or why they can't be told. `None` until they're read.
     on: Option<Result<Arc<OnBackup>, String>>,
@@ -132,7 +135,7 @@ pub(super) fn connect(app: &AppWindow) {
                 let at = found.as_ref().ok().and_then(|on| on.saves.iter().position(|s| Some(s) == was.as_ref()));
                 card.save = at.unwrap_or(0);
                 card.on = Some(found);
-                card.looking = false;
+                (card.looking, card.out_of_date) = (false, false);
                 true
             });
             if let (true, Some(app)) = (current, weak.upgrade()) {
@@ -235,6 +238,7 @@ pub(super) fn picked(app: &AppWindow) {
     SECTION.with(|s| {
         let card = &mut s.borrow_mut().card;
         (card.on, card.save, card.to, card.place) = (None, 0, None, None);
+        card.out_of_date = false;
     });
     app.global::<BackupData>().set_saves_y(0.0);
     ask();
@@ -243,17 +247,19 @@ pub(super) fn picked(app: &AppWindow) {
 
 /// What's on the backup may have changed (a run or a removal ended): the picked song's saves are read again.
 pub(super) fn ask_again(weak: &Weak<AppWindow>) {
+    SECTION.with(|s| s.borrow_mut().card.out_of_date = true);
     ask();
     if let Some(app) = weak.upgrade() {
         show(&app);
     }
 }
 
-/// The backup drive was looked at: the picked song's saves are read when they couldn't be before.
+/// The backup drive was looked at: the picked song's saves are read when they couldn't be before, or not again since
+/// they may have changed.
 pub(super) fn ask_if_unknown(weak: &Weak<AppWindow>) {
     let unknown = SECTION.with(|s| {
         let s = s.borrow();
-        s.picked.is_some() && !s.card.looking && s.card.found().is_none()
+        s.picked.is_some() && !s.card.looking && (s.card.out_of_date || s.card.found().is_none())
     });
     if unknown {
         ask_again(weak);
@@ -270,7 +276,7 @@ fn ask() {
         card.looking = false;
         let (asked, stop) = (card.asked, Arc::clone(&card.stop));
         // Not while it's being written: it's asked again when that's done.
-        if s.running.is_some() || s.removing.is_some() || s.here(&s.there) == Some(&false) {
+        if s.running.is_some() || s.removing.is_some() || s.away().is_some() {
             return None;
         }
         let (song, drive) = (s.picked?, s.settings.drive.clone()?);
@@ -316,7 +322,7 @@ const TELL_EVERY: Duration = Duration::from_millis(100);
 fn get_back(weak: &Weak<AppWindow>) {
     let Some((on, save, folder, drive, library, stop, feed)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        if s.busy().is_some() {
+        if s.busy().is_some() || s.card.looking || s.card.out_of_date {
             return None;
         }
         let on = Arc::clone(s.card.found()?);
@@ -457,7 +463,7 @@ fn panel(s: &Section) -> Option<SongPanel> {
     let note = match (&card.on, &s.settings.drive) {
         (Some(Ok(_)), _) => "Not on the backup yet".to_owned(),
         (_, None) => "Pick a backup drive first".to_owned(),
-        (_, Some(drive)) if s.here(&s.there) == Some(&false) => backup_older::away(drive),
+        (_, Some(drive)) if let Some(there) = s.away() => backup_older::away(drive, there),
         (Some(Err(why)), _) => why.clone(),
         (None, _) if s.running.is_some() => "Its saves show here when the backup is done".to_owned(),
         (None, _) => "Looking…".to_owned(),
@@ -466,6 +472,10 @@ fn panel(s: &Section) -> Option<SongPanel> {
     let why_not = match (getting, s.busy()) {
         (Some(g), _) if g.song != id => format!("Getting {} back", g.title),
         (_, Some(busy)) => busy.to_owned(),
+        _ if let Some((drive, there)) = s.settings.drive.as_ref().zip(s.away()) => {
+            there.line(drive).unwrap_or_default()
+        }
+        _ if card.looking || card.out_of_date => "Looking…".to_owned(),
         _ if found.is_none_or(|on| on.saves.is_empty()) => "Nothing of it on the backup to get back".to_owned(),
         _ => match &place {
             None => "Looking for where it goes…".to_owned(),
@@ -528,4 +538,34 @@ pub fn show_song_card(app: &AppWindow, panel: &SongPanel) {
         .collect();
     super::show::put(&data.get_saves(), saves, |m: ModelRc<BackupSave>| data.set_saves(m));
     data.set_save(i32::try_from(panel.save).unwrap_or(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use mo_app::backup::There;
+    use mo_backup::get_back::{At, Saved};
+
+    use super::*;
+
+    /// BACKUP2#6: a run or a removal may have moved what the list names.
+    #[test]
+    fn no_save_is_got_back_from_a_list_thats_out_of_date() {
+        let at = At::Zip { zip: PathBuf::from("Night Drive.zip"), inside: "Night Drive.flp".to_owned() };
+        let save = Saved { at, was: PathBuf::from("/music/Night Drive.flp"), size: 5, time: 0, older: false };
+        let on = OnBackup { song: 1, title: "Night Drive".to_owned(), line: String::new(), saves: vec![save] };
+        let place = (PathBuf::from("/music"), PathBuf::from("/music/Night Drive (from backup)"));
+        let mut s = Section { picked: Some(1), ..Section::default() };
+        s.settings.drive = Some(PathBuf::from("/backup"));
+        (s.card.on, s.card.place) = (Some(Ok(Arc::new(on))), Some(Some(place)));
+        let why_not = |s: &Section| panel(s).map(|p| p.why_not).unwrap_or_default();
+        assert_eq!(why_not(&s), "");
+        s.card.out_of_date = true;
+        assert_eq!(why_not(&s), "Looking…");
+        (s.card.out_of_date, s.card.looking) = (false, true);
+        assert_eq!(why_not(&s), "Looking…");
+        s.there = Some((PathBuf::from("/backup"), There::NoFolder));
+        assert_eq!(why_not(&s), "/backup isn't there any more");
+        // Its list is shown all along.
+        assert_eq!(panel(&s).map(|p| p.saves.len()), Some(1));
+    }
 }
