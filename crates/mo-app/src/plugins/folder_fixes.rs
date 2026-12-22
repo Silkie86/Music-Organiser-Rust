@@ -46,10 +46,10 @@ impl FolderFix {
 /// ([`measure_asked`]): it isn't walked here, inside the read, which kept the Plugins page empty for minutes on a big
 /// library and Space's look waiting (the whole-app review of 14 Nov, AP-12). One on both lists is the plugin's, as the
 /// measure has it: you ruled it out, then added it back (the whole-app review of 22 Dec, ZB-0: it went again at every
-/// read, and other plugins that share it no longer said so, which Clean up goes by). One the measure left out as it is, holds
-/// or is inside a project, sample or MIDI folder of yours stays out, as the measure has it (rule 2, review P-4). A list
-/// that can't be read is an error, never no say: a ruled-out folder read as the plugin's could be ticked in Clean up.
-/// Looks at the disk for an added folder: call it away from the window.
+/// read, and other plugins that share it no longer said so, which Clean up goes by). One the measure left out as it
+/// is, holds or is inside a project, sample or MIDI folder of yours stays out, as the measure has it (rule 2, review
+/// P-4). A list that can't be read is an error, never no say: a ruled-out folder read as the plugin's could be ticked
+/// in Clean up. Looks at the disk for an added folder: call it away from the window.
 pub fn saved(lib: &mo_library::Library, spaces: &[StoredSpace]) -> Result<Vec<FolderFix>, mo_library::LibraryError> {
     let mut fixes = Vec::new();
     let mut protected: Option<Vec<String>> = None;

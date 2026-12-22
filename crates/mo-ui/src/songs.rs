@@ -746,6 +746,11 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 crate::presets::songs_caught_up(&app);
             });
         }
+        // The Plugins page counts which songs use what, and which plugins are missing: read again when new saves are
+        // kept or the plugins installed were looked at again (the whole-app review of 22 Dec, ZB-2 and ZB-4).
+        if (kept_now || updated.rechecked > 0) && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::plugins::songs_changed(&app));
+        }
         // A first look that found no projects: the page stops saying it's looking, and says where folders are added
         // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
         if updated.first_look && live.is_empty() && !closing {

@@ -15,6 +15,7 @@ use mo_app::binned::Kept;
 use mo_app::log;
 use mo_app::plugins::clean::{self, Inputs, Watched};
 use mo_app::plugins::uninstall;
+use mo_app::plugins::went::Went;
 use mo_app::space_bin::{PLUGIN_CLEAN, PLUGIN_UNINSTALL};
 use mo_library::Library;
 use mo_space::clean::{Done, SystemBin, undo};
@@ -107,7 +108,8 @@ impl Stage {
     }
 }
 
-/// What a clean-up sent to the Recycle Bin this session and wasn't put back: the page leaves it out of every read.
+/// What a clean-up sent to the Recycle Bin this session and wasn't put back: the page leaves it out of every read,
+/// until your plugins are measured again.
 pub(super) struct Binned {
     pub(super) row_key: (String, String),
     pub(super) done: Done,
@@ -280,7 +282,8 @@ pub(super) fn load_binned(app: &AppWindow) {
                 for b in mine {
                     if !p.binned.iter().any(|o| o.kept.is_some() && o.kept == b.kept) {
                         if let Some(pl) = p.plugins.as_mut() {
-                            pl.forget_removed(&b.done);
+                            // Only what went since your plugins were measured (review ZB-1).
+                            pl.forget_went(&Went::all(&b.done).collect::<Vec<_>>());
                         }
                         p.binned.push(b);
                     }
@@ -516,9 +519,10 @@ fn go_state(stage: &Stage) -> Option<(String, bool)> {
     }
 }
 
-/// Sends the ticked lines to the Recycle Bin on a worker. Just before, it reads again what the library knows (your
-/// folders, the samples your projects use) and takes how the page sees the plugins now (the years you picked, a
-/// new read), so each folder is checked against things as they are when it goes, not when the card opened.
+/// Sends the ticked lines to the Recycle Bin on a worker. Just before, it reads again what the library knows (how your
+/// projects use each plugin, your folders, the samples your projects use) and takes the plugins' folders and the years
+/// you picked as the page has them now, so each folder is checked against things as they are when it goes, not when
+/// the card opened.
 pub(super) fn confirm(app: &AppWindow) {
     // One at a time: nothing on the card starts while Link again runs (its button waits then too; the branch's own
     // review of PM-2).
@@ -817,20 +821,6 @@ pub(super) fn picked_now(key: Option<(String, String)>) {
         {
             c.stop.store(true, Ordering::Relaxed);
         }
-    });
-}
-
-/// Leaves out of a fresh read what this session's clean-ups sent to the Recycle Bin, and the plugin files this
-/// session's uninstalls removed.
-pub(super) fn forget_binned(plugins: &mut mo_app::plugins::Plugins) {
-    PAGE.with(|p| {
-        let p = p.borrow();
-        for b in &p.binned {
-            plugins.forget_removed(&b.done);
-        }
-        plugins.forget_paths(&p.uninstalled);
-        plugins.forget_paths(&p.removed_for_good);
-        plugins.forget_paths(&p.moved);
     });
 }
 

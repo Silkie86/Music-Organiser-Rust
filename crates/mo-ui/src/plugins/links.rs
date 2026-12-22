@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use mo_app::log;
 use mo_app::plugins::links::{self, Broken, Fixed, NotKept, Records};
 use mo_app::plugins::moving::moved_now;
+use mo_app::plugins::went::Went;
 use mo_library::Library;
 use mo_library::moves::{MOVED_FOLDERS, OLD_HOMES, add_moved_folder, keep_old_homes};
 use mo_space::after_move::local_drives;
@@ -276,7 +277,7 @@ fn linked_again(app: &AppWindow, linked: Vec<String>, tried: BTreeMap<String, St
         if let Some(pl) = p.plugins.as_mut() {
             pl.forget_paths(&linked);
         }
-        p.moved.extend(linked);
+        p.moved.extend(linked.into_iter().map(Went::now));
     });
     refresh(app);
     fill_panel(app);

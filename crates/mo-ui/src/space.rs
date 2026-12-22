@@ -26,6 +26,7 @@ use mo_app::background::{self, Newest};
 use mo_app::binned::{self, Kept};
 use mo_app::places::Place;
 use mo_app::plugins::folder_fixes::FolderFix;
+use mo_app::plugins::went::{self, Went};
 use mo_app::shortcuts::what_of;
 use mo_app::sounds::{CopiesFound, SoundList};
 use mo_app::space::{self, AllTick, Drive, Holds, OnPlugins, Opens, Part};
@@ -151,7 +152,7 @@ struct PluginsOf {
     found: Arc<space_plugins::Found>,
     at: chrono::NaiveDateTime,
     kept: Option<u64>,
-    session: Vec<String>,
+    session: Vec<Went>,
     years: u32,
 }
 
@@ -165,7 +166,7 @@ impl PartialEq for PluginsOf {
 
 /// What [`work_out_plugins`] gives its thread: which time it asked, what it's worked out from, and the plugin files in
 /// the Recycle Bin from here (none while the page hasn't looked in the bin: [`recorded_plugin_files`]).
-type PluginsWork = (u64, PluginsOf, Option<Vec<String>>);
+type PluginsWork = (u64, PluginsOf, Option<Vec<Went>>);
 
 /// One look at the copies of the same sound: the copies the Sounds page's Hide duplicates found in its list of the
 /// sounds (`list`, with your songs' use once it's known), grouped as that page keeps them, with the switch on or off
@@ -2269,10 +2270,10 @@ fn plugins_of(p: &Page) -> Option<PluginsOf> {
 
 /// What the plugins line shows, as `of` says: what the look found, with the years the Plugins page has picked, less
 /// what's gone since (`binned`: what the app's clean-ups here sent to the Recycle Bin that's still there; and what the
-/// Plugins page's Clean ups and uninstalls took this session). Copies, sorts and goes through every plugin's folders:
-/// call it off the window's thread.
-fn plugins_as_shown(of: &PluginsOf, binned: &[String]) -> space_plugins::Found {
-    let gone: Vec<String> = binned.iter().chain(&of.session).cloned().collect();
+/// Plugins page's Clean ups and uninstalls took this session), when it went since they were measured. Copies, sorts and
+/// goes through every plugin's folders: call it off the window's thread.
+fn plugins_as_shown(of: &PluginsOf, binned: &[Went]) -> space_plugins::Found {
+    let gone = went::since(binned.iter().chain(&of.session), of.found.measured);
     of.found.as_of(of.years, of.at).without(&gone)
 }
 
@@ -2355,10 +2356,10 @@ fn look_for_sound_copies_now(ask: &CopiesAsk) -> Option<space_sounds::Found> {
 /// The plugin files the app's clean-ups here sent to the Recycle Bin that are still there (spare plugin copies): none
 /// until the page has looked in the bin this run (then what they kept is read, off the window's thread:
 /// [`binned::plugin_files`]).
-fn binned_plugin_files(p: &Page) -> Option<Vec<String>> {
+fn binned_plugin_files(p: &Page) -> Option<Vec<Went>> {
     let kept = p.kept.as_ref()?;
     let binned = kept.list.iter().flat_map(|b| &b.done.removed);
-    Some(binned.filter(|r| matches!(r.what, What::Plugin(_))).map(|r| r.path.clone()).collect())
+    Some(binned.filter(|r| matches!(r.what, What::Plugin(_))).map(Went::of).collect())
 }
 
 /// The Plugins page changed what the app keeps of the Recycle Bin (a clean-up, an uninstall, a Put back: review X1-3):
@@ -2368,15 +2369,15 @@ pub fn bin_changed(app: &AppWindow, kept: Kept) {
 }
 
 /// The same, for the Plugins page: it leaves them out of what it counts, as this page does, so the two pages agree.
-pub fn plugin_files_in_bin() -> Option<Vec<String>> {
+pub fn plugin_files_in_bin() -> Option<Vec<Went>> {
     PAGE.with(|p| binned_plugin_files(&p.borrow()))
 }
 
 /// The plugin files the app's clean-ups here kept as sent to the Recycle Bin, as the app's folder had them when first
 /// asked this run ([`binned::plugin_files`]): for before the page has looked in the bin. Only a clean-up here changes
 /// what's kept, and once one has, the page has looked. Reads the disk the first time: call it off the window's thread.
-pub fn recorded_plugin_files() -> Vec<String> {
-    static RECORDED: OnceLock<Vec<String>> = OnceLock::new();
+pub fn recorded_plugin_files() -> Vec<Went> {
+    static RECORDED: OnceLock<Vec<Went>> = OnceLock::new();
     RECORDED.get_or_init(|| binned::plugin_files(&paths::data_dir())).clone()
 }
 
