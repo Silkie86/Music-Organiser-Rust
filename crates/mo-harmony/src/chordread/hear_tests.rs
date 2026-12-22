@@ -554,8 +554,11 @@ fn a_chord_held_a_little_past_the_bar_line_is_kept_apart() {
 #[test]
 fn a_chord_held_for_a_bar_of_two_felt_beats_plays_to_its_end() {
     // 2/4, 6/8 and 6/4: the middle of the bar is a felt beat from its end, as far as a note may ring on. A chord a bar,
-    // then the first with one note moving at mid-bar, then with it let go late.
-    for (what, ticks_per_beat, beats_per_bar) in [("2/4", 480, 2), ("6/8", 240, 6), ("6/4", 480, 6)] {
+    // held to the bar line or let go a little before it (a 32nd, a 16th, nearly an eighth), then the first with one
+    // note moving at mid-bar, then with it let go late.
+    for (what, ticks_per_beat, beats_per_bar, unit) in
+        [("2/4", 480, 2, 240), ("6/8", 240, 6, 240), ("6/4", 480, 6, 480)]
+    {
         let half = i64::from(ticks_per_beat * beats_per_bar / 2);
         let bar = 2 * half;
         let hear = |parts: &[Vec<Note>]| Music::new().grid(beats_per_bar, ticks_per_beat).keys(parts.concat()).hear();
@@ -563,14 +566,17 @@ fn a_chord_held_for_a_bar_of_two_felt_beats_plays_to_its_end() {
             let units = h.units() / 2;
             h.heard(units / 2..units)
         };
-        let h = hear(&[notes("C4 E4 G4 B4", 0, bar), notes("F3 A3 C4 E4", bar, bar)]);
-        assert!(h.notes().iter().all(|n| n.held_over.is_none()), "{what}");
-        assert_eq!(second_half(&h), pcs("C E G B"), "{what}");
+        for early in [0, 1, 60, 120, 239] {
+            let h = hear(&[notes("C4 E4 G4 B4", 0, bar - early), notes("F3 A3 C4 E4", bar, bar - early)]);
+            assert!(h.notes().iter().all(|n| n.held_over.is_none()), "{what}, {early} early");
+            assert_eq!(second_half(&h), pcs("C E G B"), "{what}, {early} early");
+        }
         let moving =
             [notes("C4 E4", 0, bar), notes("G4", 0, half), notes("A4", half, half), notes("F3 A3 C4", bar, bar)];
         assert_eq!(second_half(&hear(&moving)), pcs("C E A"), "{what}");
-        // Past the next bar line it's still ringing on, and so is one that ends inside the second half.
-        for (late, line) in [(bar + half / 2, bar), (half + half / 2, half)] {
+        // Past the next bar line it's still ringing on, and so is one that ends inside the second half, up to a unit
+        // before the bar line.
+        for (late, line) in [(bar + half / 2, bar), (half + half / 2, half), (bar - unit, half)] {
             let h = hear(&[notes("C4 E4 G4", 0, late), notes("F3 A3 C4", bar, bar)]);
             assert_eq!(h.notes().iter().find(|n| n.key == key("E4")).unwrap().held_over, Some(line), "{what}");
         }
