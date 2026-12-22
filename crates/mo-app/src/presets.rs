@@ -1767,18 +1767,33 @@ pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[Str
         .filter(|k| own.contains(k))
         .count();
     let plain = files.len() - bitwig;
+    let beside = beside(done);
+    // Every one of them in a numbered folder: said in the same breath.
+    let into = match beside.as_slice() {
+        [(folder, _)] if done.len() == 1 => format!(" into \"{folder}\""),
+        _ => String::new(),
+    };
     let mut text = if files.is_empty() {
         "Nothing was exported.".to_owned()
     } else if files.len() == 1 {
-        format!("Exported {}.", files[0])
+        format!("Exported {}{into}.", files[0])
     } else {
-        format!("Exported {} preset{}", thousands(plain), if plain == 1 { "" } else { "s" })
+        format!("Exported {} preset{}{into}", thousands(plain), if plain == 1 { "" } else { "s" })
     };
     if bitwig > 0 {
         let how_many = if bitwig == plain { "all".to_owned() } else { thousands(bitwig) };
         text += &format!(", {how_many} also as Bitwig presets (.bwpreset) that load in Bitwig with their settings.");
     } else if !text.ends_with('.') {
         text.push('.');
+    }
+    if done.len() > 1 {
+        match beside.as_slice() {
+            [] => {}
+            [(folder, _)] => text += &format!(" One song's are in \"{folder}\"."),
+            [(folder, _), ..] => {
+                text += &format!(" {} songs' are in numbered folders, like \"{folder}\".", thousands(beside.len()))
+            }
+        }
     }
     let failed: Vec<&String> = done.iter().flat_map(|e| &e.failed).chain(failed_saves).collect();
     if !failed.is_empty() {
@@ -1803,6 +1818,27 @@ pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[Str
         );
     }
     text
+}
+
+/// The saves whose presets went to a numbered folder: its name ("Demo (2)"), and the name without the number.
+fn beside(done: &[Exported]) -> Vec<(String, &str)> {
+    let went = done.iter().filter(|e| !e.files.is_empty());
+    went.filter_map(|e| Some((e.song_folder(), e.beside.as_deref()?))).collect()
+}
+
+/// Why an export's presets went to a numbered folder ([`export_summary`] says which), for the "i" beside that line; ""
+/// when none did.
+pub fn export_why(done: &[Exported]) -> String {
+    match beside(done).as_slice() {
+        [] => String::new(),
+        [(_, first)] => format!(
+            "\"{first}\" had another song's presets or an older export in it, so it was left as it is. Exports of this \
+             song go to its own folder from now on."
+        ),
+        _ => "The folders with just the songs' names had other songs' presets or older exports in them, so they were \
+              left as they are. Exports of these songs go to their own folders from now on."
+            .to_owned(),
+    }
 }
 
 /// The card's line once a preset is in Bitwig.
@@ -2866,6 +2902,7 @@ mod tests {
             files: files.iter().map(|f| f.to_string()).collect(),
             failed: failed.iter().map(|f| f.to_string()).collect(),
             warning: None,
+            beside: None,
         };
         assert_eq!(
             serum2_summary(&[e(&["Sub.fxp"], &[])], &[], 1),
@@ -2903,6 +2940,7 @@ mod tests {
             files: files.iter().map(|f| f.to_string()).collect(),
             failed: Vec::new(),
             warning: None,
+            beside: None,
         };
         assert_eq!(export_summary(&[e(&["Sub.fxp"])], &[], &[], 1), "Exported Sub.fxp.");
         assert_eq!(
@@ -2929,6 +2967,39 @@ mod tests {
         // One whose Bitwig preset alone couldn't be made is still one line.
         let trouble = Exported { failed: vec!["Sub.bwpreset: no".into()], ..e(&["Sub.fxp"]) };
         assert_eq!(export_summary(&[trouble], &[], &[], 1), "Exported Sub.fxp. 1 couldn't be: Sub.bwpreset: no.");
+    }
+
+    /// The 22 Dec review's LISTS#1: nothing said that a song's presets went to another folder than last time.
+    #[test]
+    fn an_export_says_which_numbered_folder_it_went_to_and_why() {
+        let e = |song: &str, beside: Option<&str>, files: &[&str]| Exported {
+            folder: Path::new("/x").join(song).join("Presets"),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            failed: Vec::new(),
+            warning: None,
+            beside: beside.map(str::to_owned),
+        };
+        let demo = || e("Demo (2)", Some("Demo"), &["Sub.fxp", "Sub.bwpreset", "Pad.fxp"]);
+        let usual = || e("Night (2)", None, &["Hook.fxp"]);
+        let said = |done: &[Exported]| (export_summary(done, &[], &[], 0), export_why(done));
+        // A song really called "Night (2)" is in the folder of its name: nothing to say.
+        assert_eq!(said(&[usual()]), ("Exported Hook.fxp.".to_owned(), String::new()));
+        let (text, why) = said(&[demo()]);
+        assert_eq!(
+            text,
+            "Exported 2 presets into \"Demo (2)\", 1 also as Bitwig presets (.bwpreset) that load in Bitwig with their \
+             settings."
+        );
+        assert!(why.starts_with("\"Demo\" had another song's presets or an older export in it"), "{why}");
+        let one = e("Demo (3)", Some("Demo"), &["Sub.fxp"]);
+        assert_eq!(said(std::slice::from_ref(&one)).0, "Exported Sub.fxp into \"Demo (3)\".");
+        // Among many songs, how many.
+        assert_eq!(said(&[usual(), one.clone()]).0, "Exported 2 presets. One song's are in \"Demo (3)\".");
+        let (text, why) = said(&[usual(), one.clone(), e("Rain (2)", Some("Rain"), &["Keys.fxp"])]);
+        assert_eq!(text, "Exported 3 presets. 2 songs' are in numbered folders, like \"Demo (3)\".");
+        assert!(why.starts_with("The folders with just the songs' names"), "{why}");
+        // Nothing went into it.
+        assert_eq!(said(&[Exported { files: Vec::new(), ..one }]).1, "");
     }
 
     #[test]

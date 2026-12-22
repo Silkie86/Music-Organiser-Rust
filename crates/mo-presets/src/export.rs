@@ -4,7 +4,8 @@
 //!
 //! Two saves can have the same name in different folders ("Demo.flp" in two project folders). A small text file in
 //! the folder ([`FROM_FILE`]) says which save it's for, so the second one gets a folder of its own ("Demo (2)") and
-//! never writes over the first one's presets.
+//! never writes over the first one's presets. A folder from before there were such files is only gone on with when
+//! nothing in it could be lost; else it's left as it is, and the song gets a numbered folder too ([`own_folder`]).
 //!
 //! Each sound's name is worked out among all its save's sounds, so it's the same whichever of them are exported: the
 //! second of two "Serum" channels is "Serum 2.fxp" even when it's exported on its own, and never takes the first one's
@@ -94,18 +95,51 @@ pub struct Exported {
     pub failed: Vec<String>,
     /// Something off about the save the sounds came from, which was still read (an FL save cut short: rule 9).
     pub warning: Option<String>,
+    /// When the presets went to a numbered folder ("Demo (2)"): the name without a number ("Demo"), which another
+    /// song's presets or an older export had.
+    pub beside: Option<String>,
+}
+
+impl Exported {
+    /// The name of the song's folder the presets are in ("Demo (2)").
+    pub fn song_folder(&self) -> String {
+        let folder = self.folder.parent().and_then(Path::file_name);
+        folder.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
 }
 
 /// The folder a save's presets go to: `<root>\<save's name>\Presets`, unless another save of the same name has it
 /// ([`own_folder`]).
 pub fn folder_for(export_root: &Path, save: &str) -> PathBuf {
-    numbered_folder(export_root, save, 1)
+    numbered_folder(export_root, &folder_name(save), 1)
 }
 
-/// The `n`th folder for saves of this name: `<save's name>\Presets`, then `<save's name> (2)\Presets`...
-fn numbered_folder(export_root: &Path, save: &str, n: usize) -> PathBuf {
-    let name = names::safe_file_name(paths::stem(paths::file_name(save)));
-    export_root.join(if n < 2 { name } else { format!("{name} ({n})") }).join("Presets")
+/// A save's name as its export folder has it.
+fn folder_name(save: &str) -> String {
+    names::safe_file_name(paths::stem(paths::file_name(save)))
+}
+
+/// The `n`th folder for saves of this name ([`folder_name`]): `<name>\Presets`, then `<name> (2)\Presets`...
+fn numbered_folder(export_root: &Path, name: &str, n: usize) -> PathBuf {
+    export_root.join(if n < 2 { name.to_owned() } else { format!("{name} ({n})") }).join("Presets")
+}
+
+/// The folders there are for saves of this name, each with its number, the lowest first: whatever numbers are missing
+/// between them. None when the export folder isn't there yet, or can't be listed.
+fn folders_there(export_root: &Path, name: &str) -> Vec<(usize, PathBuf)> {
+    // Letter case aside, as Windows sees names. Where it counts, the note in a folder still says whose it is.
+    let name = name.to_lowercase();
+    let number = |folder: &str| -> Option<usize> {
+        match folder.to_lowercase().strip_prefix(name.as_str())? {
+            "" => Some(1),
+            rest => rest.strip_prefix(" (")?.strip_suffix(')')?.parse().ok(),
+        }
+    };
+    let Ok(entries) = std::fs::read_dir(export_root) else { return Vec::new() };
+    let mut there: Vec<(usize, PathBuf)> =
+        entries.flatten().filter_map(|e| Some((number(e.file_name().to_str()?)?, e.path().join("Presets")))).collect();
+    there.sort();
+    there
 }
 
 /// The text file in an export folder that says which save its presets are from.
@@ -114,6 +148,9 @@ pub const FROM_FILE: &str = "Exported from.txt";
 /// How many folders for saves of one name are looked through before giving up.
 const MOST_FOLDERS: usize = 1_000;
 
+/// Files Finder and Explorer make by themselves in a folder you open: never a preset.
+const NOT_YOURS: [&str; 3] = [".DS_Store", "desktop.ini", "Thumbs.db"];
+
 /// Whether an export folder's note names this save. Its first line is the save's path; letter case doesn't count on
 /// Windows, as it doesn't there.
 fn is_from(note: &str, save: &str) -> bool {
@@ -121,29 +158,64 @@ fn is_from(note: &str, save: &str) -> bool {
     if cfg!(windows) { from.to_lowercase() == save.trim().to_lowercase() } else { from == save.trim() }
 }
 
-/// Finds this save's own export folder and makes it: the one whose note ([`FROM_FILE`]) names the save, else the
-/// first one that's free, where the note is written. A folder that another save has is passed over, and so is one
-/// whose note can't be read.
+/// What an export folder's note ([`FROM_FILE`]) says.
+#[derive(PartialEq)]
+enum Note {
+    ThisSave,
+    /// Another save's, or a note that can't be read: never written into.
+    Another,
+    /// There's no note: a folder that isn't there yet, or one from before there were notes.
+    Missing,
+}
+
+fn note_in(folder: &Path, save: &str) -> Note {
+    match std::fs::read(folder.join(FROM_FILE)) {
+        Ok(text) if is_from(&String::from_utf8_lossy(&text), save) => Note::ThisSave,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Note::Missing,
+        _ => Note::Another,
+    }
+}
+
+/// A save's own export folder, as [`own_folder`] found or made it.
+struct OwnFolder {
+    folder: PathBuf,
+    /// Its place among the folders for saves of this name, from 1.
+    number: usize,
+    /// Whether its note was written now.
+    noted_now: bool,
+}
+
+/// Finds this save's own export folder, or makes it: the one whose note ([`FROM_FILE`]) names the save, whatever its
+/// number; only when there's none, the first one that's free, where the note is written. A folder that another save has
+/// is passed over, and so is one whose note can't be read.
 ///
-/// A folder with no note was made before there were notes, so nothing says which save it's from: it's only taken
-/// when nothing in it would be replaced by something else ([`would_replace`]).
-///
-/// Gives the folder, and whether the note was written now.
-fn own_folder(chosen: &[(&PresetBlob, String)], save: &str, export_root: &Path) -> io::Result<(PathBuf, bool)> {
-    for n in 1..=MOST_FOLDERS {
-        let folder = numbered_folder(export_root, save, n);
+/// A folder with no note was made before there were notes, so nothing says which save it's from. Once it has this
+/// save's note, every later export goes over what's in it: so it's only taken when nothing there can ever be lost by
+/// that ([`only_this_saves`]). `sounds` are all of the save's, not just those exported now.
+fn own_folder(sounds: &[(&PresetBlob, String)], save: &str, export_root: &Path) -> io::Result<OwnFolder> {
+    let name = folder_name(save);
+    let first = numbered_folder(export_root, &name, 1);
+    // The usual case, without listing the export folder.
+    if note_in(&first, save) == Note::ThisSave {
+        return Ok(OwnFolder { folder: first, number: 1, noted_now: false });
+    }
+    for (number, folder) in folders_there(export_root, &name) {
+        if note_in(&folder, save) == Note::ThisSave {
+            return Ok(OwnFolder { folder, number, noted_now: false });
+        }
+    }
+    for number in 1..=MOST_FOLDERS {
+        let folder = numbered_folder(export_root, &name, number);
+        match note_in(&folder, save) {
+            // One the list didn't have (the export folder couldn't be listed).
+            Note::ThisSave => return Ok(OwnFolder { folder, number, noted_now: false }),
+            Note::Another => continue,
+            Note::Missing if !only_this_saves(&folder, sounds) => continue,
+            Note::Missing => {}
+        }
         std::fs::create_dir_all(&folder)?;
-        let note = folder.join(FROM_FILE);
-        match std::fs::read(&note) {
-            Ok(text) if is_from(&String::from_utf8_lossy(&text), save) => return Ok((folder, false)),
-            Ok(_) => continue,
-            Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
-            Err(_) => {}
-        }
-        if would_replace(&folder, chosen) {
-            continue;
-        }
         // Only ever a new file: when another export wrote its note here meanwhile, this folder is that one's.
+        let note = folder.join(FROM_FILE);
         let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&note) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -158,21 +230,53 @@ fn own_folder(chosen: &[(&PresetBlob, String)], save: &str, export_root: &Path) 
             let _ = std::fs::remove_file(&note);
             return Err(e);
         }
-        return Ok((folder, true));
+        return Ok(OwnFolder { folder, number, noted_now: true });
     }
     Err(io::Error::other("there are too many export folders with this song's name"))
 }
 
-/// Whether writing these presets into `folder` would put one in the place of a file with other settings in it. One
-/// with the very same settings is no loss, nor is its Bitwig preset beside it, which is made from them.
-fn would_replace(folder: &Path, chosen: &[(&PresetBlob, String)]) -> bool {
-    chosen.iter().any(|(p, name)| match std::fs::read(folder.join(name)) {
-        Ok(there) => there != p.data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            folder.join(bitwig_name(name, &safe_extension(&p.extension))).exists()
+/// Whether a folder with no note holds nothing but this save's own presets as they are now, so none of its exports, of
+/// all its sounds or a few, can put something else in the place of a file there: the folder isn't there or is empty, or
+/// every file in it is one of `sounds` (all of the save's, with their files' names) with the very same settings, or the
+/// Bitwig preset beside such a one, which is made from them. One file that isn't, or can't be looked at, and it's
+/// another song's or an older export.
+fn only_this_saves(folder: &Path, sounds: &[(&PresetBlob, String)]) -> bool {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+    };
+    // By capitals, as the names were given ([`file_names`]).
+    let by_name: HashMap<String, &PresetBlob> = sounds.iter().map(|(p, name)| (name.to_uppercase(), *p)).collect();
+    let bitwig_of: HashMap<String, String> = sounds
+        .iter()
+        .map(|(p, name)| (bitwig_name(name, &safe_extension(&p.extension)).to_uppercase(), name.to_uppercase()))
+        .collect();
+    // Names and sizes first: another song's folder is told by those, without reading its files.
+    let mut there: HashMap<String, (PathBuf, &PresetBlob)> = HashMap::new();
+    let mut made_from: Vec<&String> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let (Ok(meta), Ok(file)) = (entry.metadata(), entry.file_name().into_string()) else { return false };
+        // A folder in it is never written into; a half-written file isn't anyone's preset yet.
+        let by_itself = NOT_YOURS.iter().any(|name| file.eq_ignore_ascii_case(name));
+        if meta.is_dir() || by_itself || is_half_written(&file) {
+            continue;
         }
-        Err(_) => true,
-    })
+        // A link isn't something an export makes.
+        if !meta.is_file() {
+            return false;
+        }
+        let file = file.to_uppercase();
+        if let Some(p) = by_name.get(&file).filter(|p| meta.len() == p.data.len() as u64) {
+            there.insert(file, (entry.path(), *p));
+        } else if let Some(from) = bitwig_of.get(&file).filter(|_| !by_name.contains_key(&file)) {
+            made_from.push(from);
+        } else {
+            return false;
+        }
+    }
+    made_from.iter().all(|from| there.contains_key(*from))
+        && there.values().all(|(path, p)| std::fs::read(path).is_ok_and(|bytes| bytes == p.data))
 }
 
 /// Writes presets for the save at `save` (its path, for the folder's name) into the export folder, each with a Bitwig
@@ -188,13 +292,16 @@ pub fn export(
     export_root: &Path,
     templates: Option<&Templates>,
 ) -> io::Result<Exported> {
-    write_all(presets.iter().zip(file_names(presets)).collect(), Vec::new(), save, export_root, templates)
+    let sounds: Vec<(&PresetBlob, String)> = presets.iter().zip(file_names(presets)).collect();
+    write_all(&sounds, sounds.iter().collect(), Vec::new(), save, export_root, templates)
 }
 
-/// Writes each preset under its name, after `failed` (what was missed before writing). An export that wrote nothing
+/// Writes each `chosen` preset under its name, after `failed` (what was missed before writing). `sounds` are all of the
+/// save's, those chosen among them: they say which folder is the save's ([`own_folder`]). An export that wrote nothing
 /// and missed something is an error.
 fn write_all(
-    chosen: Vec<(&PresetBlob, String)>,
+    sounds: &[(&PresetBlob, String)],
+    chosen: Vec<&(&PresetBlob, String)>,
     mut failed: Vec<String>,
     save: &str,
     export_root: &Path,
@@ -203,7 +310,7 @@ fn write_all(
     if chosen.is_empty() && !failed.is_empty() {
         return Err(io::Error::other(failed.join("; ")));
     }
-    let (folder, noted_now) = own_folder(&chosen, save, export_root)?;
+    let OwnFolder { folder, number, noted_now } = own_folder(sounds, save, export_root)?;
     let mut files = Vec::new();
     // Each template's file, read once for the whole export.
     let mut template_bytes: HashMap<PathBuf, Result<Vec<u8>, String>> = HashMap::new();
@@ -213,12 +320,12 @@ fn write_all(
         let written = if p.data.is_empty() {
             Err(io::Error::other("its settings were let go after it was listed, so it's exported from its save"))
         } else {
-            write_checked(&folder.join(&name), &p.data)
+            write_checked(&folder.join(name), &p.data)
         };
         match written {
             Ok(()) => {
-                let bw = bitwig_name(&name, &safe_extension(&p.extension));
-                files.push(name);
+                let bw = bitwig_name(name, &safe_extension(&p.extension));
+                files.push(name.clone());
                 // Send to Bitwig: only beside a plugin preset that was written.
                 let Some(templates) = templates else { continue };
                 let made = bitwig_bytes(p, "", templates, &mut template_bytes)
@@ -250,7 +357,8 @@ fn write_all(
     if files.is_empty() && !failed.is_empty() {
         return Err(io::Error::other(failed.join("; ")));
     }
-    Ok(Exported { folder, files, failed, warning: None })
+    let beside = (number > 1).then(|| folder_name(save));
+    Ok(Exported { folder, files, failed, warning: None, beside })
 }
 
 /// A sound's Bitwig preset, made from its plugin's own template (found by `plugin_id`, the id its settings give, else
@@ -566,9 +674,9 @@ pub fn export_from_save(
             ));
         }
     }
-    let chosen: Vec<(&PresetBlob, String)> = blobs
+    let sounds: Vec<(&PresetBlob, String)> = blobs.iter().zip(names).collect();
+    let chosen: Vec<&(&PresetBlob, String)> = sounds
         .iter()
-        .zip(names)
         .zip(&keys)
         .filter(|((blob, _), key)| match &wanted {
             Some(wanted) => wanted.contains(key.as_str()),
@@ -576,7 +684,7 @@ pub fn export_from_save(
         })
         .map(|(chosen, _)| chosen)
         .collect();
-    let mut exported = write_all(chosen, failed, save, export_root, templates)?;
+    let mut exported = write_all(&sounds, chosen, failed, save, export_root, templates)?;
     exported.warning = warning.map(str::to_owned);
     Ok(exported)
 }

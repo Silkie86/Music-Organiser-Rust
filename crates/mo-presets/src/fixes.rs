@@ -6,6 +6,9 @@
 //! folder, and survives a rescan; a clone of the channel playing other notes, or a plugin left at its defaults on
 //! another track, keeps its own. Removing the row brings the guess back.
 //!
+//! When a sound's fingerprint changes because the app reads its notes better, the part you set goes on to the new one,
+//! once ([`go_on`]); `roles_gone_on (hash)` remembers which have had theirs, so a part you take away stays away.
+//!
 //! The C# app has no presets database, so this one is the Rust app's alone; like every database here its tables are
 //! only ever added to. A new database is made beside the real name, checked, then renamed into place, so a half-made
 //! file is never taken for the real one.
@@ -20,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use mo_formats::NoteEvent;
 
+use crate::list::SongPreset;
 use crate::role::Role;
 
 /// The file's name in the app's data folder.
@@ -27,8 +31,9 @@ pub const FILE_NAME: &str = "presets.db";
 
 /// The tables, as made in a new database. Only ever added to (`IF NOT EXISTS`), never changed. (`NOT NULL` on the
 /// key too: SQLite would otherwise let a row with no fingerprint in.)
-const SCHEMA: &str =
-    "CREATE TABLE IF NOT EXISTS your_preset_roles (hash TEXT PRIMARY KEY NOT NULL, role TEXT NOT NULL);";
+const SCHEMA: &str = "\
+    CREATE TABLE IF NOT EXISTS your_preset_roles (hash TEXT PRIMARY KEY NOT NULL, role TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS roles_gone_on (hash TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;";
 
 /// A sound's fingerprint: the first 16 bytes of the SHA-256 of its settings, as 32 lowercase hex digits. The same
 /// settings always give the same fingerprint, on every computer and in every version of the app.
@@ -177,11 +182,50 @@ impl RoleFixes {
         Ok(())
     }
 
+    /// Gives each sound of `sounds` (the fingerprint it had, and the one it has now) the part you set under the old one,
+    /// unless it has one of its own; returns those that took one. A sound takes it only once: after that, the part you
+    /// set for it, or took away, stands. The old one's row stays, as another sound may still have that fingerprint.
+    fn go_on(&self, sounds: &[(&str, &str)]) -> Result<Vec<(String, Role)>, FixesError> {
+        // All of it or none, held from the first step: your next fix is written on another thread.
+        let all = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let mut took = Vec::new();
+        for (was, now) in sounds {
+            let Some(role) = self.get(was)? else { continue };
+            let first = self.conn.execute("INSERT OR IGNORE INTO roles_gone_on (hash) VALUES (?1)", [now])? > 0;
+            if first
+                && self.conn.execute(
+                    "INSERT OR IGNORE INTO your_preset_roles (hash, role) VALUES (?1, ?2)",
+                    params![now, role.key()],
+                )? > 0
+            {
+                took.push(((*now).to_owned(), role));
+            }
+        }
+        all.commit()?;
+        Ok(took)
+    }
+
     /// Takes a fix away, so the guess shows again.
     pub fn clear(&self, hash: &str) -> Result<(), FixesError> {
         self.conn.execute("DELETE FROM your_preset_roles WHERE hash = ?1", [hash])?;
         Ok(())
     }
+}
+
+/// Gives sounds just read from their saves the part you set for them under the fingerprint they had before
+/// ([`SongPreset::was`]), in the database at `path`; returns those that took one, by their fingerprint now. Call it
+/// before what was read is kept ([`crate::sound_store`]): a save isn't read again until it changes. Nothing is opened
+/// when no sound had another fingerprint, as most times.
+pub fn go_on<'a>(
+    path: &Path,
+    sounds: impl IntoIterator<Item = &'a SongPreset>,
+) -> Result<Vec<(String, Role)>, FixesError> {
+    let sounds: Vec<(&str, &str)> =
+        sounds.into_iter().filter_map(|s| Some((s.was.as_deref()?, s.hash.as_str()))).collect();
+    if sounds.is_empty() {
+        return Ok(Vec::new());
+    }
+    RoleFixes::open(path)?.go_on(&sounds)
 }
 
 /// A column's text, or `None` when it holds something else (a newer app's row, or a hand edit): such a row is passed

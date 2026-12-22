@@ -265,7 +265,7 @@ pub fn from_save(save: &str, picks: &[Pick], song: &str, user: &Path) -> io::Res
         return Err(io::Error::other(failed.join("; ")));
     }
     let folder = if folders.len() == 1 { folders.remove(0) } else { root };
-    Ok(Exported { folder, files, failed, warning: warning.map(str::to_owned) })
+    Ok(Exported { folder, files, failed, warning: warning.map(str::to_owned), beside: None })
 }
 
 #[cfg(test)]

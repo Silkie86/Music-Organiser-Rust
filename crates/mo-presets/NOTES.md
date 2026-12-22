@@ -22,7 +22,9 @@ The Presets page's engine (spec section 3.4a). No UI. It writes only `presets.db
   and the notes it plays (agreed with the readers thread, like the C# `midi.db`'s `your_roles`).
 
 - **Export** (`export`): a save's sounds as preset files in `<export folder>\<save>\Presets`, copy-check-rename, each
-  sound keeping its name whichever are exported; one bad preset is reported, not stopping the rest.
+  sound keeping its name whichever are exported; one bad preset is reported, not stopping the rest. `Exported from.txt`
+  there says which save they're from; another save of the name, or one whose older export would be written over, gets
+  `<save> (2)`.
 - **Send to Bitwig** (`bitwig`): a `.bwpreset` beside each exported sound whose plugin has a preset Bitwig saved
   (the newest one per plugin and VST2/VST3, found among the presets the page already lists). The template is decoded,
   its settings file and preset name changed field by field, written with `mo_formats::bitwig::encode`, read back and

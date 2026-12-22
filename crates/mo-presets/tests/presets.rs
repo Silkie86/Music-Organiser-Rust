@@ -377,6 +377,16 @@ fn two_bitwig_tracks_of_one_name_each_have_their_own_part() {
     assert!(out.iter().all(|p| p.track == "Serum"));
     // The same settings playing other notes: a fix to one's part isn't a fix to the other's.
     assert_ne!(out[0].hash, out[1].hash);
+    // The fingerprint both had while their notes were taken together (one clip after the other) goes with each, for a
+    // part set then (the 22 Dec review's LISTS#3). A track with no notes of its own has none, nor has a sound whose
+    // track's name no other has.
+    let mut all: Vec<_> = clips[0].1.tracks[0].1.clone();
+    all.extend(clips[1].1.tracks[0].1.iter().map(|n| mo_formats::NoteEvent { start: n.start + 15 * 480 + 400, ..*n }));
+    let was = mo_presets::fixes::fix_key("Serum", &[1], &[&all]);
+    assert_eq!(out.iter().map(|p| p.was.as_deref()).collect::<Vec<_>>(), [Some(&*was), Some(&*was), None, None]);
+    let alone = list::from_bitwig_parts(presets(), &clips[..1], &Thresholds::default());
+    assert!(alone.iter().all(|p| p.was.is_none()));
+    assert_eq!(alone[0].hash, out[0].hash);
 }
 
 #[test]
