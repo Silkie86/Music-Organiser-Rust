@@ -53,6 +53,7 @@ use crate::gone::{Places, Stamp, stamp};
 use crate::parts::Parts;
 use crate::plan::{Listed, from_backup, goes_plain, place_on_backup};
 use crate::record::{nanos, safe_rel, time_of};
+use crate::room::{Room, Within, is_no_room};
 use crate::stopped;
 
 /// The folder on the backup that holds the song zips.
@@ -214,6 +215,8 @@ pub struct Packer<'a> {
     plain: Option<PlainRule<'a>>,
     /// How the versions a zip loses are kept ([`Packer::keeping_older`]). `None`: they aren't.
     older: Option<Options>,
+    /// The room it may use on the drive ([`Packer::within`]). `None`: until the drive says it's full.
+    room: Option<&'a Room<'a>>,
 }
 
 /// Whether a file a song's zip no longer lists is on the backup as a plain file.
@@ -296,6 +299,7 @@ impl<'a> Packer<'a> {
             listed: Listed::default(),
             plain: None,
             older: None,
+            room: None,
         })
     }
 
@@ -313,6 +317,13 @@ impl<'a> Packer<'a> {
     /// kept: with big saves the level leaves out, that filled the drive with files you have.
     pub fn keeping_older(mut self, options: Options) -> Self {
         self.older = Some(options);
+        self
+    }
+
+    /// Never fills the drive further than `room` allows: a song that doesn't fit is a [`io::ErrorKind::StorageFull`]
+    /// error, and its zip from before stays.
+    pub fn within(mut self, room: &'a Room<'a>) -> Self {
+        self.room = Some(room);
         self
     }
 
@@ -463,7 +474,7 @@ impl<'a> Packer<'a> {
         let total = items.iter().map(|i| i.size).fold(0, u64::saturating_add);
         match self.write(&items, old.as_ref(), name, song, &dest, tell, stop) {
             Ok(w) => Ok(written(w, kept, waiting)),
-            Err(e) if e.kind() == io::ErrorKind::StorageFull && total > FAT32_LARGEST => {
+            Err(e) if e.kind() == io::ErrorKind::StorageFull && total > FAT32_LARGEST && !is_no_room(&e) => {
                 // On a FAT32 drive a file can't pass 4 GB, and the system calls that a full drive.
                 Err(io::Error::other(
                     "This song is over 4 GB, more than one file can hold on a FAT32 drive (or the drive is full)",
@@ -498,7 +509,8 @@ impl<'a> Packer<'a> {
         self.parts.part(&part);
         let of = items.iter().map(|i| i.size).fold(0, u64::saturating_add).saturating_mul(2);
         let mut meter = Meter { done: 0, of, tell };
-        let done = write_zip(items, song, dest, &part, &mut meter, stop)
+        let room = self.room.and_then(|r| r.left(0));
+        let done = write_zip(items, song, dest, &part, room, &mut meter, stop)
             .and_then(|missing| {
                 check_zip(&part, items, song, dest, &missing, &self.from_memory, &mut meter, stop)
                     .map(|(bytes, bad)| (bytes, missing, bad))
@@ -625,6 +637,7 @@ impl<'a> Packer<'a> {
         options: &Options,
         stop: &AtomicBool,
     ) -> Result<PathBuf, TakeOut> {
+        let _room = self.room.map(|r| r.promise(size, 0)).transpose()?;
         let at = older_place(self.backup, Path::new(inside), size, &options.stamp, &self.parts)?;
         let part = part_name(&at);
         self.parts.part(&part);
@@ -991,16 +1004,18 @@ impl Seek for Stoppable<'_> {
 /// then the list. A kept file's bytes are copied as they are in the zip before (not unpacked and packed again), so
 /// nothing about them changes, damaged or not. Gives the kept files the zip before's list names but that aren't in it
 /// at all, which are left out of the new list; anything else that goes wrong fails the zip, and the zip before stays.
+/// `room` is how big it may get, when that's known.
 fn write_zip(
     items: &[Item],
     song: u64,
     old: &Path,
     part: &Path,
+    room: Option<u64>,
     meter: &mut Meter<'_>,
     stop: &AtomicBool,
 ) -> io::Result<Vec<String>> {
     let file = File::create_new(part)?;
-    let mut zip = ZipWriter::new(io::BufWriter::new(file));
+    let mut zip = ZipWriter::new(io::BufWriter::new(Within::new(file, room)));
     let mut buf = vec![0u8; BUFFER];
     // The zip before, when a file is taken from it.
     let mut before = match items.iter().any(|i| matches!(i.source, Source::Kept | Source::Same)) {
@@ -1068,7 +1083,7 @@ fn write_zip(
     zip.start_file(LIST, SimpleFileOptions::default())?;
     zip.write_all(list_text(song, items.iter().filter(|i| !missing.contains(&i.inside))).as_bytes())?;
     let out = zip.finish()?;
-    out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+    out.into_inner().map_err(io::IntoInnerError::into_error)?.into_inner().sync_all()?;
     Ok(missing)
 }
 
@@ -1076,7 +1091,7 @@ fn write_zip(
 fn copy_file(
     source: &Path,
     item: &Item,
-    zip: &mut ZipWriter<io::BufWriter<File>>,
+    zip: &mut ZipWriter<io::BufWriter<Within<File>>>,
     buf: &mut [u8],
     meter: &mut Meter<'_>,
     stop: &AtomicBool,
@@ -1235,7 +1250,7 @@ mod tests {
             |part: &Path, song: u64| check_zip(part, &items, song, &none, &[], &from_memory, &mut meter, &stop);
         let good = dir.join("good.zip.part");
         let mut quiet = Meter { done: 0, of: 0, tell: &|_, _| {} };
-        assert!(write_zip(&items, 7, &none, &good, &mut quiet, &stop).unwrap().is_empty());
+        assert!(write_zip(&items, 7, &none, &good, None, &mut quiet, &stop).unwrap().is_empty());
         assert!(check(&good, 7).is_ok());
         // Not the list written: another song's.
         assert!(check(&good, 8).unwrap_err().to_string().contains("list read back wrongly"));

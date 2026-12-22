@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use mo_backup::copy::{OLDER_VERSIONS, Options};
 use mo_backup::pack::{Damaged, Packed, Packer, Plain, SONGS, lists, owners, pack_names, settle_names};
+use mo_backup::room::Room;
 
 mod small_drive;
 use small_drive::SmallDrive;
@@ -693,4 +694,34 @@ fn a_song_with_a_new_title_keeps_its_zip_under_the_new_name() {
     let names = settle_names(&[("Taken", 1)], &lists(&backup, &stop).unwrap());
     assert_eq!(names, vec!["Taken (2).zip"]);
     assert!(backup.join(SONGS).join("Taken.zip").exists());
+}
+
+/// A song that doesn't fit in the room a run may use: neither its zip nor the older version it loses is half made, and
+/// the zip before stays.
+#[test]
+fn a_song_that_doesnt_fit_leaves_its_zip_as_it_was() {
+    let root = fixtures("backup-pack-room");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let save = music.join("Song/Song.dat");
+    let stop = AtomicBool::new(false);
+    // As if the drive held 1000 KB, of which 100 are left alone.
+    let used = || mo_space::size::files(&backup, &AtomicBool::new(false)).unwrap().iter().map(|f| f.size).sum::<u64>();
+    let room = Room::new(100 << 10, || Some((1000u64 << 10).saturating_sub(used())));
+    let packer = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 10.00")).within(&room);
+    write(&save, &noise(1, 300 << 10), 1000);
+    packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap();
+    let zip = backup.join("Songs/Song.zip");
+    let before = fs::read(&zip).unwrap();
+    // Too big for the zip itself, then small enough for it but not for the older version beside it.
+    for (len, secs) in [(650 << 10, 500), (400 << 10, 400)] {
+        write(&save, &noise(2, len), secs);
+        let e = packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        let left = mo_space::size::files(&backup, &stop).unwrap();
+        assert!(left.iter().all(|f| f.path == zip || f.path.starts_with(backup.join(".mo-backup"))), "{left:?}");
+    }
+    write(&save, &noise(3, 200 << 10), 300);
+    packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap();
 }

@@ -18,6 +18,7 @@ mod live;
 mod news;
 mod run;
 mod status;
+mod stays_out;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -50,6 +51,7 @@ pub use status::{
     Bar, Facts, Figure, FileLine, LeftOutWords, Overview, Row, RowMark, State, Status, left_out_files, new_files,
     overview,
 };
+pub use stays_out::StaysOut;
 pub use turn::turn_to_work_out;
 
 /// The settings file's name, in the app's folder.
@@ -100,7 +102,7 @@ pub enum Format {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastRun {
     pub when: NaiveDateTime,
-    /// Everything went and was checked.
+    /// Everything that goes went and was checked.
     pub ok: bool,
     /// One line on what happened.
     pub line: String,
@@ -305,7 +307,7 @@ impl Settings {
     }
 
     /// Notes how a run on the backup picked now ended: one that got to its end takes the place of any try before it,
-    /// one that didn't is kept apart. `holds` is how much is on the backup now, when it was looked at.
+    /// one that didn't is kept apart.
     pub fn note_run(&mut self, drive: &Path, ran: &Ran) {
         if !self.last_is_here(Some(drive)) {
             self.last_run = None;
@@ -318,9 +320,6 @@ impl Settings {
             self.last_try = None;
         } else {
             self.last_try = Some(ran.last.clone());
-        }
-        if ran.holds.is_some() {
-            self.on_backup = ran.holds;
         }
     }
 
@@ -689,6 +688,18 @@ pub struct Prepared {
     pub row: Vec<u16>,
     /// Of each folder on the list, the nearest other one it's in: what's in it counts for that one too.
     pub above: Vec<Option<u16>>,
+    /// Each song's part of the plan, the songs worked on last first: the order a run goes in, should the drive be too
+    /// small for all of it.
+    pub parts: Vec<SongParts>,
+}
+
+/// Where a song's files that go are in the plan's [`Plan::copy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongParts {
+    pub id: u64,
+    pub saves: Vec<usize>,
+    /// The samples it uses, and the rest of what's in a folder of its own.
+    pub uses: Vec<usize>,
 }
 
 /// Said of a file that's on no line ([`Prepared::row`]).
@@ -701,6 +712,11 @@ impl Prepared {
         // No further than there are folders, should two ever name each other.
         std::iter::successors(first, |&r| self.above.get(r).copied().flatten().map(usize::from))
             .take(self.above.len() + 1)
+    }
+
+    /// The folder outside the list that the file at this place is in: its place in [`Prepared::outside`].
+    pub fn outside_of(&self, i: usize) -> Option<usize> {
+        usize::from(*self.row.get(i)?).checked_sub(self.above.len()).filter(|&n| n < self.outside.len())
     }
 }
 
@@ -1123,6 +1139,24 @@ pub fn prepare_on(
     for (i, ids) in named {
         claims.entry(i).or_default().0.extend(ids);
     }
+    let mut parts: HashMap<u64, SongParts> = measured
+        .iter()
+        .map(|m| {
+            let saves = m.saves.iter().filter_map(|s| at.get(&case::key(&s.path)).copied()).collect();
+            (m.id, SongParts { id: m.id, saves, uses: Vec::new() })
+        })
+        .collect();
+    for (&i, (ids, _)) in &claims {
+        for (n, id) in ids.iter().enumerate() {
+            // One it claimed twice (a sample it uses, in its own folder) is listed once.
+            if let Some(p) = parts.get_mut(id)
+                && !ids[..n].contains(id)
+                && !p.saves.contains(&i)
+            {
+                p.uses.push(i);
+            }
+        }
+    }
     let mut groups: HashMap<Vec<u64>, Owned> = HashMap::new();
     for (i, (mut ids, owns)) in claims {
         if !owns {
@@ -1163,6 +1197,18 @@ pub fn prepare_on(
                 bytes: alone.get(&m.id).copied().unwrap_or(0),
                 always: going.peek().is_some() && going.all(|p| listed.whole(p)),
             }
+        })
+        .collect();
+    // The songs worked on last first.
+    let mut by_date: Vec<&SongPick> = picks.iter().collect();
+    by_date.sort_by_key(|p| (std::cmp::Reverse(p.newest), p.id));
+    let parts: Vec<SongParts> = by_date
+        .iter()
+        .filter_map(|p| parts.remove(&p.id))
+        .filter(|p| !p.saves.is_empty() || !p.uses.is_empty())
+        .map(|mut p| {
+            p.uses.sort_unstable();
+            p
         })
         .collect();
     picks.sort_by(|a, b| case::key(&a.title).cmp(&case::key(&b.title)).then(a.id.cmp(&b.id)));
@@ -1234,6 +1280,7 @@ pub fn prepare_on(
         from_walk: from_walk.into_inner(),
         picks,
         owned,
+        parts,
     })
 }
 
@@ -1691,7 +1738,7 @@ pub fn level_note(level: Level) -> &'static str {
             "Leaves out big audio no project uses and big saves from the middle of a sitting. Every small save goes."
         }
         Level::Essentials => {
-            "Only each song's milestones: the last save of each day, big changes and saves you mark. Plus every sample they use."
+            "Only each song's milestones: the last save of each day, big changes and saves you mark. Plus the samples they use."
         }
     }
 }

@@ -8,8 +8,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use mo_backup::copy::{CantStart, OLDER_VERSIONS, Options, Outcome, Step, run, run_telling};
+use mo_backup::copy::{CantStart, OLDER_VERSIONS, Options, Order, Outcome, Step, run, run_telling};
 use mo_backup::plan::place_on_backup;
+use mo_backup::record::{Entry, Record};
+use mo_backup::room::Room;
+use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::size::{FileEntry, files};
 
 mod small_drive;
@@ -472,6 +475,7 @@ fn the_record_is_saved_while_a_long_run_goes_on() {
             &files(&music, &stop).unwrap(),
             &backup,
             &options,
+            Order::default(),
             &|_, step| {
                 if matches!(step, Step::Done(_)) {
                     let lines = fs::read_to_string(&record).map_or(0, |t| t.lines().count());
@@ -508,6 +512,7 @@ fn a_run_tells_how_each_file_gets_on() {
         &list,
         &backup,
         &options,
+        Order::default(),
         &|i, step| {
             let t = &mut told.lock().unwrap()[i];
             match step {
@@ -572,6 +577,7 @@ fn a_drive_pulled_out_part_way_ends_the_run() {
             &files(&music, &stop).unwrap(),
             backup,
             &Options::new("2026-12-22 10.00"),
+            Order::default(),
             &|_, step| {
                 if matches!(step, Step::Done(_)) && !pulled.swap(true, Ordering::Relaxed) {
                     drive.pull_out();
@@ -585,4 +591,89 @@ fn a_drive_pulled_out_part_way_ends_the_run() {
     assert!(report.record_not_saved.is_some());
     assert_eq!(report.lines.iter().filter(|l| l.outcome == Outcome::New).count(), 1);
     assert_eq!(fs::read_dir(backup).unwrap().count(), 0, "nothing was written where the drive was");
+}
+
+/// Solomon, 22 Dec 2026: a drive that's too small gets what matters most, and is never filled to its last byte: there's
+/// always room for the backup's own record, and a file that can't fit isn't begun.
+#[test]
+fn a_drive_thats_too_small_gets_the_first_files_and_keeps_room_for_the_record() {
+    let root = fixtures("backup-copy-small");
+    let music = root.join("music");
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 1024) else { return };
+    let backup = &drive.at;
+    // Not in the list's order: the last file's stage is the first to go.
+    for i in 0..8u8 {
+        write(&music.join(format!("{i}.wav")), &vec![i + 1; 100 << 10], 100);
+    }
+    let list = files(&music, &AtomicBool::new(false)).unwrap();
+    let stages: Vec<u8> = list
+        .iter()
+        .map(|f| match f.path.file_stem().unwrap().to_str().unwrap() {
+            "7" => 0,
+            "6" | "5" => 1,
+            _ => 2,
+        })
+        .collect();
+    let free = || SystemDrives.free(backup);
+    let leave = 400 << 10;
+    let room = Room::new(leave, free);
+    let order = Order { stages: Some(&stages), room: Some(&room) };
+    let stop = AtomicBool::new(false);
+    let options = Options::new("2026-12-22 10.00");
+    let begun = Mutex::new(Vec::new());
+    let tell = |i: usize, step: Step<'_>| {
+        if matches!(step, Step::Started) {
+            begun.lock().unwrap().push(stages[i]);
+        }
+    };
+    let report = run_telling(&list, backup, &options, order, &tell, &stop).unwrap();
+    assert!(report.full && report.record_not_saved.is_none(), "{report:?}");
+    assert!(begun.lock().unwrap().is_sorted(), "{begun:?}");
+    assert!(free().unwrap() >= leave, "{:?}", free());
+    let went = |report: &mo_backup::copy::Report| {
+        report.lines.iter().zip(&stages).filter(|(l, _)| l.outcome == Outcome::New).map(|(_, s)| *s).collect::<Vec<_>>()
+    };
+    assert_eq!(went(&report).iter().filter(|s| **s < 2).count(), 3);
+    assert!(report.lines.iter().all(|l| matches!(l.outcome, Outcome::New | Outcome::NotReached)), "{report:?}");
+    let there = files(backup, &stop).unwrap();
+    assert!(there.iter().all(|f| f.size == 100 << 10 || f.path.ends_with("record.tsv")), "{there:?}");
+    // The record knows them: the next run copies none again, and there's still no room for more.
+    let again = run_telling(&list, backup, &options, order, &|_, _| {}, &stop).unwrap();
+    assert!(again.full && went(&again).is_empty(), "{again:?}");
+}
+
+/// A file over 4 GB with no room for it: the drive's full, not a FAT32 one that can't hold it.
+#[test]
+fn a_huge_file_that_doesnt_fit_isnt_blamed_on_the_drives_kind() {
+    let root = fixtures("backup-copy-huge");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    fs::create_dir_all(&music).unwrap();
+    fs::File::create(music.join("Huge.wav")).unwrap().set_len(5 << 30).unwrap();
+    let stop = AtomicBool::new(false);
+    let room = Room::new(0, || Some(1 << 30));
+    let order = Order { stages: None, room: Some(&room) };
+    let list = files(&music, &stop).unwrap();
+    let report = run_telling(&list, &backup, &Options::new("2026-12-22 10.00"), order, &|_, _| {}, &stop).unwrap();
+    assert!(report.full && report.lines[0].outcome == Outcome::NotReached, "{report:?}");
+}
+
+/// A record that doesn't fit leaves no half of one, and the one before stays.
+#[test]
+fn a_record_that_doesnt_fit_leaves_no_half_of_one() {
+    let root = fixtures("backup-record-full");
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 256) else { return };
+    let backup = &drive.at;
+    let entry = |n: u32| Entry { path: format!("I/{n:0200}.wav"), size: 1, time: 1, copy_time: 1, hash: [n as u8; 32] };
+    let mut record = Record::default();
+    record.set(entry(0).path, entry(0));
+    record.save(backup).unwrap();
+    let before = fs::read(backup.join(".mo-backup/record.tsv")).unwrap();
+    for n in 1..2000 {
+        record.set(entry(n).path, entry(n));
+    }
+    assert_eq!(record.save(backup).unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+    let left = files(backup, &AtomicBool::new(false)).unwrap();
+    assert_eq!(left.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [backup.join(".mo-backup/record.tsv")]);
+    assert_eq!(fs::read(&left[0].path).unwrap(), before);
 }

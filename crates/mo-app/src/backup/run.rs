@@ -5,8 +5,11 @@
 //! before that goes as a plain file now stays in the zip until its plain copy is there; then the song is packed again
 //! without it.
 //!
-//! Before anything is copied, a run looks at what's new ([`super::News`]) and whether the drive has room for it. After
-//! everything went, copies in the format you don't use any more go to Older versions (`mo_backup::switch`).
+//! Before anything is copied, a run looks at what's new ([`super::News`]). A drive that hasn't room for all of it is
+//! never a reason not to run (Solomon, 22 Dec 2026: refused, not even the day's saves went): what matters most goes
+//! first ([`ranks`]: the songs' saves, then what they use, then the rest), and the run ends before the drive is quite
+//! full, saying what's on it and how much didn't fit. After everything went, copies in the format you don't use any more
+//! go to Older versions (`mo_backup::switch`).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -15,19 +18,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use chrono::{Local, NaiveDateTime};
-use mo_backup::copy::{self, Outcome, Step};
+use mo_backup::copy::{self, Order, Outcome, Step};
 use mo_backup::gone::Holdings;
 use mo_backup::index::Index;
 use mo_backup::pack::{Packed, PackedSong, Packer, Plain, ZipList, lists, settle_names};
+use mo_backup::room::Room;
 use mo_backup::switch;
 use mo_formats::case;
+use mo_library::scan::daw_of;
 use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::size::{FileEntry, size_text};
 
 use super::live::Meter;
 use super::{
-    Choices, Format, LastRun, Live, News, Prepared, Settings, SongFiles, Telling, bytes_of, drive_label, listed,
-    log_some, thousands,
+    Choices, Format, LastRun, Live, News, Prepared, Settings, SongFiles, StaysOut, Telling, bytes_of, listed, log_some,
+    thousands,
 };
 use crate::songs::plural;
 
@@ -81,10 +86,8 @@ pub struct Ran {
     /// It got to its end, whatever couldn't go. One that didn't (stopped, a full drive) is only a try
     /// ([`Settings::note_run`]).
     pub finished: bool,
-    /// The backup drive hadn't room for what's new, so nothing was copied: how many bytes it was short.
-    pub short: Option<u64>,
-    /// How much is on the backup now, when the run looked.
-    pub holds: Option<u64>,
+    /// The backup drive filled up: how many bytes of what's new didn't fit (or weren't tried after that).
+    pub didnt_fit: Option<u64>,
     /// What couldn't go, and why: the first [`MOST_PROBLEMS`] of `problems_of`.
     pub problems: Vec<Problem>,
     pub problems_of: usize,
@@ -108,8 +111,7 @@ impl Ran {
             went: Vec::new(),
             kept_older: 0,
             finished: false,
-            short: None,
-            holds: None,
+            didnt_fit: None,
             problems: Vec::new(),
             problems_of: 0,
         }
@@ -139,6 +141,10 @@ pub fn not_there(settings: &Settings) -> Option<String> {
         Some(_) => None,
     }
 }
+
+/// Left free on the backup drive, beside room for the backup's own record: for its folders and small lists, and as a
+/// drive filled to the last byte makes the system stumble.
+const LEFT_FREE: u64 = 8 << 20;
 
 /// Copies the plan to the drive (or, for the zip format, packs each song and copies the rest), and says how it went.
 /// On the app's copying pool ([`crate::background::on_copy_pool`]), never on the window's thread; `progress` is told
@@ -179,16 +185,9 @@ pub fn run_on(
     };
     let news = Arc::new(news);
     progress(Progress::Looked(Arc::clone(&news)));
-    if let (Some(needs), Some(free)) = (news.room_needed(prepared, &choices, settings), drives.free(backup))
-        && needs > free
-    {
-        let short = needs - free;
-        let line = format!("Not enough room on {} · {} short", drive_label(backup), size_text(short));
-        let holds = Some(news.holds);
-        return Ran { short: Some(short), holds, ..Ran::nothing(LastRun { when, ok: false, line }) };
-    }
     let before = Before::of(prepared, settings, &choices, backup, &holdings);
     drop(holdings);
+    let room = Room::new(LEFT_FREE, || drives.free(backup));
     let mut going = Going {
         prepared,
         settings,
@@ -198,7 +197,12 @@ pub fn run_on(
         options: copy::Options::new(mo_backup::older::stamp(when)),
         stop,
         meter: Meter::new(prepared, &news, &choices, progress),
+        news: &news,
+        room: &room,
+        ranks: ranks(prepared, settings),
+        stays_out: StaysOut::of(prepared, &choices),
         choices,
+        failed: HashSet::new(),
         there: vec![false; prepared.plan.copy.len()],
         plain: prepared.plan.copy.iter().map(|_| AtomicU8::new(NOT_PLAIN)).collect(),
         songs_done: 0,
@@ -218,7 +222,7 @@ pub fn run_on(
     let end = match settings.format {
         Format::Folders => {
             let all: Vec<usize> = going.choices.going().collect();
-            going.copy(&all)
+            going.copy(all)
         }
         Format::Zips => going.zips(),
     }
@@ -235,6 +239,7 @@ pub fn run_on(
         .filter(|p| p.newest_at.is_some_and(|i| going.there[i]))
         .filter_map(|p| Some((p.id, p.newest?)))
         .collect();
+    let didnt_fit = matches!(end, Err(End::Full)).then(|| going.not_there().1);
     let problems_of = going.problems.len();
     let mut problems = going.problems;
     problems.truncate(MOST_PROBLEMS);
@@ -243,11 +248,41 @@ pub fn run_on(
         went,
         kept_older: going.kept_older + going.switched,
         finished: end.is_ok(),
-        short: None,
-        holds: None,
+        didnt_fit,
         problems,
         problems_of,
     }
+}
+
+/// When a file goes: its stage ([`SAVES`], [`USED`], [`REST`]), and in it, the song worked on last before one from
+/// years ago.
+type Rank = (u8, u32);
+
+/// The saves of the songs that go, and every other save.
+const SAVES: u8 = 0;
+/// What those songs use.
+const USED: u8 = 1;
+/// Everything else.
+const REST: u8 = 2;
+
+/// Each file's rank, by place in the plan.
+fn ranks(prepared: &Prepared, settings: &Settings) -> Vec<Rank> {
+    let copy = &prepared.plan.copy;
+    let mut ranks: Vec<Rank> = copy
+        .iter()
+        .map(|f| (if daw_of(&f.path.to_string_lossy()).is_some() { SAVES } else { REST }, u32::MAX))
+        .collect();
+    let off: HashSet<u64> = prepared.picks.iter().filter(|p| !p.goes(settings)).map(|p| p.id).collect();
+    for (n, song) in (0u32..).zip(prepared.parts.iter().filter(|s| !off.contains(&s.id))) {
+        for (stage, files) in [(SAVES, &song.saves), (USED, &song.uses)] {
+            for &i in files {
+                if let Some(rank) = ranks.get_mut(i) {
+                    *rank = (*rank).min((stage, n));
+                }
+            }
+        }
+    }
+    ranks
 }
 
 /// What the backup had in the other format before a run.
@@ -318,6 +353,13 @@ struct Going<'a> {
     options: copy::Options,
     stop: &'a AtomicBool,
     meter: Meter<'a>,
+    /// What was new when it began.
+    news: &'a News,
+    room: &'a Room<'a>,
+    ranks: Vec<Rank>,
+    stays_out: StaysOut,
+    /// By place in the plan: couldn't go, for a reason of its own.
+    failed: HashSet<usize>,
     /// By place in the plan: safely on the backup now.
     there: Vec<bool>,
     /// By place in the plan: how it's going as a plain file ([`NOT_PLAIN`], [`GOES_PLAIN`], [`THERE_PLAIN`]). The
@@ -349,15 +391,18 @@ impl<'a> Going<'a> {
         &self.prepared.plan.copy[i]
     }
 
-    /// Copies files (by place in the plan) as plain ones and counts what happened.
-    fn copy(&mut self, list: &[usize]) -> Result<(), End> {
+    /// Copies files (by place in the plan) as plain ones, what matters most first, and counts what happened.
+    fn copy(&mut self, mut list: Vec<usize>) -> Result<(), End> {
         if list.is_empty() {
             return Ok(());
         }
+        list.sort_by_key(|&i| (self.ranks[i], i));
+        let stages: Vec<u8> = list.iter().map(|&i| self.ranks[i].0).collect();
+        let order = Order { stages: Some(&stages), room: Some(self.room) };
         let files: Vec<&FileEntry> = list.iter().map(|&i| self.file(i)).collect();
         let meter = &self.meter;
         let tell = |n: usize, step: Step<'_>| meter.step(list[n], step);
-        let Ok(report) = copy::run_telling(&files, self.backup, &self.options, &tell, self.stop) else {
+        let Ok(report) = copy::run_telling(&files, self.backup, &self.options, order, &tell, self.stop) else {
             return Err(End::NotThere);
         };
         self.from_memory |= report.checked_from_memory;
@@ -367,6 +412,7 @@ impl<'a> Going<'a> {
                 Outcome::New | Outcome::Updated { .. } => self.new_or_changed += 1,
                 Outcome::UpToDate => {}
                 Outcome::Failed(why) => {
+                    self.failed.insert(i);
                     self.problems.push(Problem { path: l.source.clone(), why: why.clone() });
                     continue;
                 }
@@ -427,8 +473,18 @@ impl<'a> Going<'a> {
         let mut unzipped: Vec<usize> = Vec::new();
         // Songs whose zip keeps something only until its plain copy is there.
         let mut waiting: Vec<usize> = Vec::new();
+        // One whose zip doesn't fit (it's made whole beside the one before) doesn't keep the songs after it out: theirs
+        // may well fit. Nothing else goes then.
+        let mut full = false;
         for (n, (song, files)) in songs.iter().enumerate() {
-            match self.pack(&packer, song, files, &names[n])? {
+            let packed = match self.pack(&packer, song, files, &names[n]) {
+                Err(End::Full) => {
+                    full = true;
+                    continue;
+                }
+                packed => packed?,
+            };
+            match packed {
                 Some(done) => {
                     if done.waiting > 0 {
                         waiting.push(n);
@@ -438,6 +494,10 @@ impl<'a> Going<'a> {
                 None => unzipped.push(n),
             }
         }
+        if full {
+            self.from_memory |= packer.checked_from_memory();
+            return Err(End::Full);
+        }
         for &n in &unzipped {
             // As the plan has them; one renamed or deleted since the plan was made can't go, and says so.
             for &i in &songs[n].1 {
@@ -446,18 +506,22 @@ impl<'a> Going<'a> {
                     plain.push(i);
                 } else {
                     let why = "Not there now (renamed or deleted since the plan)".to_owned();
+                    self.failed.insert(i);
                     self.problems.push(Problem { path: self.file(i).path.clone(), why });
                 }
             }
         }
         self.plain_songs = unzipped.len();
-        plain.sort_unstable();
         self.from_memory |= packer.checked_from_memory();
-        self.copy(&plain)?;
+        self.copy(plain)?;
         for n in waiting {
             let (song, files) = &songs[n];
-            // Nothing's lost when it can't be done now: the zip stays as it is, and the next run asks again.
-            self.pack(&packer, song, files, &names[n])?;
+            // Nothing's lost when it can't be done now, for want of room say: everything's on the backup, the zip stays
+            // as it is, and the next run asks again.
+            match self.pack(&packer, song, files, &names[n]) {
+                Ok(_) | Err(End::Full) => {}
+                Err(end) => return Err(end),
+            }
         }
         self.from_memory |= packer.checked_from_memory();
         Ok(())
@@ -499,6 +563,7 @@ impl<'a> Going<'a> {
             // What a song's zip holds from a folder turned off stays in it.
             .keeping_off(listed(self.settings, self.prepared))
             .keeping_older(self.options.clone())
+            .within(self.room)
             .keeping_until_placed(move |p| {
                 let key = case::key(&p.to_string_lossy());
                 let at = index.find(&key, |i| case::key(&copy[i].path.to_string_lossy()) == key);
@@ -590,7 +655,7 @@ impl<'a> Going<'a> {
                 if songs.is_empty() {
                     return Ok(());
                 }
-                switch::zips_to_older(self.backup, &songs, &self.options, self.stop)
+                switch::zips_to_older(self.backup, &songs, &self.options, Some(self.room), self.stop)
             }
         };
         match done {
@@ -630,8 +695,70 @@ impl<'a> Going<'a> {
         self.there[i] && self.plain[i].load(Ordering::Relaxed) == NOT_PLAIN
     }
 
+    /// Whether the backup has this file as it is now: it went, or it wasn't new.
+    fn on_backup(&self, i: usize) -> bool {
+        self.there[i] || (self.news.known() && !self.news.is_new(i))
+    }
+
+    /// How many files that go aren't on the backup yet, and how many bytes they'd take; not those with a problem of their
+    /// own.
+    fn not_there(&self) -> (usize, u64) {
+        let left = self.choices.going().filter(|&i| !self.on_backup(i) && !self.failed.contains(&i));
+        left.fold((0, 0), |(files, bytes), i| {
+            (files + 1, bytes.saturating_add(self.news.new_bytes(i, self.file(i).size)))
+        })
+    }
+
+    /// What a drive that's too small holds of the songs that go: "all 12 songs are on it, with their samples". Empty when
+    /// there are none.
+    fn songs_on_it(&self) -> String {
+        let goes = |list: &[usize]| list.iter().copied().filter(|&i| self.choices.goes(i)).collect::<Vec<usize>>();
+        let all_on = |list: &[usize]| list.iter().all(|&i| self.on_backup(i));
+        let off: HashSet<u64> = self.prepared.picks.iter().filter(|p| !p.goes(self.settings)).map(|p| p.id).collect();
+        let (mut of, mut on, mut whole) = (0, 0, 0);
+        for song in self.prepared.parts.iter().filter(|s| !off.contains(&s.id)) {
+            let saves = goes(&song.saves);
+            if saves.is_empty() {
+                continue;
+            }
+            of += 1;
+            if all_on(&saves) {
+                on += 1;
+                whole += usize::from(all_on(&goes(&song.uses)));
+            }
+        }
+        // Not while some of what they use stays out: that's not all of their samples.
+        let whole = whole == of && self.stays_out.samples == 0 && self.stays_out.online == 0;
+        match of {
+            0 => String::new(),
+            1 if on == 1 && whole => "the 1 song is on it, with its samples".to_owned(),
+            _ if on == of && whole => format!("all {} are on it, with their samples", plural(of, "song")),
+            1 if on == 1 => "the 1 song's saves are on it".to_owned(),
+            1 => "the 1 song's saves aren't all on it".to_owned(),
+            _ if on == of => format!("all {} songs' saves are on it", thousands(of)),
+            _ => format!("{} of {} songs' saves are on it", thousands(on), thousands(of)),
+        }
+    }
+
     /// The line for a run that ended before everything went: why, and how far it got.
     fn ended_early(&self, end: End) -> String {
+        if end == End::Full {
+            let mut line = end.line();
+            let songs = self.songs_on_it();
+            if !songs.is_empty() {
+                line.push_str(&format!(" · {songs}"));
+            }
+            match self.not_there() {
+                // Every file counts as new when the backup's lists couldn't be read: no number to give.
+                _ if !self.news.known() => line.push_str(" · the rest didn't fit"),
+                (files, 0) => line.push_str(&format!(" · {} didn't fit", plural(files, "file"))),
+                (_, bytes) => line.push_str(&format!(" · {} didn't fit", size_text(bytes))),
+            }
+            if !self.problems.is_empty() {
+                line.push_str(&format!(" · {} couldn't go", thousands(self.problems.len())));
+            }
+            return line;
+        }
         let far = match self.songs_of {
             0 => format!("{} files checked", thousands(self.checked)),
             of => format!("{} of {} went", thousands(self.songs_done), plural(of, "song")),
@@ -644,7 +771,6 @@ impl<'a> Going<'a> {
 
     /// The line for a run that got to its end.
     fn finished(&self, when: NaiveDateTime) -> LastRun {
-        let prepared = self.prepared;
         let mut line =
             format!("{} checked · {} new or changed", thousands(self.checked), thousands(self.new_or_changed));
         if self.plain_songs > 0 {
@@ -670,18 +796,8 @@ impl<'a> Going<'a> {
                 plural(self.doubtful.len(), "save")
             ));
         }
-        if !prepared.missing.is_empty() {
-            line.push_str(&format!(" · {} not plugged in", plural(prepared.missing.len(), "folder")));
-        }
-        if prepared.unread > 0 {
-            line.push_str(&format!(" · {} couldn't be opened", plural(prepared.unread, "folder")));
-        }
-        if !prepared.in_backup.is_empty() {
-            let verb = if prepared.in_backup.len() == 1 { "is" } else { "are" };
-            line.push_str(&format!(
-                " · {} {verb} inside the backup, so not backed up",
-                plural(prepared.in_backup.len(), "folder")
-            ));
+        for words in self.stays_out.words() {
+            line.push_str(&format!(" · {words}"));
         }
         if self.switched > 0 {
             line.push_str(" · the copies in the format before are in Older versions");
@@ -690,14 +806,13 @@ impl<'a> Going<'a> {
             // Everything was still copied and checked; the next run just reads every file again.
             line.push_str(" · the backup's own list couldn't be saved, so next time takes longer");
         }
-        // A song that went as plain folders is safe, but not as you asked: the run isn't all right.
+        // A song that went as plain folders is safe, but not as you asked: the run isn't all right. Samples in a folder
+        // that's off stay out by its tick: said, but nothing went wrong.
         let ok = self.problems.is_empty()
             && self.damaged == 0
             && self.plain_songs == 0
             && self.doubtful.is_empty()
-            && prepared.missing.is_empty()
-            && prepared.unread == 0
-            && prepared.in_backup.is_empty();
+            && self.stays_out.folders() == 0;
         LastRun { when, ok, line }
     }
 

@@ -11,7 +11,7 @@ use mo_backup::folders::{Folder, Mode};
 use mo_backup::pack::SONGS;
 use mo_backup::plan::{LeftOut, Level};
 use mo_library::Library;
-use mo_space::folder_move::Drives;
+use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::prints::Prints;
 use rusqlite::Connection;
 
@@ -659,19 +659,140 @@ fn the_songs_go_before_the_samples_on_a_drive_that_fills_up() {
         ..Settings::default()
     };
     let prepared = prepare(&lib, &settings, None, &stop).unwrap();
-    // Its room is told before anything is copied, and nothing is.
-    let short = run(&prepared, &settings, &stop, &|_| {});
-    assert!(short.last.line.starts_with("Not enough room on drive · "), "{}", short.last.line);
-    assert!(short.short.is_some() && !short.finished && short.went.is_empty());
-    assert!(!drive.at.join(SONGS).exists());
     // One whose room can't be told (or that something else fills meanwhile).
     let ran = run_on(&prepared, &settings, &Elsewhere { free: None }, &stop, &|_| {});
-    assert_eq!(ran.last.line, "The backup drive is full · 1 of 1 song went");
-    assert!(!ran.last.ok && !ran.finished);
+    assert_eq!(ran.last.line, "The backup drive is full · the 1 song's saves are on it · 3 MB didn't fit");
+    assert!(!ran.last.ok && !ran.finished && ran.problems.is_empty());
+    assert_eq!(ran.didnt_fit, Some(3 << 20));
     assert_eq!(ran.went.len(), 1, "the song counts as backed up");
     assert!(drive.at.join(SONGS).join("Song.zip").is_file());
     // Nothing half-done is left of the sample.
     assert!(!on_backup(&drive.at, "Kick.wav") && !on_backup(&drive.at, "Kick.wav.mo-part"));
+}
+
+/// Bytes that don't get smaller in a zip.
+fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// One song whose zip doesn't fit doesn't keep the saves of the songs after it off the backup.
+#[test]
+fn a_song_too_big_for_the_drive_doesnt_keep_the_others_out() {
+    let root = fixtures("backup-screen-big-song");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let other = music.join("Zz/Other.flp");
+    let (kick, only, snare) = (music.join("Samples/Kick.wav"), root.join("Only.wav"), music.join("Samples/Snare.wav"));
+    for path in [&save1, &save2, &kick, &only, &snare] {
+        write(path, path.file_name().unwrap().as_encoded_bytes());
+    }
+    // The song worked on last, so it's the first to go.
+    write(&other, &noise(3 << 20));
+    fs::File::options()
+        .write(true)
+        .open(&other)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    let lib = two_songs(&root, [&save1, &save2], &other, &kick, &only, &snare);
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 10 << 10) else { return };
+    let stop = AtomicBool::new(false);
+    let settings = Settings {
+        drive: Some(drive.at.clone()),
+        format: Format::Zips,
+        folders: vec![Folder { path: music, mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    assert_eq!(prepared.parts[0].id, 3, "the one that doesn't fit comes first: {:?}", prepared.parts);
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    assert!(
+        ran.last.line.starts_with("The backup drive is full · 1 of 2 songs' saves are on it · 3 MB didn't fit"),
+        "{}",
+        ran.last.line
+    );
+    assert_eq!(ran.went.iter().map(|w| w.0).collect::<Vec<_>>(), [prepared.parts[1].id]);
+    let zips: Vec<_> = fs::read_dir(drive.at.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(zips, ["Song.zip"], "nothing half-made is left");
+}
+
+/// Solomon, 22 Dec 2026: a drive that's too small never refuses a backup. What it's short is said before it, then the
+/// songs' saves go, then what they use, then the rest, until the drive is nearly full, and the run says what it holds.
+#[test]
+fn a_drive_thats_too_small_gets_the_songs_first_and_says_what_didnt_fit() {
+    use mo_app::backup::{DriveRoom, Facts, PlanState, State, look, overview};
+    use mo_backup::gone::Holdings;
+    let root = fixtures("backup-screen-small-drive");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let other = music.join("Zz/Other.flp");
+    // The sample two songs use comes last in the plan's order, and what no song uses first.
+    let (kick, only, snare) = (music.join("Samples/z Kick.wav"), root.join("Only.wav"), music.join("Samples/y.wav"));
+    let mib = 1usize << 20;
+    for (path, len) in [(&save1, 100), (&save2, 100), (&other, 100), (&kick, mib), (&only, mib), (&snare, mib)] {
+        write(path, &vec![7u8; len]);
+    }
+    for i in 0..9u8 {
+        write(&music.join(format!("A pack/{i}.wav")), &vec![i + 1; mib]);
+    }
+    let lib = two_songs(&root, [&save1, &save2], &other, &kick, &only, &snare);
+    let stop = AtomicBool::new(false);
+    for (n, format) in [Format::Folders, Format::Zips].into_iter().enumerate() {
+        // Room for the songs and what they use beside the 8 MB that stay free, and for some of the rest.
+        let Some(drive) = SmallDrive::mount(&root.join(format!("drive-{n}")), 14 << 10) else { return };
+        let settings = Settings {
+            drive: Some(drive.at.clone()),
+            format,
+            level: Level::Full,
+            folders: vec![Folder { path: music.clone(), mode: Mode::Slimmed }],
+            ..Settings::default()
+        };
+        let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+        let free = || SystemDrives.free(&drive.at).unwrap();
+        let news = look(&prepared, &settings, &mut Holdings::default(), &SystemDrives, &stop).unwrap();
+        let before = overview(&Facts {
+            settings: &settings,
+            there: Some(true),
+            room: Some(DriveRoom { free: free(), total: 14 << 20 }),
+            plan: PlanState::Ready(&prepared),
+            news: Some(&news),
+            look_failed: None,
+            running: None,
+            now: chrono::Local::now().naive_local(),
+        })
+        .status;
+        assert_eq!((before.state, before.can_run), (State::NoRoom, true), "{before:?}");
+        assert!(before.line.ends_with(" MB short · songs go first"), "{}", before.line);
+
+        let ran = run(&prepared, &settings, &stop, &|_| {});
+        let line = &ran.last.line;
+        assert!(
+            line.starts_with("The backup drive is full · all 2 songs are on it, with their samples · "),
+            "{format:?}: {line}"
+        );
+        assert!(line.ends_with(" MB didn't fit") && !ran.finished && ran.problems.is_empty(), "{line}");
+        assert_eq!(ran.went.len(), 2);
+        for sample in ["z Kick.wav", "Only.wav", "y.wav"] {
+            assert!(on_backup(&drive.at, sample), "{format:?}: {sample}");
+        }
+        let rest = (0..9).filter(|i| on_backup(&drive.at, &format!("{i}.wav"))).count();
+        assert!((1..9).contains(&rest), "{rest}");
+        assert_eq!(ran.didnt_fit, Some(((9 - rest) * mib) as u64));
+        assert!(free() >= 8 << 20, "{}", free());
+        let left = mo_space::size::files(&drive.at, &stop).unwrap();
+        assert!(!left.iter().any(|f| f.path.to_string_lossy().ends_with(".mo-part")), "{left:?}");
+        // Again, with nothing of it new but what doesn't fit: the same, and nothing is copied twice.
+        let again = run(&prepared, &settings, &stop, &|_| {});
+        assert_eq!((&again.last.line, again.kept_older), (line, 0));
+    }
 }
 
 /// ZA#4: a save in a folder turned to Whole goes as a plain file from then on. Its copy in the song's zip only goes
@@ -809,7 +930,8 @@ fn a_folder_inside_the_backup_and_a_link_are_said() {
 /// goes from one that's off, whichever song uses it.
 #[test]
 fn a_folder_outside_the_list_has_its_own_tick() {
-    use mo_app::backup::prepare as prepare_here;
+    use mo_app::backup::{Facts, PlanState, State, look, overview, prepare as prepare_here};
+    use mo_backup::gone::Holdings;
     let root = fixtures("backup-screen-outside");
     let music = root.join("music");
     let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
@@ -849,6 +971,31 @@ fn a_folder_outside_the_list_has_its_own_tick() {
     let prepared = prepare_here(&lib, &settings, None, &stop).unwrap();
     assert!(prepared.outside[0].on_backup_drive);
     assert!(!going(&prepared, &settings).contains(&kick.as_path()));
+    // Then neither the run nor the page says everything is on the backup, though nothing's new.
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    let out = format!("1 sample in {} stays out (same drive)", kick.parent().unwrap().display());
+    assert!(ran.last.ok && ran.last.line.ends_with(&format!(" · {out}")), "{}", ran.last.line);
+    settings.note_run(&backup, &ran);
+    let stands = |settings: &Settings| {
+        let news = look(&prepared, settings, &mut Holdings::default(), &Elsewhere { free: None }, &stop).unwrap();
+        let facts = Facts {
+            settings,
+            there: Some(true),
+            room: None,
+            plan: PlanState::Ready(&prepared),
+            news: Some(&news),
+            look_failed: None,
+            running: None,
+            now: ran.last.when,
+        };
+        let s = overview(&facts).status;
+        (s.state, s.line)
+    };
+    assert_eq!(stands(&settings), (State::NotAll, format!("Everything that goes is on the backup · {out}")));
+    // Used only by a song that's unticked, it isn't missed by any that goes.
+    settings.set_songs([1], false);
+    assert_eq!(stands(&settings), (State::AllBackedUp, "Everything is on the backup".to_owned()));
+    settings.set_songs([1], true);
     settings.set_outside(&prepared.outside[0].path, true);
     assert!(going(&prepared, &settings).contains(&kick.as_path()));
 }
@@ -968,8 +1115,9 @@ fn a_try_that_failed_never_hides_the_last_good_backup() {
     let when = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap().and_hms_opt(17, 53, 0).unwrap();
     let here = PathBuf::from("/mnt/backup");
     let mut s = Settings { drive: Some(here.clone()), ..Settings::default() };
-    let good = Ran { finished: true, holds: Some(700), ..Ran::not_looked(when(20), "3 checked · 1 new or changed") };
+    let good = Ran { finished: true, ..Ran::not_looked(when(20), "3 checked · 1 new or changed") };
     s.note_run(&here, &good);
+    s.note_held(&here, 700);
     s.note_run(&here, &Ran::not_looked(when(21), "Stopped"));
     assert_eq!(s.last_here().unwrap().when, when(20));
     assert_eq!(s.tried_here().unwrap().when, when(21));
@@ -1130,7 +1278,8 @@ fn the_page_says_where_the_backup_stands() {
     let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(12, 0, 0).unwrap();
     let mut settings = Settings::default();
     let facts = |settings: &Settings, there| {
-        let facts = Facts { settings, there, room: None, plan: PlanState::Waiting, news: None, running: None, now };
+        let (room, plan) = (None, PlanState::Waiting);
+        let facts = Facts { settings, there, room, plan, news: None, look_failed: None, running: None, now };
         let s = overview(&facts).status;
         (s.state, s.head, s.line, s.can_run, s.why_not)
     };
@@ -1157,12 +1306,8 @@ fn the_page_says_where_the_backup_stands() {
     assert_eq!(facts(&settings, Some(true)), said(State::Looking, "Not backed up yet", "Looking for what's new…", ""));
     assert_eq!(
         facts(&settings, Some(false)),
-        said(
-            State::NotThere,
-            "backup isn't plugged in",
-            "Plug it in, or pick another drive",
-            "backup isn't plugged in"
-        )
+        said(State::NotThere, "backup isn't plugged in", "Plug it in, or pick another drive", ""),
+        "a run asks again: it may be plugged in by now"
     );
 
     // Never backed up: everything is new. A drive too small says so, before anything is copied.
@@ -1172,15 +1317,31 @@ fn the_page_says_where_the_backup_stands() {
     let room = |free| Some(DriveRoom { free, total: 1 << 40 });
     let over = |s: &Settings, p: &Prepared, news: Option<&mo_app::backup::News>, free, running: Option<&Progress>| {
         let there = Some(true);
-        overview(&Facts { settings: s, there, room: room(free), plan: PlanState::Ready(p), news, running, now })
+        let (room, plan) = (room(free), PlanState::Ready(p));
+        overview(&Facts { settings: s, there, room, plan, news, look_failed: None, running, now })
     };
     let first = over(&settings, &prepared, Some(&news), 1 << 30, None);
     assert_eq!((first.status.state, first.status.line.as_str()), (State::New, "5 files to back up"));
     assert_eq!((first.status.right.number.as_str(), first.total.as_str()), ("1.98 KB", "1.98 KB"));
     assert_eq!(first.status.free, "1 GB free");
     let full = over(&settings, &prepared, Some(&news), 1 << 20, None).status;
-    assert_eq!((full.state, full.head.as_str(), full.can_run), (State::NoRoom, "Not enough room on backup", false));
-    assert!(full.line.ends_with(" short") && full.bar.short > 0.0, "{full:?}");
+    assert_eq!((full.state, full.head.as_str(), full.can_run), (State::NoRoom, "Not enough room on backup", true));
+    assert!(full.line.ends_with(" short · songs go first") && full.bar.short > 0.0, "{full:?}");
+    // What's on the backup can't be read: said, not looked for for ever, and a run may still go.
+    let cant = overview(&Facts {
+        settings: &settings,
+        there: Some(true),
+        room: None,
+        plan: PlanState::Ready(&prepared),
+        news: None,
+        look_failed: Some("a bad sector"),
+        running: None,
+        now,
+    });
+    assert_eq!(
+        (cant.status.state, cant.status.line.as_str(), cant.status.can_run),
+        (State::CantLook, "Couldn't read what's on the backup: a bad sector", true)
+    );
 
     // While it runs, each line says how far it is.
     let told = Mutex::new(Vec::new());
@@ -1210,6 +1371,7 @@ fn the_page_says_where_the_backup_stands() {
         room: None,
         plan: PlanState::Old(&prepared),
         news: Some(&news),
+        look_failed: None,
         running: None,
         now,
     });
@@ -1228,6 +1390,14 @@ fn the_page_says_where_the_backup_stands() {
     assert_eq!(off.tip, "10 bytes of it is still on the backup from before");
     assert_eq!((gone.mark, gone.size.as_str()), (RowMark::Unplugged, "1.95 KB"));
     assert_eq!((view.outside[0].note.as_str(), view.outside[0].on), ("1 sample", true));
+    // With that save there too, nothing's new: but a folder that isn't plugged in wasn't looked at.
+    assert!(run(&prepared, &settings, &stop, &|_| {}).finished);
+    let news_now = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
+    let away_now = over(&settings, &prepared, Some(&news_now), 1 << 30, None).status;
+    assert_eq!(
+        (away_now.state, away_now.line.as_str()),
+        (State::NotAll, "Nothing new in the folders that could be read · 1 folder not plugged in")
+    );
 
     // A try that fails is said apart from the last backup.
     settings.note_run(&backup, &Ran::not_looked(now, "Stopped"));
@@ -1242,6 +1412,7 @@ fn the_page_says_where_the_backup_stands() {
         room: None,
         plan: PlanState::Ready(&prepared),
         news: None,
+        look_failed: None,
         running: None,
         now,
     };

@@ -17,11 +17,11 @@
 //! file) follow mo-space's folder move, which keeps its own private; they behave the same.
 
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,6 +33,7 @@ use crate::from_drive::FromDrive;
 use crate::parts::Parts;
 use crate::plan::{DEFAULT_BIG_SAVE, place_on_backup};
 use crate::record::{self, Entry, Record};
+use crate::room::{Room, is_no_room};
 use mo_space::size::{FileEntry, is_online_only};
 
 /// The folder on the backup drive that keeps replaced copies of small files.
@@ -89,7 +90,7 @@ pub enum Outcome {
     /// Changed since the last backup: copied again; the old copy was kept in [`OLDER_VERSIONS`] when it's small, or
     /// when what replaced it is empty or under half its size.
     Updated { kept_older: bool },
-    /// Not reached: the run was stopped, or the backup drive filled up, first.
+    /// Not reached, as the run was stopped first; or there was no room for it, or for one before it.
     NotReached,
     /// Couldn't be backed up this time (it stays as it was on the backup, if it was there).
     Failed(String),
@@ -113,7 +114,7 @@ pub struct Report {
     pub lines: Vec<Line>,
     /// Stopped by you before the end.
     pub stopped: bool,
-    /// The backup drive filled up: the files after that weren't reached.
+    /// A file didn't fit on the backup drive: neither it nor the files after it went.
     pub full: bool,
     /// The backup drive went away part way (unplugged): the files after that weren't reached.
     pub gone: bool,
@@ -157,24 +158,36 @@ pub enum CantStart {
 /// One file's work: its place in the list, the file, and where it goes (or why it can't go).
 type Work<'a> = (usize, &'a FileEntry, Result<PathBuf, &'static str>);
 
+/// What goes first, and how full the drive may get.
+#[derive(Clone, Copy, Default)]
+pub struct Order<'a> {
+    /// By place in the list, the stage each file goes in: all of a stage goes before any of the next, in the list's own
+    /// order. `None`: your saves, then the rest.
+    pub stages: Option<&'a [u8]>,
+    /// The room a run may use. `None`: until the drive says it's full.
+    pub room: Option<&'a Room<'a>>,
+}
+
 /// Copies every file in `files` (the plan's [`crate::plan::Plan::copy`]) into `backup`, which must already be there.
-/// Your saves go first, then the other small files, several at a time on the current rayon pool, then big ones one at a time: call it inside the app's
-/// low-priority pool, never on the window's thread. A file that fails doesn't stop the rest; `stop` does (files
-/// already copied stay, and a half-copied one is cleared away), and so does a full drive.
+/// Your saves go first, then the rest ([`Order`]); of each, the small files several at a time on the current rayon pool,
+/// then the big ones one at a time: call it inside the app's low-priority pool, never on the window's thread. A file
+/// that fails doesn't stop the rest; `stop` does (files already copied stay, and a half-copied one is cleared away), and
+/// so does a full drive.
 pub fn run<F: Borrow<FileEntry>>(
     files: &[F],
     backup: &Path,
     options: &Options,
     stop: &AtomicBool,
 ) -> Result<Report, CantStart> {
-    run_telling(files, backup, options, &|_, _| {}, stop)
+    run_telling(files, backup, options, Order::default(), &|_, _| {}, stop)
 }
 
-/// As [`run`], telling `tell` how each file gets on while it runs.
+/// As [`run`], in the order given, telling `tell` how each file gets on while it runs.
 pub fn run_telling<F: Borrow<FileEntry>>(
     files: &[F],
     backup: &Path,
     options: &Options,
+    order: Order<'_>,
     tell: Tell<'_>,
     stop: &AtomicBool,
 ) -> Result<Report, CantStart> {
@@ -218,6 +231,13 @@ pub fn run_telling<F: Borrow<FileEntry>>(
         Ok(r) => (r, true),
         Err(_) => (Record::default(), false),
     };
+    // Kept free for the record, which is written whole beside the one before it: without it, the next run would have to
+    // read everything on the backup again.
+    let record_room = order.room.map_or(0, |_| {
+        let lines = work.iter().filter_map(|(_, _, place)| record::rel_path(backup, place.as_ref().ok()?));
+        let new = lines.filter(|rel| record.get(&record::fold(rel, ignores_case)).is_none());
+        new.map(|rel| record::line_length(&rel)).fold(record.length(), u64::saturating_add)
+    });
     let record = Mutex::new(record);
     let cant_share = AtomicBool::new(false);
     let can_link = OnceLock::new();
@@ -236,37 +256,40 @@ pub fn run_telling<F: Borrow<FileEntry>>(
         parts: &parts,
         from_memory: &from_memory,
         doubtful: &doubtful,
+        room: order.room,
+        record_room,
         tell,
     };
     let do_one = |(i, f, place): &Work<'_>| -> (usize, Line) {
-        let (outcome, written, shared) =
-            if stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed) || gone.load(Ordering::Relaxed) {
-                (Outcome::NotReached, 0, false)
-            } else if !drive.still_there() {
-                gone.store(true, Ordering::Relaxed);
-                (Outcome::NotReached, 0, false)
-            } else {
-                match place {
-                    Err(why) => (Outcome::Failed((*why).to_owned()), 0, false),
-                    Ok(dest) => match one(*i, f, dest, &ctx) {
-                        Ok(done) => (done.outcome, done.written, done.shared),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted && stop.load(Ordering::Relaxed) => {
-                            (Outcome::NotReached, 0, false)
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::StorageFull && f.size > FAT32_LARGEST => (
-                            Outcome::Failed("Too big for this drive: a FAT32 drive holds files up to 4 GB".into()),
-                            0,
-                            false,
-                        ),
-                        Err(e) => {
-                            if e.kind() == io::ErrorKind::StorageFull {
-                                full.store(true, Ordering::Relaxed);
-                            }
-                            (Outcome::Failed(e.to_string()), 0, false)
-                        }
-                    },
-                }
-            };
+        let (outcome, written, shared) = if stop.load(Ordering::Relaxed)
+            || full.load(Ordering::Relaxed)
+            || gone.load(Ordering::Relaxed)
+        {
+            (Outcome::NotReached, 0, false)
+        } else if !drive.still_there() {
+            gone.store(true, Ordering::Relaxed);
+            (Outcome::NotReached, 0, false)
+        } else {
+            match place {
+                Err(why) => (Outcome::Failed((*why).to_owned()), 0, false),
+                Ok(dest) => match one(*i, f, dest, &ctx) {
+                    Ok(done) => (done.outcome, done.written, done.shared),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted && stop.load(Ordering::Relaxed) => {
+                        (Outcome::NotReached, 0, false)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::StorageFull && f.size > FAT32_LARGEST && !is_no_room(&e) => {
+                        let why = "Too big for this drive: a FAT32 drive holds files up to 4 GB";
+                        (Outcome::Failed(why.into()), 0, false)
+                    }
+                    // Nothing's wrong with the file: there's no room for it.
+                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                        full.store(true, Ordering::Relaxed);
+                        (Outcome::NotReached, 0, false)
+                    }
+                    Err(e) => (Outcome::Failed(e.to_string()), 0, false),
+                },
+            }
+        };
         let line = Line { source: f.path.clone(), outcome, written, shared };
         tell(*i, Step::Done(&line));
         // Only one thread writes the record, and only when it's due; the others carry on.
@@ -281,13 +304,24 @@ pub fn run_telling<F: Borrow<FileEntry>>(
         }
         (*i, line)
     };
-    let (small, big): (Vec<&Work<'_>>, Vec<&Work<'_>>) = work.iter().partition(|(_, f, _)| f.size < BIG_COPY);
-    // Your saves before anything else: on a drive that fills up, or a run that's cut off, they're what went.
-    let (saves, small): (Vec<&Work<'_>>, Vec<&Work<'_>>) =
-        small.into_iter().partition(|(_, f, _)| broken::is_save(&f.path));
-    let mut lines: Vec<(usize, Line)> = saves.par_iter().map(|w| do_one(w)).collect();
-    lines.extend(small.par_iter().map(|w| do_one(w)).collect::<Vec<_>>());
-    lines.extend(big.iter().map(|w| do_one(w)));
+    // What matters most before anything else: on a drive that fills up, or a run that's cut off, it's what went.
+    let stage = |(i, f, _): &Work<'_>| match order.stages {
+        Some(stages) => stages.get(*i).copied().unwrap_or(u8::MAX),
+        None => u8::from(!broken::is_save(&f.path)),
+    };
+    let mut stages: BTreeMap<u8, (Vec<&Work<'_>>, Vec<&Work<'_>>)> = BTreeMap::new();
+    for w in &work {
+        let (small, big) = stages.entry(stage(w)).or_default();
+        if w.1.size < BIG_COPY { small.push(w) } else { big.push(w) }
+    }
+    let mut lines: Vec<(usize, Line)> = Vec::with_capacity(work.len());
+    for (small, big) in stages.values() {
+        // Each thread takes the next file on the list, so they go in its order (rayon would start in several places).
+        let next = AtomicUsize::new(0);
+        let in_turn = (0..small.len()).into_par_iter().map(|_| do_one(small[next.fetch_add(1, Ordering::Relaxed)]));
+        lines.extend(in_turn.collect::<Vec<_>>());
+        lines.extend(big.iter().map(|w| do_one(w)));
+    }
     lines.sort_by_key(|(i, _)| *i);
     let missed = lines.iter().any(|(_, l)| l.outcome == Outcome::NotReached);
     let full = full.load(Ordering::Relaxed);
@@ -367,6 +401,9 @@ struct Ctx<'a> {
     from_memory: &'a AtomicBool,
     /// Saves that look spoilt now ([`Report::doubtful`]).
     doubtful: &'a Mutex<Vec<PathBuf>>,
+    /// The room the run may use, and what it keeps free for the backup's record.
+    room: Option<&'a Room<'a>>,
+    record_room: u64,
     tell: Tell<'a>,
 }
 
@@ -842,6 +879,8 @@ fn claim_free_name(path: &Path, len: u64, parts: &Parts) -> io::Result<PathBuf> 
 fn copy_checked(source: &Source<'_>, to: &Path, ctx: &Ctx<'_>) -> io::Result<(u64, [u8; 32])> {
     let stop = ctx.stop;
     let mut src = File::open(source.path)?;
+    // Never begun when it can't fit.
+    let mut room = ctx.room.map(|r| r.promise(source.size, ctx.record_room)).transpose()?;
     // A new file only: should `to` still be there (a temporary copy that couldn't be cleared away, perhaps a second
     // name of another file on the backup), writing into it could change that file.
     let mut out = File::create_new(to)?;
@@ -852,6 +891,9 @@ fn copy_checked(source: &Source<'_>, to: &Path, ctx: &Ctx<'_>) -> io::Result<(u6
         hash.update(&buf[..n]);
         out.write_all(&buf[..n])?;
         total = total.saturating_add(n as u64);
+        if let Some(room) = &mut room {
+            room.wrote(n as u64);
+        }
         (ctx.tell)(source.index, Step::Wrote(n as u64));
     }
     out.sync_all()?;

@@ -24,12 +24,12 @@ impl Choices {
             }
         }
         // A folder outside the list that's off: nothing from it goes, whichever song uses it (as with a folder on the
-        // list, #823).
-        let first = prepared.above.len();
+        // list, #823). What only songs you unticked use stays out because of that, so what's left here is what the songs
+        // that go miss.
         let off: Vec<bool> = prepared.outside.iter().map(|f| !settings.outside_on(f)).collect();
         if off.contains(&true) {
-            for (out, &row) in out.iter_mut().zip(&prepared.row) {
-                if usize::from(row).checked_sub(first).is_some_and(|n| off.get(n) == Some(&true)) {
+            for (i, out) in out.iter_mut().enumerate().filter(|(_, out)| out.is_none()) {
+                if prepared.outside_of(i).is_some_and(|n| off[n]) {
                     *out = Some(LeftOut::FolderOff);
                 }
             }

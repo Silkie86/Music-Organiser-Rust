@@ -169,7 +169,8 @@ impl News {
         }
     }
 
-    /// The room a run needs on the backup drive before it's done: the new plain files, what the song zips made again
+    /// The room a run needs on the backup drive to get all of it there, for saying beforehand how much it's short (the run
+    /// goes anyway, what matters most first): the new plain files, what the song zips made again
     /// grow by, and one whole zip beside the one it replaces. None needed: 0. `None`: the backup couldn't be read, so it
     /// can't be told. Reckoned on the low side where it isn't sure (how much a save shrinks in a zip), as saying a
     /// backup that would fit doesn't is worse than a drive that fills up at the very end.

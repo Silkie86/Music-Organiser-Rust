@@ -13,8 +13,8 @@ use mo_space::size::{FileEntry, size_text};
 use super::get_back::not_plugged_in;
 use super::{
     Choices, Count, DriveRoom, IN_BACKUP, LeftOutLine, Live, News, Numbers, OutsideFolder, PlanState, Prepared,
-    Progress, RowState, Settings, bytes_of, drive_label, left_out_count, left_out_lines, left_out_title, thousands,
-    when_text,
+    Progress, RowState, Settings, StaysOut, bytes_of, drive_label, left_out_count, left_out_lines, left_out_title,
+    thousands, when_text,
 };
 use crate::songs::plural;
 
@@ -28,6 +28,8 @@ pub struct Facts<'a> {
     pub plan: PlanState<'a>,
     /// What's new of that plan ([`super::look`]), when it has been looked at.
     pub news: Option<&'a News>,
+    /// Why what's on the backup couldn't be read, when the last look failed: said, not looked for for ever.
+    pub look_failed: Option<&'a str>,
     /// Where the run going now is, when one is.
     pub running: Option<&'a Progress>,
     pub now: NaiveDateTime,
@@ -44,14 +46,17 @@ pub enum State {
     NoFolders,
     /// Working out what goes, for the first time.
     Looking,
-    /// That couldn't be worked out.
+    /// That couldn't be worked out, or what's on the backup couldn't be read.
     CantLook,
     /// A run is going.
     Running,
-    /// What's new doesn't fit on the drive.
+    /// What's new doesn't all fit on the drive. A backup still goes: the songs first, then as much as fits.
     NoRoom,
     /// Something's new since the last backup (or nothing was ever backed up).
     New,
+    /// Nothing's new, but not everything is on the backup: a folder on the list couldn't be read, or samples your songs
+    /// use stay out ([`StaysOut`]).
+    NotAll,
     /// Everything is on the backup.
     AllBackedUp,
 }
@@ -168,6 +173,7 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
     let short = facts.room.zip(facts.news).zip(plan.zip(choices.as_ref())).and_then(|((room, news), (p, c))| {
         news.room_needed(p, c, facts.settings).map(|needs| needs.saturating_sub(room.free)).filter(|&s| s > 0)
     });
+    let stays_out = plan.zip(choices.as_ref()).map(|(p, c)| StaysOut::of(p, c)).unwrap_or_default();
     let rows = Rows { facts, plan, count: count.as_ref() };
     let folders = (0..facts.settings.folders.len()).map(|i| rows.folder(i)).collect();
     let outside = plan.map(|p| p.outside.as_slice()).unwrap_or_default();
@@ -176,7 +182,7 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
         left_out_lines(&p.plan, c).iter().map(|l| left_out_words(l, songs)).collect()
     });
     Overview {
-        status: status(facts, count.as_ref(), short),
+        status: status(facts, count.as_ref(), short, &stays_out),
         folders,
         outside: outside.iter().enumerate().map(|(n, f)| rows.outside(n, f)).collect(),
         total: count.as_ref().map(|c| size_text(c.total.bytes.saturating_add(rows.kept_away()))).unwrap_or_default(),
@@ -185,7 +191,7 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
     }
 }
 
-fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>) -> Status {
+fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_out: &StaysOut) -> Status {
     let s = facts.settings;
     let new = count.map(|c| c.total).unwrap_or_default();
     // Only what was looked up on the backup is new, not everything because nothing is known yet.
@@ -197,9 +203,14 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>) -> Statu
         _ if !s.any_on() => State::NoFolders,
         _ => match facts.plan {
             PlanState::Failed(_) => State::CantLook,
+            _ if !known && facts.look_failed.is_some() => State::CantLook,
             _ if !known => State::Looking,
             _ if short.is_some() => State::NoRoom,
-            _ if new.new_files > 0 || s.last_here().is_none() => State::New,
+            _ if new.new_files > 0 => State::New,
+            // Nothing new in what could be read says nothing of what couldn't.
+            _ if stays_out.folders() > 0 => State::NotAll,
+            _ if s.last_here().is_none() => State::New,
+            _ if !stays_out.is_empty() => State::NotAll,
             _ => State::AllBackedUp,
         },
     };
@@ -219,8 +230,11 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>) -> Statu
         State::NoFolders => (backed_up(), "Every folder is off".to_owned()),
         State::Looking => (backed_up(), "Looking for what's new…".to_owned()),
         State::CantLook => {
-            let why = if let PlanState::Failed(why) = facts.plan { why } else { "" };
-            (backed_up(), format!("Couldn't work out what goes: {why}"))
+            let line = match facts.plan {
+                PlanState::Failed(why) => format!("Couldn't work out what goes: {why}"),
+                _ => format!("Couldn't read what's on the backup: {}", facts.look_failed.unwrap_or_default()),
+            };
+            (backed_up(), line)
         }
         State::Running => match facts.running {
             Some(Progress::Going(live)) => (
@@ -230,10 +244,19 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>) -> Statu
             _ => ("Backing up".to_owned(), Progress::Looking.line()),
         },
         State::NoRoom => {
-            (format!("Not enough room on {label}"), format!("{} short", size_text(short.unwrap_or_default())))
+            let short = size_text(short.unwrap_or_default());
+            (format!("Not enough room on {label}"), format!("{short} short · songs go first"))
         }
         State::New if last.is_none() => (backed_up(), format!("{} to back up", plural(new.new_files, "file"))),
         State::New => (backed_up(), format!("{} since then", plural(new.new_files, "new file"))),
+        State::NotAll => {
+            let what = if stays_out.folders() > 0 {
+                "Nothing new in the folders that could be read"
+            } else {
+                "Everything that goes is on the backup"
+            };
+            (backed_up(), format!("{what} · {}", stays_out.words().join(" · ")))
+        }
         State::AllBackedUp => (backed_up(), "Everything is on the backup".to_owned()),
     };
     let held = facts.news.filter(|n| n.known()).map(|n| n.holds).or(s.held_here());
@@ -274,14 +297,20 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>) -> Statu
         (_, None, Some(l)) if !l.ok => l.line.clone(),
         _ => String::new(),
     };
+    // Not for a drive that isn't plugged in or has too little room: a run asks both afresh, and what's known here may be
+    // from before you plugged it in or made room.
     let why_not = match state {
         State::NoDrive => "Pick a backup drive first".to_owned(),
-        State::NotThere => drive.map(not_plugged_in).unwrap_or_default(),
         State::NoFolders if s.folders.is_empty() => "Add a folder first".to_owned(),
         State::NoFolders => "Turn a folder on first".to_owned(),
-        State::NoRoom => format!("{head}: {line}"),
         State::Running => "A backup is running".to_owned(),
-        State::Looking | State::CantLook | State::New | State::AllBackedUp => String::new(),
+        State::NotThere
+        | State::Looking
+        | State::CantLook
+        | State::NoRoom
+        | State::New
+        | State::NotAll
+        | State::AllBackedUp => String::new(),
     };
     let free = facts.room.filter(|_| !matches!(state, State::NoDrive | State::NotThere));
     Status {

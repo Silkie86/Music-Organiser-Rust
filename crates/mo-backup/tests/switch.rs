@@ -89,7 +89,7 @@ fn a_songs_zip_goes_to_older_versions_and_loses_nothing() {
     run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
 
     // Only song 1 goes now ("Other" is unticked, say): its zip moves, the other stays.
-    let done = zips_to_older(&backup, &HashSet::from([1]), &options, &stop).unwrap();
+    let done = zips_to_older(&backup, &HashSet::from([1]), &options, None, &stop).unwrap();
     assert_eq!((done.moved, done.left), (1, 0));
     assert!(!backup.join("Songs/Song.zip").exists() && backup.join("Songs/Other.zip").exists());
     assert_eq!(fs::read(backup.join(OLDER_VERSIONS).join("2026-12-22 11.00/Songs/Song.zip")).unwrap(), zip);
@@ -115,12 +115,15 @@ fn a_zip_stays_when_something_is_in_the_way_of_what_only_it_has() {
     write(&place, b"something else");
     let options = Options::new("2026-12-22 11.00");
     let songs = HashSet::from([1]);
-    assert_eq!(zips_to_older(&backup, &songs, &options, &stop).unwrap(), Switched { moved: 0, bytes: 0, left: 1 });
+    assert_eq!(
+        zips_to_older(&backup, &songs, &options, None, &stop).unwrap(),
+        Switched { moved: 0, bytes: 0, left: 1 }
+    );
     assert_eq!(fs::read(&place).unwrap(), b"something else");
     assert!(backup.join("Songs/Song.zip").exists());
     // The same bytes there, only not recorded (a run cut off at the wrong moment): taken as its copy.
     write(&place, b"FLhd one");
-    assert_eq!(zips_to_older(&backup, &songs, &options, &stop).unwrap().moved, 1);
+    assert_eq!(zips_to_older(&backup, &songs, &options, None, &stop).unwrap().moved, 1);
     assert!(!backup.join("Songs").exists(), "the empty folder went");
     // Damaged where it keeps something only it has: it stays as it is.
     let noise: Vec<u8> = (0..3000u32)
@@ -138,7 +141,50 @@ fn a_zip_stays_when_something_is_in_the_way_of_what_only_it_has() {
     let mut bytes = fs::read(&zip).unwrap();
     bytes[1500] ^= 1;
     fs::write(&zip, &bytes).unwrap();
-    assert_eq!(zips_to_older(&backup, &songs, &options, &stop).unwrap().left, 1);
+    assert_eq!(zips_to_older(&backup, &songs, &options, None, &stop).unwrap().left, 1);
     assert_eq!(fs::read(&zip).unwrap(), bytes);
     assert!(!place_on_backup(&backup, &lost).unwrap().exists());
+}
+
+/// Folders, then zips, then folders again: a save gone from your folders whose newest version is in the zip, with an
+/// older plain copy left from the first time, ends up in its place as the newest one, and the older one in Older
+/// versions. A copy that's what your folders have now stays, however old.
+#[test]
+fn the_newest_version_of_a_gone_save_takes_its_place_back() {
+    let root = fixtures("backup-switch-twice");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let dated = |path: &Path, bytes: &[u8], secs_ago: u64| {
+        write(path, bytes);
+        let when = SystemTime::now() - Duration::from_secs(secs_ago);
+        fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    };
+    let (gone, back, on) = (music.join("Song/Gone.flp"), music.join("Song/Back.flp"), music.join("Song/On.flp"));
+    let all = [&gone, &back, &on];
+    let stop = AtomicBool::new(false);
+    let options = Options::new("2026-12-22 11.00");
+    all.iter().for_each(|p| dated(p, b"FLhd one", 9000));
+    run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    all.iter().for_each(|p| dated(p, b"FLhd two!", 5000));
+    Packer::new(&backup).unwrap().pack_song(&all.map(Clone::clone), "Song.zip", 1, &stop).unwrap();
+    // One is deleted, one put back as it was at first, and one worked on: that one's plain copy is newer than the zip's.
+    fs::remove_file(&gone).unwrap();
+    let first = fs::metadata(place_on_backup(&backup, &back).unwrap()).unwrap().modified().unwrap();
+    write(&back, b"FLhd one");
+    fs::File::options().write(true).open(&back).unwrap().set_modified(first).unwrap();
+    dated(&on, b"FLhd three", 100);
+    run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    let _ = fs::remove_dir_all(backup.join(OLDER_VERSIONS));
+
+    let done = zips_to_older(&backup, &HashSet::from([1]), &options, None, &stop).unwrap();
+    assert_eq!((done.moved, done.left), (1, 0));
+    let there = |p: &Path| fs::read(place_on_backup(&backup, p).unwrap()).unwrap();
+    assert_eq!((there(&gone), there(&back)), (b"FLhd two!".to_vec(), b"FLhd one".to_vec()));
+    assert_eq!(there(&on), b"FLhd three");
+    assert_eq!(fs::read(older(&backup, "2026-12-22 11.00", &gone)).unwrap(), b"FLhd one");
+    // The record has it as it is: a look finds the newest version, not the one before.
+    let mut holdings = Holdings::default();
+    let listed = mo_backup::plan::Listed::default();
+    let found = mo_backup::gone::find(&backup, &[&back, &on], &[], &listed, &mut holdings, &stop).unwrap();
+    assert_eq!(found.iter().map(|g| (g.was.clone(), g.size)).collect::<Vec<_>>(), [(gone, 9)]);
 }

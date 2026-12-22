@@ -17,8 +17,7 @@ use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
     self, BackedUp, DriveRoom, Facts, News, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList,
-    SongOrder, SongView, level_at, library_folders, page_lines, song_list,
-    turn_to_work_out,
+    SongOrder, SongView, State, level_at, library_folders, page_lines, song_list, turn_to_work_out,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -55,6 +54,8 @@ struct Section {
     planned: Option<Instant>,
     /// What of `prepared` is new, and the drive that was asked.
     news: Option<(PathBuf, Arc<News>)>,
+    /// Why that drive couldn't be read, when the last look failed.
+    look_failed: Option<(PathBuf, String)>,
     failed: Option<String>,
     /// Counts the asks, so a plan made for an older folder list is dropped.
     asked: u64,
@@ -308,7 +309,25 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return,
-            Err(e) => log::warning("Backup", &format!("Couldn't look for what's new: {e}")),
+            Err(e) => {
+                log::warning("Backup", &format!("Couldn't look for what's new: {e}"));
+                // The page says so, instead of looking for ever; what was known before it isn't sure any more.
+                let (weak, on) = (weak.clone(), drive.clone());
+                let _ = slint::invoke_from_event_loop(move || {
+                    let current = SECTION.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let current = s.asked == asked;
+                        if current {
+                            background::free_later(s.news.take());
+                            s.look_failed = Some((on, e.to_string()));
+                        }
+                        current
+                    });
+                    if current {
+                        show(&weak);
+                    }
+                });
+            }
         }
         let found = background::on_bulk_pool(|| backup_gone::find(&prepared, &settings, &drive, &mut holdings, &stop));
         let warning = match found {
@@ -541,19 +560,21 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
 
 /// The page is on show: the first time, its folders are walked to work out what goes, and the drive's older versions
 /// are read. They're read again each time it's shown after a read that failed (the drive may be plugged in now), and
-/// so is what goes, when that was a while ago (you've saved songs since).
+/// so is what goes, when that was a while ago (you've saved songs since). The drive is looked at again when it wasn't
+/// there, couldn't be read or had too little room: you may have done something about it.
 pub fn shown() {
-    let (first, failed, old, away) = SECTION.with(|s| {
+    let (first, failed, old, again) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let first = !std::mem::replace(&mut s.shown, true);
         let idle = s.running.is_none();
         let old = idle && (s.failed.is_some() || s.planned.is_some_and(|t| t.elapsed() > PLAN_KEEPS));
-        let away = idle && matches!(s.there, Some((_, false)));
-        (first, matches!(s.kept, Some((_, Err(_)))), old, away)
+        let again = idle
+            && matches!(backup::overview(&s.facts()).status.state, State::NotThere | State::CantLook | State::NoRoom);
+        (first, matches!(s.kept, Some((_, Err(_)))), old, again)
     });
     if first || old {
         replan();
-    } else if away {
+    } else if again {
         look_again();
     }
     if first || failed {
@@ -690,6 +711,7 @@ fn ask_planner(only_look: bool) {
         let mut s = s.borrow_mut();
         s.asked += 1;
         s.failed = None;
+        s.look_failed = None;
         // The plan being worked out now is for older choices: it stops.
         s.plan_stop.store(true, Ordering::Relaxed);
         s.plan_stop = Arc::new(AtomicBool::new(false));
@@ -725,6 +747,7 @@ impl Section {
         self.old = false;
         self.planned = None;
         self.failed = None;
+        self.look_failed = None;
     }
 
     /// What goes, as the page shows it now.
@@ -752,6 +775,7 @@ impl Section {
             plan: self.plan(),
             // Looked up for the other format, it isn't what a run would copy now.
             news: self.here(&self.news).map(|n| &**n).filter(|n| n.format == self.settings.format),
+            look_failed: self.here(&self.look_failed).map(String::as_str),
             running: self.progress.as_ref().filter(|_| self.running.is_some()),
             now: Local::now().naive_local(),
         }
@@ -764,6 +788,7 @@ fn take_news(drive: &Path, news: Arc<News>) {
     let changed = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         background::free_later(s.news.replace((drive.to_path_buf(), news)));
+        s.look_failed = None;
         holds.is_some_and(|bytes| s.settings.note_held(drive, bytes))
     });
     if changed {

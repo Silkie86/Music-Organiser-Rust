@@ -19,8 +19,9 @@ use crate::gone::Holdings;
 use crate::index::Index;
 use crate::pack::{SONGS, TakeOut, ZipList, extract, lists};
 use crate::parts::Parts;
-use crate::plan::place_on_backup;
+use crate::plan::{from_backup, place_on_backup};
 use crate::record::{self, Entry, Record, nanos, time_of};
+use crate::room::Room;
 use crate::stopped;
 
 /// What a switch did.
@@ -128,11 +129,13 @@ fn remove_empty(folder: &Path, backup: &Path) {
 
 /// Moves the zips of these songs, whose files now go as plain ones, to Older versions. First, each file only the zip has
 /// (gone from your folders, or left out by the level) is taken out of it to its plain place, checked and recorded, so
-/// removing the older versions later loses nothing. A zip with something that can't be placed stays where it is.
+/// removing the older versions later loses nothing. A zip with something that can't be placed (or that `room` has no
+/// room for) stays where it is.
 pub fn zips_to_older(
     backup: &Path,
     songs: &HashSet<u64>,
     options: &Options,
+    room: Option<&Room<'_>>,
     stop: &AtomicBool,
 ) -> io::Result<Switched> {
     let mut done = Switched::default();
@@ -144,8 +147,9 @@ pub fn zips_to_older(
     let parts = Parts::start(backup);
     let mut record = Record::load(backup, IGNORES_CASE)?;
     let mut ready: Vec<&ZipList> = Vec::new();
+    let to = Placing { backup, options, room, parts: &parts, stop };
     for list in &there {
-        match all_plain(backup, list, &mut record, &parts, stop) {
+        match all_plain(&to, list, &mut record) {
             Ok(()) => ready.push(list),
             Err(TakeOut::Failed(e)) if e.kind() == io::ErrorKind::Interrupted => {
                 record.save(backup)?;
@@ -173,19 +177,30 @@ pub fn zips_to_older(
     Ok(done)
 }
 
-/// Makes sure every file a song's zip lists is on the backup as a plain one too, taking out those that aren't.
-fn all_plain(
-    backup: &Path,
-    list: &ZipList,
-    record: &mut Record,
-    parts: &Parts,
-    stop: &AtomicBool,
-) -> Result<(), TakeOut> {
+/// How the files only a zip has get to their plain places.
+#[derive(Clone, Copy)]
+struct Placing<'a> {
+    backup: &'a Path,
+    options: &'a Options,
+    room: Option<&'a Room<'a>>,
+    parts: &'a Parts,
+    stop: &'a AtomicBool,
+}
+
+/// Times this close (nanoseconds) count as the same: FAT and exFAT drives keep them in steps of up to 2 seconds.
+const SAME_TIME: i128 = 2_000_000_000;
+
+/// Makes sure every file a song's zip lists is on the backup as a plain one too, taking out those that aren't. A plain
+/// copy from before the song was zipped, older than the zip's version, makes way for it (it goes to Older versions):
+/// the newest version of a file gone from your folders would only be in Older versions otherwise, and lost with them.
+fn all_plain(to: &Placing<'_>, list: &ZipList, record: &mut Record) -> Result<(), TakeOut> {
     let mut zip: Option<ZipArchive<File>> = None;
     for (size, time, inside) in &list.files {
         let key = key_of(inside);
-        let Some(place) = record::place(backup, inside) else { return Err(TakeOut::Damaged) };
-        if record.get(&key).is_some_and(|e| as_copied(&place, e)) {
+        let Some(place) = record::place(to.backup, inside) else { return Err(TakeOut::Damaged) };
+        let there = record.get(&key).filter(|e| as_copied(&place, e));
+        let outdated = there.is_some_and(|e| *time - e.time >= SAME_TIME && !is_yours(inside, e));
+        if there.is_some() && !outdated {
             continue;
         }
         let zip = match &mut zip {
@@ -195,22 +210,33 @@ fn all_plain(
                 zip.insert(ZipArchive::new(open).map_err(|_| TakeOut::Damaged)?)
             }
         };
-        let hash = take_to(zip, (*size, *time, inside), &place, parts, stop)?;
+        let hash = take_to(to, zip, (*size, *time, inside), &place, outdated)?;
         let Ok(copy_time) = fs::metadata(&place).and_then(|m| m.modified()) else { continue };
         record.set(key, Entry { path: inside.clone(), size: *size, time: *time, copy_time: nanos(copy_time), hash });
     }
     Ok(())
 }
 
+/// Whether the file in your folders now is the version a plain copy has: one you put back from before, say, however new
+/// the zip's is.
+fn is_yours(inside: &str, copy: &Entry) -> bool {
+    from_backup(inside)
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() == copy.size && m.modified().is_ok_and(|t| (nanos(t) - copy.time).abs() < SAME_TIME))
+}
+
 /// Takes one file out of a zip to its plain place, unless the same bytes are there already (a run cut off before the
-/// record was written). Something else there is never replaced.
+/// record was written). With `outdated`, the copy there goes to Older versions first; anything else there is never
+/// replaced.
 fn take_to(
+    to: &Placing<'_>,
     zip: &mut ZipArchive<File>,
     (size, time, inside): (u64, i128, &str),
     place: &Path,
-    parts: &Parts,
-    stop: &AtomicBool,
+    outdated: bool,
 ) -> Result<[u8; 32], TakeOut> {
+    let Placing { backup, options, room, parts, stop } = *to;
+    let _room = room.map(|r| r.promise(size, 0)).transpose()?;
     if let Some(folder) = place.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -220,13 +246,23 @@ fn take_to(
     }
     parts.part(&part);
     let done = extract(zip, inside, size, &part, &mut |_| {}, stop).and_then(|hash| {
+        // Only a help: a drive that won't take the time still has the file.
+        let dated = || drop(keep_time(&part, time_of(time)));
         match fs::symlink_metadata(place) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Only a help: a drive that won't take the time still has the file.
-                let _ = keep_time(&part, time_of(time));
+                dated();
                 fs::rename(&part, place)?;
             }
             Ok(m) if m.is_file() && m.len() == size && hash_file(place, stop)? == hash => remove_part(&part),
+            Ok(m) if m.is_file() && outdated => {
+                let kept = move_to_older(backup, place, m.len(), &options.stamp, parts)?;
+                dated();
+                if let Err(e) = fs::rename(&part, place) {
+                    // The old copy goes back where it was.
+                    let _ = fs::rename(&kept, place);
+                    return Err(e.into());
+                }
+            }
             Ok(_) => return Err(TakeOut::Failed(io::Error::other("Something else is in its place on the backup"))),
             Err(e) => return Err(TakeOut::Failed(e)),
         }

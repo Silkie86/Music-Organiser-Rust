@@ -22,6 +22,7 @@
 //! - [`get_back`]: a song's saves on the backup, and copying one back into a new folder.
 //! - [`index`]: finding a file in a long list without keeping every path twice.
 //! - [`news`]: what a run would really copy, told from the backup's own lists without reading a file.
+//! - [`room`]: the room on the backup drive, and what's always left free on it.
 //! - [`outside`]: the folders outside the list your songs use samples from, each a row of its own.
 //! - [`switch`]: after a change of format, the other format's copies go to Older versions.
 
@@ -39,6 +40,7 @@ pub mod pack;
 pub(crate) mod parts;
 pub mod plan;
 pub mod record;
+pub mod room;
 pub mod switch;
 
 /// The error a job gives back when you stop it.

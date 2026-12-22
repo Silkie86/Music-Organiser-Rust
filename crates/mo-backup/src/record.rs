@@ -91,14 +91,27 @@ impl Record {
         let part = folder.join(format!("{FILE}{}", crate::copy::PART));
         let mut lines: Vec<&Entry> = self.entries.values().collect();
         lines.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut out = io::BufWriter::new(fs::File::create(&part)?);
-        for e in lines {
-            writeln!(out, "{}\t{}\t{}\t{}\t{}", hex(&e.hash), e.size, e.time, e.copy_time, e.path)?;
+        let written = (|| {
+            let mut out = io::BufWriter::new(fs::File::create(&part)?);
+            for e in lines {
+                writeln!(out, "{}\t{}\t{}\t{}\t{}", hex(&e.hash), e.size, e.time, e.copy_time, e.path)?;
+            }
+            out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+            fs::rename(&part, folder.join(FILE))
+        })();
+        match written {
+            Ok(()) => self.changed = false,
+            // Half of one (a full drive) would only take room.
+            Err(_) => {
+                let _ = fs::remove_file(&part);
+            }
         }
-        out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-        fs::rename(&part, folder.join(FILE))?;
-        self.changed = false;
-        Ok(())
+        written
+    }
+
+    /// About how long its file is, never less.
+    pub(crate) fn length(&self) -> u64 {
+        self.entries.values().map(|e| line_length(&e.path)).fold(0, u64::saturating_add)
     }
 
     /// Forgets the file at a place on the backup (it's moved to Older versions), giving what was recorded of it.
