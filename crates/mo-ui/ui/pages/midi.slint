@@ -1123,11 +1123,12 @@ export component MidiPage inherits Rectangle {
                 // The narrow layout (no FROM, Bars or Files column) whenever the wide one would leave the part's name
                 // under 120 px, the least the columns' drags leave it: the heading's other columns, its dot, its six
                 // gaps and its padding (8 + 6 x 12 + 2 x 16 = 112 px) taken from the list beside the years (the 26 Nov
-                // review's MZ-2: a list of 620 to 740 px left the names 0 to 120 px).
+                // review's MZ-2: a list of 620 to 740 px left the names 0 to 120 px). Under 119, as a drag to the very
+                // limit can land a hair under 120: the narrow layout then took the heading being dragged away.
                 property <bool> tight: self.list-width - self.years-width
                     - (Widths.midi-from + Widths.midi-bars + Widths.midi-files + Widths.midi-key + Widths.midi-saved
                         + 8px + 6 * Space.md + 2 * (Space.md + Space.xs))
-                    < 120px;
+                    < 119px;
                 if area.years-width > 0: YearRange {
                     x: area.list-width - area.years-width;
                     y: 0;

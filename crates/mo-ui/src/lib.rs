@@ -661,6 +661,10 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         // Esc: one step back, in the same order on every page (review X3-12), and first what plays stops, whichever
         // page started it.
         "app.escape" => {
+            // A card held on the Songs board first: it's what the hand is on.
+            if place() == Some(Place::Songs) && songs::stop_carrying(&app) {
+                return true;
+            }
             if stop_what_plays(&app) {
                 return true;
             }

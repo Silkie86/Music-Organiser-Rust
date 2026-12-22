@@ -50,8 +50,12 @@ pub struct Folders {
     listed: HashMap<PathBuf, Vec<Bounce>>,
 }
 
+/// Files written within this many seconds of each other came out of one export.
+const ONE_EXPORT: i64 = 60;
+
 impl Folders {
-    /// The bounces of the song `row`, newest first. `rivals`: the names of the other songs saved in its folders
+    /// The bounces of the song `row`, newest first, but the newest mix before the song's tracks when they were exported
+    /// one by one after it ([`mix_first`]): the first is what the song's speaker plays. `rivals`: the names of the other songs saved in its folders
     /// ([`rivals`]), so a file named for a longer one ("Night Drive.wav" beside "Night" and "Night Drive") goes to it.
     pub fn of(&mut self, row: &SongRow, rivals: &[String]) -> Vec<Bounce> {
         self.of_song(&BounceSong::of(row), rivals)
@@ -63,21 +67,24 @@ impl Folders {
         if names.is_empty() {
             return Vec::new();
         }
-        let mut found: Vec<Bounce> = Vec::new();
+        let mut found: Vec<(Bounce, bool)> = Vec::new();
         for folder in &song.folders {
             for bounce in self.files(folder) {
                 let stem = Path::new(&bounce.name).file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
-                let Some(own) = names.iter().filter(|n| starts_with_name(&stem, n)).map(String::len).max() else {
+                let Some((own, rest)) =
+                    names.iter().filter_map(|n| Some((n.len(), after_name(&stem, n)?))).max_by_key(|(own, _)| *own)
+                else {
                     continue;
                 };
-                let taken = rivals.iter().any(|r| r.len() > own && starts_with_name(&stem, r));
-                if !taken && !found.iter().any(|f| f.path == bounce.path) {
-                    found.push(bounce.clone());
+                let taken = rivals.iter().any(|r| r.len() > own && after_name(&stem, r).is_some());
+                if !taken && !found.iter().any(|(f, _)| f.path == bounce.path) {
+                    found.push((bounce.clone(), names_a_mix(rest)));
                 }
             }
         }
-        found.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
-        found
+        found.sort_by(|(a, _), (b, _)| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+        mix_first(&mut found);
+        found.into_iter().map(|(bounce, _)| bounce).collect()
     }
 
     /// The sound files in `folder` and in the export folders inside it.
@@ -97,6 +104,49 @@ impl Folders {
             files
         })
     }
+}
+
+/// Puts the newest mix (`true` beside it) first when the newest files are the song's tracks, exported one by one: two or
+/// more in one export, and the newest of them no mix. Else the song's speaker played one track ("Night Drive_Insert
+/// 40"), as the last one written.
+fn mix_first(found: &mut [(Bounce, bool)]) {
+    let one_export = found.windows(2).take_while(|w| w[0].0.mtime - w[1].0.mtime <= ONE_EXPORT).count() + 1;
+    if one_export > 1
+        && let Some(mix) = found.iter().position(|(_, mix)| *mix)
+    {
+        found[..=mix].rotate_right(1);
+    }
+}
+
+/// Whether what a file's name has after the song's name (`rest`) says it's the song itself, in some version: nothing,
+/// numbers and words such as "final" or "master". Not a track's name ("Kick", "Insert 40").
+fn names_a_mix(rest: &str) -> bool {
+    const WORDS: [&str; 19] = [
+        "final",
+        "master",
+        "mastered",
+        "premaster",
+        "mix",
+        "mixdown",
+        "bounce",
+        "export",
+        "render",
+        "demo",
+        "draft",
+        "rough",
+        "wip",
+        "version",
+        "ver",
+        "edit",
+        "extended",
+        "radio",
+        "instrumental",
+    ];
+    rest.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|word| {
+        let word = word.to_lowercase();
+        let number = word.strip_prefix('v').unwrap_or(&word);
+        number.chars().all(|c| c.is_ascii_digit()) || WORDS.contains(&word.as_str())
+    })
 }
 
 /// What finding a song's bounces needs of it: a few names and folders, not the whole song with every save (the list
@@ -192,21 +242,22 @@ fn folders_of(row: &SongRow) -> Vec<PathBuf> {
     folders
 }
 
-/// Whether the file name `stem` starts with the plain name `name` as a whole: "Night Drive (final)" starts with
-/// "nightdrive", but "Track 12" doesn't start with "track1", nor "Bassline" with "bass".
-fn starts_with_name(stem: &str, name: &str) -> bool {
+/// What the file name `stem` has after the plain name `name`, when it starts with it as a whole: "Night Drive (final)"
+/// starts with "nightdrive" (then " (final)"), but "Track 12" doesn't start with "track1", nor "Bassline" with "bass".
+fn after_name<'a>(stem: &'a str, name: &str) -> Option<&'a str> {
     let mut got = String::new();
-    let mut chars = stem.chars().peekable();
+    let mut chars = stem.chars();
     while got.len() < name.len() {
-        let Some(c) = chars.next() else { return false };
+        let c = chars.next()?;
         if c.is_alphanumeric() {
             got.extend(c.to_lowercase());
             if !name.starts_with(got.as_str()) {
-                return false;
+                return None;
             }
         }
     }
-    got == name && chars.peek().is_none_or(|c| !c.is_alphanumeric())
+    let rest = chars.as_str();
+    (got == name && rest.chars().next().is_none_or(|c| !c.is_alphanumeric())).then_some(rest)
 }
 
 /// A thing in a folder: its path, and whether it's a folder.
@@ -322,6 +373,32 @@ mod tests {
         // Looked for again on its own (its card), the same.
         let again = Folders::default().of(&songs.rows[0], &rivals(&songs.rows, &songs.rows[0]));
         assert_eq!(again.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), names);
+    }
+
+    #[test]
+    fn the_mix_comes_before_the_tracks_of_a_song_exported_track_by_track() {
+        let names = |found: &[(&str, i64)]| {
+            let mut found: Vec<(Bounce, bool)> = found
+                .iter()
+                .map(|(name, mtime)| {
+                    let rest = after_name(name, "nightdrive").unwrap();
+                    (Bounce { name: (*name).to_owned(), mtime: *mtime, ..Bounce::default() }, names_a_mix(rest))
+                })
+                .collect();
+            mix_first(&mut found);
+            found.into_iter().map(|(b, _)| b.name).collect::<Vec<_>>()
+        };
+        // Exported together: the mix first, the tracks as they were.
+        let together = [("Night Drive_Insert 40", 1000), ("Night Drive_Kick", 990), ("Night Drive_Master", 985)];
+        assert_eq!(names(&together), ["Night Drive_Master", "Night Drive_Insert 40", "Night Drive_Kick"]);
+        // The tracks alone: the last mix, however old.
+        let alone = [("Night Drive_Insert 2", 9000), ("Night Drive_Kick", 8990), ("Night Drive_14", 100)];
+        assert_eq!(names(&alone)[0], "Night Drive_14");
+        // One file with a name of its own is what was exported last, and so are tracks with no mix to be had.
+        let one = [("Night Drive club remix", 9000), ("Night Drive v2 (final)", 100)];
+        assert_eq!(names(&one)[0], "Night Drive club remix");
+        assert_eq!(names(&[("Night Drive_Kick", 9000), ("Night Drive_Snare", 9000)])[0], "Night Drive_Kick");
+        assert!(names(&[]).is_empty());
     }
 
     #[test]

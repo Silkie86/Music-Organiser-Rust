@@ -1478,6 +1478,9 @@ component SoundPanel inherits SidePanel {
     property <[UsedInLine]> used-lines: root.every-save ? SoundsData.picked.every-save : SoundsData.picked.projects;
     property <int> tag-asked: SoundsData.tag-asked;
     changed tag-asked => { tag-box.focus-all(); }
+    // Another sound's card: a tag half typed for the last one doesn't go to this one.
+    property <string> picked-path: SoundsData.picked.path;
+    changed picked-path => { tag-box.text = ""; }
     // The tag box keeps the keys when the tags added push it down the card, out of sight (they wrap onto another line,
     // or the filter rows over the card do and the card gets shorter): Slint takes the keys from a part out of sight at
     // the next key, even Enter's own release, and then nothing had them. The card scrolls after the box as it moves in
