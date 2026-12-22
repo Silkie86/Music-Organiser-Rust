@@ -422,8 +422,9 @@ pub struct Song {
 /// What the panel asks the audio thread to do.
 pub enum Ask {
     Play(Box<Voice>),
-    /// Plays this in place of the sound playing, from the same place in it ([`Player::swap_made`]); with nothing
-    /// playing, as [`Ask::Play`].
+    /// Plays this in place of the loop playing, from the same place in it ([`Player::swap_made`]). With nothing
+    /// playing, the DAW stopped while it was made (or the loop was let go): it's kept for the DAW's next play in the
+    /// old one's place, and never starts by itself ([`Playing::take_the_cue`]).
     Swap(Box<Voice>),
     /// Plays this in place of the sound playing, from where it was put and as much further as the one playing has
     /// gone since it was at this frame ([`Player::swap_shared`], which hands it over straight after the sound it's
@@ -441,6 +442,11 @@ struct Counts {
     started: AtomicU64,
     /// Sounds that have ended: played to the end, stopped or replaced.
     ended: AtomicU64,
+    /// The number of the loop kept for the DAW's next play ([`Playing::cued`]); 0 for none. Written before the loop
+    /// counts as ended, and cleared after it counts as playing again, so whoever sees one always sees the other.
+    cued: AtomicU64,
+    /// The DAW is writing its song to a file, not playing it ([`Player::set_exporting`]).
+    exporting: AtomicBool,
     /// Where the sound playing is in its whole file ([`Voice::place`]), as an `f32`'s bits.
     place: AtomicU32,
     /// How many of the DAW's frames into its sound it is (for a sound played from memory, from that sound's start),
@@ -506,6 +512,12 @@ impl Playing {
         {
             self.waiting = Some(back);
         }
+        if self.counts.exporting.load(Ordering::Acquire) {
+            self.sit_out();
+            left.fill(0.0);
+            right.fill(0.0);
+            return;
+        }
         if let Some(song) = song {
             // The DAW stopped: so does the sound (handed back as one that ended), before any new pick is taken, so a
             // pick made as the DAW stops plays. Only with room to hand it back: else at the next block.
@@ -518,12 +530,13 @@ impl Playing {
         while self.waiting.is_none() && self.done.slots() >= 2 {
             match self.asks.pop() {
                 Ok(Ask::Play(voice)) => self.start(voice),
-                Ok(Ask::Swap(mut voice)) => {
-                    if let Some(old) = &self.now {
+                Ok(Ask::Swap(mut voice)) => match &self.now {
+                    Some(old) => {
                         voice.take_place_of(old);
+                        self.start(voice);
                     }
-                    self.start(voice);
-                }
+                    None => self.take_the_cue(voice),
+                },
                 Ok(Ask::SwapAt(mut voice, was)) => match &self.now {
                     Some(old) => {
                         voice.take_over_from(old, was);
@@ -551,14 +564,18 @@ impl Playing {
                     all_off(&mut self.sounding, &mut self.sent, 0);
                     voice.rewind();
                 }
-                None => {
+                // Only while it still loops: Loop turned off since makes it a one-shot, which the DAW doesn't start
+                // (Solomon, 25 Nov). It stays kept, so Loop turned on again brings it back.
+                None if self.cued.as_ref().is_some_and(|voice| voice.looping) => {
                     if let Some(mut voice) = self.cued.take() {
                         voice.rewind();
                         self.now = Some(voice);
                         // It counts as playing again ([`Player::still_playing`]): it was counted as ended when cued.
                         self.counts.ended.fetch_sub(1, Ordering::AcqRel);
+                        self.counts.cued.store(0, Ordering::Release);
                     }
                 }
+                None => {}
             }
         }
         if let Some(song) = song {
@@ -664,17 +681,55 @@ impl Playing {
         self.hand_back(voice);
     }
 
+    /// `voice` came to take over from a loop that isn't playing any more. The DAW stopped meanwhile and the loop is
+    /// cued: it's cued in its place, so the DAW's next play starts the new one. With none cued, it goes back unplayed.
+    fn take_the_cue(&mut self, voice: Box<Voice>) {
+        let Some(gone) = self.cued.take() else { return self.pass_by(voice) };
+        // Counted as started and ended, as a loop is that's cued ([`Playing::park`]).
+        self.counts.cued.store(self.counts.started.load(Ordering::Acquire) + 1, Ordering::Release);
+        self.counts.started.fetch_add(1, Ordering::AcqRel);
+        self.counts.ended.fetch_add(1, Ordering::AcqRel);
+        self.cued = Some(voice);
+        self.hand_back(gone);
+    }
+
+    /// The DAW is writing its song to a file: nothing of the plugin's own may get into it. What plays ends as if the
+    /// DAW had stopped (a loop is kept for the DAW's next play), the song playing starts nothing, and what's picked
+    /// meanwhile goes back unplayed. Notes on end here even with no room to hand anything back.
+    fn sit_out(&mut self) {
+        // Nothing is playing for the plugin: once it's over, the DAW's next play is a new one.
+        self.was_playing = false;
+        all_off(&mut self.sounding, &mut self.sent, 0);
+        if self.waiting.is_none() {
+            self.park();
+        }
+        while self.waiting.is_none() && self.done.slots() >= 2 {
+            match self.asks.pop() {
+                Ok(Ask::Play(voice) | Ask::SwapAt(voice, _)) => {
+                    self.let_cue_go();
+                    self.pass_by(voice);
+                }
+                Ok(Ask::Swap(voice)) => self.take_the_cue(voice),
+                Ok(Ask::Stop) => self.let_cue_go(),
+                Ok(Ask::Loop(on)) => self.switch_loop(on),
+                Err(_) => break,
+            }
+        }
+    }
+
     /// The sound playing now ends (the DAW stopped, or it played to its end). A loop is cued, to play again when the
     /// DAW next starts, and the one cued before goes back to the panel's thread; anything else goes back itself.
     fn park(&mut self) {
         all_off(&mut self.sounding, &mut self.sent, self.stops_at);
         if let Some(old) = self.now.take() {
-            self.counts.ended.fetch_add(1, Ordering::AcqRel);
             if old.looping {
+                self.counts.cued.store(self.counts.started.load(Ordering::Acquire), Ordering::Release);
+                self.counts.ended.fetch_add(1, Ordering::AcqRel);
                 if let Some(gone) = self.cued.replace(old) {
                     self.hand_back(gone);
                 }
             } else {
+                self.counts.ended.fetch_add(1, Ordering::AcqRel);
                 self.let_cue_go();
                 self.hand_back(old);
             }
@@ -684,6 +739,7 @@ impl Playing {
     /// The sound cued goes back to the panel's thread: a new pick, or the plugin's stop.
     fn let_cue_go(&mut self) {
         if let Some(gone) = self.cued.take() {
+            self.counts.cued.store(0, Ordering::Release);
             self.hand_back(gone);
         }
     }
@@ -818,7 +874,17 @@ pub enum Played {
     Not(String),
 }
 
-/// The panel's side, shared by everything in the plugin that isn't the audio thread.
+/// How a sound handed to the audio thread stands ([`Player::stands`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// Playing, or about to.
+    Plays,
+    /// A loop the DAW's stop ended, kept to play again with the DAW's next play.
+    Kept,
+    /// Ended: played to its end, stopped, or another sound took its place.
+    Over,
+}
+
 /// The thread the loops picked are made on ([`Player::make_and_play`]).
 struct Maker(crate::threads::OneAtATime);
 
@@ -828,6 +894,7 @@ impl Default for Maker {
     }
 }
 
+/// The panel's side, shared by everything in the plugin that isn't the audio thread.
 #[derive(Default)]
 pub struct Player {
     asks: Mutex<Option<Producer<Ask>>>,
@@ -904,6 +971,12 @@ impl Player {
     pub fn set_volume(&self, volume: f64) {
         let down = (1.0 - volume.clamp(0.0, 1.0)) as f32;
         self.counts.down.store(down.to_bits(), Ordering::Release);
+    }
+
+    /// The DAW begins or ends writing its song to a file (an export, a bounce; the DAW says so on its main thread).
+    /// Meanwhile the plugin plays nothing: a loop it kept for the DAW's play would be mixed into the song.
+    pub fn set_exporting(&self, on: bool) {
+        self.counts.exporting.store(on, Ordering::Release);
     }
 
     /// Whether the Loop switch is on.
@@ -1015,6 +1088,7 @@ impl Player {
     /// Nothing is playing: every sound handed over counts as started and ended.
     fn settle(&self) {
         let handed = self.handed.load(Ordering::Acquire);
+        self.counts.cued.store(0, Ordering::Release);
         self.counts.started.store(handed, Ordering::Release);
         self.counts.ended.store(handed, Ordering::Release);
     }
@@ -1031,7 +1105,7 @@ impl Player {
             return;
         }
         let me = Arc::clone(self);
-        crate::threads::background("mo-plugin-audition", move || {
+        let running = crate::threads::background("mo-plugin-audition", move || {
             // Marked as stopped however the thread ends (a read that panics on a damaged file too), so the next pick
             // starts a new one.
             struct Stopped<'a>(&'a AtomicBool);
@@ -1053,6 +1127,19 @@ impl Player {
                 }
             }
         });
+        if !running {
+            self.no_reader();
+        }
+    }
+
+    /// The system wouldn't make the reading thread (it's out of memory): the pick waiting for it is told so, and the
+    /// next one tries again. Left as running, no sound would be read until the plugin was loaded again.
+    fn no_reader(&self) {
+        self.reading.store(false, Ordering::Release);
+        let Some(pick) = lock(&self.next).take() else { return };
+        let name = crate::library::name(&pick.path.to_string_lossy()).to_owned();
+        crate::log::line("Play", &format!("{name}: the system wouldn't make its thread"));
+        (pick.told)(Played::Not(format!("Couldn't play {name}: the system wouldn't make its thread")));
     }
 
     /// Reads one pick and plays it, if it's still the newest.
@@ -1356,6 +1443,20 @@ impl Player {
     pub fn still_playing(&self, n: u64) -> bool {
         let started = self.counts.started.load(Ordering::Acquire);
         started < n || (started == n && self.counts.ended.load(Ordering::Acquire) < started)
+    }
+
+    /// How the `n`th sound handed to the audio thread stands now.
+    pub fn stands(&self, n: u64) -> Stands {
+        if self.still_playing(n) {
+            Stands::Plays
+        } else if n != 0 && self.counts.cued.load(Ordering::Acquire) == n {
+            Stands::Kept
+        } else if self.still_playing(n) {
+            // Kept at the first look, and the DAW's play took it up before the second.
+            Stands::Plays
+        } else {
+            Stands::Over
+        }
     }
 
     /// Where the `n`th sound handed to the audio thread is playing now, as a part of its whole file (0 the start, 1
@@ -1830,12 +1931,152 @@ mod tests {
         playing.fill(&mut l, &mut r);
         assert_eq!(l, vec![5.0 * LEVEL, 6.0 * LEVEL]);
         assert!(player.still_playing(n));
-        // With nothing playing, a swap plays from the start.
+        // With nothing playing and nothing kept, it comes too late: it isn't played.
         player.stop();
         playing.fill(&mut l, &mut r);
-        player.hand_over_as(Box::new(Voice::new(&[vec![0.7, 0.8]], 4, 4).always_looped()), "c".into(), true);
+        let late = Box::new(Voice::new(&[vec![0.7, 0.8]], 4, 4).always_looped());
+        let n = number(player.hand_over_as(late, "c".into(), true));
         playing.fill(&mut l, &mut r);
-        assert_eq!(l, vec![0.7 * LEVEL, 0.8 * LEVEL]);
+        assert_eq!(l, vec![0.0; 2]);
+        assert!(playing.now.is_none() && playing.cued.is_none());
+        assert_eq!(player.stands(n), Stands::Over);
+    }
+
+    /// The DAW's song at `beats`, playing or stopped, at 120 BPM.
+    fn song(playing: bool, beats: f64) -> Option<Song> {
+        Some(Song { playing, beats, tempo: Some(120.0), bar: None })
+    }
+
+    #[test]
+    fn a_loop_the_daw_stopped_is_told_as_kept_and_as_playing_again_with_its_next_play() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let n = number(player.hand_over(Box::new(Voice::new(&[vec![0.1, 0.2]], 4, 4).looped()), "a".into()));
+        assert_eq!(player.stands(n), Stands::Plays, "handed over, not started yet");
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(player.stands(n), Stands::Plays);
+        playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
+        assert_eq!(player.stands(n), Stands::Kept);
+        playing.fill_in_song(&mut l, &mut r, song(true, 1.0));
+        assert_eq!(player.stands(n), Stands::Plays);
+        playing.fill_in_song(&mut l, &mut r, song(false, 2.0));
+        assert_eq!(player.stands(n), Stands::Kept);
+        // Another sound picked lets it go; so do the plugin's stop and the track's audio stopping.
+        let hit = number(player.hand_over(voice(1), "hit".into()));
+        playing.fill_in_song(&mut l, &mut r, song(false, 2.0));
+        assert_eq!((player.stands(n), player.stands(hit)), (Stands::Over, Stands::Over), "a one-shot isn't kept");
+        let n = number(player.hand_over(Box::new(Voice::new(&[vec![0.1, 0.2]], 4, 4).looped()), "b".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 2.0));
+        playing.fill_in_song(&mut l, &mut r, song(false, 3.0));
+        assert_eq!(player.stands(n), Stands::Kept);
+        player.stop_all();
+        assert_eq!(player.stands(n), Stands::Over);
+    }
+
+    #[test]
+    fn a_loop_kept_for_the_daws_play_starts_only_while_loop_is_on() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        player.hand_over(Box::new(Voice::new(&[vec![0.1, 0.2]], 4, 4).looped()), "a".into());
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
+        // Loop turned off while it's kept: a one-shot now, which the DAW doesn't start (Solomon, 25 Nov).
+        player.set_loop(false);
+        playing.fill_in_song(&mut l, &mut r, song(false, 4.0));
+        playing.fill_in_song(&mut l, &mut r, song(true, 4.0));
+        assert_eq!(l, vec![0.0; 2]);
+        assert!(playing.now.is_none());
+        // Turned on again: it's the loop picked, as before.
+        playing.fill_in_song(&mut l, &mut r, song(false, 8.0));
+        player.set_loop(true);
+        playing.fill_in_song(&mut l, &mut r, song(false, 8.0));
+        playing.fill_in_song(&mut l, &mut r, song(true, 8.0));
+        assert_eq!(l, vec![0.1 * LEVEL, 0.2 * LEVEL]);
+    }
+
+    #[test]
+    fn a_loop_remade_as_the_daw_stops_waits_for_its_next_play() {
+        // A part being made again for a new tempo, and the DAW stopped before it's there.
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let old = number(player.hand_over(Box::new(Voice::new(&[vec![0.1; 4]], 4, 4).always_looped()), "a".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        let remade = Box::new(Voice::new(&[vec![0.5, 0.6]], 4, 4).always_looped());
+        let new = number(player.hand_over_as(remade, "a".into(), true));
+        playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
+        assert_eq!(l, vec![0.0; 2], "the DAW is stopped: it doesn't start by itself");
+        assert_eq!((player.stands(new), player.stands(old)), (Stands::Kept, Stands::Over));
+        playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
+        assert_eq!(l, vec![0.0; 2]);
+        playing.fill_in_song(&mut l, &mut r, song(true, 4.0));
+        assert_eq!(l, vec![0.5 * LEVEL, 0.6 * LEVEL], "the new one, from its start");
+        assert_eq!((player.stands(new), player.stands(old)), (Stands::Plays, Stands::Over));
+    }
+
+    #[test]
+    fn nothing_plays_into_an_export_and_the_loop_is_kept_for_after_it() {
+        let player = Player::default();
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        // A part sent as notes, its first one on.
+        let part = Voice::notes_only(4, &[(0.0, 1.0, 60, 1.0)], 4).always_looped();
+        let n = number(player.hand_over(Box::new(part), "part".into()));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(playing.sent().len(), 1);
+        playing.fill_in_song(&mut l, &mut r, song(false, 1.0));
+        // The export starts the song: nothing of the plugin's plays or is sent.
+        player.set_exporting(true);
+        (l, r) = (vec![9.0; 2], vec![9.0; 2]);
+        for beat in 0..20 {
+            playing.fill_in_song(&mut l, &mut r, song(true, f64::from(beat)));
+            assert_eq!((&l, &r), (&vec![0.0; 2], &vec![0.0; 2]));
+            assert!(playing.sent().is_empty());
+        }
+        // Something clicked meanwhile isn't played, and more of them than the queue back has room for free nothing
+        // on the audio thread.
+        for i in 0..20 {
+            let hit = number(player.hand_over(voice(100), "hit".into()));
+            playing.fill_in_song(&mut l, &mut r, song(true, f64::from(20 + i)));
+            assert_eq!(l, vec![0.0; 2]);
+            assert_eq!(player.stands(hit), Stands::Over, "the panel sees it's over");
+        }
+        assert_eq!(player.stands(n), Stands::Over, "a newer pick took its place");
+        // One still playing as an export begins ends there, its note with it, and is kept for the DAW's next play.
+        player.set_exporting(false);
+        let part = Voice::notes_only(4, &[(0.0, 1.0, 60, 1.0)], 4).always_looped();
+        let n = number(player.hand_over(Box::new(part), "part".into()));
+        playing.fill_in_song(&mut l, &mut r, song(false, 0.0));
+        assert_eq!(playing.sent().len(), 1);
+        player.set_exporting(true);
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(playing.sent(), [Sent { offset: 0, key: 60, velocity: 0.0, on: false }]);
+        assert_eq!(player.stands(n), Stands::Kept);
+        player.set_exporting(false);
+        playing.fill_in_song(&mut l, &mut r, song(false, 0.0));
+        playing.fill_in_song(&mut l, &mut r, song(true, 0.0));
+        assert_eq!(player.stands(n), Stands::Plays);
+        assert_eq!(playing.sent().len(), 1);
+    }
+
+    #[test]
+    fn a_reading_thread_the_system_refuses_is_told_and_the_next_pick_tries_again() {
+        let player = Player::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&player.next) = Some(Pick {
+            path: PathBuf::from("kick.wav"),
+            from: 0.0,
+            tempo: Own::NotALoop,
+            number: 1,
+            told: Box::new(move |played| tx.send(played).unwrap()),
+        });
+        player.reading.store(true, Ordering::Release);
+        player.no_reader();
+        assert!(matches!(rx.try_recv(), Ok(Played::Not(why)) if why.contains("kick.wav")));
+        assert!(!player.reading.load(Ordering::Acquire), "left as running, no later pick would be read");
+        assert!(lock(&player.next).is_none());
     }
 
     #[test]

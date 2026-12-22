@@ -715,15 +715,21 @@ fn usual_quality(intervals: PcSet, family: Family) -> String {
 }
 
 /// The intervals a typed quality means: "", "m", "7", "maj9", "m7b5", "dim7", "13#11", "13(#11)", "7#9#5", "7alt",
-/// "9sus4", "6/9", "add9", "addb9", "+", "ø", "°7", "Δ", "-7". `None` when it can't be read.
+/// "9sus4", "6/9", "add9", "addb9", "+", "ø", "°7", "Δ", "-7". "maj" and "M" alone are the plain major chord, as a
+/// key's are; "Δ" alone is a maj7. `None` when it can't be read.
 pub fn intervals_of(quality: &str) -> Option<PcSet> {
-    let q: String = quality
-        .chars()
-        .filter(|c| *c != ' ')
-        .collect::<String>()
-        .replace('♭', "b")
-        .replace('♯', "#")
-        .replace(['Δ', '^'], "maj");
+    let mut q = String::with_capacity(quality.len());
+    let mut typed = quality.chars().filter(|c| *c != ' ').peekable();
+    while let Some(c) = typed.next() {
+        match c {
+            '♭' => q.push('b'),
+            '♯' => q.push('#'),
+            // A triangle with no number after it is a major seventh.
+            'Δ' | '^' if typed.peek().is_some_and(char::is_ascii_digit) => q.push_str("maj"),
+            'Δ' | '^' => q.push_str("maj7"),
+            c => q.push(c),
+        }
+    }
     let mut read = Reader { q: &q, at: 0 };
     // A major triad unless told otherwise.
     let mut iv = PcSet::of(&[0, 4, 7]);
@@ -755,6 +761,8 @@ pub fn intervals_of(quality: &str) -> Option<PcSet> {
         match read.number() {
             // "Cmaj6" and "CM6" are plain 6 chords, as "Cmaj6/9" is a 6/9.
             6 => set(&mut iv, &[9]),
+            // "Cmaj", "CM" and "Cmaj(add9)" are plain major chords; "Cmaj#11" has its seventh.
+            0 if read.done() || read.rest().trim_start_matches('(').starts_with("add") => {}
             0 => extend(&mut iv, 7, true)?,
             n => extend(&mut iv, n, true)?,
         }
@@ -1031,6 +1039,33 @@ mod tests {
             // A slash is read as the bass, and the name folds it in.
             ("Bbmaj7/D", "Bbmaj7"),
             ("D/C", "D7"),
+        ] {
+            assert_eq!(chord(typed).name(), name, "{typed}");
+        }
+    }
+
+    #[test]
+    fn major_with_no_number_is_the_plain_major_chord_and_a_triangle_its_seventh() {
+        for (typed, name) in [
+            ("Cmaj", "C"),
+            ("CMaj", "C"),
+            ("CM", "C"),
+            ("F# maj", "F#"),
+            ("Cmaj/E", "C"),
+            ("Cmaj(add9)", "Cadd9"),
+            ("CMadd9", "Cadd9"),
+            ("CM7", "Cmaj7"),
+            ("Cmaj#11", "Cmaj7#11"),
+            ("CΔ", "Cmaj7"),
+            ("C^", "Cmaj7"),
+            ("CΔ7", "Cmaj7"),
+            ("CΔ#11", "Cmaj7#11"),
+            ("CΔadd13", "Cmaj13"),
+            // On a minor or diminished chord it can only be the seventh.
+            ("Cm(maj)", "Cm(maj7)"),
+            ("CmM", "Cm(maj7)"),
+            ("CmΔ", "Cm(maj7)"),
+            ("Cdim(maj)", "Cdim(maj7)"),
         ] {
             assert_eq!(chord(typed).name(), name, "{typed}");
         }

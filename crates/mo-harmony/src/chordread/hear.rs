@@ -1147,11 +1147,13 @@ impl Layout {
     }
 
     /// Where a note's held-over end starts: the last bar line or middle of a bar it rings past, when it sounded at least
-    /// a felt beat before it and ends within a felt beat after it.
+    /// a felt beat before it and ends within a felt beat after it. In a bar of two felt beats (2/4, 6/8, 6/4) it ends
+    /// before the next one: the middle is a felt beat from the bar's end, and a chord held for the bar isn't ringing on.
     fn held_over(&self, start: i64, end: i64) -> Option<i64> {
         let felt = self.felt_ticks();
         let line = self.start(self.strong_at_or_before(self.unit_at(end - 1)));
-        (line - start >= felt && end - line <= felt).then_some(line)
+        let rings_on = if self.felts == 2 { end - line < felt } else { end - line <= felt };
+        (line - start >= felt && rings_on).then_some(line)
     }
 
     /// Where a note struck at `tick` (the music's own ticks) is heard to start: on the next unit's start when it's at

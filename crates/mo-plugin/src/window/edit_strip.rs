@@ -356,7 +356,7 @@ impl OnPanel {
     /// The strip's tips, with each tool's key from the shortcut list (rule 15); the keys are those from now on.
     fn show_keys(&self, panel: &Panel, keys: Shortcuts) {
         let data = panel.global::<SoundEdit>();
-        let key = |id: &str| SharedString::from(keys.key_of(id));
+        let key = |id: &str| SharedString::from(keys.shown_key(id));
         data.set_play_key(key(PLAY));
         data.set_edit_key(key(strip::EDIT));
         data.set_undo_key(key(strip::UNDO));
@@ -1016,8 +1016,7 @@ impl Host for OnPanel {
         let Some(picked) = self.picked() else { return false };
         let Some((heard, started)) = self.heard.get() else { return false };
         let sound = match heard {
-            Heard::Line(sound) | Heard::Edit(sound) => Some(sound),
-            Heard::Star(at) => self.lines.id_at(at),
+            Heard::Line(sound) | Heard::Star(sound) | Heard::Edit(sound) => Some(sound),
             Heard::Part(_) => None,
         };
         sound == Some(picked.id) && (!started || self.playing.get().is_some_and(|n| self.player.still_playing(n)))
@@ -1412,7 +1411,7 @@ mod tests {
         /// let go), as the window picks it, and the window's timer has run since.
         fn star(&self, sound: i64) {
             let at = self.library.list.find(sound).expect("a sound of the bench's");
-            super::super::pick_star(&self.panel, &self.lines, at);
+            super::super::pick_star(&self.panel, &self.lines, &crate::knobs::Knobs::default(), at);
             self.host.tick(&self.panel);
         }
 
@@ -1509,10 +1508,9 @@ mod tests {
         assert_eq!(b.data().get_name(), "snare");
         assert_eq!(b.host.on(), Some((11, b.library.list.find(11))));
         // The snare's star clicked and playing is the sound picked playing, as its line would be: Space stops it.
-        let at = b.library.list.find(11).expect("the snare");
-        b.heard.set(Some((Heard::Star(at), false)));
+        b.heard.set(Some((Heard::Star(11), false)));
         assert!(b.host.picked_plays());
-        b.heard.set(Some((Heard::Star(b.library.list.find(12).expect("the break")), false)));
+        b.heard.set(Some((Heard::Star(12), false)));
         assert!(!b.host.picked_plays(), "another star playing isn't the snare");
         b.heard.set(None);
         // Back on the break's star: its edit waited for it.

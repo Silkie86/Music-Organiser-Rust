@@ -2474,21 +2474,21 @@ fn save_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
     };
     let mut items = vec![item(format!("Open in {daw}"), "Double-click", "open")];
     if daw == FL {
-        items.push(item("Open in Bitwig".into(), keys.key_of("projects.openInBitwig"), "bitwig"));
+        items.push(item("Open in Bitwig".into(), &keys.shown_key("projects.openInBitwig"), "bitwig"));
     }
     // A copy of the song made for that DAW, in the export folder: the song itself is only read.
     if makes_copy_for(daw, daw_copy::Daw::FlStudio) {
-        items.push(item("Open a copy in FL Studio".into(), keys.key_of("projects.copyFl"), "fl"));
+        items.push(item("Open a copy in FL Studio".into(), &keys.shown_key("projects.copyFl"), "fl"));
     }
     if makes_copy_for(daw, daw_copy::Daw::StudioOne) {
-        items.push(item("Open a copy in Studio One".into(), keys.key_of("projects.copyStudioOne"), "studio-one"));
+        items.push(item("Open a copy in Studio One".into(), &keys.shown_key("projects.copyStudioOne"), "studio-one"));
     }
     if makes_copy_for(daw, daw_copy::Daw::AbletonLive) {
-        items.push(item("Open a copy in Ableton Live".into(), keys.key_of("projects.copyLive"), "live"));
+        items.push(item("Open a copy in Ableton Live".into(), &keys.shown_key("projects.copyLive"), "live"));
     }
     items.push(item(String::new(), "", ""));
-    items.push(item("Show in folder".into(), keys.key_of("projects.reveal"), "reveal"));
-    items.push(item("Copy path".into(), keys.key_of("projects.copyPath"), "copy"));
+    items.push(item("Show in folder".into(), &keys.shown_key("projects.reveal"), "reveal"));
+    items.push(item("Copy path".into(), &keys.shown_key("projects.copyPath"), "copy"));
     items
 }
 

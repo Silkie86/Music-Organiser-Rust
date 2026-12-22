@@ -253,7 +253,9 @@ impl Presets {
         if !into_bitwig || (item.is_file() && item.row.extension.eq_ignore_ascii_case(".bwpreset")) {
             return self.file(at);
         }
-        let templates = self.templates.get_or_init(|| mo_presets::bitwig::templates(&self.template_files));
+        // Every template preset is read, over every core: at low priority, as the DAW is playing.
+        let read = || mo_app::background::on_pool(|| mo_presets::bitwig::templates(&self.template_files));
+        let templates = self.templates.get_or_init(read);
         let made = match &item.row.source {
             plib::Source::File { path } => mo_presets::export::bitwig_preset_bytes_from_file(
                 Path::new(path),

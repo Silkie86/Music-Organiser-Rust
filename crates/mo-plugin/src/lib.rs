@@ -78,6 +78,7 @@ use clack_extensions::params::{
 };
 use clack_extensions::preset_discovery::prelude::{HostPresetLoad, Location, PluginPresetLoad, PluginPresetLoadImpl};
 use clack_extensions::remote_controls::{PluginRemoteControls, PluginRemoteControlsImpl, RemoteControlsPageWriter};
+use clack_extensions::render::{PluginRender, PluginRenderImpl, RenderMode};
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::track_info::{HostTrackInfo, PluginTrackInfo, PluginTrackInfoImpl, TrackInfoBuffer};
 use clack_plugin::events::io::{InputEvents, OutputEvents};
@@ -149,6 +150,7 @@ impl Plugin for MoPlugin {
             .register::<PluginParams>()
             .register::<PluginRemoteControls>()
             .register::<PluginPresetLoad>()
+            .register::<PluginRender>()
             .register::<PluginState>();
     }
 }
@@ -586,6 +588,8 @@ impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor {
 
     fn deactivate(self, main_thread: &MainThread<'a>) {
         main_thread.shared.instance.player.stop_all();
+        // Record says to turn the track on again, as before the first start (a take under way read the rate already).
+        main_thread.shared.instance.recorder.set_rate(0);
         main_thread.shared.instance.listener.stop();
         main_thread.shared.instance.chords.stop();
         log::line("Audio", "The DAW stopped the track's audio");
@@ -640,6 +644,22 @@ impl PluginNotePortsImpl for MainThread<'_> {
             preferred_dialect: Some(NoteDialect::Clap),
             supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
         });
+    }
+}
+
+/// The DAW says when it writes its song to a file faster than it plays (an export, a bounce): the plugin is silent
+/// then ([`Player::set_exporting`]). An export made at the speed of the song isn't told apart from Play.
+impl PluginRenderImpl for MainThread<'_> {
+    fn has_hard_realtime_requirement(&self) -> bool {
+        false
+    }
+
+    fn set(&self, mode: RenderMode) -> Result<(), PluginError> {
+        let exporting = mode == RenderMode::Offline;
+        self.shared.instance.player.set_exporting(exporting);
+        let what = if exporting { "The DAW is exporting: nothing plays till it's done" } else { "The DAW plays live" };
+        log::line("Audio", what);
+        Ok(())
     }
 }
 
