@@ -1318,6 +1318,7 @@ component SongPanel inherits Panel {
                     }
                     ArrangementPreview {
                         vertical-stretch: 1;
+                        key-plays: SongsData.song-sounds.length == 0;
                     }
                     if SongsData.runs.length > 1: Caps {
                         text: "RUNS";

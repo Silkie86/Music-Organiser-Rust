@@ -184,6 +184,9 @@ component Words inherits Rectangle {
 
 // The drawn arrangement, with its view chips, summary and notes above it.
 export component ArrangementPreview inherits VerticalLayout {
+    // Whether Play's key presses this Play: not for a song with a bounce, as the key plays that. It still stops the
+    // MIDI once it plays.
+    in property <bool> key-plays: true;
     spacing: Space.sm;
     // The playhead follows the song while its MIDI plays.
     Timer {
@@ -200,7 +203,7 @@ export component ArrangementPreview inherits VerticalLayout {
         StudioButton {
             icon: ArrangementData.playing ? Icons.stop : Icons.play;
             tip: ArrangementData.playing ? "Stop" : ArrangementData.play-tip;
-            key: ArrangementData.play-key;
+            key: root.key-plays || ArrangementData.playing ? ArrangementData.play-key : "";
             enabled: ArrangementData.can-play || ArrangementData.playing;
             clicked => { ArrangementData.toggle-play(); }
         }

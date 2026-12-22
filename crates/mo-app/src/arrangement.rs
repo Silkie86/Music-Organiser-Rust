@@ -576,6 +576,9 @@ pub struct View {
     /// The beat at the timeline's left edge, and how far down the lanes are scrolled.
     left: f64,
     top: f64,
+    /// You moved the view along the song yourself (the wheel, a zoom, a drag), so it stays there while the song plays
+    /// on out of sight ([`View::follow`]).
+    away: bool,
     /// After a double-click every lane is squeezed to fit the height, so the whole project is on screen.
     fit_all: bool,
     hover: Option<(f64, f64)>,
@@ -622,6 +625,7 @@ impl View {
             zoom: 0.0,
             left: 0.0,
             top: 0.0,
+            away: false,
             fit_all: false,
             hover: None,
             drag: None,
@@ -719,16 +723,31 @@ impl View {
     }
 
     /// Moves the view along so `beat` is in sight, when it's gone past the timeline's right edge (or is left of its
-    /// left), as a DAW's view follows its playhead: a page on, with the beat near its left. Whether it moved.
+    /// left), as a DAW's view follows its playhead: a page on, with the beat near its left. Whether it moved. A view
+    /// you moved yourself stays where you put it, and follows again once the beat is in sight there, or once Play is
+    /// pressed ([`View::follow_again`]): else no other part of the song could be looked at while it plays (the 19
+    /// December 2026 review's GM-7).
     pub fn follow(&mut self, beat: f64) -> bool {
         let x = self.x(beat);
-        if !x.is_finite() || (x >= self.header_width() && x <= self.width - SCROLLBAR) {
+        if !x.is_finite() {
+            return false;
+        }
+        if x >= self.header_width() && x <= self.width - SCROLLBAR {
+            self.away = false;
+            return false;
+        }
+        if self.away {
             return false;
         }
         let old = self.left;
         self.left = beat - 0.02 * self.timeline_width() / self.zoom();
         self.clamp();
         (self.left - old).abs() > 1e-9
+    }
+
+    /// The view follows the playhead again, wherever you moved it ([`View::follow`]).
+    pub fn follow_again(&mut self) {
+        self.away = false;
     }
 
     fn clamp(&mut self) {
@@ -755,7 +774,9 @@ impl View {
             self.left = beat - (at - hx) / zoom;
             // All the way out is "fit", so the whole song keeps fitting when the panel is resized.
             self.zoom = if zoom <= fit * 1.000_001 { 0.0 } else { zoom };
+            self.away = true;
         } else if shift || across.abs() > down.abs() {
+            self.away = true;
             self.left -= (if across != 0.0 { across } else { down }) * 60.0 / self.zoom();
         } else {
             self.top -= down * 40.0;
@@ -781,6 +802,8 @@ impl View {
             self.left = left - (x - fx) / self.zoom();
             self.top = top - (y - fy);
             self.clamp();
+            // A drag only up and down leaves it following.
+            self.away |= (self.left - left).abs() > 1e-9;
         }
     }
 
@@ -1579,10 +1602,45 @@ mod tests {
         v.wheel(hx + 1.0, 0.0, 8.0, true, false);
         let far = v.ruler_beat(v.width - 20.0, 5.0).unwrap() + 4.0;
         assert_eq!(v.x_at(far), None);
+        // The playhead was in sight there on its way to the edge.
+        assert!(!v.follow(far - 4.0));
         assert!(v.follow(far));
         let x = v.x_at(far).unwrap();
         assert!(x > hx && x < hx + 60.0, "{x}");
         assert!(!v.follow(far));
+    }
+
+    /// The 19 December 2026 review's GM-7: while the song's MIDI played, a scroll, a zoom or a drag to another part of
+    /// the song was undone at the next tick, so nothing but the playhead's part could be looked at.
+    #[test]
+    fn a_view_you_moved_stays_there_while_the_song_plays_on() {
+        let (mut v, hx) = (view(900.0, 300.0), view(900.0, 300.0).header_width());
+        v.wheel(hx + 1.0, 0.0, 8.0, true, false);
+        let playing = v.ruler_beat(hx + 40.0, 5.0).unwrap();
+        assert!(!v.follow(playing));
+        // Scrolled along with Shift: the playhead is out of sight, and the view stays.
+        let away = |v: &mut View| {
+            let left = v.left;
+            assert_eq!(v.x_at(playing), None);
+            assert!(!v.follow(playing) && (v.left - left).abs() < 1e-9);
+        };
+        v.wheel(hx + 1.0, 0.0, -20.0, false, true);
+        away(&mut v);
+        // Play pressed again: it goes to the playhead.
+        v.follow_again();
+        assert!(v.follow(playing) && v.x_at(playing).is_some());
+        // Dragged along: the same, also once the mouse lets go.
+        v.press(hx + 600.0, 100.0);
+        v.moved(hx - 600.0, 100.0);
+        v.release();
+        away(&mut v);
+        // The playhead comes into sight there: followed again from then on.
+        let here = v.ruler_beat(v.width - 20.0, 5.0).unwrap();
+        assert!(!v.follow(here));
+        assert!(v.follow(here + 4.0));
+        // Scrolled up and down only, it goes on following.
+        v.wheel(hx + 1.0, 0.0, -1.0, false, false);
+        assert!(v.follow(0.0));
     }
 
     /// Notes in the same pixels are drawn as one rectangle: as few as the pixels they fill, and those very pixels,

@@ -711,6 +711,15 @@ pub fn place_playhead(app: &AppWindow, beat: Option<f64>, follow: bool) {
     }
 }
 
+/// Play was pressed: the view follows the playhead again, wherever you moved it ([`View::follow`]).
+pub fn follow_again() {
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().view.as_mut() {
+            v.follow_again();
+        }
+    });
+}
+
 /// Tells the view what the mouse did, shows what's under it now, and draws it again when `f` says the picture changed.
 fn with_view(weak: &slint::Weak<AppWindow>, f: impl FnOnce(&mut View) -> bool) {
     let Some(app) = weak.upgrade() else { return };
