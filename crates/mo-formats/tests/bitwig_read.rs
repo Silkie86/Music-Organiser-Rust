@@ -336,9 +336,10 @@ fn a_sample_played_from_another_projects_folder_is_listed_beside_this_ones_own_o
         odd,
         fourth,
     ];
-    let slashes = |s: String| if s.contains("nowhere") { s.replace('\\', "/") } else { s };
+    // Windows puts its own drive before a path like the project's.
+    let plain = |s: String| s.find("nowhere").map_or(s.clone(), |at| format!("/{}", s[at..].replace('\\', "/")));
     assert_eq!(
-        sorted(info.samples.into_iter().map(slashes).collect()),
+        sorted(info.samples.into_iter().map(plain).collect()),
         sorted(expected.iter().map(|s| (*s).to_owned()).collect())
     );
 }
