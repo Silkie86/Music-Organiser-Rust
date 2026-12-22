@@ -465,8 +465,9 @@ component CurveLineView inherits ListLine {
             font-size: Type.meta;
             vertical-alignment: center;
         }
+        // As wide as its words need ("13.5 beats"), and lined up for the short ones; the name gives way.
         Text {
-            width: 52px;
+            width: max(52px, self.preferred-width);
             text: root.line.length;
             color: Theme.muted;
             font-family: Theme.number-font;

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use mo_app::activity::{Feed, Job};
 use mo_app::background::{self, Newest};
 use mo_app::bitwig_convert as bitwig;
+use mo_app::curve_groups::OTHER_SPEEDS;
 use mo_app::finder::Kind;
 use mo_app::log;
 use mo_app::places::Place;
@@ -129,6 +130,9 @@ struct Page {
     curve_feel: mo_app::filters::Filter,
     /// The picked curve, by its id (a rescan may move it in the list).
     curve_picked: Option<String>,
+    /// The speed the picked curve was at when it was picked (1: its own, as 0 is; half or double with "Other speeds
+    /// too"). The card keeps it there, whatever its line does since: edits are kept by the curve and its speed.
+    curve_picked_speed: f64,
     curves_started: bool,
     /// The Songs page caught up with saves made while the app was closed, and the sounds were read before it had:
     /// they're read again when the page is next opened, or now when it isn't on show ([`songs_caught_up`]).
@@ -158,6 +162,8 @@ struct Page {
     /// Part fixes made since the sounds started being read, by fingerprint (None: the fix was taken away): laid over
     /// the lines wherever they're shown, filtered or found, and given to the sounds read after one was made.
     fixed_now: logic::Fixes,
+    /// Those not in presets.db yet ([`FIX_WRITER`]).
+    fixes_on_their_way: logic::FixesOnTheirWay,
     /// A line Ctrl+K asked for, picked once the filtering asked for with it is done; and that line, to pick once the
     /// list is on show.
     to_pick: Option<usize>,
@@ -173,6 +179,9 @@ thread_local! {
     /// Works out what the filters show, off the window's thread, newest ask first.
     static FILTERER: RefCell<Option<Newest<FilterAsk>>> = const { RefCell::new(None) };
 }
+
+/// Writes your part fixes to presets.db, one after another; of two on one sound, the newest.
+static FIX_WRITER: background::Latest<String, (u64, Option<Role>)> = background::Latest::new();
 
 /// What the filtering worker is asked: the lines, the filters, and the plugins when they're to be counted again
 /// (`None`: the ones the page has).
@@ -603,11 +612,8 @@ fn wire(app: &AppWindow) {
     let weak = app.as_weak();
     data.on_curve_select(move |row| {
         if let Some(app) = weak.upgrade() {
-            let id = PAGE.with(|p| {
-                let p = p.borrow();
-                usize::try_from(row).ok().and_then(|r| p.curve_shown.get(r)).map(|&i| p.curves[i].id.clone())
-            });
-            pick_curve(&app, id);
+            let line = PAGE.with(|p| usize::try_from(row).ok().and_then(|row| curve_at_row(&p.borrow(), row)));
+            pick_curve(&app, line);
         }
     });
     let weak = app.as_weak();
@@ -795,13 +801,18 @@ fn row_curve_as_sent(p: &Page, row: usize) -> Option<Curve> {
     Some(curves::at_speed(c, p.curve_speeds.get(row).copied().unwrap_or(1.0)))
 }
 
-/// The picked curve as it's sent: [`row_curve_as_sent`] for its line (at its own speed when it isn't shown).
+/// The id of the shown curve at `row` and the speed its line shows it at, to pick it.
+fn curve_at_row(p: &Page, row: usize) -> Option<(String, f64)> {
+    let c = p.curves.get(*p.curve_shown.get(row)?)?;
+    Some((c.id.clone(), p.curve_speeds.get(row).copied().unwrap_or(1.0)))
+}
+
+/// The picked curve as it's sent: at the speed it was picked at, whether or not its line is still shown. (It was read
+/// off the line, so a search that took the line away put another curve on the card, without your edits: the 21 Dec
+/// review's ZO#2.)
 fn picked_curve_as_sent(p: &Page) -> Option<Curve> {
     let id = p.curve_picked.as_deref()?;
-    match p.curve_shown.iter().position(|&i| p.curves.get(i).is_some_and(|c| c.id == id)) {
-        Some(row) => row_curve_as_sent(p, row),
-        None => p.curves.iter().find(|c| c.id == id).cloned(),
-    }
+    p.curves.iter().find(|c| c.id == id).map(|c| curves::at_speed(c, p.curve_picked_speed))
 }
 
 /// Works out the curves shown and their filters' chips again, from the filters as they are now.
@@ -1328,21 +1339,24 @@ fn step(app: &AppWindow, by: i32) {
     }
 }
 
-fn pick_curve(app: &AppWindow, id: Option<String>) {
-    pick_curve_saying(app, id, String::new());
+/// Picks a curve by its id, at a speed (1: its own), or none.
+fn pick_curve(app: &AppWindow, curve: Option<(String, f64)>) {
+    pick_curve_saying(app, curve, String::new());
 }
 
 /// [`pick_curve`], with what the card says of it (nothing: it says what it said, or nothing for another curve).
-fn pick_curve_saying(app: &AppWindow, id: Option<String>, says: String) {
+fn pick_curve_saying(app: &AppWindow, curve: Option<(String, f64)>, says: String) {
     let row = PAGE.with(|p| {
         let mut p = p.borrow_mut();
-        if p.curve_picked != id {
+        let (id, speed) = curve.map_or((None, 1.0), |(id, speed)| (Some(id), speed));
+        if p.curve_picked != id || p.curve_picked_speed != speed {
             p.curve_message.clear();
         }
         if !says.is_empty() {
             p.curve_message = says;
         }
         p.curve_picked = id.clone();
+        p.curve_picked_speed = speed;
         let id = id?;
         p.curve_shown.iter().position(|&i| p.curves[i].id == id)
     });
@@ -1384,36 +1398,30 @@ const ADDED: &str = "Added ";
 /// before (or the one Undo came back from), and says so. False when that curve is no longer among the curves.
 pub(crate) fn curve_gone_back(app: &AppWindow, id: &str, back: bool) -> bool {
     let found = PAGE.with(|p| curve_of_card_id(&p.borrow(), id));
-    let Some((id, name)) = found else { return false };
+    let Some((id, name, speed)) = found else { return false };
     // ("Back to", not "as you left it": one that has changed where it came from since comes back afresh.)
     let says = if back {
         format!("Back to {name}. Redo goes to the curve you came from again.")
     } else {
         format!("Forward to {name} again. Undo goes back.")
     };
-    pick_curve_saying(app, Some(id), says);
+    pick_curve_saying(app, Some((id, speed)), says);
     true
 }
 
-/// The curve the editor's card knows as `card_id`: its own id and its name. The card has a curve as it's sent, and
-/// a line shown at half or double speed is sent under an id of its own (`curves::at_speed`), so the card's id isn't
-/// always one of the list's. None when no curve would go on the card under that id now: it's gone, or its line
-/// shows it at another speed than when it was left (the 19 Nov 2026 review's CU-3).
-fn curve_of_card_id(p: &Page, card_id: &str) -> Option<(String, String)> {
-    let speed_of = |at: usize| {
-        let row = p.curve_shown.iter().position(|&i| i == at);
-        row.and_then(|row| p.curve_speeds.get(row).copied()).unwrap_or(1.0)
-    };
-    let own = p.curves.iter().position(|c| c.id == card_id).filter(|&at| speed_of(at) == 1.0);
-    // Only the lines at another speed have another id, and few are: each is worked out to see.
-    let at_speed = || {
-        p.curve_shown.iter().zip(&p.curve_speeds).find_map(|(&at, &speed)| {
-            let c = p.curves.get(at)?;
-            (speed != 1.0 && curves::id_at_speed(&c.id, speed) == card_id).then_some(at)
-        })
-    };
-    let c = p.curves.get(own.or_else(at_speed)?)?;
-    Some((c.id.clone(), c.name.clone()))
+/// The curve the editor's card knows as `card_id`: its own id, its name and the speed the card had it at. The card has
+/// a curve as it's sent, and one at half or double speed is sent under an id of its own (`curves::at_speed`), so the
+/// card's id isn't always one of the list's (the 19 Nov 2026 review's CU-3). Its line needn't be shown. None when the
+/// curve is gone.
+fn curve_of_card_id(p: &Page, card_id: &str) -> Option<(String, String, f64)> {
+    let found = |c: &Curve, speed: f64| Some((c.id.clone(), c.name.clone(), speed));
+    if let Some(c) = p.curves.iter().find(|c| c.id == card_id) {
+        return found(c, 1.0);
+    }
+    p.curves.iter().find_map(|c| {
+        let speed = OTHER_SPEEDS.into_iter().find(|&speed| curves::id_at_speed(&c.id, speed) == card_id)?;
+        found(c, speed)
+    })
 }
 
 /// Undo or Redo took a step in the editor: the card no longer says a curve was added.
@@ -1450,7 +1458,7 @@ fn step_curve(app: &AppWindow, by: i32) {
             Some(r) => (r as i64 + i64::from(by)).clamp(0, p.curve_shown.len() as i64 - 1),
             None => 0,
         };
-        usize::try_from(row).ok().and_then(|r| p.curve_shown.get(r)).map(|&i| p.curves[i].id.clone())
+        usize::try_from(row).ok().and_then(|row| curve_at_row(&p, row))
     });
     if next.is_some() {
         pick_curve(app, next);
@@ -1571,8 +1579,11 @@ fn read_all(at: &Where) -> Result<(), String> {
     drop(lib);
     let songs = mo_library::songs::group_songs(&saves, &choices, &mo_formats::dates::RealDates::now());
     let newest = logic::newest_saves(&songs, export_root.as_deref());
-    let bitwig_folders =
-        logic::bitwig_folders(at.bitwig(), &plib::default_folders(bitwig::documents().as_deref()), saves.iter().map(|s| s.path.as_str()));
+    let bitwig_folders = logic::bitwig_folders(
+        at.bitwig(),
+        &plib::default_folders(bitwig::documents().as_deref()),
+        saves.iter().map(|s| s.path.as_str()),
+    );
     // Every song's newest save as it is now, read below or left out: Songs' link reads again only for another (U-2).
     let looked_at: HashMap<String, i64> = songs.iter().map(|s| (s.latest.path.clone(), s.latest.mtime)).collect();
     drop(songs);
@@ -1667,7 +1678,8 @@ fn read_all(at: &Where) -> Result<(), String> {
     let roots = logic::preset_folders(&plib::default_folders(bitwig::documents().as_deref()), &bitwig_folders);
     // Read only the preset files that are new or changed since the last run; the rest are as they were kept.
     let started = std::time::Instant::now();
-    let (kept, why) = background::on_presets_pool(|| file_store::find_every(&roots, &at.data_dir.join(file_store::FILE_NAME)));
+    let (kept, why) =
+        background::on_presets_pool(|| file_store::find_every(&roots, &at.data_dir.join(file_store::FILE_NAME)));
     if let Some(why) = why {
         log::warning("Presets", &format!("Every preset file is read, none kept for next time: {why}"));
     }
@@ -1873,7 +1885,7 @@ fn run_sound_action(app: &AppWindow, id: &str) -> bool {
         }
         act::TO_BITWIG if enabled(id) => {
             if item.is_file() && item.row.extension.eq_ignore_ascii_case(".bwpreset") {
-                send_file(item.path().to_owned());
+                send_file(item);
             } else if item.is_file() {
                 send_made_from_file(item);
             } else {
@@ -1896,18 +1908,34 @@ fn set_fix(app: &AppWindow, item: &Item, role: Option<Role>) {
         let p = p.borrow();
         (p.data_dir.join(fixes::FILE_NAME), p.feed.clone())
     });
-    // Shown at once; written to the database behind it, and put back if that fails.
-    let before = item.row.fixed;
+    // Shown at once; written to the database behind it, and put back if that fails. One thread writes them, in the
+    // order they were made: with a thread each, two quick ones on one sound could be kept the other way round.
+    let number = PAGE.with(|p| p.borrow_mut().fixes_on_their_way.ask(&hash, item.row.fixed));
     apply(app, &hash, role);
-    let started = background::spawn("Preset part fix", move || {
-        let written = RoleFixes::open(&db).and_then(|f| match role {
-            Some(r) => f.set(&hash, r),
-            None => f.clear(&hash),
-        });
-        if let Err(e) = written {
-            log::warning("Presets", &format!("Couldn't keep the part fix: {}", e.0));
-            feed.start("Couldn't keep the part", "").failed(&e.0);
-            on_window(move |app| apply(app, &hash, before));
+    let started = FIX_WRITER.say("Preset part fix", hash, (number, role), move |fixes| {
+        for (hash, (number, role)) in fixes {
+            let written = RoleFixes::open(&db).and_then(|f| match role {
+                Some(r) => f.set(&hash, r),
+                None => f.clear(&hash),
+            });
+            if let Err(e) = &written {
+                log::warning("Presets", &format!("Couldn't keep the part fix: {}", e.0));
+                feed.start("Couldn't keep the part", "").failed(&e.0);
+            }
+            let kept = written.is_ok();
+            on_window(move |app| {
+                let back = PAGE.with(|p| {
+                    let way = &mut p.borrow_mut().fixes_on_their_way;
+                    if kept {
+                        way.kept(&hash, number, role);
+                        return None;
+                    }
+                    way.failed(&hash, number)
+                });
+                if let Some(back) = back {
+                    apply(app, &hash, back);
+                }
+            });
         }
     });
     if let Err(e) = started {
@@ -1988,7 +2016,7 @@ fn export_one(app: &AppWindow, item: Item, send: bool) {
     PAGE.with(|p| p.borrow_mut().exporting = true);
     show_all(app);
     let job = feed.start(if send { "Making a Bitwig preset" } else { "Exporting a preset" }, &item.row.name);
-    let started = background::spawn("Preset export", move || {
+    spawn_export("Preset export", move || {
         // Checked here, as every export checks it: it looks at the disk.
         let root = match bitwig::export_folder_in(&library) {
             Ok(root) => root,
@@ -2008,7 +2036,7 @@ fn export_one(app: &AppWindow, item: Item, send: bool) {
         match done {
             Ok(e) => {
                 let without = without_template(&[&item], &templates);
-                let mut text = logic::export_summary(std::slice::from_ref(&e), &without, &[]);
+                let mut text = logic::export_summary(std::slice::from_ref(&e), &without, &[], 1);
                 let bwpreset =
                     e.files.iter().find(|f| f.to_lowercase().ends_with(".bwpreset")).map(|f| e.folder.join(f));
                 // What's shown in its folder after: the file exported; for a send, the Bitwig preset only when it
@@ -2044,10 +2072,6 @@ fn export_one(app: &AppWindow, item: Item, send: bool) {
             }
         }
     });
-    if let Err(e) = started {
-        log::error("Presets", &format!("Couldn't start the export: {e}"));
-        PAGE.with(|p| p.borrow_mut().exporting = false);
-    }
 }
 
 /// Why no Bitwig preset came out of an export of `item`.
@@ -2091,13 +2115,13 @@ static EXPORT_STOP: AtomicBool = AtomicBool::new(false);
 fn export_shown(app: &AppWindow) -> bool {
     if PAGE.with(|p| p.borrow().exporting_shown) {
         EXPORT_STOP.store(true, Ordering::SeqCst);
-        set_message(app, "Stopping the export after the save it's on.");
+        say(app, "Stopping the export", "Stopping the export after the save it's on.");
         return true;
     }
     // A key still reaches here while another export runs (the button is off): it says so rather than anything else
     // (H-11).
     if PAGE.with(|p| p.borrow().exporting) {
-        set_message(app, "An export is running: wait for it to finish, then try again.");
+        say(app, "Nothing exported", "An export is running: wait for it to finish, then try again.");
         return false;
     }
     // Only counted here: the plan and the plugins with no template are made on the export's thread (H-3).
@@ -2109,7 +2133,11 @@ fn export_shown(app: &AppWindow) -> bool {
     if files == shown.len() {
         drop(items);
         if files > 0 {
-            set_message(app, "The list shows only preset files, which are files already: nothing to export.");
+            say(
+                app,
+                "Nothing to export",
+                "The list shows only preset files, which are files already: nothing to export.",
+            );
         }
         return false;
     }
@@ -2122,7 +2150,7 @@ fn export_shown(app: &AppWindow) -> bool {
     });
     show_all(app);
     let job = feed.start("Exporting presets", &format!("{} sounds", logic::thousands(shown.len() - files)));
-    let started = background::spawn("Preset export", move || {
+    spawn_export("Preset export", move || {
         let root = match bitwig::export_folder_in(&library) {
             Ok(root) => root,
             Err(why) => return export_stopped(job, why),
@@ -2144,6 +2172,8 @@ fn export_shown(app: &AppWindow) -> bool {
         drop((items, shown));
         let none = HashMap::new();
         let (mut done, mut failed) = (Vec::new(), Vec::new());
+        // How many sounds the saves read so far were asked for: the summary counts those that didn't come out.
+        let mut picked = 0;
         let total = plan.len();
         let folder_text = root.to_string_lossy().into_owned();
         let mut stopped = None;
@@ -2160,6 +2190,7 @@ fn export_shown(app: &AppWindow) -> bool {
                 stopped = Some(why);
                 break;
             }
+            picked += keys.len();
             match background::on_pool(|| {
                 let kinds = kinds.get(save).unwrap_or(&none);
                 export::export_from_save(save, Choice::default(), Some(keys), kinds, &root, Some(&templates))
@@ -2169,7 +2200,7 @@ fn export_shown(app: &AppWindow) -> bool {
             }
             job.progress((n + 1) as f32 / total as f32, Some(&format!("{} of {}", n + 1, total)));
         }
-        let mut text = logic::export_summary(&done, &without, &failed);
+        let mut text = logic::export_summary(&done, &without, &failed, picked);
         if let Some(stopped) = &stopped {
             text = if done.is_empty() { stopped.clone() } else { format!("{stopped} {text}") };
         }
@@ -2189,14 +2220,6 @@ fn export_shown(app: &AppWindow) -> bool {
         }
         set_exporting(false, Some(text));
     });
-    if let Err(e) = started {
-        log::error("Presets", &format!("Couldn't start the export: {e}"));
-        PAGE.with(|p| {
-            let mut p = p.borrow_mut();
-            p.exporting = false;
-            p.exporting_shown = false;
-        });
-    }
     true
 }
 
@@ -2205,11 +2228,11 @@ fn export_shown(app: &AppWindow) -> bool {
 fn serum2_shown(app: &AppWindow) -> bool {
     if PAGE.with(|p| p.borrow().serum2_running) {
         EXPORT_STOP.store(true, Ordering::SeqCst);
-        set_message(app, "Stopping putting sounds in Serum 2 after the save it's on.");
+        say(app, "Stopping", "Stopping putting sounds in Serum 2 after the save it's on.");
         return true;
     }
     if PAGE.with(|p| p.borrow().exporting) {
-        set_message(app, "An export is running: wait for it to finish, then try again.");
+        say(app, "Nothing put in Serum 2", "An export is running: wait for it to finish, then try again.");
         return false;
     }
     let (plan, count) = PAGE.with(|p| {
@@ -2217,7 +2240,7 @@ fn serum2_shown(app: &AppWindow) -> bool {
         logic::serum2_plan(&p.items, &p.shown, &p.fixed_now)
     });
     if plan.is_empty() {
-        set_message(app, "The list shows no Serum 1 sounds from your songs.");
+        say(app, "Nothing for Serum 2", "The list shows no Serum 1 sounds from your songs.");
         return false;
     }
     let words = format!("{} Serum 1 sounds", logic::thousands(count));
@@ -2240,7 +2263,7 @@ fn to_serum2(app: &AppWindow, plan: Vec<(String, String, Vec<mo_presets::serum2:
     });
     show_all(app);
     let job = feed.start("Putting sounds in Serum 2", what);
-    let started = background::spawn("Serum 2 presets", move || {
+    spawn_export("Serum 2 presets", move || {
         let Some(documents) = bitwig::documents() else {
             return export_stopped(
                 job,
@@ -2291,13 +2314,19 @@ fn to_serum2(app: &AppWindow, plan: Vec<(String, String, Vec<mo_presets::serum2:
         }
         set_exporting(false, Some(text));
     });
-    if let Err(e) = started {
-        log::error("Presets", &format!("Couldn't start putting sounds in Serum 2: {e}"));
-        PAGE.with(|p| {
-            let mut p = p.borrow_mut();
-            p.exporting = false;
-            p.serum2_running = false;
-        });
+}
+
+/// Says something of the whole list: on the picked sound's card when one is open, else as a line in the activity
+/// list, under `title`. (With no sound picked there's no card, and the words were never seen: the 21 Dec review's
+/// ZN#4.)
+fn say(app: &AppWindow, title: &str, text: &str) {
+    let feed = PAGE.with(|p| {
+        let p = p.borrow();
+        p.picked.is_none_or(|i| p.items.get(i).is_none()).then(|| p.feed.clone())
+    });
+    match feed {
+        Some(feed) => feed.start(title, "").done(text),
+        None => set_message(app, text),
     }
 }
 
@@ -2306,8 +2335,48 @@ fn set_message(app: &AppWindow, text: &str) {
     show_card(app);
 }
 
+/// Runs an export or a send on a thread called `name`, once `exporting` is set for it. However it ends, the buttons
+/// come back: also when it stops on a bug (the log has the crash, and its job's line says it failed as it's let go), or
+/// the thread can't start (the 21 Dec review's ZN#5).
+fn spawn_export(name: &str, work: impl FnOnce() + Send + 'static) {
+    let started = background::spawn(name, move || {
+        if let Err(why) = background::guarded(work) {
+            set_exporting(false, Some(format!("Not done: {why}.")));
+        }
+    });
+    if let Err(e) = started {
+        log::error("Presets", &format!("Couldn't start \"{name}\": {e}"));
+        set_exporting(false, None);
+    }
+}
+
+/// How a preset file's way into Bitwig went: its line in the activity list says, and its card while it's still the
+/// one open. Another line's card says which file it was about.
+fn sent(job: Job, item: &Item, name: &str, went: Result<String, String>) {
+    let text = match went {
+        Ok(words) => {
+            job.done(&words);
+            words
+        }
+        Err(why) => {
+            job.failed(&why);
+            why
+        }
+    };
+    let (id, name) = (logic::audition_id(item), name.to_owned());
+    on_window(move |app| {
+        PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            p.exporting = false;
+            let its_own = p.picked.and_then(|i| p.items.get(i)).is_some_and(|i| logic::has_audition_id(i, &id));
+            p.message = if its_own { text } else { format!("{name}: {text}") };
+        });
+        show_all(app);
+    });
+}
+
 /// A Bitwig preset file sent into Bitwig; when it can't go, it's shown in its folder to drag onto a track.
-fn send_file(path: String) {
+fn send_file(item: Item) {
     // One send or export at a time from this page: the button is off until it's done.
     let feed = PAGE.with(|p| {
         let mut p = p.borrow_mut();
@@ -2315,20 +2384,16 @@ fn send_file(path: String) {
         p.feed.clone()
     });
     on_window(show_all);
-    let started = background::spawn("Send to Bitwig", move || {
-        let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let text = match send_to_bitwig(Path::new(&path), &name) {
-            Ok(words) => words,
-            Err(why) => {
-                crate::files::reveal(&feed, &path, mo_app::shell::folder_of(&path));
-                logic::send_failed(&why)
-            }
-        };
-        set_exporting(false, Some(text));
+    let path = item.path().to_owned();
+    let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let job = feed.start("Sending to Bitwig", &name);
+    spawn_export("Send to Bitwig", move || {
+        let went = send_to_bitwig(Path::new(&path), &name).map_err(|why| {
+            crate::files::reveal(&feed, &path, mo_app::shell::folder_of(&path));
+            logic::send_failed(&why)
+        });
+        sent(job, &item, &name, went);
     });
-    if let Err(e) = started {
-        log::error("Presets", &format!("Couldn't start sending to Bitwig: {e}"));
-    }
 }
 
 /// A plugin's own preset file (.fxp, .fxb, .vstpreset) sent into Bitwig as a Bitwig preset made from it, in Temp
@@ -2339,9 +2404,10 @@ fn send_made_from_file(item: Item) {
     let (_, templates, bitwig_folders, feed) = export_setup();
     PAGE.with(|p| p.borrow_mut().exporting = true);
     on_window(show_all);
-    let started = background::spawn("Send to Bitwig", move || {
-        let text = match made_from_file(&item, templates, &bitwig_folders) {
-            Ok((made, name)) => send_to_bitwig(&made.0, &name).unwrap_or_else(|why| {
+    let job = feed.start("Sending to Bitwig", &item.row.name);
+    spawn_export("Send to Bitwig", move || {
+        let went = made_from_file(&item, templates, &bitwig_folders).and_then(|(made, name)| {
+            send_to_bitwig(&made.0, &name).map_err(|why| {
                 let temp_name = made.0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let file = format!("{name}.bwpreset");
                 match keep_to_drag(&made.0, &file) {
@@ -2355,15 +2421,11 @@ fn send_made_from_file(item: Item) {
                         logic::made_send_failed(&why, &temp_name, None)
                     }
                 }
-            }),
-            Err(words) => words,
-        };
-        set_exporting(false, Some(text));
+            })
+        });
+        let name = item.row.name.clone();
+        sent(job, &item, &name, went);
     });
-    if let Err(e) = started {
-        log::error("Presets", &format!("Couldn't start sending to Bitwig: {e}"));
-        PAGE.with(|p| p.borrow_mut().exporting = false);
-    }
 }
 
 /// A copy of the made Bitwig preset at `made`, as a drag file named `name` in a drag folder of its own in Temp, which
@@ -2991,7 +3053,13 @@ fn read_curves(app: &AppWindow) {
                     Ok(None) => {}
                     Err(e) => {
                         log::warning("Curves", &e);
+                        // The curves there are stay on show (`curves_empty`): only the look for new ones failed. Tried
+                        // again when Curves is next opened.
+                        if !p.curves.is_empty() {
+                            p.feed.start("Couldn't look for new curves", "").failed(&e);
+                        }
                         p.curves_failed = Some(e);
+                        p.curves_stale = true;
                     }
                 }
                 // Songs caught up while this read ran: once more, for the saves it found ([`songs_caught_up`]).
@@ -3059,8 +3127,11 @@ fn scan_curves(at: &Where) -> Result<Option<CurvesRead>, String> {
     let export_root = bitwig::export_left_out(&lib).ok().flatten();
     drop(lib);
     let mut paths = logic::curve_saves(&saves, export_root.as_deref());
-    let bitwig_folders =
-        logic::bitwig_folders(at.bitwig(), &plib::default_folders(bitwig::documents().as_deref()), saves.iter().map(|s| s.path.as_str()));
+    let bitwig_folders = logic::bitwig_folders(
+        at.bitwig(),
+        &plib::default_folders(bitwig::documents().as_deref()),
+        saves.iter().map(|s| s.path.as_str()),
+    );
     drop(saves);
     // Where to look: Bitwig's curves library and the plugins' LFO shapes (Serum, LFOTool, Vital, Duck). Only the
     // folders that are there: the curves of one that isn't just now are kept (`curves::Folders`).
@@ -3372,7 +3443,8 @@ fn save_as_new(from: String, name: String, points: Vec<mo_formats::bitwig::curve
                         p.curve_found_of = None;
                         reshow_curves(&mut p);
                     });
-                    pick_curve(app, Some(id));
+                    // Saved as it was on the card: its length is its own.
+                    pick_curve(app, Some((id, 1.0)));
                     PAGE.with(|p| p.borrow_mut().curve_message = text);
                     show_all(app);
                 });
@@ -3584,11 +3656,8 @@ pub fn pick_row(app: &AppWindow, row: usize) {
             pick(app, at);
         }
         Section::Curves => {
-            let id = PAGE.with(|p| {
-                let p = p.borrow();
-                p.curve_shown.get(row).map(|&i| p.curves[i].id.clone())
-            });
-            pick_curve(app, id);
+            let line = PAGE.with(|p| curve_at_row(&p.borrow(), row));
+            pick_curve(app, line);
         }
     }
 }
@@ -3895,16 +3964,50 @@ mod tests {
         p.curve_shown = vec![0, 1];
         p.curve_speeds = vec![1.0, 0.5];
         p.curve_picked = Some("b".into());
+        p.curve_picked_speed = 0.5;
         // The card has "b" as it's sent: under another id than the list's. That's the id its edits are known by
         // (what the guard on Show curve file and Save to Bitwig's curves must be asked with).
         let sent = picked_curve_as_sent(&p).expect("picked");
         assert_ne!(sent.id, "b");
-        assert_eq!(curve_of_card_id(&p, &sent.id), Some(("b".into(), "Curve b".into())));
-        assert_eq!(curve_of_card_id(&p, "a"), Some(("a".into(), "Curve a".into())));
-        assert_eq!(curve_of_card_id(&p, "c"), Some(("c".into(), "Curve c".into())), "not shown: sent at its own speed");
-        // Left at its own speed and shown at half speed now, "b" wouldn't come back as it was left; nor one that's gone.
-        assert_eq!(curve_of_card_id(&p, "b"), None);
+        let found = |id: &str, speed: f64| Some((id.to_owned(), format!("Curve {id}"), speed));
+        assert_eq!(curve_of_card_id(&p, &sent.id), found("b", 0.5));
+        assert_eq!(curve_of_card_id(&p, "a"), found("a", 1.0));
+        assert_eq!(curve_of_card_id(&p, "c"), found("c", 1.0), "not shown");
+        // One left at its own speed comes back at it, though its line shows it at half speed now; one that's gone
+        // doesn't.
+        assert_eq!(curve_of_card_id(&p, "b"), found("b", 1.0));
         assert_eq!(curve_of_card_id(&p, "gone"), None);
+    }
+
+    /// The 21 Dec review's ZO#2: with a half-speed curve edited, a search that took its line away put the curve at its
+    /// own speed on the card, without the edits, and Undo couldn't go back to them.
+    #[test]
+    fn a_curve_picked_at_half_speed_stays_at_it_when_its_line_goes() {
+        let point = |x: f64, y: f64| mo_formats::bitwig::curve::CurvePoint { x, y, bend: 0.0 };
+        let curve = |id: &str| Curve {
+            id: id.into(),
+            name: format!("Curve {id}"),
+            points: vec![point(0.0, 0.0), point(1.0, 1.0)],
+            length_beats: 2.0,
+            hidden: false,
+            sources: Vec::new(),
+        };
+        let mut p = Page { curves: vec![curve("a"), curve("b")], ..Page::default() };
+        (p.curve_shown, p.curve_speeds) = (vec![0, 1], vec![1.0, 0.5]);
+        let (id, speed) = curve_at_row(&p, 1).expect("a line");
+        assert_eq!((id.as_str(), speed), ("b", 0.5));
+        (p.curve_picked, p.curve_picked_speed) = (Some(id), speed);
+        let on_card = picked_curve_as_sent(&p).expect("picked");
+        assert_eq!(on_card.length_beats, 4.0);
+        // The search leaves only "a", then shows "b" at its own speed: the card has the same curve all along.
+        for (shown, speeds) in [(vec![0], vec![1.0]), (vec![1], vec![1.0])] {
+            (p.curve_shown, p.curve_speeds) = (shown, speeds);
+            assert_eq!(picked_curve_as_sent(&p).as_ref(), Some(&on_card));
+            assert_eq!(curve_of_card_id(&p, &on_card.id), Some(("b".into(), "Curve b".into(), 0.5)));
+        }
+        // Nothing said a speed: its own.
+        p.curve_picked_speed = 0.0;
+        assert_eq!(picked_curve_as_sent(&p), Some(curve("b")));
     }
 
     /// The review of the 22 Dec fixes: a curve in a song saved with Sounds on show wasn't there when you went over to
