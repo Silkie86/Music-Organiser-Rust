@@ -196,9 +196,11 @@ impl Ask {
     pub fn intro(&self, plan: &Plan) -> String {
         match plan {
             Plan::Run { must_pick, .. } => {
-                let mut s = "This runs its own uninstaller, the same one Windows Settings, Apps uses. It opens in its \
-                             own window and may ask questions."
-                    .to_owned();
+                // Said here, as Clean up beside it has Put back (the whole-app review of 22 Dec, ZU-7).
+                let mut s = String::from(
+                    "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo \
+                     it. It opens in its own window and may ask questions.",
+                );
                 if *must_pick {
                     s.push_str(&format!(
                         " These look like the uninstallers of other versions of {}, or of other plugins with names \
@@ -690,6 +692,8 @@ mod tests {
         assert!(ask.left_intro(true).contains("may still be running") && ask.left_intro(true).contains(BIN));
         // Another version's, or another plugin's, says so.
         assert!(ask.intro(&plans[0]).contains("other plugins with names like it"));
+        // Its own uninstaller's work isn't Put back's to undo (the whole-app review of 22 Dec, ZU-7).
+        assert!(ask.intro(&plans[0]).contains("Put back can't undo it"));
     }
 
     /// The whole-app review of 19 Nov, PM-1: the plugin files its uninstaller left are offered for the Recycle Bin,
