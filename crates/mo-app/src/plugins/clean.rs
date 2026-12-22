@@ -19,11 +19,12 @@ use mo_space::plugin_clean::{self, CleanLine, PluginUse as CleanUse};
 use mo_space::plugin_space::{PluginSpace, SpaceKind};
 use mo_space::size::size_text;
 
-use super::{Plugins, plural};
+use super::went::Went;
+use super::{PluginRow, Plugins, plural};
 
 /// What Clean up looks at for one plugin: its room, everyone's (to see what each folder holds), and how your projects
-/// use each plugin. Made on the window's thread from the page; the library's part is read on a worker
-/// ([`Ask::read`]).
+/// use each plugin. Made on the window's thread from the page; the library's part is read on a worker, and how your
+/// projects use each plugin is looked at again there ([`Ask::read`]).
 #[derive(Clone, Debug)]
 pub struct Ask {
     /// The row it's for, and its name key and own (to find it again after a new read).
@@ -34,6 +35,8 @@ pub struct Ask {
     pub songs: usize,
     pub space: PluginSpace,
     pub all: Vec<PluginSpace>,
+    /// The years the page counts a plugin as unused after ([`Plugins::unused_years`]).
+    years: u32,
     uses: HashMap<String, CleanUse>,
     names: HashMap<String, String>,
 }
@@ -50,15 +53,31 @@ pub struct Inputs {
 }
 
 impl Ask {
-    /// Reads what the library knows that Clean up must respect: your folders (project, sample and MIDI folders:
-    /// nothing inside one goes) and every sample a project uses. Slow on a big library: call it away from the window's
-    /// thread. A folder setting that can't be read is an error, never read as no folders.
-    pub fn read(self, lib: &Library, kept: Vec<String>) -> Result<Inputs, LibraryError> {
+    /// Reads what the library knows that Clean up must respect: how your projects use each plugin now, your folders
+    /// (project, sample and MIDI folders: nothing inside one goes) and every sample a project uses. Slow on a big
+    /// library: call it away from the window's thread. A folder setting that can't be read is an error, never read as
+    /// no folders.
+    pub fn read(mut self, lib: &Library, kept: Vec<String>) -> Result<Inputs, LibraryError> {
+        self.look_again(lib)?;
         let protected = lib.protected_roots()?;
         let mut kept = kept;
         kept.extend(lib.strict_list_setting("plugin_folders")?);
         kept.retain(|k| !k.trim().is_empty());
         Ok(Inputs { protected, kept, samples: lib.sample_index()?, ask: self })
+    }
+
+    /// How your projects use each plugin, as the library has it now. The page may have been read before a save that
+    /// uses the plugin came in: its sounds would still count as no project's, and go to the bin (the whole-app review
+    /// of 22 Dec, ZB-2).
+    fn look_again(&mut self, lib: &Library) -> Result<(), LibraryError> {
+        let mut now = Plugins::new(super::read(lib)?, chrono::Local::now().naive_local());
+        now.set_unused_years(self.years);
+        self.uses = now.clean_uses();
+        self.names.extend(now.plugin_names());
+        if let Some(r) = now.row_with_room(&self.space.key) {
+            self.songs = r.songs;
+        }
+        Ok(())
     }
 }
 
@@ -105,6 +124,26 @@ impl Plugins {
         names
     }
 
+    /// The installed plugin whose measured room this is, by the room's key (which may differ from the row's own).
+    pub(super) fn row_with_room(&self, key: &str) -> Option<&PluginRow> {
+        self.rows.iter().find(|r| r.installed && r.room.as_ref().is_some_and(|s| s.key == key))
+    }
+
+    /// How your projects use each plugin, by the measured plugin's key, which may differ from the projects' name for
+    /// it. A measured plugin with no row (one claimed by a row that has its own) isn't listed, so it counts as used.
+    fn clean_uses(&self) -> HashMap<String, CleanUse> {
+        let mut uses: HashMap<String, CleanUse> = HashMap::new();
+        for r in &self.rows {
+            if let Some(room) = r.room.as_ref().filter(|_| r.installed) {
+                // A stand-in for a missing version counts as used by that version's songs (review E2-6).
+                let saves = if r.stands_in.is_some() { r.saves.len().max(1) } else { r.saves.len() };
+                let projects = u32::try_from(saves).unwrap_or(u32::MAX);
+                uses.insert(room.key.clone(), CleanUse { projects, unused: r.unused });
+            }
+        }
+        uses
+    }
+
     /// The row with this name key and own, now.
     pub fn row_of(&self, row_key: &(String, String)) -> Option<usize> {
         self.rows.iter().position(|r| r.key == row_key.0 && r.own == row_key.1)
@@ -117,18 +156,6 @@ impl Plugins {
         }
         let r = self.rows.get(row)?;
         let space = r.room.clone()?;
-        let mut uses: HashMap<String, CleanUse> = HashMap::new();
-        let names = self.plugin_names();
-        // By the measured plugin's key, which may differ from the projects' name for it. A measured plugin with no row
-        // (one claimed by a row that has its own) isn't listed, so it counts as used.
-        for r in &self.rows {
-            if let Some(room) = r.room.as_ref().filter(|_| r.installed) {
-                // A stand-in for a missing version counts as used by that version's songs (review E2-6).
-                let saves = if r.stands_in.is_some() { r.saves.len().max(1) } else { r.saves.len() };
-                let projects = u32::try_from(saves).unwrap_or(u32::MAX);
-                uses.insert(room.key.clone(), CleanUse { projects, unused: r.unused });
-            }
-        }
         Some(Ask {
             row,
             row_key: (r.key.clone(), r.own.clone()),
@@ -136,12 +163,14 @@ impl Plugins {
             songs: r.songs,
             space,
             all: self.spaces.clone(),
-            uses,
-            names,
+            years: self.unused_years,
+            uses: self.clean_uses(),
+            names: self.plugin_names(),
         })
     }
 
-    /// Leaves out what a clean-up sent to the Recycle Bin (and what went inside it), until the next measure.
+    /// Leaves out what a clean-up just sent to the Recycle Bin (and what went inside it). A later read of the library
+    /// goes by when it went and was measured ([`Plugins::forget_went`]).
     pub fn forget_removed(&mut self, done: &Done) {
         // What went with another went inside it, so the folders sent cover it.
         let gone: Vec<String> = done.removed.iter().map(|r| r.path.clone()).collect();
@@ -162,9 +191,9 @@ pub fn in_the_bin(done: &Done) -> Done {
 }
 
 /// What a clean-up removed that isn't in your Recycle Bin ([`in_the_bin`]'s other part): still left out of the sizes.
-pub fn removed_for_good(done: &Done) -> Vec<String> {
+pub fn removed_for_good(done: &Done) -> Vec<Went> {
     let not_found = |path: &str| done.problems.iter().any(|p| p.path == path);
-    done.removed.iter().filter(|r| not_found(&r.path)).map(|r| r.path.clone()).collect()
+    done.removed.iter().filter(|r| not_found(&r.path)).map(Went::of).collect()
 }
 
 /// One line of the Clean up card.

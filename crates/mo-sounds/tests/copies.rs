@@ -120,6 +120,44 @@ fn a_damaged_or_foreign_file_where_the_prints_are_kept_is_made_afresh() {
     assert!(matches!(said.first(), Some(Finding::Known { left: 0, .. })), "{said:?}");
 }
 
+/// The whole-app review of 22 Dec, ZH-6: the file's marks are in its first 100 bytes, so one damaged after them still
+/// says it's this app's, and only a later question fails. It was then left as it was, and every look failed.
+#[test]
+fn a_file_damaged_after_its_marks_is_made_afresh_too() {
+    let dir = folder("mo-sounds-copies-damaged-page");
+    let kept = dir.join(copies::FILE_NAME);
+    let a = dir.join("Hat.wav");
+    mo_audio::write_wav(&a, &[tone(800, 0.7)], 22_050, 16).unwrap();
+    let b = dir.join("Hat 2.wav");
+    fs::copy(&a, &b).unwrap();
+    let mut sounds = [sound(7, &a, 0.036, 22_050, -6.0), sound(8, &b, 0.036, 22_050, -6.0)];
+    for s in &mut sounds {
+        s.analysis.as_mut().unwrap().channel_count = 1;
+    }
+    assert_eq!(find(&sounds, &kept).0.groups, vec![vec![7, 8]]);
+    // The rest of the first page spoilt, for this app's file and for another app's.
+    let spoil = |path: &Path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[100..4096].fill(0xA5);
+        fs::write(path, bytes).unwrap();
+    };
+    spoil(&kept);
+    let (same, said) = find(&sounds, &kept);
+    assert_eq!(same.groups, vec![vec![7, 8]]);
+    assert!(matches!(said.first(), Some(Finding::Known { left: 2, .. })), "every sound read again: {said:?}");
+    let (_, said) = find(&sounds, &kept);
+    assert!(matches!(said.first(), Some(Finding::Known { left: 0, .. })), "and kept: {said:?}");
+    // Another app's database, damaged, isn't this app's to remove.
+    fs::remove_file(&kept).unwrap();
+    let conn = rusqlite::Connection::open(&kept).unwrap();
+    conn.execute_batch("PRAGMA application_id = 77; CREATE TABLE theirs (x);").unwrap();
+    drop(conn);
+    spoil(&kept);
+    let before = fs::read(&kept).unwrap();
+    assert!(copies::find(&sounds, &kept, &AtomicBool::new(false), |_| {}).is_err());
+    assert_eq!(fs::read(&kept).unwrap(), before);
+}
+
 #[test]
 fn files_the_app_cant_decode_are_copies_only_byte_for_byte() {
     let dir = folder("mo-sounds-copies-bytes");
@@ -226,6 +264,43 @@ fn a_file_marked_as_ours_without_its_table_is_made_afresh() {
     }
     let (same, _) = find(&sounds, &kept);
     assert_eq!(same.groups, vec![vec![7, 8]]);
+}
+
+/// The app before 22 Dec 2026 read the other kinds otherwise: only their prints go, and every WAV's stays, so what he
+/// had hidden doesn't all show again.
+#[test]
+fn prints_of_the_layout_before_stay_for_the_kinds_read_as_they_were() {
+    let dir = folder("mo-sounds-copies-layout");
+    let kept = dir.join(copies::FILE_NAME);
+    let paths = ["Kick.wav", "Kick 2.wav", "Loop.MP3", "Loop 2.mp3"].map(|name| dir.join(name));
+    for p in &paths[..2] {
+        mo_audio::write_wav(p, &[tone(800, 0.7)], 22_050, 16).unwrap();
+    }
+    for p in &paths[2..] {
+        fs::write(p, b"no sound the app can read: told by its bytes").unwrap();
+    }
+    let mut sounds: Vec<Sound> = (1..).zip(&paths).map(|(id, p)| sound(id, p, 0.036, 22_050, -6.0)).collect();
+    for s in &mut sounds {
+        s.analysis.as_mut().unwrap().channel_count = 1;
+    }
+    // The copies found, those known before any file was read, and how many were read.
+    let look = || {
+        let (same, said) = find(&sounds, &kept);
+        let Finding::Known { same: known, left } = said[0].clone() else { panic!("{said:?}") };
+        (same.groups, known.groups, left)
+    };
+    let layout = |version: i32| {
+        rusqlite::Connection::open(&kept).unwrap().pragma_update(None, "user_version", version).unwrap();
+    };
+    let all = vec![vec![1, 2], vec![3, 4]];
+    assert_eq!(look(), (all.clone(), vec![], 4));
+    assert_eq!(look(), (all.clone(), all.clone(), 0));
+    layout(1);
+    assert_eq!(look(), (all.clone(), vec![vec![1, 2]], 2));
+    assert_eq!(look(), (all.clone(), all.clone(), 0));
+    // Of a layout there never was: made afresh.
+    layout(9);
+    assert_eq!(look(), (all, vec![], 4));
 }
 
 #[test]

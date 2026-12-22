@@ -198,11 +198,12 @@ pub fn voices(a: &Arrangement) -> Vec<Voice> {
                 let placed: Vec<NoteEvent> = notes
                     .filter(|n| !n.muted && n.start >= 0.0 && n.start < clip.length)
                     .filter_map(|n| {
-                        let on = start + ticks(n.start);
-                        let off = (start + ticks(n.start + n.length)).min(end);
+                        // A damaged song's clip can be as far off as a number goes.
+                        let on = start.saturating_add(ticks(n.start));
+                        let off = start.saturating_add(ticks(n.start + n.length)).min(end);
                         (on < end).then_some(NoteEvent {
                             start: on,
-                            length: (off - on).max(1),
+                            length: off.saturating_sub(on).max(1),
                             key: n.key.min(127),
                             velocity: n.velocity,
                             muted: false,
@@ -498,6 +499,15 @@ mod tests {
         assert_eq!(lead.notes.len(), 1);
         assert_eq!((lead.notes[0].start, lead.notes[0].length, lead.notes[0].key), (0, 4 * PPQ, 72));
         assert_eq!(voices[0].plays(Sound::Program(0)).1, 0);
+    }
+
+    /// The 19 Dec review, YT-2: sums past what a number holds stopped the thread, and Play waited for it for ever.
+    #[test]
+    fn a_damaged_songs_clip_as_far_off_as_a_number_goes_stops_nothing() {
+        for start in [1.0e16, 1.0e300, -1.0e300] {
+            let far = clip(start, 4.0, vec![note(0.0, 1.0, 60), note(2.0, 1.0e300, 62)]);
+            let _ = voices(&song(vec![lane("Far", vec![far])]));
+        }
     }
 
     #[test]

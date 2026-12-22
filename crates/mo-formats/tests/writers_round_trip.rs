@@ -570,6 +570,14 @@ fn a_song_past_every_limit_still_makes_copies_that_open() {
         assert_eq!(back.lanes.iter().filter(|l| l.kind != LaneKind::Automation).count(), 500);
         assert!(fl_copy.left_out.iter().any(|n| n.contains("999")), "{:?}", fl_copy.left_out);
         assert!(fl_copy.left_out.iter().any(|n| n.contains("500")), "{:?}", fl_copy.left_out);
+        // What didn't fit is said, and what did is counted, so a copy can be checked by it (WR-1): one note in each of
+        // the 999 patterns, none in the clip before the song.
+        assert!(
+            fl_copy.left_out.iter().any(|n| n.starts_with("Clips outside FL's playlist")),
+            "{:?}",
+            fl_copy.left_out
+        );
+        assert_eq!((fl_copy.notes, back.note_count()), (999, 999));
         let s1_copy = s1::write(&song, "Copy", &any_format);
         let back = &arrangement::read_bytes(Path::new("x.song"), &s1_copy.bytes)[0];
         assert!((10.0..=400.0).contains(&back.tempo), "{}", back.tempo);

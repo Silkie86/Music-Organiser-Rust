@@ -5,7 +5,8 @@
 //! "DAWmate Exports" in Documents, or "Music Organiser Exports" when that folder is already there), beside the app's
 //! other exports: they're yours, as DAW projects go on using them, so the app never tidies them away and a data-folder
 //! move leaves them where they are. One copy for each sound and level, named by `mo_sounds::trimmed::copy_name` (so the Sounds page still counts a project using the copy as
-//! using the original): the next drag reuses it, and an original changed since gets it made again.
+//! using the original): the next drag reuses it. A copy is never written over, as a song may play it: when the sound's
+//! file has been replaced since, the sound as it is now gets a copy of its own beside it ([`place`]).
 //!
 //! Loops go as they are: a loop's silence is part of its groove and its bar length. So do sounds with too little
 //! silence to hear, long ones, ones that go over full scale (a 24-bit copy would clip them), and ones whose file names
@@ -123,18 +124,14 @@ pub fn for_drag(original: &Path, db: i32, folder: &Path) -> Made {
         Err(e) => return Made::AsItIs(Some(format!("couldn't look at {}: {e}", original.display()))),
     };
     let path = original.to_string_lossy();
-    let copy = folder.join(mo_sounds::trimmed::copy_name(&path, db));
+    let name = mo_sounds::trimmed::copy_name(&path, db);
     let changed = meta.modified().ok();
-    // Made before, and the original hasn't changed since: a copy carries its original's date (stamped as it's made,
-    // so an original dated ahead of now, as a pack's files can be, keeps its copy rather than having it made again at
-    // every drag: DF-6), so the two dates are the same. Not only a later date: a file copied over the original keeps
-    // its own date, which may be older (from another pack, or brought back from Backup's Older versions), and it
-    // got the old sound's copy (the whole-app review of 26 Nov, BD-1). A copy made before copies were stamped is
-    // dated when it was made, so it's made again once.
-    let fresh = |copy: &Path| {
-        std::fs::metadata(copy).is_ok_and(|c| c.is_file() && c.modified().ok().zip(changed).is_none_or(same_date))
+    let place = || {
+        place(folder.join(&name), changed, || {
+            folder.join(mo_sounds::trimmed::later_name(&name, &version_of(meta.len(), changed)))
+        })
     };
-    if fresh(&copy) {
+    if let (copy, true) = place() {
         return Made::Copy(copy);
     }
     let key = (mo_formats::case::key(&path), db, meta.len(), changed);
@@ -144,7 +141,8 @@ pub fn for_drag(original: &Path, db: i32, folder: &Path) -> Made {
         return Made::AsItIs(why.clone());
     }
     // Another drag may have made it while this one waited.
-    if fresh(&copy) {
+    let (copy, there) = place();
+    if there {
         return Made::Copy(copy);
     }
     match make(original, db, &copy, folder, changed) {
@@ -201,13 +199,13 @@ fn make(original: &Path, db: i32, copy: &Path, folder: &Path, changed: Option<Sy
     if let Err(e) = std::fs::create_dir_all(folder) {
         return Err(format!("couldn't make {}: {e}", folder.display()));
     }
-    // Written under a name of this program's own and then renamed, so two programs (the app and the plugin) making
-    // the same copy never write into one file, and a half-made copy never takes the copy's name.
+    // Written under a name of this program's own and then given its own, so two programs (the app and the plugin)
+    // making the same copy never write into one file, and a half-made copy never takes the copy's name.
     let mine = copy.with_extension(format!("{}.wav", std::process::id()));
     let written = mo_audio::write_wav(&mine, &audio.channels, audio.sample_rate, 24)
         .map_err(|e| e.to_string())
         .and_then(|()| stamp(&mine, changed).map_err(|e| e.to_string()))
-        .and_then(|()| std::fs::rename(&mine, copy).map_err(|e| e.to_string()));
+        .and_then(|()| name_copy(&mine, copy).map_err(|e| e.to_string()));
     match written {
         Ok(()) => Ok(Made::Copy(copy.to_path_buf())),
         Err(e) => {
@@ -215,6 +213,72 @@ fn make(original: &Path, db: i32, copy: &Path, folder: &Path, changed: Option<Sy
             Err(format!("couldn't write {}: {e}", copy.display()))
         }
     }
+}
+
+/// Where the copy of a sound's file as it is now goes (`changed`: when it was last changed), and whether it's there
+/// already: `first`, the copy's usual name; or `later`, a name of this version's own ([`version_of`]), when the copy
+/// called `first` is of another file the sound's name had. That one stays as it is: a song may play it, and making it
+/// again changed the song (ZV-0, the review of 22 Dec 2026).
+///
+/// A copy carries its original's date (stamped as it's made, so an original dated ahead of now, as a pack's files can
+/// be, keeps its copy: DF-6), so the two dates are the same while the original is. Not only a later date: a file copied
+/// over the original keeps its own date, which may be older (from another pack, or brought back from Backup's Older
+/// versions), and it got the old sound's copy (the whole-app review of 26 Nov, BD-1; ES-3 of 19 Dec for edited copies).
+/// Beside a copy made before copies were stamped, dated when it was made, one more is made.
+pub(crate) fn place(first: PathBuf, changed: Option<SystemTime>, later: impl FnOnce() -> PathBuf) -> (PathBuf, bool) {
+    match std::fs::metadata(&first) {
+        Ok(c) if is_empty(&c) => (first, false),
+        Ok(c) if c.is_file() && c.modified().ok().zip(changed).is_none_or(same_date) => (first, true),
+        Ok(_) => {
+            let later = later();
+            let there = is_made(&later);
+            (later, there)
+        }
+        Err(_) => (first, false),
+    }
+}
+
+/// Whether the copy at `path` is there: a file with something in it.
+pub(crate) fn is_made(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && !is_empty(&m))
+}
+
+/// Whether a file is only a copy's name, taken while [`name_copy`] gave it: the power went before the copy came. It
+/// holds no sound for a song to play, so the copy may still take its place.
+fn is_empty(file: &std::fs::Metadata) -> bool {
+    file.is_file() && file.len() == 0
+}
+
+/// What tells one version of a sound's file from another that had its name: its size, and its date to the second.
+pub(crate) fn version_of(bytes: u64, changed: Option<SystemTime>) -> String {
+    let since = changed.map(|c| c.duration_since(SystemTime::UNIX_EPOCH).map_err(|e| e.duration()));
+    format!("{bytes} {:?}", since.map(|s| s.map(|after| after.as_secs()).map_err(|before| before.as_secs())))
+}
+
+/// Gives the finished copy at `mine` its name, never over a file that has it: a song may play that one. One that's
+/// there by now was made of the same file at the same moment by another program (the app, or the plugin in a DAW), so
+/// it's this copy too, and `mine` goes. Only an empty one ([`is_made`]) is written over.
+pub(crate) fn name_copy(mine: &Path, copy: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::AlreadyExists;
+    let named = if std::fs::metadata(copy).is_ok_and(|m| is_empty(&m)) {
+        std::fs::rename(mine, copy)
+    } else {
+        match std::fs::hard_link(mine, copy) {
+            // No links on this drive (a USB stick's exFAT): the name is taken with an empty file first, and only that
+            // one is written over.
+            Err(e) if e.kind() != AlreadyExists => std::fs::File::create_new(copy).map(drop).and_then(|()| {
+                std::fs::rename(mine, copy).inspect_err(|_| {
+                    let _ = std::fs::remove_file(copy);
+                })
+            }),
+            linked => linked,
+        }
+    };
+    if named.as_ref().is_err_and(|e| e.kind() != AlreadyExists) {
+        return named;
+    }
+    let _ = std::fs::remove_file(mine);
+    Ok(())
 }
 
 /// Whether a copy's date and its original's are the same (`(copy, original)`): within 2 s either way, a FAT drive's
@@ -342,17 +406,18 @@ mod tests {
         stamp(&copy, Some(later)).unwrap();
         assert_eq!(for_drag(&original, -60, &copies), Made::Copy(copy.clone()));
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
-        // The original changed (dated ahead again, later still): made again.
+        // The original changed (dated ahead again, later still): another copy.
         stamp(&original, Some(later + std::time::Duration::from_secs(60))).unwrap();
-        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(copy.clone()));
-        assert_ne!(std::fs::read(&copy).unwrap(), b"kept");
+        let Made::Copy(other) = for_drag(&original, -60, &copies) else { panic!("no copy") };
+        assert_ne!(other, copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The whole-app review of 26 Nov, BD-1: another file copied over the original keeps its own, older date; its
-    /// copy is made again, not the old sound's dragged. A date a second off (a FAT drive's step) is the same.
+    /// The whole-app review of 26 Nov, BD-1: another file copied over the original keeps its own, older date; it gets
+    /// a copy of its own, not the old sound's. A date a second off (a FAT drive's step) is the same. The old sound's
+    /// copy stays as it was, for the songs that play it (ZV-0, the review of 22 Dec 2026).
     #[test]
-    fn an_original_replaced_by_an_older_file_gets_its_copy_made_again() {
+    fn an_original_replaced_by_another_file_gets_a_copy_of_its_own() {
         let dir = folder("older");
         let original = dir.join("Kick 01.wav");
         quiet_loud_quiet(&original);
@@ -366,8 +431,42 @@ mod tests {
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept", "a second off is the same date");
         // Another kick, dated years before, copied over it.
         stamp(&original, Some(march - std::time::Duration::from_secs(3 * 365 * 24 * 60 * 60))).unwrap();
-        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(copy.clone()));
-        assert_ne!(std::fs::read(&copy).unwrap(), b"kept", "made again");
+        let Made::Copy(other) = for_drag(&original, -60, &copies) else { panic!("no copy") };
+        assert_ne!(other, copy);
+        assert_eq!(mo_audio::read(&other, 60.0).unwrap().len(), 310);
+        let marks = [&copy, &other]
+            .map(|c| mo_sounds::trimmed::mark_in(&c.file_name().unwrap().to_string_lossy()).map(str::to_owned));
+        assert!(marks[0].is_some() && marks[0] == marks[1], "both lead to the sound");
+        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(other.clone()), "made once");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"kept", "the song's copy stays");
+        // Either left empty by a power cut: made again under its own name.
+        std::fs::write(&other, b"").unwrap();
+        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(other.clone()));
+        assert_eq!(mo_audio::read(&other, 60.0).unwrap().len(), 310);
+        // The first kick back: its own copy again.
+        stamp(&original, Some(march)).unwrap();
+        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(copy));
+        assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 2, "nothing half made left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_is_never_given_a_name_another_file_has() {
+        let dir = folder("named");
+        let (mine, copy) = (dir.join("Kick.42.wav"), dir.join("Kick.wav"));
+        std::fs::write(&mine, b"new").unwrap();
+        name_copy(&mine, &copy).unwrap();
+        assert_eq!((std::fs::read(&copy).unwrap(), mine.exists()), (b"new".to_vec(), false));
+        std::fs::write(&mine, b"newer").unwrap();
+        name_copy(&mine, &copy).unwrap();
+        assert_eq!((std::fs::read(&copy).unwrap(), mine.exists()), (b"new".to_vec(), false));
+        // An empty one is a name taken as the power went: the copy takes its place.
+        std::fs::write(&copy, b"").unwrap();
+        std::fs::write(&mine, b"newer").unwrap();
+        name_copy(&mine, &copy).unwrap();
+        assert_eq!((std::fs::read(&copy).unwrap(), mine.exists()), (b"newer".to_vec(), false));
+        assert!(name_copy(&dir.join("gone.wav"), &dir.join("Other.wav")).is_err());
+        assert!(!dir.join("Other.wav").exists(), "no empty file left under its name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

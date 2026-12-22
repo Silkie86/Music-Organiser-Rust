@@ -11,7 +11,7 @@
 //! id while it still has the path the library knew the save by ([`Put::known_as`]). A new one takes the id the app
 //! gave it while that's free, or the next free one, and [`Written::ids`] says so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -73,9 +73,12 @@ const MENDED_KEY: &str = "muted_marks_mended";
 /// comma between each.
 const OWED_KEY: &str = "muted_marks_owed";
 
-/// The note in `songs_info` that every Bitwig save was read again once for the multisamples it finds outside its folder
-/// by their full path (the whole-app review of 19 Nov, FS-5: the reader didn't list them before), with when.
-const BITWIG_MENDED_KEY: &str = "bitwig_outside_multisamples_mended";
+/// The note in `songs_info` that every Bitwig save was read again once for the samples and multisamples it finds outside
+/// its folder by their full path, with when. The reader didn't list the multisamples before the whole-app review of
+/// 19 Nov (FS-5), nor a sample whose name the project has a file of its own by before the one of Dec 2026 (ZC#0). That
+/// one gave the note this name: under its older one, `bitwig_outside_multisamples_mended`, it only says the first was
+/// done, so every save is read again once more.
+const BITWIG_MENDED_KEY: &str = "bitwig_outside_samples_mended";
 
 /// When `library.db` has gone: how long before the library became the app's own a save the app kept since may have
 /// last changed (the C# app kept the library up to date until about then).
@@ -101,7 +104,7 @@ const MEND_SINCE: i64 = 30 * 24 * 60 * 60;
 /// again every FL Studio save with no muted sample, nearly all of them; and muted marks only count with the "not
 /// muted in the newest save" setting, which is off unless it's turned on.
 ///
-/// With them, once: every Bitwig save, for the multisamples it finds outside its folder by their full path
+/// With them, once: every Bitwig save, for the samples and multisamples it finds outside its folder by their full path
 /// ([`bitwig_reread`]); then only those of them that couldn't be read.
 pub fn to_mend(songs_db: &Path) -> Result<Option<Vec<i64>>, LibraryError> {
     let Some(own_since) = crate::songs_db::own_since(songs_db) else {
@@ -116,7 +119,7 @@ pub fn to_mend(songs_db: &Path) -> Result<Option<Vec<i64>>, LibraryError> {
     })
 }
 
-/// The Bitwig saves still to read again for the multisamples they find outside their folder: all of them (whose file
+/// The Bitwig saves still to read again for the samples they find outside their folder: all of them (whose file
 /// isn't missing) until that's noted, then the Bitwig saves on [`OWED_KEY`]'s list (written with the note, and shared
 /// with the FL Studio saves': each fact stored once). None when there are none.
 fn bitwig_to_mend(conn: &rusqlite::Connection) -> Result<Option<Vec<i64>>, LibraryError> {
@@ -144,22 +147,62 @@ fn bitwig_to_mend(conn: &rusqlite::Connection) -> Result<Option<Vec<i64>>, Libra
     Ok((!still.is_empty()).then_some(still))
 }
 
-/// How far the library at `songs_db` is with reading every Bitwig save again for the multisamples it finds outside its
-/// folder by their full path ([`to_mend`]). Until it's [`BitwigReread::Done`], which saves use another project's
-/// multisample copy isn't known, so Space's Free the space keeps every multisample copy (the whole-app review of
-/// 19 Nov, FS-5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far the library at `songs_db` is with reading every Bitwig save again for the samples and multisamples it finds
+/// outside its folder by their full path ([`to_mend`]). Until it's [`BitwigReread::Done`], which saves use another
+/// project's copy isn't known, so Space's Free the space keeps every copy (the whole-app reviews of 19 Nov, FS-5, and
+/// Dec 2026, ZC#0), or once only a few saves are left, every copy one of those may use.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BitwigReread {
     /// Every Bitwig save has been read again (or none needed it).
     Done,
     /// Not yet: it's read again with the next walk of the project folders.
     Waiting,
-    /// Read again but for these many, which couldn't be (a drive that's away, say): tried again at each start.
-    Owed(usize),
+    /// Read again but for these, which couldn't be (a drive that's away, say): tried again at each start. Never none.
+    /// Free the space only keeps the copies one of them may use ([`OwedSave::may_use`]): a drive can be away for good.
+    Owed(Vec<OwedSave>),
     /// The library isn't the app's own, so it's never read again here.
     NotOwn,
     /// The library couldn't be read just now (busy with a big write, say): try again in a moment.
     Unknown,
+}
+
+/// A Bitwig save that couldn't be read again ([`BitwigReread::Owed`]), and what its last read may have left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedSave {
+    pub path: String,
+    /// The names, in small letters, a sample in another folder was left out by: those of the project's own files, and
+    /// the names those can have had before ([`mo_formats::bitwig::collected_names`]). None when that isn't known (its
+    /// last read failed, so the library has no samples of it).
+    pub left_out: Option<HashSet<String>>,
+}
+
+impl OwedSave {
+    /// Whether the save may use the file at `path` with the library not saying so (`Library::saves_using` gives the ones
+    /// it does): any multisample, and a sample by a name the project has a file of its own by. Those are the two things
+    /// the reader left out before the saves were read again.
+    pub fn may_use(&self, path: &str) -> bool {
+        let name = mo_formats::paths::file_name(path).to_lowercase();
+        name.ends_with(".multisample") || self.left_out.as_ref().is_none_or(|names| names.contains(&name))
+    }
+}
+
+/// The Bitwig saves `ids` as [`BitwigReread::Owed`] has them, by path.
+fn owed_saves(conn: &Connection, ids: &[i64]) -> Result<Vec<OwedSave>, LibraryError> {
+    let mut row = conn.prepare("SELECT path, error IS NULL FROM projects WHERE id = ?1")?;
+    let mut samples = conn.prepare("SELECT path FROM samples WHERE project_id = ?1")?;
+    let mut owed = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (path, whole): (String, bool) = row.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let left_out = if whole {
+            let own = samples.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Some(own.iter().flat_map(|s| mo_formats::bitwig::collected_names(s)).map(|n| n.to_lowercase()).collect())
+        } else {
+            None
+        };
+        owed.push(OwedSave { path, left_out });
+    }
+    owed.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(owed)
 }
 
 /// [`BitwigReread`] for the library at `songs_db`.
@@ -173,7 +216,7 @@ pub fn bitwig_reread(songs_db: &Path) -> BitwigReread {
         Ok(match bitwig_to_mend(&conn)? {
             None => BitwigReread::Done,
             Some(_) if !noted => BitwigReread::Waiting,
-            Some(owed) => BitwigReread::Owed(owed.len()),
+            Some(owed) => BitwigReread::Owed(owed_saves(&conn, &owed)?),
         })
     });
     state.unwrap_or(BitwigReread::Unknown)

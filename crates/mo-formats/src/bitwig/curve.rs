@@ -64,6 +64,24 @@ pub fn bend_through(middle: f64) -> f64 {
     if bend.abs() < 0.01 { 0.0 } else { bend }
 }
 
+/// How far up a line bent by `bend` is at `t` of its width (both 0 to 1), as the app draws it: the other way round from
+/// [`bend_through`], and as `mo_app::curve_groups` reads it. A broken bend (not a number) is straight.
+pub fn height_along(t: f64, bend: f64) -> f64 {
+    let (t, bend) = (t.clamp(0.0, 1.0), if bend.is_finite() { bend.clamp(-1.0, 1.0) } else { 0.0 });
+    if bend.abs() < 0.01 || t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    // Pulled towards (across, up) at its step s: t = 2 s (1 - s) across + s², which is solved for s.
+    let (across, up) = (0.5 + bend / 2.0, 0.5 - bend / 2.0);
+    let s = if (1.0 - 2.0 * across).abs() < 1e-9 {
+        t / (2.0 * across)
+    } else {
+        ((across * across + (1.0 - 2.0 * across) * t).max(0.0).sqrt() - across) / (1.0 - 2.0 * across)
+    }
+    .clamp(0.0, 1.0);
+    2.0 * s * (1.0 - s) * up + s * s
+}
+
 /// A curve file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Curve {
@@ -270,6 +288,16 @@ mod tests {
         assert_eq!(back.category, "Periodic");
         assert_eq!(back.beat_length, None);
         assert_eq!(back.points, [CurvePoint { x: 0.25, y: 0.0, bend: -1.0 }, CurvePoint { x: 0.5, y: 1.0, bend: 0.0 }]);
+    }
+
+    #[test]
+    fn a_bent_lines_height_goes_with_the_bend_found_through_its_middle() {
+        for bend in [-1.0, -0.6, -0.2, 0.0, 0.3, 0.82, 1.0] {
+            assert!((height_along(0.0, bend), height_along(1.0, bend)) == (0.0, 1.0), "{bend}");
+            assert!((bend_through(height_along(0.5, bend)) - bend).abs() < 1e-9, "{bend}");
+        }
+        assert_eq!(height_along(0.25, f64::NAN), 0.25);
+        assert!(height_along(0.5, 0.82) < 0.5 && height_along(0.5, -0.82) > 0.5);
     }
 
     #[test]

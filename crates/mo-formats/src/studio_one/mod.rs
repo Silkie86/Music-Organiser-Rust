@@ -380,6 +380,10 @@ fn format_of(e: Node<'_, '_>, vendor: &str) -> &'static str {
 /// that names its own text (`<!ENTITY`) is refused: Studio One never writes one, and a few KB of them can stand for
 /// gigabytes of text.
 fn parse(text: &str) -> Result<roxmltree::Document<'_>, roxmltree::Error> {
+    // More in it than any song holds: said before the memory for it is asked for.
+    if crate::zipped::too_much_xml(text) {
+        return Err(roxmltree::Error::NodesLimitReached);
+    }
     let options =
         roxmltree::ParsingOptions { allow_dtd: !declares_entities(text), ..roxmltree::ParsingOptions::default() };
     roxmltree::Document::parse_with_options(text, options)

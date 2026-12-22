@@ -172,6 +172,18 @@ fn the_text_scan_reads_network_and_accented_paths_whole_and_counts_collected_fil
     let copy = dir.join("recordings").join("BD 1-2.wav").to_string_lossy().into_owned();
     let expected = [copy.as_str(), network, r"F:\Samples\Drums\Kick 01.wav", accented, cyrillic, japanese];
     assert_eq!(sorted(info.samples), sorted(expected.map(String::from).to_vec()));
+
+    // The same recording in another project's folder may be played from there, which the text scan can't tell: it's
+    // listed beside the project's own copy, so Space keeps it (FLBW#1, Dec 2026).
+    let (own, other) = (br"Projects\Song\recordings", br"Projects\Gong\recordings");
+    let mut bytes = bitwig_scan_paths_bytes();
+    let at = bytes.windows(own.len()).position(|w| w == own).expect("where it was recorded");
+    bytes[at..at + own.len()].copy_from_slice(other);
+    std::fs::write(&path, bytes).expect("write");
+    let info = bitwig::read(&path).expect("read");
+    let gong = r"F:\Bitwig Studio\Projects\Gong\recordings\BD 1-2.wav";
+    assert!(info.samples.iter().any(|s| s == gong) && info.samples.contains(&copy), "{:?}", info.samples);
+    assert_eq!(info.samples.len(), expected.len() + 1);
 }
 
 #[test]
@@ -232,37 +244,163 @@ fn audio_in_a_linked_folder_beside_the_project_is_found_once_however_it_links_ba
     assert_eq!(found.iter().filter(|s| s.ends_with("Recorded Bass.wav")).count(), 1, "{found:?}");
 }
 
+/// Adds a sample file (class 0x4a6) to a document's root, in the field `at`: its place inside the project (`inside`: ""
+/// when the project keeps no copy, None for a save without the field), the full path it's found by, and one it was found
+/// at before.
+fn add_sample_file(
+    doc: &mut bitwig::Document,
+    name: &str,
+    inside: Option<&str>,
+    path: &str,
+    before: &str,
+    at: u32,
+) -> bitwig::ObjId {
+    use mo_formats::bitwig::{Field, Object, Slot, Text, Value};
+    let text = |id: u32, t: &str| Field { id, value: Value::Str(Text::new(t)) };
+    let root = doc.root.unwrap();
+    let mut reference = Object::new(0x2a);
+    reference.fields.push(text(0x3b, path));
+    let reference = doc.add(reference);
+    let mut old = Object::new(0x2a);
+    old.fields.push(text(0x3b, before));
+    let old = doc.add(old);
+    let mut found = Object::new(0xc5a);
+    found.fields.push(Field { id: 0xc5b, value: Value::List(vec![Slot::Obj(old)]) });
+    let found = doc.add(found);
+    let mut file = Object::new(0x4a6);
+    file.fields.push(text(0x512, name));
+    if let Some(inside) = inside {
+        file.fields.push(text(0xd3a, inside));
+    }
+    file.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
+    file.fields.push(Field { id: 0x15, value: Value::Obj(Slot::Obj(found)) });
+    let file = doc.add(file);
+    doc.objects[reference.0 as usize].parent = Some((file, 0xd3b));
+    doc.objects[found.0 as usize].parent = Some((file, 0x15));
+    doc.objects[old.0 as usize].parent = Some((found, 0xc5b));
+    doc.objects[file.0 as usize].parent = Some((root, at));
+    doc.obj_mut(root).fields.push(Field { id: at, value: Value::Obj(Slot::Obj(file)) });
+    file
+}
+
+/// ZC#0 of the whole-app review of Dec 2026: a song that plays a sample from another project's folder says so, though it
+/// keeps a file of its own by the same name. Hidden by its name, Space didn't know the sample was in use, and could
+/// offer to bin it.
+#[test]
+fn a_sample_played_from_another_projects_folder_is_listed_beside_this_ones_own_of_the_same_name() {
+    // The project keeps samples/Kick-01.wav and samples/Snare-2.wav of its own.
+    let mut doc = bitwig::decode(bitwig_collected_bytes(true)).unwrap();
+    let kick = r"K:\Bitwig Studio\Projects\Other Song\samples\Kick-01.wav";
+    add_sample_file(&mut doc, "Kick-01.wav", Some(""), kick, r"D:\Before\Kick-01.wav", 0x7f20);
+    // One with the name the project's own had before Bitwig added "-2" to it, and the very same name.
+    let snare = r"K:\Bitwig Studio\Projects\Other Song\samples\Snare.wav";
+    add_sample_file(&mut doc, "Snare.wav", Some(""), snare, r"D:\Before\Snare.wav", 0x7f21);
+    let snare_2 = "/Users/someone/Bitwig Studio/Projects/Other Song/samples/SNARE-2.WAV";
+    add_sample_file(&mut doc, "SNARE-2.WAV", Some(""), snare_2, r"D:\Before\Snare-2.wav", 0x7f22);
+    // A place in the project that is a full path isn't one inside it.
+    let odd = r"K:\Bitwig Studio\Projects\Third Song\recordings\Kick-01.wav";
+    add_sample_file(&mut doc, "Kick-01.wav", Some(odd), odd, r"D:\Before\Kick-01.wav", 0x7f23);
+    // The project's own: where it was copied from isn't played.
+    add_sample_file(
+        &mut doc,
+        "Snare-2.wav",
+        Some("samples/Snare-2.wav"),
+        r"E:\Packs\Snare.wav",
+        r"D:\Before\Snare.wav",
+        0x7f24,
+    );
+    // A save without the field can't say, so the name decides, as it always did, but for one in another project's folder:
+    // that one counts (FLBW#1 of the same review's second look). Not one in this project's own, on the drive it was on.
+    add_sample_file(&mut doc, "Kick-01.wav", None, r"E:\Older\Kick-01.wav", r"D:\Before\Kick-01.wav", 0x7f25);
+    let fourth = r"K:\Bitwig Studio\Projects\Fourth Song\samples\Kick-01.wav";
+    add_sample_file(&mut doc, "Kick-01.wav", None, fourth, r"K:\Projects\Fifth Song\samples\Kick-01.wav", 0x7f26);
+    add_sample_file(
+        &mut doc,
+        "Kick-01.wav",
+        None,
+        r"E:\Projects\song\samples\Kick-01.wav",
+        r"D:\Before\Kick-01.wav",
+        0x7f27,
+    );
+
+    let raw = bitwig::encode(&doc, None).unwrap();
+    let info = bitwig::read_from(&raw, Path::new("/nowhere/Song/Song.bwproject"));
+    assert_eq!(info.confidence, Confidence::Partial);
+    let expected = [
+        "/nowhere/Song/samples/Kick-01.wav",
+        "/nowhere/Song/samples/Snare-2.wav",
+        r"D:\Packs\Drums\Kick-02.wav",
+        kick,
+        snare,
+        snare_2,
+        odd,
+        fourth,
+    ];
+    // Windows puts its own drive before a path like the project's.
+    let plain = |s: String| s.find("nowhere").map_or(s.clone(), |at| format!("/{}", s[at..].replace('\\', "/")));
+    assert_eq!(
+        sorted(info.samples.into_iter().map(plain).collect()),
+        sorted(expected.iter().map(|s| (*s).to_owned()).collect())
+    );
+}
+
+/// The same when Bitwig defines a sample's file reference somewhere else and only points to it from the sample file.
+#[test]
+fn a_sample_from_outside_is_listed_when_its_file_reference_is_defined_elsewhere() {
+    use mo_formats::bitwig::{Slot, Value};
+    let mut doc = bitwig::decode(bitwig_collected_bytes(true)).unwrap();
+    // The document's own D:\Packs\Drums\Kick-01.wav, which its name hides (Kick-01 was collected).
+    let kick = r"D:\Packs\Drums\Kick-01.wav";
+    let of = |doc: &bitwig::Document| {
+        bitwig::read_from(&bitwig::encode(doc, None).unwrap(), Path::new("/nowhere/Song/Song.bwproject")).samples
+    };
+    assert!(!of(&doc).iter().any(|s| s == kick));
+    let known = (0..doc.objects.len() as u32)
+        .map(bitwig::ObjId)
+        .find(|&o| doc.obj(o).class == 0x2a && doc.obj(o).str(0x3b) == kick)
+        .unwrap();
+    let file = add_sample_file(&mut doc, "Kick-01.wav", Some(""), "unused", r"D:\Before\Kick-01.wav", 0x7f20);
+    doc.obj_mut(file).set(0xd3b, Value::Obj(Slot::Obj(known)));
+    let samples = of(&doc);
+    assert_eq!(samples.iter().filter(|s| *s == kick).count(), 1, "{samples:?}");
+}
+
+/// A plugin names its own category, so what it is goes by the kind Bitwig saves with it, where there is one (ZF#5).
+#[test]
+fn a_plugin_with_a_category_of_its_own_is_listed_as_what_bitwig_says_it_is() {
+    use mo_formats::PluginKind;
+    use mo_formats::bitwig::{Text, Value};
+    let kind_of = |kind: Option<u8>, category: &str| {
+        let mut doc = bitwig::decode(bitwig_template(Template::default())).unwrap();
+        for o in (0..doc.objects.len() as u32).map(bitwig::ObjId) {
+            if doc.obj(o).str(0x9a) == "Serum 2" {
+                doc.obj_mut(o).set(0x9c, Value::Str(Text::new(category)));
+                match kind {
+                    Some(kind) => doc.obj_mut(o).set(0x9d, Value::U8(kind)),
+                    None => doc.obj_mut(o).fields.retain(|f| f.id != 0x9d),
+                }
+            }
+        }
+        let zip = doc.zip().map(<[u8]>::to_vec);
+        let raw = bitwig::encode(&doc, zip.as_deref()).unwrap();
+        let info = bitwig::read_from(&raw, Path::new("/nowhere/Song/Song.bwproject"));
+        info.plugins.iter().find(|p| p.name == "Serum 2").unwrap().kind
+    };
+    assert_eq!(kind_of(Some(2), "Generator"), PluginKind::Instrument);
+    assert_eq!(kind_of(Some(0), "Synth"), PluginKind::Effect);
+    assert_eq!(kind_of(Some(1), "Generator"), PluginKind::NoteEffect);
+    // An older save has no kind: its category says it, or it's an effect.
+    assert_eq!(kind_of(None, "Synth"), PluginKind::Instrument);
+    assert_eq!(kind_of(None, "Generator"), PluginKind::Effect);
+}
+
 /// A multisample a sample file finds outside the project by its full path (not collected, so not in `used_files`)
 /// is one of the save's samples; a path it was found at before isn't (the whole-app review of 19 Nov, FS-5).
 #[test]
 fn a_multisample_found_outside_the_project_by_its_full_path_is_one_of_its_samples() {
-    use mo_formats::bitwig::{Field, Object, Slot, Text, Value};
     let mut doc = bitwig::decode(bitwig_template(Template::default())).unwrap();
-    let text = |id: u32, t: &str| Field { id, value: Value::Str(Text::new(t)) };
-    let root = doc.root.unwrap();
     let mut sample = |name: &str, inside: Option<&str>, path: &str, before: &str, at: u32| {
-        let mut reference = Object::new(0x2a);
-        reference.fields.push(text(0x3b, path));
-        let reference = doc.add(reference);
-        let mut old = Object::new(0x2a);
-        old.fields.push(text(0x3b, before));
-        let old = doc.add(old);
-        let mut found = Object::new(0xc5a);
-        found.fields.push(Field { id: 0xc5b, value: Value::List(vec![Slot::Obj(old)]) });
-        let found = doc.add(found);
-        let mut file = Object::new(0x4a6);
-        file.fields.push(text(0x512, name));
-        if let Some(inside) = inside {
-            file.fields.push(text(0xd3a, inside));
-        }
-        file.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
-        file.fields.push(Field { id: 0x15, value: Value::Obj(Slot::Obj(found)) });
-        let file = doc.add(file);
-        doc.objects[reference.0 as usize].parent = Some((file, 0xd3b));
-        doc.objects[found.0 as usize].parent = Some((file, 0x15));
-        doc.objects[old.0 as usize].parent = Some((found, 0xc5b));
-        doc.objects[file.0 as usize].parent = Some((root, at));
-        doc.obj_mut(root).fields.push(Field { id: at, value: Value::Obj(Slot::Obj(file)) });
+        add_sample_file(&mut doc, name, inside, path, before, at);
     };
     let other = r"K:\Bitwig Studio\Projects\Facebook Garage\multi-samples\Snare 5 Select.multisample";
     sample("Snare 5 Select.multisample", Some(""), other, r"D:\Library\Snare 5 Select.multisample", 0x7f20);

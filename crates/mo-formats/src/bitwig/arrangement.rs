@@ -7,10 +7,9 @@ use std::collections::HashSet;
 
 use super::format::{Document, ObjId, Slot, Value};
 use super::reader::{
-    CLS_BITWIG_DEVICE, CLS_CLIP, CLS_NOTE, CLS_TEMPO, CLS_VST2_PLUGIN, CLS_VST3_PLUGIN, F_DEVICE_CATEGORY,
-    F_DEVICE_NAME, F_DEVICE_PRESET, F_DURATION, F_FILE_PATH, F_GROUP_EFFECT_TRACKS, F_GROUP_TRACKS, F_MASTER_TRACK,
-    F_NOTES, F_PITCH, F_PROJECT_GROUP, F_START, F_TEMPO, F_VELOCITY, bitwig_kind, field_obj, is_instrument_category,
-    track_names,
+    CLS_BITWIG_DEVICE, CLS_CLIP, CLS_NOTE, CLS_TEMPO, CLS_VST2_PLUGIN, CLS_VST3_PLUGIN, F_DEVICE_NAME, F_DEVICE_PRESET,
+    F_DURATION, F_FILE_PATH, F_GROUP_EFFECT_TRACKS, F_GROUP_TRACKS, F_MASTER_TRACK, F_NOTES, F_PITCH, F_PROJECT_GROUP,
+    F_START, F_TEMPO, F_VELOCITY, field_obj, listed_kind, track_names,
 };
 use crate::PluginKind;
 use crate::arrangement::{
@@ -377,8 +376,8 @@ impl PointBudget {
 }
 
 /// What a lane moves, for turning what Bitwig saves into 0 to 1.
-#[derive(Clone, Copy, PartialEq)]
-enum Moved {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Moved {
     /// Real BPM, over Bitwig's own range of 20 to 666.
     Tempo,
     /// The cube root of the level, up to +6 dB (twice the level).
@@ -387,6 +386,19 @@ enum Moved {
     Pan,
     /// A plugin's setting is 0 to 1 already; anything else is spread over what the lane holds.
     Other,
+}
+
+/// What an automation lane moves, from what its target (0x2a3) says: the setting's own ID says it whatever name it's
+/// shown by; one without is told by its names.
+pub(super) fn moved(doc: &Document, target: Option<ObjId>) -> Moved {
+    let text = |field: u32| target.map_or("", |t| doc.obj(t).str(field));
+    let id = target.and_then(|t| field_obj(doc, t, F_TARGET_OBJECT)).map_or("", |s| doc.obj(s).str(F_SETTING_ID));
+    match (id, text(F_TARGET_DEVICE), text(F_TARGET_SETTING)) {
+        ("TEMPO", ..) | ("", "Transport", "Tempo") => Moved::Tempo,
+        ("VOLUME", ..) | ("", "Mixer", "Volume") => Moved::Volume,
+        ("PANORAMA", ..) | ("", "Mixer", "Pan") => Moved::Pan,
+        _ => Moved::Other,
+    }
 }
 
 /// The points in a list (a lane's 0x35ac, or an automation clip's 0x48e) as (beat, value) in time order, and whether
@@ -507,14 +519,7 @@ fn automation_lanes(
         let target = field_obj(doc, lane, F_LANE_TARGET);
         let text = |field: u32| target.map_or("", |t| doc.obj(t).str(field));
         let (device, setting) = (text(F_TARGET_DEVICE), text(F_TARGET_SETTING));
-        // The setting's own ID says what it is whatever name it's shown by; one without is told by its names.
-        let id = target.and_then(|t| field_obj(doc, t, F_TARGET_OBJECT)).map_or("", |s| doc.obj(s).str(F_SETTING_ID));
-        let moved = match (id, device, setting) {
-            ("TEMPO", ..) | ("", "Transport", "Tempo") => Moved::Tempo,
-            ("VOLUME", ..) | ("", "Mixer", "Volume") => Moved::Volume,
-            ("PANORAMA", ..) | ("", "Mixer", "Pan") => Moved::Pan,
-            _ => Moved::Other,
-        };
+        let moved = moved(doc, target);
 
         // The automation clips on the lane, in time order.
         let mut placed: Vec<CurveClip> = Vec::new();
@@ -641,17 +646,17 @@ fn launcher_length(doc: &Document, clip: ObjId) -> Option<f64> {
 
 /// Where a clip starts playing its content and the loop it goes round.
 #[derive(Clone, Copy)]
-struct Timing {
+pub(super) struct Timing {
     /// Where play starts (the start marker), in beats of the content.
-    offset: f64,
-    loop_start: f64,
-    loop_end: f64,
+    pub(super) offset: f64,
+    pub(super) loop_start: f64,
+    pub(super) loop_end: f64,
     /// Whether it loops (and the loop has a length).
-    looping: bool,
+    pub(super) looping: bool,
 }
 
 /// A clip's [`Timing`]: its play range is in the clip's 0x2adb, or before Bitwig 6, its content's 0x98f.
-fn timing(doc: &Document, clip: ObjId) -> Timing {
+pub(super) fn timing(doc: &Document, clip: ObjId) -> Timing {
     let range = if is_old_clip(doc, clip) {
         clip_content(doc, clip).and_then(|o| field_obj(doc, o, F_OLD_PLAY_RANGE))
     } else {
@@ -779,10 +784,10 @@ fn first_device(doc: &Document, track: ObjId) -> String {
             matches!(d.class, CLS_BITWIG_DEVICE | CLS_VST3_PLUGIN | CLS_VST2_PLUGIN) && !d.str(F_DEVICE_NAME).is_empty()
         })
         .collect();
-    let kind = |o: ObjId| bitwig_kind(doc.obj(o).str(F_DEVICE_NAME), doc.obj(o).str(F_DEVICE_CATEGORY));
+    let kind = |o: ObjId| listed_kind(doc.obj(o));
     let device = devices
         .iter()
-        .find(|&&d| kind(d) == PluginKind::Instrument || is_instrument_category(doc.obj(d).str(F_DEVICE_CATEGORY)))
+        .find(|&&d| kind(d) == PluginKind::Instrument)
         .or_else(|| devices.iter().find(|&&d| kind(d) != PluginKind::NoteEffect))
         .or(devices.first());
     let Some(&device) = device else { return String::new() };

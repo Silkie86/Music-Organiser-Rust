@@ -480,6 +480,62 @@ fn remove_with_sides(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A damaged index is put aside under its name and this ([`MidiStore::make_again`]): `midi-index.db.damaged`. Only
+/// one: the one before goes.
+const DAMAGED_END: &str = ".damaged";
+
+/// Whether `name` is a damaged index put aside ([`MidiStore::make_again`]), or SQLite's log of one: the start-up sweep
+/// removes one after a while (rule 28).
+pub fn is_put_aside(name: &str) -> bool {
+    name.strip_prefix(FILE_NAME)
+        .and_then(|rest| rest.strip_prefix(DAMAGED_END))
+        .is_some_and(|end| ["", "-wal", "-journal"].contains(&end))
+}
+
+/// What [`MidiStore::make_again`] did with a damaged index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeAgain {
+    /// Where the damaged one is now.
+    pub aside: PathBuf,
+    /// How many of the kinds and octaves you gave parts were read out of it and kept.
+    pub yours: usize,
+    /// Whether some of those couldn't be read.
+    pub lost: bool,
+}
+
+/// What can still be read of what you said about parts (and when the C# app's corrections were taken in) in the
+/// damaged index at `path`: each table's rows up to where it can't be read.
+#[derive(Default)]
+struct Saved {
+    roles: Vec<(String, Option<i64>)>,
+    octaves: Vec<(String, Option<i64>)>,
+    took_in_old: Option<i64>,
+    lost: bool,
+}
+
+fn save_what_you_said(path: &Path) -> Saved {
+    fn rows(conn: &Connection, sql: &str, into: &mut Vec<(String, Option<i64>)>) -> rusqlite::Result<()> {
+        let mut st = conn.prepare(sql)?;
+        let mut found = st.query([])?;
+        while let Some(row) = found.next()? {
+            into.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(())
+    }
+    let mut saved = Saved::default();
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let read = Connection::open_with_flags(path, flags).and_then(|conn| {
+        conn.busy_timeout(WAIT)?;
+        // Each on its own: one that can't be read doesn't lose the other.
+        let roles = rows(&conn, "SELECT hash, role FROM your_roles", &mut saved.roles);
+        let octaves = rows(&conn, "SELECT hash, octaves FROM your_octaves", &mut saved.octaves);
+        saved.took_in_old = conn.query_row("SELECT value FROM about WHERE name = ?1", [TOOK_IN_OLD], |r| r.get(0)).ok();
+        roles.and(octaves)
+    });
+    saved.lost = read.is_err();
+    saved
+}
+
 /// What [`bring_up_to_date`] did, for the log.
 #[derive(Debug, Default)]
 pub struct BroughtUp {
@@ -774,7 +830,10 @@ fn open_for_writing(path: &Path) -> Result<(MidiStore, Option<(i64, i64)>), Midi
             continue;
         }
         conn.pragma_update(None, "application_id", APPLICATION_ID).map_err(|e| open_error(e.to_string()))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+        // Any temporary work in memory, as for the page's reads: left to itself SQLite writes it to Windows' temp
+        // folder, so keeping what was read failed with "database or disk is full" when drive C: was, though the index
+        // is on another drive (the whole-app review of 19 Dec, MX-1).
+        conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .and_then(|()| conn.execute_batch(TABLES))
             .and_then(|()| conn.execute_batch(INDEXES))
             // Files an older reading marked gone mid-reading (a drive away) are read again once: their stamp goes.
@@ -797,12 +856,63 @@ impl MidiStore {
         library.with_file_name(FILE_NAME)
     }
 
+    /// Where the index at `path` is put aside when it's found damaged ([`MidiStore::make_again`]).
+    pub fn put_aside_path(path: &Path) -> PathBuf {
+        with_ending(path, DAMAGED_END)
+    }
+
     /// Opens the index for writing, making it (and its tables) when it isn't there yet. One of an older layout is
     /// copied into this app's first; if that can't be done just now (another copy of the app has it open), this fails
     /// and the index stays as it was, for the page to read.
     pub fn open(path: &Path) -> Result<MidiStore, MidiError> {
         let _one = BRINGING.lock().unwrap_or_else(PoisonError::into_inner);
         open_for_writing(path).map(|(store, _)| store)
+    }
+
+    /// The index at `path` was found damaged ([`MidiError::is_damaged`]): it's put aside ([`DAMAGED_END`]) and a new one
+    /// made, with what can still be read of what you said about parts. The rest is made again by reading your projects
+    /// and MIDI files again. Before, a damaged index stopped every reading, at every start, for good (the whole-app
+    /// review of 19 Dec, MX-2). Fails, with the index as it was, while something else has it open (Windows).
+    pub fn make_again(path: &Path) -> Result<MadeAgain, MidiError> {
+        let open_error = |why: String| MidiError::Open { path: path.to_owned(), why };
+        let _one = BRINGING.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = save_what_you_said(path);
+        let aside = MidiStore::put_aside_path(path);
+        remove_with_sides(&aside).map_err(&open_error)?;
+        // SQLite's log goes with it, and first: left behind, it would be read into the new one as if it were its own.
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for end in ["-wal", "-journal", ""] {
+            let (from, to) = (with_ending(path, end), with_ending(&aside, end));
+            match fs::rename(&from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    for (from, to) in moved.iter().rev() {
+                        let _ = fs::rename(to, from);
+                    }
+                    return Err(open_error(format!(
+                        "it's damaged, and couldn't be put aside to make it again ({e}): close the app and open it \
+                         again"
+                    )));
+                }
+            }
+        }
+        let _ = fs::remove_file(with_ending(path, "-shm"));
+        // The sweep counts from when it was put aside.
+        let _ = fs::File::options().write(true).open(&aside).and_then(|f| f.set_modified(SystemTime::now()));
+        let (mut store, _) = open_for_writing(path)?;
+        let tx = store.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (hash, role) in &saved.roles {
+            tx.execute("INSERT OR REPLACE INTO your_roles (hash, role) VALUES (?1, ?2)", params![hash, role])?;
+        }
+        for (hash, octaves) in &saved.octaves {
+            tx.execute("INSERT OR REPLACE INTO your_octaves (hash, octaves) VALUES (?1, ?2)", params![hash, octaves])?;
+        }
+        if let Some(at) = saved.took_in_old {
+            tx.execute("INSERT OR REPLACE INTO about (name, value) VALUES (?1, ?2)", params![TOOK_IN_OLD, at])?;
+        }
+        tx.commit()?;
+        Ok(MadeAgain { aside, yours: saved.roles.len() + saved.octaves.len(), lost: saved.lost })
     }
 
     /// Opens the index for reading only, for the page: it must already exist. One of an older layout is read as it is.
@@ -1638,6 +1748,23 @@ pub fn decode_notes(data: &[u8]) -> Vec<NoteEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MX-1 of the 19 Dec review: keeping what was read used Windows' temp folder, so it failed when C: was full.
+    #[test]
+    fn writing_the_index_sorts_in_memory_and_a_full_drive_is_said_plainly() {
+        let dir = PathBuf::from(std::env!("CARGO_MANIFEST_DIR")).join("../../target/mo-midi-memory");
+        let dir = std::env::var_os("CARGO_TARGET_TMPDIR").map_or(dir, PathBuf::from);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("memory-{}.db", std::process::id()));
+        let store = MidiStore::open(&path).unwrap();
+        // 2 is memory.
+        assert_eq!(store.conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(store);
+        remove_with_sides(&path).unwrap();
+        let full = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None);
+        let said = MidiError::from(full).to_string();
+        assert!(said.contains("a drive has no room left") && !said.contains("read"), "{said}");
+    }
 
     #[test]
     fn the_pieces_a_big_index_is_read_in_hold_every_part_once_and_as_many_each() {

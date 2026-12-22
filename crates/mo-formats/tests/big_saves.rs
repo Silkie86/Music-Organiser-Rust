@@ -128,6 +128,18 @@ fn a_big_ableton_set_reads_in_good_time() {
     });
 }
 
+/// The 19 Dec review, AB-1: a clip that loops a sliver of itself looked at every note it holds for each pass: 100,000
+/// passes over 50,000 notes that never play took minutes.
+#[test]
+fn a_tiny_loop_in_a_clip_of_many_notes_reads_in_good_time() {
+    let notes: String = (0..50_000).map(|_| r#"<MidiNoteEvent Time="1" Duration="1" Velocity="90" />"#).collect();
+    let xml = format!(
+        r#"<Ableton><LiveSet><Tracks><MidiTrack Id="1"><DeviceChain><MainSequencer><ClipTimeable><ArrangerAutomation><Events><MidiClip Id="0" Time="0"><CurrentStart Value="0" /><CurrentEnd Value="10" /><Loop><LoopStart Value="0" /><LoopEnd Value="0.0001" /><LoopOn Value="true" /></Loop><Notes><KeyTracks><KeyTrack Id="0"><Notes>{notes}</Notes><MidiKey Value="60" /></KeyTrack></KeyTracks></Notes></MidiClip></Events></ArrangerAutomation></ClipTimeable></MainSequencer></DeviceChain></MidiTrack></Tracks></LiveSet></Ableton>"#
+    );
+    let set = mo_formats::ableton::LiveSet::open(xml.as_bytes()).unwrap();
+    timed("Ableton tiny loop", MOST, || assert_eq!(set.arrangements()[0].note_count(), 0));
+}
+
 /// A Standard MIDI File with `tracks` tracks of `notes` notes each.
 fn big_midi(tracks: usize, notes: usize) -> Vec<u8> {
     let track: Vec<u8> = (0..notes)

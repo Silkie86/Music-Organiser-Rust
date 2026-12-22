@@ -35,6 +35,12 @@ pub const DAW: &str = "Bitwig Studio";
 /// save's samples, and it reads every Bitwig save again once for it (`mo_library::song_writes::to_mend`); raising it
 /// would extract every save's MIDI, presets and curves again for nothing.
 ///
+/// Nor did two changes of the whole-app review of Dec 2026, for the same reason (`to_mend` has the songs library read
+/// every Bitwig save again once more for them): a sample the save plays from another project's folder is listed, though
+/// the project has a file of its own by the same name (ZC#0: another project's `samples\Kick.wav` beside this one's own
+/// wasn't, so Space could offer to bin a sample this song plays), and a listed plugin is what its kind field says it is,
+/// where it has one (ZF#5).
+///
 /// 5 leaves a note muted in a clip out of the clip's notes, as FL Studio's reader does (the whole-app review of 26 Nov,
 /// CX-1): the MIDI page listed and played them, and its key and chord fits counted them.
 pub const VERSION: u32 = 5;
@@ -226,7 +232,7 @@ const EFFECT_CATEGORIES: &[&str] = &[
     "Utility",
 ];
 
-pub(super) fn is_instrument_category(category: &str) -> bool {
+fn is_instrument_category(category: &str) -> bool {
     INSTRUMENT_CATEGORIES.iter().any(|c| c.eq_ignore_ascii_case(category))
 }
 
@@ -356,7 +362,7 @@ fn read_decoded(project: &Project, save: &str, collected: &HashSet<String>, info
             continue;
         }
         if o.class == CLS_BITWIG_DEVICE {
-            let kind = bitwig_kind(name, o.str(F_DEVICE_CATEGORY));
+            let kind = listed_kind(o);
             info.plugins.push(plugin(name, "Bitwig", kind, "Native", ""));
         } else if matches!(o.class, CLS_VST3_PLUGIN | CLS_VST2_PLUGIN) || o.has(F_PLUGIN_STATE) {
             let file = plugin_paths.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or("", |(_, p)| *p);
@@ -365,11 +371,7 @@ fn read_decoded(project: &Project, save: &str, collected: &HashSet<String>, info
                 CLS_VST2_PLUGIN => "VST2",
                 _ => plugins::format_from_path(file),
             };
-            let kind = if is_instrument_category(o.str(F_DEVICE_CATEGORY)) {
-                PluginKind::Instrument
-            } else {
-                PluginKind::Effect
-            };
+            let kind = listed_kind(o);
             info.plugins.push(plugin(name, vendor, kind, format, file));
         }
     }
@@ -392,12 +394,27 @@ fn read_decoded(project: &Project, save: &str, collected: &HashSet<String>, info
     info.hardware.extend(hardware);
 
     // Audio referenced by its full path. Bitwig also keeps where every file it collected into the project folder came
-    // from; the copies are listed in `used_files`, so an original only counts when the project has no copy of it.
-    for f in file_refs() {
-        if !f.is_empty()
-            && textscan::is_audio_path(f)
+    // from; the copies are listed in `used_files`, so an original only counts when the project has no copy of it. That
+    // goes by its name, except where the sample file itself says the project keeps no copy of it ([`kept_outside`]):
+    // that one is always listed, as the file by the same name in the project is another one (this song's own
+    // "Kick-2.wav" beside the "Kick-2.wav" it plays from another project's folder). Hidden by its name, Space didn't
+    // know the other project's sample was in use, and could offer to bin it (the review of Dec 2026, ZC#0). In a save
+    // that doesn't say (one from an older Bitwig, perhaps), one in another project's folder counts: at worst the
+    // project has a copy of it, and that sample is kept for nothing.
+    let played_from_outside: HashSet<ObjId> = ids(doc)
+        .filter(|&o| doc.obj(o).class == CLS_SAMPLE_FILE)
+        .filter_map(|o| {
+            let r = doc.field_obj(o, F_SAMPLE_FILE_REF)?;
+            let outside =
+                kept_outside(doc.obj(o)).unwrap_or_else(|| in_another_project(save, doc.obj(r).str(F_FILE_PATH)));
+            outside.then_some(r)
+        })
+        .collect();
+    for o in ids(doc).filter(|&o| doc.obj(o).class == CLS_FILE_REF) {
+        let f = doc.obj(o).str(F_FILE_PATH);
+        if textscan::is_audio_path(f)
             && paths::is_absolute(f)
-            && !collected.contains(&paths::file_name(f).to_lowercase())
+            && (played_from_outside.contains(&o) || !collected.contains(&paths::file_name(f).to_lowercase()))
         {
             info.samples.push(f.to_owned());
         }
@@ -413,13 +430,9 @@ fn read_decoded(project: &Project, save: &str, collected: &HashSet<String>, info
         if !(plugins::ends_with_ignore_case(p, ".multisample") && paths::is_absolute(p)) {
             continue;
         }
-        let outside = match doc.obj(f).get(F_IN_PROJECT) {
-            Some(Value::Str(t)) => t.as_str().is_empty(),
-            // A save without the field (one from an older Bitwig, perhaps): outside unless the path is in this
-            // project's own multi-samples folder, by the folder's name (the drive may have had another letter then).
-            _ => !in_own_multisamples(save, p),
-        };
-        if outside {
+        // A save without the field (one from an older Bitwig, perhaps): outside unless the path is in this project's
+        // own multi-samples folder, by the folder's name (the drive may have had another letter then).
+        if kept_outside(doc.obj(f)).unwrap_or_else(|| !in_own_multisamples(save, p)) {
             info.samples.push(p.to_owned());
         }
     }
@@ -469,6 +482,16 @@ fn culture_order(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b)).then_with(|| b.cmp(a))
 }
 
+/// Whether a sample file ([`CLS_SAMPLE_FILE`]) says the project keeps no copy of it: its place in the project (0xd3a) is
+/// empty, or a full path (that field only ever names a place inside the project's folder, so a full path says nothing
+/// is there). None when the save doesn't have the field, so it can't be told.
+fn kept_outside(file: &Object) -> Option<bool> {
+    match file.get(F_IN_PROJECT) {
+        Some(Value::Str(place)) => Some(place.as_str().is_empty() || paths::is_absolute(place.as_str())),
+        _ => None,
+    }
+}
+
 /// Where a save says each file it keeps in its own folder was copied from: for each sample file ([`CLS_SAMPLE_FILE`])
 /// with a place inside the project's folder (0xd3a, "samples/Air Trumpets-2.wav"), that place and the full path in its
 /// file reference (0xd3b), which Bitwig keeps pointing at the file it copied ("C:\ProgramData\Loopmasters\Khords\…
@@ -489,24 +512,39 @@ pub fn copied_from(doc: &Document) -> Vec<(String, String)> {
     found
 }
 
-/// Whether a multisample's full path is in the project's own `multi-samples` folder, by the project folder's name (the
-/// save's own folder, or the one above Bitwig's `auto-backups`): the drive may have had another letter then. `save` is
-/// the save's full path, with either separator.
+/// Whether a multisample's full path is in the project's own `multi-samples` folder. `save` is the save's full path,
+/// with either separator.
 fn in_own_multisamples(save: &str, path: &str) -> bool {
-    let mut folders = path.rsplit(['/', '\\']).skip(1);
-    let (Some(multi), Some(project)) = (folders.next(), folders.next()) else { return false };
+    kept_in(path, &["multi-samples"]).is_some_and(|project| is_own_folder(save, project))
+}
+
+/// Whether a full path is in a folder another project keeps its files in ("…\Other Song\samples\Kick.wav").
+fn in_another_project(save: &str, path: &str) -> bool {
+    paths::is_absolute(path) && kept_in(path, &PROJECT_FOLDERS).is_some_and(|project| !is_own_folder(save, project))
+}
+
+/// The name of the project folder a file is kept in, when it's straight in one of these folders of it.
+fn kept_in<'a>(path: &'a str, folders: &[&str]) -> Option<&'a str> {
+    let mut above = path.rsplit(['/', '\\']).skip(1);
+    let (inside, project) = (above.next()?, above.next()?);
+    folders.iter().any(|f| f.eq_ignore_ascii_case(inside)).then_some(project)
+}
+
+/// Whether a project folder of this name is the save's own (the one it's in, or the one above Bitwig's `auto-backups`).
+/// Only the name is compared: the drive may have had another letter then.
+fn is_own_folder(save: &str, project: &str) -> bool {
     let mut above = save.rsplit(['/', '\\']).skip(1);
     let own = match above.next() {
         Some(n) if n.eq_ignore_ascii_case("auto-backups") => above.next(),
         n => n,
     };
-    multi.eq_ignore_ascii_case("multi-samples") && own.is_some_and(|o| o.to_lowercase() == project.to_lowercase())
+    own.is_some_and(|o| o.to_lowercase() == project.to_lowercase())
 }
 
 /// The names a file collected into the project can have had before: its own, and its name without each "-2" style
 /// ending Bitwig adds when the name is taken ("Snare.wav" collected as "Snare-2.wav"). Only the copy's endings are
 /// taken off, so collecting "Kick-01.wav" doesn't hide an original "Kick-02.wav".
-fn collected_names(copy: &str) -> Vec<String> {
+pub fn collected_names(copy: &str) -> Vec<String> {
     let name = paths::file_name(copy);
     let ext = paths::extension(name);
     let mut stem = &name[..name.len() - ext.len()];
@@ -542,9 +580,8 @@ pub fn saved_kind(device: &Object) -> PluginKind {
 }
 
 /// What a device's category says it is, only where it says so plainly: an instrument's, "Note FX", or an effect's
-/// ([`EFFECT_CATEGORIES`]). `Unknown` for any other (a category a plugin names itself), rather than a guess: the
-/// project's plugin list ([`bitwig_kind`]) calls any other an effect, which would file a synth with a category of its
-/// own under the effects.
+/// ([`EFFECT_CATEGORIES`]). `Unknown` for any other (a category a plugin names itself), rather than a guess: only
+/// [`listed_kind`], which must say something, calls any other an effect.
 pub fn category_kind(device: &Object) -> PluginKind {
     let category = device.str(F_DEVICE_CATEGORY).trim();
     if category.is_empty() {
@@ -560,7 +597,22 @@ pub fn category_kind(device: &Object) -> PluginKind {
     }
 }
 
-pub(super) fn bitwig_kind(name: &str, category: &str) -> PluginKind {
+/// What a device is, where something must be said (a project's plugin list, and which device plays a track): its kind
+/// field ([`saved_kind`]), else what its category says (or the name of one of Bitwig's own), else an effect. The kind
+/// field comes first because a plugin names its own category: a synth filed under "Generator" was listed as an effect
+/// (the whole-app review of Dec 2026, ZF#5).
+pub(super) fn listed_kind(device: &Object) -> PluginKind {
+    match saved_kind(device) {
+        PluginKind::Unknown if device.class == CLS_BITWIG_DEVICE => {
+            bitwig_kind(device.str(F_DEVICE_NAME), device.str(F_DEVICE_CATEGORY))
+        }
+        PluginKind::Unknown if is_instrument_category(device.str(F_DEVICE_CATEGORY)) => PluginKind::Instrument,
+        PluginKind::Unknown => PluginKind::Effect,
+        kind => kind,
+    }
+}
+
+fn bitwig_kind(name: &str, category: &str) -> PluginKind {
     if INSTRUMENTS.contains(&name) || is_instrument_category(category) {
         PluginKind::Instrument
     } else if NOTE_EFFECTS.contains(&name) || category.eq_ignore_ascii_case("Note FX") {
@@ -604,10 +656,6 @@ fn body_tracks(doc: &Document) -> (TrackTree<ObjId>, Option<ObjId>) {
     (tree, field_obj(doc, project, F_MASTER_TRACK))
 }
 
-/// The project's mixer for its shape ([`crate::shape`]): each track's effects (a group's own count too, as it's mixed
-/// like a track), the effect (send) tracks, and the master's effects, each in the order the file has them. A device in
-/// a chain or layer inside a track counts for that track. Instruments and note effects are left out, and so is a
-/// deactivated track, with all on it: no sound goes through it.
 /// Each automated setting's values in a save from before Bitwig 6, which keeps them on the track itself: its old
 /// timeline (0x15d) lists one curve (class 0x122) a setting in 0x239, with 0x4cc what it moves and 0x48e.0x21f its
 /// points, 0x28f each one's value (0x12e on or off for an on/off setting) (found on Solomon's Bitwig 4.3 to 5.3 saves, 27 Nov 2026; Bitwig 6 has lanes in
@@ -633,10 +681,21 @@ pub(crate) fn old_automation(doc: &Document) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The project's mixer for its shape ([`crate::shape`]): each track's effects (a group's own count too, as it's mixed
+/// like a track), the effect (send) tracks, and the master's effects, each in the order the file has them. A device in
+/// a chain or layer inside a track counts for that track. Instruments and note effects are left out, and so is a
+/// deactivated track, with all on it, and every track in a deactivated group: no sound goes through it.
 pub(crate) fn chains(doc: &Document) -> crate::shape::Chains {
     let (body, master) = body_tracks(doc);
-    let active: Vec<ObjId> =
-        body.tracks.iter().copied().filter(|&t| !super::arrangement::switched_off(doc, t).0).collect();
+    // Each group comes before the tracks in it, so what's off is passed down as they're met.
+    let mut off: HashSet<ObjId> = HashSet::new();
+    for &t in &body.tracks {
+        if off.contains(&t) || super::arrangement::switched_off(doc, t).0 {
+            off.insert(t);
+            off.extend(doc.field_list(t, F_GROUP_TRACKS));
+        }
+    }
+    let active: Vec<ObjId> = body.tracks.iter().copied().filter(|t| !off.contains(t)).collect();
     let at: HashMap<ObjId, usize> = active.iter().enumerate().map(|(i, &t)| (t, i)).collect();
     let sends: HashSet<ObjId> = body.effect_tracks.iter().copied().collect();
     let all: HashSet<ObjId> = body.tracks.iter().chain(&body.effect_tracks).chain(&master).copied().collect();
@@ -981,10 +1040,14 @@ fn text_scan(
                 info.samples.push(p.to_owned());
             }
             if textscan::is_audio_path(s) {
-                // As in a full read, an original that was collected into the project counts once, as its copy.
+                // As in a full read, an original that was collected into the project counts once, as its copy; but one
+                // in another project's folder may be played from there, which can't be told here, so it counts too.
                 if let Some(p) = scanned_path(s) {
                     let original = paths::is_absolute(p);
-                    if !(original && collected.is_some_and(|c| c.contains(&paths::file_name(p).to_lowercase()))) {
+                    if !original
+                        || in_another_project(save, p)
+                        || !collected.is_some_and(|c| c.contains(&paths::file_name(p).to_lowercase()))
+                    {
                         info.samples.push(if original { p.to_owned() } else { paths::full_path(dir, p) });
                     }
                 }

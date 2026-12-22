@@ -58,6 +58,7 @@ use mo_sounds::compact::{self, PageRead};
 use mo_sounds::index::{Gathered, SoundIndex};
 use mo_sounds::liking::{LIKED_WEIGHTS_KEY, LikedWeights};
 use mo_sounds::rediscover::{self, FolderUse};
+use mo_sounds::scan::HearAgain;
 use mo_sounds::usage::{self, Usage};
 use mo_sounds::{Sound, SoundsDb, SoundsError};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
@@ -108,6 +109,8 @@ struct Page {
     played: Arc<Vec<(usize, NaiveDateTime)>>,
     /// What History shows: the sounds played that the filters let through (the year strip's years aside).
     history: Vec<(usize, NaiveDateTime)>,
+    /// How far the scan filling an empty library is ([`Step::Listening`]); none while none does.
+    listening: Option<(usize, usize)>,
     /// A sound was played while History was on show: what was played as History lists it until you come back to it
     /// (the sound you played stays under your pointer; [`did::take`]).
     history_behind: Option<Arc<Vec<(usize, NaiveDateTime)>>>,
@@ -253,6 +256,7 @@ impl Default for Page {
             years: Vec::new(),
             played: Arc::default(),
             history: Vec::new(),
+            listening: None,
             history_behind: None,
             noted: Vec::new(),
             said: Vec::new(),
@@ -327,8 +331,12 @@ impl Page {
     fn pick_view(&mut self, v: i32) {
         self.view = v;
         self.chose_view = true;
-        // Plays from History while it showed: listed now.
-        if v == HISTORY && self.history_behind.take().is_some() {
+        self.catch_up_history();
+    }
+
+    /// History came on show, by its view or by its page: what was played while it showed is listed now.
+    fn catch_up_history(&mut self) {
+        if self.view == HISTORY && self.history_behind.take().is_some() {
             self.history = self.list.played(&self.played, &self.filters);
         }
     }
@@ -838,10 +846,37 @@ pub fn wanted() {
     }
 }
 
+/// The page came on show, from another page. A mouse button held on the galaxy as it went is let go, and History, when
+/// it's the view, lists what was played meanwhile, with the times as they are today.
+pub fn came_on_show(app: &AppWindow) {
+    galaxy::let_go(app);
+    let history = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.catch_up_history();
+        p.view == HISTORY
+    });
+    if history {
+        show_lists(app);
+    }
+}
+
 /// What every view says in the list's place when the sound library has no sounds in it (made, but nothing scanned
 /// into it yet): the words Rediscover has for it (`rediscover::why_nothing`). The page scans the sample folders at
 /// each start, and again when one is added in Settings ([`scans`]).
 const NO_SOUNDS: (&str, &str) = ("No sounds yet", "Add your sample folders in Settings and let the scan finish.");
+
+/// What stands in the list's place while the first scan goes ([`Step::Listening`]: `done` of `of` files listened to)
+/// and no sound is in yet: a tester who has just added a folder was told to add one, for minutes.
+fn listening_words((done, of): (usize, usize)) -> (&'static str, String) {
+    if of == 0 {
+        ("Looking for your sounds…", String::new())
+    } else {
+        (
+            "Listening to your sounds…",
+            format!("{} of {}. They show here as they come in.", thousands(done), thousands(of)),
+        )
+    }
+}
 
 /// While the sounds are read, every view shows one word in the list's place: not "No sounds match" (nothing is
 /// filtered out yet), and not the galaxy's own word on top of it (Solomon's F12 note, 2026-11-02 04:25). Said once,
@@ -879,6 +914,9 @@ enum Step {
     Refreshed(Refreshed),
     /// Where the galaxy's saved maps are read from now: `sounds.db`, as the copy damaged couldn't be made again.
     Source(PathBuf),
+    /// With no sounds in the library yet, a scan is at work: how many of how many files it has listened to (of none
+    /// while it still looks through the folders). `None` once it's over.
+    Listening(Option<(usize, usize)>),
 }
 
 fn arrive(app: &AppWindow, step: Step) {
@@ -892,6 +930,17 @@ fn arrive(app: &AppWindow, step: Step) {
         Step::NoIndex(why) => index_failed(app, why),
         Step::Refreshed(refreshed) => brought_up_to_date(app, refreshed),
         Step::Source(source) => PAGE.with(|p| p.borrow_mut().galaxy.db = Some(source)),
+        Step::Listening(scan) => {
+            let empty = PAGE.with(|p| {
+                let mut p = p.borrow_mut();
+                p.listening = scan;
+                p.list.is_empty()
+            });
+            // With sounds in, what's in the list's place is for the list to say, once it's worked out ([`listed`]).
+            if empty {
+                show_empty(app);
+            }
+        }
     }
 }
 
@@ -1383,8 +1432,8 @@ const TRIPPED_PRINTS: &str = "reading them stopped on something the app didn't e
 /// (stage 2 of "the sound library grows again", review finding X1-own1), once the page has its sounds: the page takes
 /// them again when anything changed ([`take_again`]). A card shows while sounds are listened to. Nothing when the
 /// sounds on show aren't from the app's own library (it's made from `sounds.db` first), or there are no sample
-/// folders. Whether the library changed. With `noter`, what's done with sounds isn't written while they're read again
-/// ([`Noter::hold`]).
+/// folders. Whether the library changed, and the sounds to listen to again now the page has the new ones
+/// ([`hear_again`]). With `noter`, what's done with sounds isn't written while they're read again ([`Noter::hold`]).
 fn scan_for_sounds(
     sounds_db: &Path,
     library_db: &Path,
@@ -1392,7 +1441,7 @@ fn scan_for_sounds(
     on_show: &mut OnShow,
     noter: Option<&Noter>,
     send: &impl Fn(Step),
-) -> bool {
+) -> (bool, Vec<HearAgain>) {
     #[cfg(test)]
     if TRIPS
         .lock()
@@ -1403,37 +1452,53 @@ fn scan_for_sounds(
     let copy = compact::copy_of(sounds_db);
     // No song library, no sample folders: nothing to say.
     if !library_db.exists() {
-        return false;
+        return (false, Vec::new());
     }
     let folders = match mo_library::Library::open_read_only(library_db).and_then(|l| l.list_setting("sample_folders")) {
         Ok(folders) => folders,
         Err(e) => {
             log::warning("Sounds", &format!("Couldn't read your sample folders, so they weren't scanned: {e}"));
-            return false;
+            return (false, Vec::new());
         }
     };
     // The folder tree starts at them, whichever library is on show.
     tree::tops_read(&folders);
     if on_show.source != copy {
-        return false;
+        return (false, Vec::new());
     }
     let job: RefCell<Option<Job>> = RefCell::new(None);
+    // The first scan, with no sound in the library yet: the page says how far it is, and takes what it has kept so
+    // far every now and then. Any other brings its new sounds at its end, all at once.
+    let first = on_show.list.is_empty() && !folders.is_empty();
+    if first {
+        send(Step::Listening(Some((0, 0))));
+    }
+    let taken = RefCell::new((on_show, None::<Instant>));
     let scanned = mo_app::sound_scan::scan(sounds_db, &folders, &|done, of| {
-        let mut job = job.borrow_mut();
-        let job =
-            job.get_or_insert_with(|| cards.start("Listening to your sounds", "Sounds works as usual meanwhile."));
-        job.progress(done as f32 / of.max(1) as f32, Some(&format!("{} of {}", thousands(done), thousands(of))));
+        job.borrow_mut()
+            .get_or_insert_with(|| cards.start("Listening to your sounds", "Sounds works as usual meanwhile."))
+            .progress(done as f32 / of.max(1) as f32, Some(&format!("{} of {}", thousands(done), thousands(of))));
+        if first {
+            send(Step::Listening(Some((done, of))));
+            let (on_show, last) = &mut *taken.borrow_mut();
+            // (All of them listened to, the end is next.)
+            if done < of && takes_now(done, last.map(|at| at.elapsed())) {
+                take_kept(&copy, |_| PrintsAgain::CameWith, on_show, noter, send);
+                *last = Some(Instant::now());
+            }
+        }
     });
+    let (on_show, _) = taken.into_inner();
     let job = job.into_inner();
     let scanned = match scanned {
         Ok(Some(scanned)) => scanned,
-        Ok(None) => return false,
+        Ok(None) => return (false, Vec::new()),
         Err(e) => {
             log::warning("Sounds", &format!("Couldn't scan your sample folders: {e}"));
             if let Some(job) = job {
                 job.failed_as("Couldn't keep your new sounds", &e);
             }
-            return false;
+            return (false, Vec::new());
         }
     };
     let line = mo_app::sound_scan::scanned_line(&scanned);
@@ -1451,55 +1516,118 @@ fn scan_for_sounds(
             job.done_as(&title, &detail);
         }
     }
-    if scanned.not_forgotten > 0 {
-        cards.notice("Some sounds look gone", &mo_app::sound_scan::not_forgotten_line(&scanned));
+    if let Some(line) = mo_app::sound_scan::looks_gone_line(&scanned) {
+        cards.notice("Some sounds look gone", &line);
     }
-    if !scanned.kept.any() {
-        return false;
+    let kept = scanned.kept;
+    if kept.any() {
+        count_again(library_db, on_show);
+        let listened = &scanned.listened;
+        take_kept(&copy, |sounds| prints_after(listened, kept.forgotten > 0, sounds), on_show, noter, send);
     }
-    // The first new sound the scan numbered, now there may be one: CLAP's count leaves it out.
-    on_show.new_since = compact::grow::new_since(&copy);
-    let now = Local::now().naive_local();
-    // How your songs use samples, let go while the page waited for this scan ([`scans`]): counted again, as they are.
+    (kept.any(), scanned.to_hear)
+}
+
+/// Listens again to the sounds the app hears better now than when they were listened to (`to_hear`), once the page has a
+/// scan's new ones, with a card of its own; the page takes them at the end. It stops when `stop` says so (Settings asks
+/// for a scan: a folder added shows its sounds before the rest of these), and the next scan has what's left.
+fn hear_again(
+    (sounds_db, library_db): (&Path, &Path),
+    to_hear: &[HearAgain],
+    cards: &Feed,
+    on_show: &mut OnShow,
+    noter: Option<&Noter>,
+    send: &impl Fn(Step),
+    stop: &dyn Fn() -> bool,
+) {
+    let job = cards.start("Listening to some sounds again", "The app hears them better now. Sounds works as usual.");
+    let progress = |done: usize, of: usize| {
+        job.progress(done as f32 / of.max(1) as f32, Some(&format!("{} of {}", thousands(done), thousands(of))));
+    };
+    let heard = mo_app::sound_scan::hear_again(sounds_db, to_hear, &progress, stop);
+    let line = mo_app::sound_scan::heard_again_line(&heard);
+    let (title, detail) = mo_app::sound_scan::heard_again_card(&heard);
+    if heard.stopped.is_some() {
+        log::warning("Sounds", &line);
+        job.failed_as(&title, &detail);
+    } else {
+        log::info("Sounds", &line);
+        job.done_as(&title, &detail);
+    }
+    if !heard.listened.is_empty() {
+        count_again(library_db, on_show);
+        let copy = compact::copy_of(sounds_db);
+        take_kept(&copy, |sounds| prints_after(&heard.listened, false, sounds), on_show, noter, send);
+    }
+}
+
+/// Counts how your songs use samples again, as they are now, when that was let go while the page waited for a scan
+/// ([`scans`]).
+fn count_again(library_db: &Path, on_show: &mut OnShow) {
     if on_show.recount && on_show.uses.is_none() {
         on_show.uses = match mo_library::Library::open_read_only(library_db) {
-            Ok(lib) => uses_in(&lib, now, on_show.rules),
+            Ok(lib) => uses_in(&lib, Local::now().naive_local(), on_show.rules),
             Err(e) => {
                 log::warning("Sounds", &format!("Couldn't read the song library for how sounds are used: {e}"));
                 None
             }
         };
     }
+}
+
+/// How many files the first scan listens to before the page takes what it has kept: some screens of tiles, a few
+/// seconds in.
+const FIRST_TAKEN: usize = 200;
+
+/// How long until it takes them again: all of them are read each time.
+const TAKEN_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the page takes what the first scan has kept so far, `done` files listened to and `since` it last did.
+fn takes_now(done: usize, since: Option<Duration>) -> bool {
+    since.map_or(done >= FIRST_TAKEN, |since| since >= TAKEN_EVERY)
+}
+
+/// The page takes the sounds a scan has kept in the app's own library (`copy`), with the fingerprints `prints` says
+/// for them.
+fn take_kept(
+    copy: &Path,
+    prints: impl FnOnce(&[Sound]) -> PrintsAgain,
+    on_show: &mut OnShow,
+    noter: Option<&Noter>,
+    send: &impl Fn(Step),
+) {
+    // The first new sound the scan numbered, now there may be one: CLAP's count leaves it out.
+    on_show.new_since = compact::grow::new_since(copy);
     // Held off only while the sounds and what was played are read again ([`take_again`]), not while their
     // fingerprints are (review SN-2).
     let held = noter.map(Noter::hold);
-    match SoundsDb::open_read_only(&copy).and_then(|db| Ok((db.all(now)?, db))) {
+    match SoundsDb::open_read_only(copy).and_then(|db| Ok((db.all(Local::now().naive_local())?, db))) {
         Ok((sounds, db)) => {
-            let prints = prints_after(&scanned, &sounds);
+            let prints = prints(&sounds);
             take_again(sounds, Ok(db), prints, on_show, held, send);
         }
         Err(e) => log::warning("Sounds", &format!("Couldn't read the sounds again once the scan kept them: {e}")),
     }
-    true
 }
 
 /// Which fingerprints are read again once a scan kept sounds (`sounds`, read again): only those of the sounds it
-/// listened to, new and changed, not every one (review finding S-5). Moved ones bring none, so none are read unless
-/// the count that says whether CLAP has heard enough changed; gone ones are taken out of the index. By path, letter
-/// case aside, as SQLite finds them.
-fn prints_after(scanned: &mo_app::sound_scan::Scanned, sounds: &[Sound]) -> PrintsAgain {
-    if scanned.listened.is_empty() && scanned.kept.forgotten == 0 {
+/// `listened` to, new and changed, not every one (review finding S-5). Moved ones bring none, so none are read unless
+/// the count that says whether CLAP has heard enough changed; gone ones (when it `forgot` some) are taken out of the
+/// index. By path, letter case aside, as SQLite finds them.
+fn prints_after(listened: &[String], forgot: bool, sounds: &[Sound]) -> PrintsAgain {
+    if listened.is_empty() && !forgot {
         return PrintsAgain::IfCountChanged;
     }
-    let listened: HashSet<String> = scanned.listened.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let listened: HashSet<String> = listened.iter().map(|p| p.to_ascii_lowercase()).collect();
     PrintsAgain::These(
         sounds.iter().filter(|s| listened.contains(&s.path.to_ascii_lowercase())).map(|s| s.id).collect(),
     )
 }
 
 /// Makes the library's backup copy as it's due ([`back_up`]), then scans the sample folders and the page takes what
-/// changed ([`scan_for_sounds`]): once at start, then each time Settings asks ([`sample_folders_changed`]), until the
-/// app closes. Asks already in when a scan starts are for the folders it reads, so one scan does them all.
+/// changed ([`scan_for_sounds`]), and those the app hears better now are listened to again ([`hear_again`]): once at
+/// start, then each time Settings asks ([`sample_folders_changed`]), until the app closes. Asks already in when a scan
+/// starts are for the folders it reads, so one scan does them all.
 ///
 /// The backup copy comes first, so a library found damaged is mended before the scan writes into it, and a start makes
 /// one at most (review finding S-5). It's made when the library changed by more than plays, your say (favourites,
@@ -1531,16 +1659,35 @@ fn scans(
     let (mut mend, mut made) = (start.mend, start.made);
     loop {
         while asked.try_recv().is_ok() {}
+        let first = on_show.list.is_empty();
         let kept = background::guarded(|| scan_for_sounds(sounds_db, library_db, cards, on_show, noter, send));
-        if kept.unwrap_or(false) && !made {
+        // However it ended.
+        if first {
+            send(Step::Listening(None));
+        }
+        let (kept, to_hear) = kept.unwrap_or_default();
+        if kept && !made {
             mend &= backed_up(When::Now, mend, on_show).mend;
         }
         made = false;
+        // Then the ones the app hears better now, however long that takes: Settings' ask comes first.
+        let again = Cell::new(false);
+        let stop = || {
+            again.set(again.get() || asked.try_recv().is_ok());
+            again.get()
+        };
+        if !to_hear.is_empty() {
+            let dbs = (sounds_db, library_db);
+            let _ = background::guarded(|| hear_again(dbs, &to_hear, cards, on_show, noter, send, &stop));
+        }
         // Not kept while it waits, which may be all the time the app is open: how your songs use samples is read again
         // by the next scan that keeps sounds (your songs may have changed by then too).
         on_show.recount |= on_show.uses.take().is_some();
         if !own {
             return;
+        }
+        if again.get() {
+            continue;
         }
         loop {
             match asked.recv_timeout(BACKUP_LOOK_EVERY) {
@@ -2461,6 +2608,10 @@ fn brought_up_to_date(app: &AppWindow, r: Refreshed) {
     if after.gone.picked {
         data.set_panel_shown(false);
         data.set_alike(ModelRc::default());
+        // The Edit strip and the part picked were that sound's: left up, the strip's edit of a sound that's gone went
+        // on playing and dragging nothing (its edits are kept, should it come back).
+        part::forget();
+        edit_strip::close(app);
     } else if let Some(at) = after.picked {
         PAGE.with(|p| {
             let p = p.borrow();
@@ -3030,6 +3181,8 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
     data.on_pick_view(move |v| {
         let Some(app) = weak.upgrade() else { return };
         PAGE.with(|p| p.borrow_mut().pick_view(v));
+        // (Picked by its key, a mouse button may still be held on the galaxy.)
+        galaxy::let_go(&app);
         keep_view(v);
         show_lists(&app);
         bring_picked_into_view(&app);
@@ -3319,7 +3472,8 @@ struct RediscoverAnswer {
 impl RediscoverAsk {
     /// Scoring every unused sound takes a while on a big library: it's spread over the low-priority pool's threads.
     /// The sounds in folders hidden on the folder tree are left out before digging, so the count is made up from the
-    /// others and the forgotten folders' places go to folders that show (the whole-app review of 26 Nov, ST-1).
+    /// others and the forgotten folders' places go to folders that show (the whole-app review of 26 Nov, ST-1). So are
+    /// copies ([`SoundList::copy_not_rediscovered`]).
     fn answer(self) -> RediscoverAnswer {
         let empty = HashMap::new();
         let usage = self.list.usage_map().unwrap_or(&empty);
@@ -3329,7 +3483,8 @@ impl RediscoverAsk {
         let left_out = |i: usize| hidden.as_ref().is_some_and(|h| h(i));
         let o = &self.options;
         background::on_pool(|| {
-            let suggested = rediscover::suggest(sounds, usage, &self.index, o, left_out);
+            let copy = |i: usize| self.list.copy_not_rediscovered(i, o.max_uses, &left_out);
+            let suggested = rediscover::suggest(sounds, usage, &self.index, o, |i| left_out(i) || copy(i));
             let likes = suggested.iter().filter_map(|s| Some((s.id, s.like?))).collect();
             let found: Vec<(usize, String)> =
                 suggested.into_iter().filter_map(|s| self.places.get(&s.id).map(|&i| (i, s.reason))).collect();
@@ -3818,31 +3973,37 @@ fn listed(app: &AppWindow, id: u64, new: Listed) {
         PAGE.with(|p| tree::show(app, &p.borrow()));
         show_years(app);
         show_lists(app);
-        // Once the sounds are read, the list (or "No sounds match") takes the place of the word saying so. A library
-        // with no sounds in it says so on every view instead, as the word did.
-        let (read, none, waiting) = PAGE.with(|p| {
-            let p = p.borrow();
-            // Only the first few are in, and none of them on this view: more may be, once the rest arrive. (Kits
-            // lists kits, not sounds.)
-            (p.read, p.list.is_empty(), p.partial.is_some() && p.view != KITS && p.entries() == 0)
-        });
-        if read {
-            let (title, text) = if none {
-                NO_SOUNDS
-            } else if waiting {
-                (READING, "")
-            } else {
-                ("", "")
-            };
-            let data = app.global::<SoundsData>();
-            data.set_empty_title(title.into());
-            data.set_empty_text(text.into());
-        }
+        show_empty(app);
         // The filters dim the stars they leave out.
         galaxy::draw(app);
         if let Some(at) = PAGE.with(|p| p.borrow_mut().to_pick.take()) {
             pick(app, at);
         }
+    }
+}
+
+/// Once the sounds are read, the list (or "No sounds match") takes the place of the word saying so. A library with no
+/// sounds in it says so on every view instead, as the word did, or how far the scan filling it is.
+fn show_empty(app: &AppWindow) {
+    let words = PAGE.with(|p| {
+        let p = p.borrow();
+        if !p.read {
+            return None;
+        }
+        Some(if p.list.is_empty() {
+            p.listening.map_or_else(|| (NO_SOUNDS.0, NO_SOUNDS.1.to_owned()), listening_words)
+        } else if p.partial.is_some() && p.view != KITS && p.entries() == 0 {
+            // Only the first few are in, and none of them on this view: more may be, once the rest arrive. (Kits
+            // lists kits, not sounds.)
+            (READING, String::new())
+        } else {
+            ("", String::new())
+        })
+    });
+    if let Some((title, text)) = words {
+        let data = app.global::<SoundsData>();
+        data.set_empty_title(title.into());
+        data.set_empty_text(text.into());
     }
 }
 
@@ -4050,6 +4211,7 @@ fn show_lists(app: &AppWindow) {
         let p = p.borrow();
         data.set_view(p.view);
         data.set_shown(p.entries() as i32);
+        data.set_nothing_played(p.view == HISTORY && p.played.is_empty());
         let total = p.list.len();
         let summary = if let Some(all) = p.partial {
             format!("Reading the rest of your {} sounds…", thousands(all))
@@ -4594,7 +4756,12 @@ fn play_in_memory(app: &AppWindow, at: usize, sound: Arc<mo_audio::AudioData>, f
     });
     playing_changed(app);
     if !here {
-        player().play(sound, ask.to_string(), from);
+        // The player itself ends a part, to the sample: the page's ticker only looks every 40 ms, and the start of
+        // the next hit was heard by then (19 Dec, ES-2).
+        match till {
+            Some(till) => player().play_part(sound, ask.to_string(), from, till),
+            None => player().play(sound, ask.to_string(), from),
+        }
     }
 }
 
@@ -5277,7 +5444,7 @@ mod tests {
         path
     }
 
-    fn sound(id: i64, path: &str) -> Sound {
+    pub(super) fn sound(id: i64, path: &str) -> Sound {
         Sound {
             id,
             path: path.into(),
@@ -5407,6 +5574,8 @@ mod tests {
                 )
             }
             Step::Source(source) => format!("the rest from {}", source.display()),
+            Step::Listening(Some((done, of))) => format!("listening: {done} of {of}"),
+            Step::Listening(None) => "done listening".to_owned(),
         }
     }
 
@@ -5454,7 +5623,7 @@ mod tests {
                 steps.push(said(step));
             }
         };
-        assert!(scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &send));
+        assert!(scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &send).0);
         let got = steps.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
         assert_eq!(got, ["again: other sounds, 7 sounds, 0 plays, used: true", "7 fingerprints"]);
         assert_eq!(on_show.list.len(), 7);
@@ -5462,7 +5631,7 @@ mod tests {
         assert_eq!((on_show.new_since, on_show.analysed), (Some(6), 0));
         assert_eq!(cards_said(&cards), ["Found 2 new sounds: They're in your sound library now."]);
         // Nothing new: nothing kept, nothing sent.
-        assert!(!scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &send));
+        assert!(!scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &send).0);
         assert!(steps.lock().map(|s| s.is_empty()).unwrap_or_default());
     }
 
@@ -5507,7 +5676,18 @@ mod tests {
         drop(asks);
         scans(&sounds_db, &library_db, &cards, &mut on_show, None, &send, &asked);
         let got = steps.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
-        assert_eq!(got.get(1).map(String::as_str), Some("1 fingerprints"), "{got:?}");
+        // The page hears how far the scan is all along, as it has nothing else to show.
+        assert_eq!(
+            got,
+            [
+                "listening: 0 of 0",
+                "listening: 0 of 1",
+                "listening: 1 of 1",
+                "again: other sounds, 1 sounds, 0 plays, used: true",
+                "1 fingerprints",
+                "done listening"
+            ]
+        );
         assert_eq!(on_show.list.len(), 1);
         let backup = compact::backup::backup_of(&copy);
         let sounds_in = |db: &Path| {
@@ -5522,6 +5702,106 @@ mod tests {
         assert_eq!(sounds_in(&backup), Some(1));
         let looked = back_up(&sounds_db, compact::backup::When::Daily, true, &cards, Some(&mut on_show), None, &send);
         assert_eq!(looked, Backup { made: false, mend: true, mended: false });
+    }
+
+    /// The first scan of a big sample folder shows its sounds as they come in, not only once it's done (ZX-3 of
+    /// 22 Dec 2026: a tester was told to add a folder all that time).
+    #[test]
+    fn the_first_scan_shows_its_sounds_as_they_come_in() {
+        assert!(!takes_now(FIRST_TAKEN - 1, None) && takes_now(FIRST_TAKEN, None));
+        assert!(!takes_now(FIRST_TAKEN * 9, Some(TAKEN_EVERY / 2)) && takes_now(0, Some(TAKEN_EVERY)));
+        assert_eq!(listening_words((0, 0)).1, "");
+        assert!(listening_words((1200, 40_000)).1.starts_with("1,200 of 40,000"));
+        let dir = std::env::temp_dir().join("mo-ui-sounds-test").join("first-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let sounds_db = dir.join("sounds.db");
+        // The build's own fixtures folder, under a fixed name, as above.
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/mo-ui-sound-scan-first/Samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        assert!(std::fs::create_dir_all(samples.join("Pack")).is_ok());
+        let files = FIRST_TAKEN + 100;
+        for n in 0..files {
+            let wave: Vec<f32> = (0..441).map(|i| ((i * (n + 1)) as f32 * 0.001).sin()).collect();
+            assert!(
+                mo_audio::write_wav(&samples.join("Pack").join(format!("Hit {n}.wav")), &[wave], 44_100, 16).is_ok()
+            );
+        }
+        let folders = format!("[\"{}\"]", samples.to_string_lossy().replace('\\', "\\\\"));
+        let library_db = song_library("first-scan-songs.db", &[("sample_folders", &folders)]);
+        let cards = Feed::default();
+        let Some(mut on_show) = read_all(&sounds_db, &library_db, Some(cards.clone()), None, None, |_| {}) else {
+            panic!("no sounds read")
+        };
+        let lists = std::sync::Mutex::new(Vec::new());
+        let send = |step: Step| {
+            if let (Ok(mut lists), Step::Refreshed(r)) = (lists.lock(), step) {
+                lists.push((r.was.len(), r.library.list.len()));
+            }
+        };
+        assert!(scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &send).0);
+        let lists = lists.into_inner().unwrap_or_default();
+        // Once part way, then all of them, each list in place of the one before.
+        assert_eq!(lists.len(), 2, "{lists:?}");
+        let part = lists[0].1;
+        assert!(lists[0].0 == 0 && (FIRST_TAKEN..files).contains(&part), "{lists:?}");
+        assert_eq!(lists[1], (part, files));
+        // The fingerprints of all of them come with the end, those shown earlier too.
+        assert_eq!(on_show.index.as_ref().map(|i| i.features.len()), Some(files));
+    }
+
+    /// The new sounds show before the ones the app hears better now are listened to again, which can take long on a big
+    /// library; and a folder added in Settings meanwhile is scanned before those (the review of the fixes of 22 Dec
+    /// 2026).
+    #[test]
+    fn new_sounds_show_before_others_are_listened_to_again() {
+        let dir = std::env::temp_dir().join("mo-ui-sounds-test").join("hear-again");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let sounds_db = dir.join("sounds.db");
+        // The build's own fixtures folder, under a fixed name, as above.
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/mo-ui-sound-scan-hear/Samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        let sample = |folder: &str, name: &str, hz: f32| {
+            let wave: Vec<f32> =
+                (0..13_230).map(|i| (i as f32 * hz * std::f32::consts::TAU / 44_100.0).sin()).collect();
+            assert!(std::fs::create_dir_all(samples.join(folder)).is_ok());
+            assert!(mo_audio::write_wav(&samples.join(folder).join(name), &[wave], 44_100, 16).is_ok());
+        };
+        sample("Drum Loops", "Beat.wav", 60.0);
+        let folders = format!("[\"{}\"]", samples.to_string_lossy().replace('\\', "\\\\"));
+        let library_db = song_library("hear-again-songs.db", &[("sample_folders", &folders)]);
+        let cards = Feed::default();
+        let Some(mut on_show) = read_all(&sounds_db, &library_db, Some(cards.clone()), None, None, |_| {}) else {
+            panic!("no sounds read")
+        };
+        assert!(scan_for_sounds(&sounds_db, &library_db, &cards, &mut on_show, None, &|_| {}).0);
+        // As an app before this one left it: the loop taken for a one-shot, and nothing noted.
+        let copy = compact::copy_of(&sounds_db);
+        let Ok(db) = rusqlite::Connection::open(&copy) else { panic!("no library") };
+        let before = "UPDATE sounds SET is_loop = 0; DELETE FROM copy_info WHERE key LIKE 'folder:%';";
+        assert!(db.execute_batch(before).is_ok());
+        // One new sound; and once the page has it, another folder is added.
+        sample("Pack", "Kick 02.wav", 70.0);
+        let (asks, asked) = mpsc::channel();
+        let (asks, lists) = (Cell::new(Some(asks)), RefCell::new(Vec::new()));
+        let send = |step: Step| {
+            if let Step::Refreshed(r) = step {
+                lists.borrow_mut().push(r.library.list.len());
+                if let Some(asks) = asks.take() {
+                    sample("Pack 2", "Hat 02.wav", 900.0);
+                    assert!(asks.send(()).is_ok());
+                }
+            }
+        };
+        scans(&sounds_db, &library_db, &cards, &mut on_show, None, &send, &asked);
+        assert_eq!(lists.into_inner(), [2, 3, 3]);
+        let said = cards_said(&cards);
+        for line in ["1 to go, after your new sounds.", "1 the app hears better now."] {
+            assert!(said.contains(&format!("Listened to some sounds again: {line}")), "{said:?}");
+        }
+        let loops = db.query_row("SELECT is_loop FROM sounds WHERE path LIKE '%Beat.wav'", [], |r| r.get::<_, i64>(0));
+        assert_eq!(loops.ok(), Some(1));
     }
 
     /// A sound library that isn't there, with its backup copy beside it, is put back from it as the page starts, and a
@@ -6661,6 +6941,13 @@ mod tests {
         p.pick_view(TILES);
         p.pick_view(HISTORY);
         assert_eq!(p.history.first(), Some(&(0, day(6, 12))));
+        // So is one played while another page was on show, as this one comes back (ZI-1 of 22 Dec 2026).
+        let played = (p.history.clone(), p.played.clone());
+        p.history_behind = Some(Arc::new(vec![(1, day(6, 11))]));
+        p.history = vec![(1, day(6, 11))];
+        p.catch_up_history();
+        assert_eq!((&p.history, &p.played), (&played.0, &played.1));
+        assert!(p.history_behind.is_none());
         // A drag and a send leave the page as it was: they count the next time the sounds are read.
         let (history, played) = (p.history.clone(), p.played.clone());
         did::take(&mut p, &[3, 3, 99], DRAG, 7, day(6, 13));

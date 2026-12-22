@@ -32,6 +32,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use mo_formats::bitwig::arrangement::Moved;
 use mo_formats::bitwig::{self, automation, curve};
 use mo_formats::fl::automation::FlAutomation;
 use mo_formats::fl::events;
@@ -198,6 +199,16 @@ fn read_version(path: &str) -> i64 {
     CURVES_VERSION * 1_000_000_000 + i64::from(reader)
 }
 
+/// The version of the clip reader ([`automation::VERSION`]) that took a Bitwig clip's whole content for what it plays.
+/// A curve read by it from a split, trimmed or looped clip has another shape now, so another id; the name you gave it,
+/// or that you hid it, goes on to the new one as the save is read again ([`CurvesDb::scan_in`]).
+const WHOLE_CONTENT: i64 = 1;
+
+/// Whether a read of this version ([`read_version`]) of a Bitwig project was by the reader of [`WHOLE_CONTENT`].
+fn read_whole_content(path: &str, version: i64) -> bool {
+    SourceKind::of(path) == Some(SourceKind::BitwigClip) && version % 1_000_000_000 / 1000 == WHOLE_CONTENT
+}
+
 /// The song's name a save gives, to show: its file's name without its ending.
 fn song_of(path: &str) -> String {
     Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -323,6 +334,9 @@ pub struct Found {
     pub points: Vec<curve::CurvePoint>,
     pub length: f64,
     pub source: CurveSource,
+    /// The id the clip's curve had when its whole content was taken for what it plays ([`WHOLE_CONTENT`]), when that's
+    /// another one: what you gave it goes on to this one.
+    pub was: Option<String>,
 }
 
 /// The curves in one save or curve file (FL Studio, Bitwig project or Bitwig curve), from its bytes. Never panics on a
@@ -423,7 +437,7 @@ fn found(points: Option<Vec<curve::CurvePoint>>, length: f64, mut source: CurveS
     if !source.at.is_finite() {
         source.at = 0.0;
     }
-    Some(Found { id: shape_id(&points), points, length, source })
+    Some(Found { id: shape_id(&points), points, length, source, was: None })
 }
 
 /// FL's edit events: one curve per place a pattern with knob moves plays (its moves are joined by straight lines, as
@@ -442,18 +456,35 @@ fn fl_curves(automation: &[FlAutomation], plugin_of: &dyn Fn(Option<u32>) -> Str
     out
 }
 
-/// Bitwig's automation clips, on lanes whose values run 0 to 1 (a volume lane goes a little over 1, by Bitwig's
-/// cube-root gain, and is scaled to fit; the tempo lane, in BPM, is left out).
+/// Bitwig's automation clips, on lanes whose values run 0 to 1: a volume lane goes a little over 1, by Bitwig's
+/// cube-root gain, and is scaled to fit; a pan lane, -1 (left) to 1, is moved into 0 to 1 (centre 0.5), as the preview
+/// draws it. The tempo lane, in BPM, is left out. What a lane moves is told by its setting's ID, not by its values: by
+/// them, a pan that went left at all was taken for a lane out of range and left out (ZO#3).
 fn bitwig_curves(clips: &[automation::AutomationClip], place: &Place<'_>) -> Vec<Found> {
     clips
         .iter()
-        .filter(|c| c.points.iter().all(|p| p.value >= -1e-6 && p.value <= 1.26))
+        .filter(|c| c.moves != Moved::Tempo)
         .filter_map(|clip| {
-            // A volume lane that goes over 0 dB is scaled down to fit, rather than cut flat at the top.
-            let top = clip.points.iter().map(|p| p.value).fold(1.0, f64::max);
-            let points: Vec<(f64, f64, f64)> = clip.points.iter().map(|p| (p.beat, p.value / top, p.bend)).collect();
+            let value =
+                |p: &automation::ClipPoint| if clip.moves == Moved::Pan { (p.value + 1.0) / 2.0 } else { p.value };
+            let fitted = |points: &[automation::ClipPoint]| -> Option<Vec<(f64, f64, f64)>> {
+                if !points.iter().all(|p| (-1e-6..=1.26).contains(&value(p))) {
+                    return None;
+                }
+                // A volume lane that goes over 0 dB is scaled down to fit, rather than cut flat at the top.
+                let top = points.iter().map(value).fold(1.0, f64::max);
+                Some(points.iter().map(|p| (p.beat, value(p) / top, p.bend)).collect())
+            };
+            let points = fitted(&clip.points)?;
             let source = place.source(SourceKind::BitwigClip, &clip.name, &clip.device, &clip.setting, clip.start);
-            found(shape(&points, clip.length), span_of(&points, clip.length), source)
+            let mut found = found(shape(&points, clip.length), span_of(&points, clip.length), source)?;
+            found.was = clip
+                .content
+                .as_ref()
+                .and_then(|(content, length)| shape(&fitted(content)?, *length))
+                .map(|whole| shape_id(&whole))
+                .filter(|was| *was != found.id);
+            Some(found)
         })
         .collect()
 }
@@ -971,6 +1002,7 @@ impl CurvesDb {
                 Err(_) => {}
             }
         }
+        let known = self.known()?;
         let tx = self.conn.transaction()?;
         for root in &there {
             tx.execute(
@@ -995,7 +1027,17 @@ impl CurvesDb {
                 "INSERT INTO curve_places (shape, path, name, device, setting, at, length) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
+            // The old one's row stays: another clip may still play the whole of it. One you've named since is left.
+            let mut goes_on = tx.prepare(
+                "INSERT OR IGNORE INTO your_curves (id, name, hidden) \
+                 SELECT ?2, name, hidden FROM your_curves WHERE id = ?1",
+            )?;
             for (path, (modified, size), found) in &read {
+                if known.get(path).is_some_and(|k| read_whole_content(path, k.2)) {
+                    for (was, now) in found.iter().filter_map(|f| Some((f.was.as_ref()?, &f.id))) {
+                        goes_on.execute([was, now])?;
+                    }
+                }
                 tx.execute(
                     "INSERT INTO curve_reads (path, modified, size, version) VALUES (?1, ?2, ?3, ?4)",
                     params![path, modified, size, read_version(path)],
@@ -1607,6 +1649,80 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// A Bitwig project (a recipe save) with an automation clip that plays the last half of its content, as the second
+    /// half of a split clip does.
+    fn trimmed_clip() -> Vec<u8> {
+        use bitwig::{ObjId, Object, Slot, Value};
+        let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mo-formats/tests/fixtures/recipe/bitwig/MO Recipe 01 empty.bwproject");
+        let mut doc = bitwig::decode(std::fs::read(recipe).unwrap()).unwrap();
+        let points = [(0.0, 0.0), (1.0, 0.8), (2.0, 0.3), (3.0, 1.0), (4.0, 0.0)].map(|(beat, value)| {
+            let mut p = Object::new(0x108);
+            p.set(0x2af, Value::F64(beat));
+            p.set(0x28f, Value::F64(value));
+            p.set(0xba6, Value::F64(0.0));
+            Slot::Obj(doc.add(p))
+        });
+        let mut inner = Object::new(0x6e);
+        inner.set(0x21f, Value::List(points.to_vec()));
+        for (class, field) in [(0x3c, 0x48e), (0xebc, 0x10e9), (0xd90, 0x2ae9)] {
+            let mut holder = Object::new(class);
+            holder.set(field, Value::Obj(Slot::Obj(doc.add(inner))));
+            inner = holder;
+        }
+        inner.set(0x2af, Value::F64(0.0));
+        inner.set(0x26, Value::F64(2.0));
+        let mut from = Object::new(0x269);
+        from.set(0x2af, Value::F64(2.0));
+        let mut range = Object::new(0x267);
+        range.set(0x98c, Value::Obj(Slot::Obj(doc.add(from))));
+        inner.set(0x2adb, Value::Obj(Slot::Obj(doc.add(range))));
+        let clip = doc.add(inner);
+        // In a list of its own on the first object: only its class tells the reader it's a clip.
+        doc.obj_mut(ObjId(0)).set(0x7001, Value::List(vec![Slot::Obj(clip)]));
+        let zip = doc.zip().map(<[u8]>::to_vec);
+        bitwig::encode(&doc, zip.as_deref()).unwrap()
+    }
+
+    /// FLBW#5 of the Dec 2026 review's second look: a trimmed clip's curve has another id since it's read as it plays,
+    /// so the name you gave it, and that you hid it, go on to that one. Only when it was read the old way before.
+    #[test]
+    fn a_name_you_gave_a_trimmed_clips_curve_goes_on_to_the_part_it_plays() {
+        let dir = temp_dir("trimmed");
+        let song = dir.join("Song.bwproject");
+        std::fs::write(&song, trimmed_clip()).unwrap();
+        let path = song.to_string_lossy().into_owned();
+        let cut: Vec<Found> = found_in(&path, std::fs::read(&song).unwrap(), 0);
+        let found = cut.iter().find(|f| f.was.is_some()).expect("a clip that plays part of its content");
+        let (now, was) = (found.id.as_str(), found.was.as_deref().unwrap());
+
+        let mut db = CurvesDb::open(&dir.join(FILE_NAME)).unwrap();
+        let saves = [path.clone()];
+        let read_by = |db: &CurvesDb, reader: i64| {
+            let version = read_version(&path) - (i64::from(automation::VERSION) - reader) * 1000;
+            db.conn.execute("UPDATE curve_reads SET version = ?1", [version]).unwrap();
+        };
+        db.scan(&saves, &Progress::default()).unwrap();
+        db.rename(was, "My sweep").unwrap();
+        db.set_hidden(was, true).unwrap();
+        // Read last by any other reader: nothing goes on, as the old id may be another clip's that you named since.
+        read_by(&db, 0);
+        assert_eq!(db.scan(&saves, &Progress::default()).unwrap(), 1);
+        assert_ne!(db.get(now).unwrap().unwrap().name, "My sweep");
+        // Read last when a clip's whole content was taken for what it plays.
+        read_by(&db, WHOLE_CONTENT);
+        assert_eq!(db.scan(&saves, &Progress::default()).unwrap(), 1);
+        let curve = db.get(now).unwrap().unwrap();
+        assert_eq!((curve.name.as_str(), curve.hidden), ("My sweep", true));
+        assert!(db.yours(Some(was)).unwrap().contains_key(was), "another clip may still play the whole of it");
+        // One you've named since keeps that name.
+        db.rename(now, "Shorter").unwrap();
+        read_by(&db, WHOLE_CONTENT);
+        db.scan(&saves, &Progress::default()).unwrap();
+        assert_eq!(db.get(now).unwrap().unwrap().name, "Shorter");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_scan_keeps_each_shape_once_with_every_place_and_your_names_survive_a_rescan() {
         let dir = temp_dir("scan");
@@ -1894,20 +2010,32 @@ mod tests {
         assert_eq!(made_name(s), "sly_17 - LegacyCell - setting 0");
 
         let point = |beat, value, bend| automation::ClipPoint { beat, value, bend };
-        let clip = |name: &str, values: [f64; 2]| automation::AutomationClip {
+        let clip = |name: &str, moves: Moved, values: [f64; 2]| automation::AutomationClip {
             name: name.into(),
             device: "Acid V".into(),
             setting: "Cutoff".into(),
+            moves,
             start: 28.0,
             length: 4.0,
             muted: false,
             points: vec![point(0.0, values[0], 0.82), point(4.0, values[1], 0.0)],
+            content: None,
         };
-        // The tempo lane, in BPM, isn't a curve.
-        let found = bitwig_curves(&[clip("Basic Sequence #1", [0.0, 1.0]), clip("", [120.0, 140.0])], &place);
+        // The tempo lane, in BPM, isn't a curve; nor is a lane of another device's own numbers.
+        let clips = [
+            clip("Basic Sequence #1", Moved::Other, [0.0, 1.0]),
+            clip("", Moved::Tempo, [120.0, 140.0]),
+            clip("", Moved::Other, [-1.0, 1.0]),
+        ];
+        let found = bitwig_curves(&clips, &place);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].points, [p(0.0, 0.0, 0.82), p(1.0, 1.0, 0.0)]);
         assert_eq!(made_name(&found[0].source), "Basic Sequence #1");
+        // A pan, -1 (left) to 1 (right), with its centre half way up (ZO#3); a volume over 0 dB scaled to fit.
+        let found = bitwig_curves(&[clip("", Moved::Pan, [-1.0, 0.0]), clip("", Moved::Volume, [0.0, 1.25])], &place);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].points, [p(0.0, 0.0, 0.82), p(1.0, 0.5, 0.0)]);
+        assert_eq!(found[1].points, [p(0.0, 0.0, 0.82), p(1.0, 1.0, 0.0)]);
     }
 
     #[test]

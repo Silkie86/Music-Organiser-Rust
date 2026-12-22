@@ -310,7 +310,7 @@ fn the_fl_studio_saves_the_app_kept_are_read_again_once_for_their_muted_samples(
         .collect();
     song_writes::write(&songs, &Batch { put, ..Batch::default() }).unwrap();
     // The FL Studio ones that aren't in library.db as they are, whenever they changed; and every Bitwig save, once,
-    // for the multisamples it finds outside its folder (FS-5).
+    // for the samples it finds outside its folder (FS-5, ZC#0).
     let mut ids = song_writes::to_mend(&songs).unwrap().unwrap();
     ids.sort_unstable();
     assert_eq!(ids, [1, 2, 3, 4]);
@@ -327,9 +327,13 @@ fn the_fl_studio_saves_the_app_kept_are_read_again_once_for_their_muted_samples(
     assert!(!song_writes::mend_noted(&dir.join("no-songs.db")));
     assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![2]));
     assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Done);
-    // A Bitwig save owed keeps Free the space waiting till it's read.
+    // A Bitwig save owed keeps Free the space from what it may use till it's read.
     song_writes::write(&songs, &Batch { mended: true, owed: vec![4], ..Batch::default() }).unwrap();
-    assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Owed(1));
+    let owed = |of: BitwigReread| match of {
+        BitwigReread::Owed(saves) => saves.into_iter().map(|s| s.path).collect(),
+        other => vec![format!("{other:?}")],
+    };
+    assert_eq!(owed(song_writes::bitwig_reread(&songs)), ["C:\\Music\\Night\\Night.bwproject"]);
     assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![4]));
     // Once they're read again, a batch notes it (on its own too): none after that.
     let noted = song_writes::write(&songs, &Batch { mended: true, ..Batch::default() }).unwrap();
@@ -339,10 +343,69 @@ fn the_fl_studio_saves_the_app_kept_are_read_again_once_for_their_muted_samples(
     // One read again in the batch that noted the rest that the library then wouldn't take: owed after all, once.
     song_writes::owe(&songs, &[4, 2, 4]).unwrap();
     assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![2, 4]));
-    assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Owed(1));
+    assert_eq!(owed(song_writes::bitwig_reread(&songs)), ["C:\\Music\\Night\\Night.bwproject"]);
     song_writes::write(&songs, &Batch { mended: true, ..Batch::default() }).unwrap();
     // Not the app's own library: never read again here.
     assert_eq!(song_writes::bitwig_reread(&not_own), BitwigReread::NotOwn);
+}
+
+/// ZC#0 of the whole-app review of Dec 2026: a library whose Bitwig saves were read again for their multisamples (FS-5)
+/// is read again once more for single samples, and Free the space waits for it. Its FL Studio saves aren't.
+#[test]
+fn bitwig_saves_read_again_for_their_multisamples_are_read_again_once_more_for_their_samples() {
+    let songs = library("mend-bitwig-samples");
+    let mut bitwig = read(4, "C:\\Music\\Night\\Night.bwproject");
+    bitwig.save.daw = "Bitwig Studio".into();
+    let mut away = read(5, "E:\\Music\\Away\\Away.bwproject");
+    away.save.daw = "Bitwig Studio".into();
+    away.samples = ["E:\\Music\\Away\\samples\\Snare-2.wav", "F:\\Packs\\Hat.wav"]
+        .map(|path| ProjectSample { path: path.into(), found: true, unplayed: false, muted: false })
+        .into();
+    let put = [bitwig, away].map(|detail| Put { detail, known_as: None }).into();
+    song_writes::write(&songs, &Batch { put, mended: true, ..Batch::default() }).unwrap();
+    assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Done);
+    // As a build from before this one left it: the note under its older name.
+    Connection::open(&songs)
+        .unwrap()
+        .execute(
+            "UPDATE songs_info SET key = 'bitwig_outside_multisamples_mended' WHERE key = 'bitwig_outside_samples_mended'",
+            [],
+        )
+        .unwrap();
+    assert!(song_writes::mend_noted(&songs));
+    assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Waiting);
+    assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![4, 5]));
+    // Read again but for one on a drive that's away: until it's read, that one keeps Free the space from what it may use
+    // with the library not saying so (FLBW#0): any multisample, and a sample by a name of its own files, now or before.
+    song_writes::write(&songs, &Batch { mended: true, owed: vec![5], ..Batch::default() }).unwrap();
+    let owed = || {
+        let BitwigReread::Owed(owed) = song_writes::bitwig_reread(&songs) else { panic!("one owed") };
+        assert_eq!(owed.len(), 1);
+        owed.into_iter().next().unwrap()
+    };
+    let away = owed();
+    assert_eq!(away.path, "E:\\Music\\Away\\Away.bwproject");
+    for (copy, may) in [
+        ("K:\\Song\\samples\\snare-2.wav", true),
+        ("K:/Song/samples/Snare.wav", true),
+        ("K:\\Song\\multi-samples\\Keys.multisample", true),
+        ("K:\\Song\\samples\\Snare-3.wav", false),
+        ("K:\\Song\\samples\\Kick.wav", false),
+    ] {
+        assert_eq!(away.may_use(copy), may, "{copy}");
+    }
+    // One whose last read failed: the library has no samples of it, so it may use any.
+    let set = |error: Option<&str>| {
+        let conn = Connection::open(&songs).unwrap();
+        conn.execute("UPDATE projects SET error = ?1 WHERE id = 5", [error]).unwrap();
+    };
+    set(Some("denied"));
+    assert!(owed().may_use("K:\\Song\\samples\\Kick.wav"));
+    set(None);
+    assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![5]));
+    song_writes::write(&songs, &Batch { mended: true, ..Batch::default() }).unwrap();
+    assert_eq!(song_writes::bitwig_reread(&songs), BitwigReread::Done);
+    assert_eq!(song_writes::to_mend(&songs).unwrap(), None);
 }
 
 /// The path the tests' second save is at.

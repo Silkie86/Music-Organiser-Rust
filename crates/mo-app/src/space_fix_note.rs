@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +139,22 @@ pub fn freed(file: &Path, fixed: &Path, when: i64) -> Result<(), String> {
     })
 }
 
+/// How many times Free the space was done with its marks on fixed projects while the app runs ([`marks_changed`]).
+static MARKS: AtomicU64 = AtomicU64::new(0);
+
+/// Free the space is done with a project, its marks as they stay: on each fixed project whose song's copies went
+/// ([`freed`]), off again where none did ([`unfreed`]). Only now, not as each is marked before the first copy goes: a
+/// save the Songs list takes in stays on it, though the mark comes off a moment later.
+pub fn marks_changed() {
+    MARKS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// A count that goes up each time Free the space has marked fixed projects ([`marks_changed`]): the Songs list takes
+/// those in then, as they're the ones that play from now on (`crate::live`), though their files haven't changed.
+pub fn marks_made() -> u64 {
+    MARKS.load(Ordering::Acquire)
+}
+
 /// Whether Free the space's mark is on the fixed project `fixed` in `file` now, without changing the note. Err when
 /// the note can't be read.
 pub fn is_freed(file: &Path, fixed: &Path) -> Result<bool, String> {
@@ -151,6 +168,12 @@ pub fn is_freed(file: &Path, fixed: &Path) -> Result<bool, String> {
         Loaded::Note(note) => note.written.iter().any(|w| w.freed && same(&w.path, &text)),
         Loaded::Missing | Loaded::Damaged => false,
     })
+}
+
+/// Every fixed project with Free the space's mark on it in `file`, by its path as Space compares paths
+/// (`mo_space::key`). Err when the note can't be read.
+pub fn all_freed(file: &Path) -> Result<HashSet<String>, String> {
+    Ok(read(file)?.freed)
 }
 
 /// Takes the mark of the Free the space that ran at `when` off these fixed projects again: nothing of theirs went
@@ -420,16 +443,19 @@ pub fn wrote(file: &Path, fixed: &Path) {
     }
 }
 
-/// Whether the "(fixed)" project `fixed` is on the note in `file` and still as it was noted (its size and when it last
-/// changed): Fix wrote it, or Free the space saw it, and nobody has saved in it since. False when the note or the file
-/// can't be read, or it's a link. Reads the disk: call it away from the window's thread.
+/// Whether the "(fixed)" project `fixed` is on the note in `file` and still as Fix wrote it (its size and when it last
+/// changed): nobody has saved in it since. False when the note or the file can't be read, or it's a link; and for one
+/// only Free the space put on the note ([`Written::by_free`]), as you may have saved in it before then (the whole-app
+/// review of 19 Dec, ZC-6). Reads the disk: call it away from the window's thread.
 pub fn as_noted(file: &Path, fixed: &Path) -> bool {
     let Ok(noted) = read(file) else { return false };
     let Ok(meta) = fs::symlink_metadata(fixed) else { return false };
     let Some(modified) = meta.modified().ok().and_then(nanos).filter(|_| meta.is_file()) else { return false };
+    let key = mo_space::key(&fixed.to_string_lossy());
     noted
         .by_path
-        .get(&mo_space::key(&fixed.to_string_lossy()))
+        .get(&key)
+        .filter(|_| !noted.by_free.contains(&key))
         .is_some_and(|&(bytes, was)| bytes == meta.len() && near(modified, was, SAME_TIME))
 }
 
@@ -442,6 +468,8 @@ pub struct Noted {
     by_path: HashMap<String, (u64, u64)>,
     /// The ones Free the space sent the copies of, by the path as Space compares paths.
     freed: HashSet<String>,
+    /// The ones Free the space put on the note, not Fix, by the same.
+    by_free: HashSet<String>,
 }
 
 /// The note in `file`, for the bin button: begun now if it isn't there yet, with what Fix wrote this run that couldn't
@@ -460,6 +488,7 @@ impl From<&Note> for Noted {
             since: u64::try_from(note.since).unwrap_or(0).saturating_mul(1_000_000_000),
             by_path: note.written.iter().map(|w| (mo_space::key(&w.path), (w.bytes, w.modified))).collect(),
             freed: note.written.iter().filter(|w| w.freed).map(|w| mo_space::key(&w.path)).collect(),
+            by_free: note.written.iter().filter(|w| w.by_free).map(|w| mo_space::key(&w.path)).collect(),
         }
     }
 }
@@ -521,6 +550,21 @@ impl Check {
             stayed.insert(mo_space::key(&path.to_string_lossy()), stays);
             stays.why().to_owned()
         })
+    }
+
+    /// Whether the "(fixed)" project last seen at `path` with this size and modified time (Unix seconds), which has gone
+    /// since, was as Fix wrote it, with no Free the space's mark on it. No when the note can't be read, or only Free put
+    /// it on ([`as_noted`]).
+    pub fn was_as_fix_wrote(&self, path: &Path, bytes: i64, modified: i64) -> bool {
+        let Ok(noted) = &self.noted else { return false };
+        let key = mo_space::key(&path.to_string_lossy());
+        let (Ok(bytes), Ok(modified)) = (u64::try_from(bytes), u64::try_from(modified)) else { return false };
+        !noted.freed.contains(&key)
+            && !noted.by_free.contains(&key)
+            && noted
+                .by_path
+                .get(&key)
+                .is_some_and(|&(was, at)| was == bytes && near(modified.saturating_mul(1_000_000_000), at, SAME_TIME))
     }
 
     /// Why each one that stayed did, by its path as Space compares paths (`mo_space::key`).
@@ -766,6 +810,25 @@ mod tests {
         fs::create_dir_all(&file).unwrap();
         assert!(is_freed(&file, &fixed).is_err());
         assert!(freed(&file, &fixed, 500).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The whole-app review of 19 Dec, ZC-6: one Free put on the note, as it was then, may have been saved in before.
+    #[test]
+    fn one_only_free_put_on_the_note_isnt_as_fix_wrote_it() {
+        let d = folder("free-only");
+        let file = d.join(FILE_NAME);
+        begin(&file);
+        let (yours, fixes) = (d.join("Night (fixed).bwproject"), d.join("Night (fixed 2).bwproject"));
+        fs::write(&yours, b"BtWg worked in").unwrap();
+        fs::write(&fixes, b"BtWg").unwrap();
+        wrote(&file, &fixes);
+        assert_eq!(freed(&file, &yours, 100), Ok(()));
+        assert_eq!(freed(&file, &fixes, 100), Ok(()));
+        assert!(!as_noted(&file, &yours));
+        assert!(as_noted(&file, &fixes));
+        let both = [&yours, &fixes].map(|f| mo_space::key(&f.to_string_lossy()));
+        assert_eq!(all_freed(&file), Ok(HashSet::from(both)));
         let _ = fs::remove_dir_all(&d);
     }
 

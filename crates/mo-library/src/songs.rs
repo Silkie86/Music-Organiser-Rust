@@ -323,7 +323,9 @@ pub fn made_for_live_tests(name: &str) -> bool {
     LIVE_TEST.is_match(name)
 }
 
-fn without_fixed(name: &str) -> String {
+/// The name of the save a fixed copy was made from: "Didums_70" for "Didums_70 (fixed)" ([`is_fixed_copy`]). Any other
+/// name as it is.
+pub fn without_fixed(name: &str) -> String {
     FIXED_TAIL.replace(name, "").into_owned()
 }
 
@@ -570,7 +572,7 @@ fn folder_of_song(folder: &str, song: &str) -> String {
 /// the newest save they keep, `mo_space::song::newest`, which goes by dates alone, not numbers.) `choices` win over the
 /// guess.
 pub fn group_songs(saves: &[Save], choices: &SongChoices, real: &RealDates) -> Vec<Song> {
-    let ids: Vec<Option<FileId>> = saves.iter().map(same_file).collect();
+    let ids = same_files(&saves.iter().collect::<Vec<_>>());
     // A copy of a save you split off goes with it, not back into the song it came from.
     let split_ids: HashMap<&FileId, String> = saves
         .iter()
@@ -651,24 +653,36 @@ pub fn group_songs(saves: &[Save], choices: &SongChoices, real: &RealDates) -> V
         .collect()
 }
 
-/// What makes two saves the same file in two places: the same name, DAW, size, tempo, counts of notes, bars, channels
-/// and plugins, and the date the project was made. A save that's gone, empty, not read, or named as a DAW names a new
-/// project ("Untitled" from one template) can't be told apart, so it has none.
+/// What makes two saves the same file in two places: the same name, DAW, size, tempo, counts of channels and plugins,
+/// the date the project was made, and what's [`Within`]. A save that's gone, empty, not read, or named as a DAW names a
+/// new project ("Untitled" from one template) can't be told apart, so it has none.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileId {
     name: String,
     daw: String,
     size: i64,
     tempo: Option<u64>,
-    counts: [i32; 3],
+    channels: i32,
     plugins: usize,
     created: Option<NaiveDateTime>,
+    within: Within,
 }
 
-/// What [`group_songs`] knows a save's file by: two saves with equal ones are the same file in two places. A save it
-/// can't tell apart has none.
-pub fn file_id(s: &Save) -> Option<impl Eq + std::hash::Hash + use<>> {
-    same_file(s)
+/// What tells two files alike in the rest of [`FileId`] apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Within {
+    /// The notes and bars in it, which the old C# app counted: the same whatever a copy did to the file's time.
+    Counted(i32, i32),
+    /// When the file was last changed, for one this app read first (it doesn't count them yet): a copied folder keeps
+    /// its files' times.
+    ChangedAt(i64),
+}
+
+/// What [`group_songs`] knows each of `saves`' files by, in their order: two saves with equal ones are the same file in
+/// two places. A save it can't tell apart has none. Only the ones given together can be held against each other: one
+/// whose notes were never counted goes by the counts of its copy that has them.
+pub fn file_ids(saves: &[&Save]) -> Vec<Option<impl Eq + std::hash::Hash + use<>>> {
+    same_files(saves)
 }
 
 /// "16,000".
@@ -684,19 +698,53 @@ pub fn thousands(n: usize) -> String {
     out
 }
 
+/// [`file_ids`], for this file.
+fn same_files(saves: &[&Save]) -> Vec<Option<FileId>> {
+    let mut ids: Vec<Option<FileId>> = saves.iter().map(|s| same_file(s)).collect();
+    let changed_at = |id: &FileId| match id.within {
+        Within::ChangedAt(at) => Some(at),
+        Within::Counted(..) => None,
+    };
+    // A copy made since the C# app went isn't counted, though the save it's a copy of is: of the same time too, it's
+    // the same file, so it goes by the same counts (unless two saves that alike were counted differently).
+    let times: HashSet<i64> = ids.iter().flatten().filter_map(changed_at).collect();
+    let mut counted: HashMap<FileId, Option<Within>> = HashMap::new();
+    for (s, id) in saves.iter().zip(&ids) {
+        let Some(id) = id.as_ref().filter(|id| changed_at(id).is_none() && times.contains(&s.mtime)) else { continue };
+        counted
+            .entry(FileId { within: Within::ChangedAt(s.mtime), ..id.clone() })
+            .and_modify(|w| *w = w.filter(|w| *w == id.within))
+            .or_insert(Some(id.within));
+    }
+    for id in ids.iter_mut().flatten() {
+        if let Some(&Some(within)) = counted.get(id) {
+            id.within = within;
+        }
+    }
+    ids
+}
+
+/// One save's [`FileId`], by what's known of it alone.
 fn same_file(s: &Save) -> Option<FileId> {
-    if s.file_missing || s.size <= 0 || s.note_count < 0 || s.track_count < 0 || is_daw_default(split(&s.name).0.trim())
-    {
+    if s.file_missing || s.size <= 0 || s.track_count < 0 || is_daw_default(split(&s.name).0.trim()) {
         return None;
     }
+    let within = if s.note_count >= 0 {
+        Within::Counted(s.note_count, s.length_bars)
+    } else if s.mtime != 0 {
+        Within::ChangedAt(s.mtime)
+    } else {
+        return None;
+    };
     Some(FileId {
         name: case::key(&s.name),
         daw: s.daw.clone(),
         size: s.size,
         tempo: s.tempo.map(f64::to_bits),
-        counts: [s.note_count, s.length_bars, s.track_count],
+        channels: s.track_count,
         plugins: s.plugin_names.len(),
         created: s.created,
+        within,
     })
 }
 
@@ -910,8 +958,9 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
     let mut copied: HashMap<String, HashSet<String>> = HashMap::new();
     for g in songs.iter().filter(|g| !g.copies.is_empty()) {
         let mut places: HashMap<FileId, Vec<String>> = HashMap::new();
-        for s in g.saves().chain(&g.copies) {
-            if let Some(id) = same_file(s) {
+        let all: Vec<&Save> = g.saves().chain(&g.copies).collect();
+        for (s, id) in all.iter().zip(same_files(&all)) {
+            if let Some(id) = id {
                 places.entry(id).or_default().push(case::to_lower(&song_folder(&s.folder, &s.name)));
             }
         }

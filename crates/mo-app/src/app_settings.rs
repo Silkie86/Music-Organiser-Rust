@@ -174,7 +174,7 @@ impl AppSettings {
         match parsed {
             Ok(settings) => Loaded { settings, problems, writable: true },
             Err(why) => {
-                let aside = free_name(folder);
+                let aside = free_name(&path);
                 let kept = fs::rename(&path, &aside);
                 let writable = kept.is_ok();
                 problems.push(match kept {
@@ -218,14 +218,43 @@ impl AppSettings {
     }
 }
 
-/// Where an unreadable file is kept: `rust-settings.json.unreadable`, or `.unreadable-2`, `-3`… so one kept before
-/// is never written over.
-fn free_name(folder: &Path) -> PathBuf {
-    let first = folder.join(format!("{FILE}.unreadable"));
+/// Where the unreadable file at `path` is kept: `rust-settings.json.unreadable`, or `.unreadable-2`, `-3`… so one kept
+/// before is never written over.
+fn free_name(path: &Path) -> PathBuf {
+    let named = |end: String| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        PathBuf::from(name)
+    };
+    let first = named(".unreadable".to_owned());
     if !first.exists() {
         return first;
     }
-    (2..).map(|n| folder.join(format!("{FILE}.unreadable-{n}"))).find(|p| !p.exists()).unwrap_or(first)
+    (2..).map(|n| named(format!(".unreadable-{n}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/// Keeps a copy of the file at `path`, which was read but can't be understood (all of it or a part), beside it as an
+/// unreadable settings file is kept (`<name>.unreadable`), before anything is written in its place. Where it is, or
+/// why it couldn't be kept: then the file mustn't be written over.
+pub fn keep_unreadable(path: &Path) -> io::Result<PathBuf> {
+    let aside = free_name(path);
+    fs::copy(path, &aside)?;
+    Ok(aside)
+}
+
+/// The entries of the list kept as JSON in `bytes` that can be understood, and why the others can't, if any: one that
+/// can't (damaged, or of a kind only a newer version of the app knows) doesn't lose the rest.
+pub fn list_entries<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> (Vec<T>, Option<String>) {
+    let values: Vec<serde_json::Value> = match serde_json::from_slice(bytes) {
+        Ok(values) => values,
+        Err(e) => return (Vec::new(), Some(e.to_string())),
+    };
+    let mut why = None;
+    let entries = values.into_iter().filter_map(|v| {
+        serde_json::from_value(v).map_err(|e: serde_json::Error| why.get_or_insert_with(|| e.to_string()).clone()).ok()
+    });
+    let entries = entries.collect();
+    (entries, why)
 }
 
 /// Writes the file's text into `folder` the safe way ([`write_checked`]). Slow (it waits for the disk): call it off the

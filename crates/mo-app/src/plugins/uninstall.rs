@@ -20,15 +20,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mo_library::scan::Inside;
+use mo_library::{Library, LibraryError};
 use mo_space::plugin_files::{self, FileLine};
 use mo_space::plugin_space::{PluginSpace, SpaceKind};
 use mo_space::plugins::is_waves;
 use mo_space::uninstallers::{Ran, Uninstaller, for_plugin, is_other_version};
 use mo_space::{Stopped, size_text};
 
+use super::went::{self, Went};
 use super::{Plugins, unused};
 
-/// What Uninstall looks at for one plugin. Made on the window's thread; [`Ask::plan`] runs on a worker.
+/// What Uninstall looks at for one plugin. Made on the window's thread; [`Ask::look_again`] and [`Ask::plan`] run on a
+/// worker.
 #[derive(Clone, Debug)]
 pub struct Ask {
     pub row_key: (String, String),
@@ -86,8 +89,14 @@ impl Plugins {
         })
     }
 
-    /// Leaves out these paths (and what's inside them) until the next measure: a plugin's files once its
-    /// uninstaller removed them, or what went to the Recycle Bin.
+    /// Leaves out what the app took since the plugins were measured (and what was inside it): a plugin's files its
+    /// uninstaller removed, what went to the Recycle Bin, a folder moved to another drive.
+    pub fn forget_went<'a>(&mut self, went: impl IntoIterator<Item = &'a Went>) {
+        let gone = went::since(went, self.measured);
+        self.forget_paths(&gone);
+    }
+
+    /// Leaves out these paths (and what's inside them), whenever they went.
     pub fn forget_paths<S: AsRef<str>>(&mut self, gone: &[S]) {
         let gone = Inside::new(gone);
         if gone.is_empty() {
@@ -109,6 +118,19 @@ impl Plugins {
 }
 
 impl Ask {
+    /// Which songs use it, as the library has it now, for the card's warning: the page may have been read before a save
+    /// that uses it came in (the whole-app review of 22 Dec, ZB-2). Slow on a big library: call it away from the
+    /// window's thread.
+    pub fn look_again(&mut self, lib: &Library) -> Result<(), LibraryError> {
+        let now = Plugins::new(super::read(lib)?, chrono::Local::now().naive_local());
+        if let Some(r) = now.row_with_room(&self.space.key) {
+            self.songs = r.songs;
+            self.songs_now = r.songs_now;
+            self.stands_in = r.stands_in.clone();
+        }
+        Ok(())
+    }
+
     /// What Uninstall can do, given every uninstaller Windows lists (`mo_space::uninstallers::all`). Looks at the
     /// plugin's files when there's no uninstaller: call it away from the window's thread.
     pub fn plan(&self, all: &[Uninstaller], stop: &AtomicBool) -> Result<Plan, Stopped> {
@@ -196,9 +218,11 @@ impl Ask {
     pub fn intro(&self, plan: &Plan) -> String {
         match plan {
             Plan::Run { must_pick, .. } => {
-                let mut s = "This runs its own uninstaller, the same one Windows Settings, Apps uses. It opens in its \
-                             own window and may ask questions."
-                    .to_owned();
+                // Said here, as Clean up beside it has Put back (the whole-app review of 22 Dec, ZU-7).
+                let mut s = String::from(
+                    "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo \
+                     it. It opens in its own window and may ask questions.",
+                );
                 if *must_pick {
                     s.push_str(&format!(
                         " These look like the uninstallers of other versions of {}, or of other plugins with names \
@@ -690,6 +714,8 @@ mod tests {
         assert!(ask.left_intro(true).contains("may still be running") && ask.left_intro(true).contains(BIN));
         // Another version's, or another plugin's, says so.
         assert!(ask.intro(&plans[0]).contains("other plugins with names like it"));
+        // Its own uninstaller's work isn't Put back's to undo (the whole-app review of 22 Dec, ZU-7).
+        assert!(ask.intro(&plans[0]).contains("Put back can't undo it"));
     }
 
     /// The whole-app review of 19 Nov, PM-1: the plugin files its uninstaller left are offered for the Recycle Bin,

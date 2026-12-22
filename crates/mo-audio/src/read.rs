@@ -214,7 +214,8 @@ impl Skipping<'_> {
 /// Whether [`read_from`] gives this WAV or AIFF file's samples exactly as the file holds them, and its sample rate as
 /// it is: so two files that read the same hold the same audio. Not for 32-bit whole-number or 64-bit float samples
 /// (they're read as 32-bit floats, which lose their last bits), nor an AIFF whose rate isn't a whole number (it's
-/// rounded). False too when the file can't be read or isn't a WAV or AIFF.
+/// rounded). False too when the file can't be read or isn't a WAV or AIFF. (A 32-bit float that no sound holds, not a
+/// number or over 24 dB past full scale, reads as [`sane`] has it: two files that differ only there sound the same.)
 pub fn reads_exactly(path: &Path) -> bool {
     exact_layout(path).unwrap_or(false)
 }
@@ -232,7 +233,10 @@ fn exact_layout(path: &Path) -> Result<bool, AudioError> {
         _ => return Ok(false),
     };
     let mut pos = 12u64;
-    while pos + 8 <= len {
+    for _ in 0..MOST_CHUNKS {
+        if pos + 8 > len {
+            break;
+        }
         f.seek(SeekFrom::Start(pos))?;
         let hdr = take(&mut f, 8)?;
         let id = hdr.get(..4).unwrap_or_default();
@@ -259,9 +263,54 @@ fn exact_layout(path: &Path) -> Result<bool, AudioError> {
             let whole_rate = rate > 0.0 && rate.fract() == 0.0;
             return Ok(whole_rate && if float { bits == 32 } else { (1..=24).contains(&bits) });
         }
-        pos = pos + 8 + size + (size & 1);
+        pos = after_chunk(&mut f, len, pos + 8, size, riff)?;
     }
     Ok(false)
+}
+
+/// How many of a file's chunks are looked at before giving up: a real file has a handful, and a file filled up with
+/// zeros has one every 8 bytes.
+const MOST_CHUNKS: usize = 4096;
+
+/// Where the chunk after one of `size` bytes from `body` starts, in a file `len` bytes long (`riff`: a WAV, else an
+/// AIFF). A chunk of an odd size has a spare byte after it, but some writers leave it out (often after a LIST or bext
+/// chunk), and always passing over one landed a byte off: the sound was never found (ZK-0, the review of 22 Dec 2026).
+/// So where the place after the spare byte doesn't start a chunk and the place before it does, it's that one, as the
+/// converter's reader has it (`mo-convert`'s `sample.rs`).
+fn after_chunk(f: &mut File, len: u64, body: u64, size: u64, riff: bool) -> Result<u64, AudioError> {
+    let next = body.saturating_add(size);
+    if size & 1 == 0 {
+        return Ok(next);
+    }
+    let padded = next.saturating_add(1);
+    Ok(if looks_like_chunk(f, len, next, riff)? > looks_like_chunk(f, len, padded, riff)? { next } else { padded })
+}
+
+/// The chunks that often come after another in a WAV, and in an AIFF.
+const WAV_CHUNKS: [&[u8; 4]; 14] = [
+    b"fmt ", b"data", b"LIST", b"smpl", b"inst", b"acid", b"cue ", b"bext", b"fact", b"iXML", b"id3 ", b"ID3 ",
+    b"JUNK", b"junk",
+];
+const AIFF_CHUNKS: [&[u8; 4]; 11] =
+    [b"COMM", b"SSND", b"MARK", b"INST", b"NAME", b"AUTH", b"ANNO", b"COMT", b"APPL", b"(c) ", b"ID3 "];
+
+/// What starts at `at` in a file `len` bytes long: a chunk the reader knows (2), what may be another (a printable name,
+/// and a size that fits in the file: 1; the last three letters of a known name and the first byte of its size can look
+/// like one), or neither (0).
+fn looks_like_chunk(f: &mut File, len: u64, at: u64, riff: bool) -> Result<u8, AudioError> {
+    if at.saturating_add(8) > len {
+        return Ok(0);
+    }
+    f.seek(SeekFrom::Start(at))?;
+    let head = take(f, 8)?;
+    let Some(id) = head.get(..4) else { return Ok(0) };
+    let known: &[&[u8; 4]] = if riff { &WAV_CHUNKS } else { &AIFF_CHUNKS };
+    if known.iter().any(|k| k.as_slice() == id) {
+        return Ok(2);
+    }
+    let size = if riff { u32_le(&head, 4) } else { u32_be(&head, 4) }.map_or(u64::MAX, u64::from);
+    let fits = at.saturating_add(8).saturating_add(size) <= len;
+    Ok(u8::from(fits && id.iter().all(|c| (0x20..=0x7e).contains(c))))
 }
 
 /// Reads up to `n` bytes at the file's position: fewer at its end.
@@ -360,16 +409,25 @@ fn wav_chunks(f: &mut File, len: u64) -> Result<WavChunks, AudioError> {
     let mut data: Option<(u64, u64)> = None;
     let (mut tempo, mut root, mut is_loop) = (None, None, None);
     let (mut fmt_bytes, mut fact) = (Vec::new(), None);
+    // The sound's length in an RF64 file (made for files over 4 GB, and by some programs for every file): the data
+    // chunk itself says 0xFFFFFFFF there.
+    let mut long_data = None;
 
     let mut pos = 12u64; // RIFF, size, WAVE
-    while pos + 8 <= len {
+    for _ in 0..MOST_CHUNKS {
+        if pos + 8 > len {
+            break;
+        }
         f.seek(SeekFrom::Start(pos))?;
         let head = take(f, 8)?;
         let id = head.get(..4).unwrap_or_default();
-        let size = u64::from(u32_le(&head, 4).unwrap_or(0));
+        let mut size = u64::from(u32_le(&head, 4).unwrap_or(0));
         let body = pos + 8;
-        let mut next = body + size + (size & 1);
         match id {
+            b"ds64" if size >= 16 => {
+                // The RIFF's size, then the sound's, 8 bytes each.
+                long_data = take(f, 16)?.get(8..16).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+            }
             b"fmt " => {
                 // Room for a Microsoft ADPCM file's own coefficient list (7 pairs as a rule, at most 256).
                 let b = take(f, size.min(22 + 256 * 4))?;
@@ -387,26 +445,27 @@ fn wav_chunks(f: &mut File, len: u64) -> Result<WavChunks, AudioError> {
                 fact = u32_le(&take(f, 4)?, 0).map(u64::from);
             }
             b"data" => {
-                let length = if size == 0xFFFF_FFFF || body + size > len { len - body } else { size };
-                data = Some((body, length));
-                next = body + length + (length & 1);
+                // With no length told, or one past the file's end (a recorder that stopped before finishing the
+                // header), it's all there is.
+                let told = if size == 0xFFFF_FFFF { long_data.filter(|&n| n > 0).unwrap_or(u64::MAX) } else { size };
+                size = told.min(len - body);
+                data = Some((body, size));
             }
             b"acid" if size >= 24 => {
                 let b = take(f, 24)?;
                 // A chunk the file cuts short is left out rather than read as zeros (which would say "a loop").
-                if b.len() < 24 {
-                    pos = next;
-                    continue;
-                }
-                let flags = u32_le(&b, 0).unwrap_or(0);
-                let root_note = u16_le(&b, 4).unwrap_or(0);
-                let t = f64::from(f32::from_le_bytes(b.get(20..24).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])));
-                is_loop = Some(flags & 1 == 0); // bit 0 marks a one-shot
-                if flags & 2 != 0 && (1..128).contains(&root_note) {
-                    root = Some(i32::from(root_note));
-                }
-                if t > 30.0 && t < 400.0 {
-                    tempo = Some(t);
+                if b.len() == 24 {
+                    let flags = u32_le(&b, 0).unwrap_or(0);
+                    let root_note = u16_le(&b, 4).unwrap_or(0);
+                    let t =
+                        f64::from(f32::from_le_bytes(b.get(20..24).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])));
+                    is_loop = Some(flags & 1 == 0); // bit 0 marks a one-shot
+                    if flags & 2 != 0 && (1..128).contains(&root_note) {
+                        root = Some(i32::from(root_note));
+                    }
+                    if t > 30.0 && t < 400.0 {
+                        tempo = Some(t);
+                    }
                 }
             }
             b"smpl" if size >= 36 => {
@@ -419,7 +478,7 @@ fn wav_chunks(f: &mut File, len: u64) -> Result<WavChunks, AudioError> {
             }
             _ => {}
         }
-        pos = next;
+        pos = after_chunk(f, len, body, size, true)?;
     }
     Ok(WavChunks { format, channels, rate, bits, data, tempo, root, is_loop, fmt_bytes, fact })
 }
@@ -523,7 +582,10 @@ fn read_aiff(f: &mut File, len: u64, max_seconds: f64, from_frame: u64) -> Resul
     let mut root = None;
 
     let mut pos = 12u64;
-    while pos + 8 <= len {
+    for _ in 0..MOST_CHUNKS {
+        if pos + 8 > len {
+            break;
+        }
         f.seek(SeekFrom::Start(pos))?;
         let hdr = take(f, 8)?;
         let id = hdr.get(..4).unwrap_or_default();
@@ -566,7 +628,7 @@ fn read_aiff(f: &mut File, len: u64, max_seconds: f64, from_frame: u64) -> Resul
             }
             _ => {}
         }
-        pos = (body + size + (size & 1)).min(len);
+        pos = after_chunk(f, len, body, size, false)?;
     }
     let Some(start_byte) = start.filter(|_| channels > 0 && rate > 0.0) else {
         return Err(AudioError::Format("AIFF file has no audio data".into()));
@@ -578,6 +640,9 @@ fn read_aiff(f: &mut File, len: u64, max_seconds: f64, from_frame: u64) -> Resul
     let sample = sample_reader(bytes, float, !little)?;
     let channels = usize::try_from(channels).unwrap_or(0);
     let frame_bytes = (bytes * channels) as u64;
+    // Never longer than what the file holds, as for a WAV: one cut short said the length it was meant to have, and was
+    // taken for a longer sound read only so far (AE-4, the review of 19 Dec 2026).
+    let total = total.min(len.saturating_sub(start_byte) / frame_bytes);
     let raw = read_frames(f, len, start_byte, total, from_frame, max_seconds * rate, frame_bytes)?;
     Ok(AudioData {
         // C# rounds half to even (Math.Round).
@@ -645,16 +710,27 @@ fn decode(raw: &[u8], channels: usize, bytes: usize, sample: fn(&[u8]) -> f32) -
     out
 }
 
+/// The loudest a sample is taken to be, in full scales (24 dB over): well past any sound that only goes over, which
+/// still shows and can be turned down.
+const LOUDEST: f32 = 16.0;
+
+/// A float sample as it's played and measured: one that isn't a number or is endless (a bad render, a damaged file) is
+/// silence, and an enormous one is held at [`LOUDEST`]. As they were, they went to the sound card, or into the DAW's
+/// mix, where a reverb or filter after the plugin never comes back from one (ZK-2, the review of 22 Dec 2026).
+pub(crate) fn sane(sample: f32) -> f32 {
+    if sample.is_finite() { sample.clamp(-LOUDEST, LOUDEST) } else { 0.0 }
+}
+
 /// How one sample of `bytes` bytes turns into a float from -1 to 1.
 fn sample_reader(bytes: usize, float: bool, big: bool) -> Result<fn(&[u8]) -> f32, AudioError> {
     fn arr<const N: usize>(b: &[u8]) -> [u8; N] {
         b.try_into().unwrap_or([0; N])
     }
     Ok(match (float, bytes, big) {
-        (true, 4, false) => |b| f32::from_le_bytes(arr(b)),
-        (true, 4, true) => |b| f32::from_be_bytes(arr(b)),
-        (true, 8, false) => |b| f64::from_le_bytes(arr(b)) as f32,
-        (true, 8, true) => |b| f64::from_be_bytes(arr(b)) as f32,
+        (true, 4, false) => |b| sane(f32::from_le_bytes(arr(b))),
+        (true, 4, true) => |b| sane(f32::from_be_bytes(arr(b))),
+        (true, 8, false) => |b| sane(f64::from_le_bytes(arr(b)) as f32),
+        (true, 8, true) => |b| sane(f64::from_be_bytes(arr(b)) as f32),
         // WAV's 8-bit samples are unsigned, AIFF's signed.
         (false, 1, false) => |b| (f32::from(b.first().copied().unwrap_or(128)) - 128.0) / 128.0,
         (false, 1, true) => |b| f32::from(b.first().copied().unwrap_or(0) as i8) / 128.0,

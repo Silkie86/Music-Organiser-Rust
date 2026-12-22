@@ -43,7 +43,7 @@ pub mod word;
 
 pub use analysis::{ChordSpan, Chroma, Peaks, SILENT_DB, SoundAnalysis};
 pub use db::{
-    Everything, KnownSound, SoundMatch, SoundsDb, SoundsError, StarPoint, TagCount, count_analysed,
+    Everything, HeardSound, KnownSound, SoundMatch, SoundsDb, SoundsError, StarPoint, TagCount, count_analysed,
     count_clap_could_hear,
 };
 pub use word::Word;

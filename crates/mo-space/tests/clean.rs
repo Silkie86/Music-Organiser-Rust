@@ -429,7 +429,10 @@ fn only_what_the_daw_made_counts_as_an_autosave() {
     // Yours, kept in folders named like backups: they stay.
     let yours = write(&root, "Song/Backup/Song v2.flp", b"mine");
     let history = write(&root, "Song/History/Song old.bwproject", b"mine");
-    // What the DAWs made by themselves: FL's named copies, Bitwig's auto-backups, Studio One's History.
+    let set = write(&root, "Set/Backup/Set v2.als", b"mine");
+    // The one you saved before, which Live put there.
+    let live = write(&root, "Set/Backup/Set [2026-12-01 101500].als", b"mine");
+    // What the DAWs made by themselves: FL's named copies, Bitwig's auto-backups and Studio One's History.
     let fl = write(&root, "Song/Backup/Song (autosave).flp", b"auto");
     let bitwig = write(&root, "Beat/auto-backups/Beat 3.bwproject", b"auto");
     let studio = write(&root, "Tune/History/Tune 2.song", b"auto");
@@ -441,12 +444,12 @@ fn only_what_the_daw_made_counts_as_an_autosave() {
         sample_in_use: &no_sample_in_use,
     };
     let picked: Vec<CompactItem> =
-        [&yours, &history, &fl, &bitwig, &studio].iter().map(|p| line(CompactKind::Backup, p)).collect();
+        [&yours, &history, &set, &live, &fl, &bitwig, &studio].iter().map(|p| line(CompactKind::Backup, p)).collect();
     let plan = preview(&picked, &guard);
     let going: Vec<&str> = plan.lines.iter().map(|l| l.item.path.as_str()).collect();
     assert_eq!(going, [fl.as_str(), bitwig.as_str(), studio.as_str()]);
     let refused: Vec<(&str, Refused)> = plan.refused.iter().map(|(i, why)| (i.path.as_str(), *why)).collect();
-    assert_eq!(refused, [(yours.as_str(), Refused::NotAnAutosave), (history.as_str(), Refused::NotAnAutosave)]);
+    assert_eq!(refused, [&yours, &history, &set, &live].map(|p| (p.as_str(), Refused::NotAnAutosave)));
 }
 
 #[test]

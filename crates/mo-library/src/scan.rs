@@ -204,8 +204,39 @@ pub struct FoundFile {
 pub struct Found {
     /// Sorted by path, ignoring case; each file once.
     pub files: Vec<FoundFile>,
-    /// Folders that couldn't be read this time (busy, or their permissions changing): their files stay as they were.
+    /// Folders that couldn't be read this time (busy, or their permissions changing), or were passed over
+    /// ([`find_projects_until`]): their files stay as they were.
     pub unreadable: Vec<String>,
+    /// The folder links followed, and those that lead nowhere just now (onto a drive that's away), as they're written:
+    /// Windows' watch of a folder doesn't tell of what changes behind one ([`crate::watch::FolderWatch::follow`]).
+    pub links: Vec<String>,
+    /// Where each folder walked, and each folder link in them that leads somewhere, really is ([`really_at`]), beside
+    /// it as it's written: what a later walk of some folders needs to know of the others ([`Walked`]).
+    pub places: Vec<(String, String)>,
+}
+
+/// Where the folders and folder links a walk isn't given really are ([`really_at`]), as the last walk of each found
+/// them ([`Found::places`]): what a link leads to there has its files listed there already, so it isn't followed, as
+/// it isn't when they're all walked together. Kept from then rather than asked again: one of them may be on a drive
+/// that's asleep, or away.
+#[derive(Clone, Debug, Default)]
+pub struct Walked {
+    pub folders: Vec<String>,
+    pub links: Vec<String>,
+}
+
+impl Walked {
+    /// Whether a link that leads to `real` leads to what's walked there: into one of the folders, or to the folder one
+    /// of the links leads to.
+    pub fn has(&self, real: &str) -> bool {
+        self.folders.iter().any(|f| key_inside(real, f)) || self.links.iter().any(|l| l == real)
+    }
+}
+
+/// Where the folder at `path` really is, links followed, as a path to compare; `None` when it can't be told (it isn't
+/// there). Asks the disk.
+pub fn really_at(path: &str) -> Option<String> {
+    fs::canonicalize(path).ok()?.to_str().map(path_key)
 }
 
 /// How deep a walk goes: far deeper than any real folder of songs. Folders below are counted as unreadable, so the
@@ -216,14 +247,21 @@ const DEEPEST: usize = 64;
 /// that isn't there (an unplugged drive) is counted as unreadable, so its saves stay as they were; a root inside
 /// another is walked once, as part of the outer one.
 pub fn find_projects(roots: &[String]) -> Found {
-    find_projects_until(roots, &|| false)
+    find_projects_until(roots, &[], &Walked::default(), &|| false)
 }
 
 /// [`find_projects`], stopped part way once `stop` says so (the app closing): each folder not looked in by then is
 /// counted as unreadable, so the saves in it aren't taken for gone (review SS-3). A folder being looked in is
-/// finished first.
-pub fn find_projects_until(roots: &[String], stop: &(dyn Fn() -> bool + Sync)) -> Found {
-    find_files_until(roots, &is_project_file, &skip_dir, stop)
+/// finished first. The folder links in `pass_over` aren't followed, and count as unreadable too: the folder watch
+/// watches them on their own, and the drive one leads to may be asleep. Nor are those that lead to what's `walked`
+/// elsewhere: their files are listed there.
+pub fn find_projects_until(
+    roots: &[String],
+    pass_over: &[String],
+    walked: &Walked,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Found {
+    find_files_until(roots, &is_project_file, &skip_dir, pass_over, walked, stop)
 }
 
 /// Every file under `roots` that `wanted` keeps, leaving out folders `skip` names (it's given the folder's name and its
@@ -235,7 +273,7 @@ pub fn find_files(
     wanted: &(dyn Fn(&str) -> bool + Sync),
     skip: &(dyn Fn(&str, &str) -> bool + Sync),
 ) -> Found {
-    find_files_until(roots, wanted, skip, &|| false)
+    find_files_until(roots, wanted, skip, &[], &Walked::default(), &|| false)
 }
 
 /// [`find_files`], stopped part way once `stop` says so ([`find_projects_until`]).
@@ -243,9 +281,12 @@ fn find_files_until(
     roots: &[String],
     wanted: &(dyn Fn(&str) -> bool + Sync),
     skip: &(dyn Fn(&str, &str) -> bool + Sync),
+    pass_over: &[String],
+    walked: &Walked,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Found {
     let mut found = Found::default();
+    let pass_over: HashSet<String> = pass_over.iter().map(|link| path_key(link)).collect();
     // An empty entry (a blank line in a list) names no folder: as a key it would be "/", with every other root
     // inside it on a Mac or Linux.
     let roots: Vec<String> = roots.iter().filter(|r| !r.trim().is_empty()).cloned().collect();
@@ -274,11 +315,10 @@ fn find_files_until(
         }
     }
     // Where each root really is, so a folder link back into one isn't walked a second time.
-    let real_roots: Vec<String> = if stop() {
-        Vec::new()
-    } else {
-        level.iter().filter_map(|r| fs::canonicalize(r).ok()?.to_str().map(path_key)).collect()
-    };
+    if !stop() {
+        found.places.extend(level.iter().filter_map(|r| Some((r.clone(), really_at(r)?))));
+    }
+    let real_roots: Vec<String> = found.places.iter().map(|(_, real)| real.clone()).collect();
     let mut linked: HashSet<String> = HashSet::new();
     for _ in 0..DEEPEST {
         if level.is_empty() {
@@ -299,9 +339,22 @@ fn find_files_until(
             found.files.extend(l.files);
             level.extend(l.dirs);
             found.unreadable.extend(l.unreadable);
+            found.links.extend(l.away);
             for (dir, real) in l.links {
-                // A link into a root is walked there already, and two links to one folder walk it once.
-                if !real_roots.iter().any(|r| key_inside(&real, r)) && linked.insert(real) {
+                if !pass_over.is_empty() && pass_over.contains(&path_key(&dir)) {
+                    // Still the one its folder is listed by: another link to it isn't followed instead.
+                    linked.insert(real.clone());
+                    found.unreadable.push(dir.clone());
+                    found.places.push((dir.clone(), real));
+                    found.links.push(dir);
+                // A link into a root is walked there already, and two links to one folder walk it once: so too when
+                // that root, or the other link, isn't in this walk.
+                } else if !real_roots.iter().any(|r| key_inside(&real, r))
+                    && !walked.has(&real)
+                    && linked.insert(real.clone())
+                {
+                    found.places.push((dir.clone(), real));
+                    found.links.push(dir.clone());
                     level.push(dir);
                 }
             }
@@ -314,12 +367,14 @@ fn find_files_until(
 }
 
 /// What one folder holds: the files it wants, the folders in it to walk next, the folder links in it with where they
-/// really go, and what couldn't be read (the folder itself, or an entry in it that couldn't be looked at).
+/// really go, those that lead nowhere just now, and what couldn't be read (the folder itself, or an entry in it that
+/// couldn't be looked at).
 #[derive(Default)]
 struct Listing {
     files: Vec<FoundFile>,
     dirs: Vec<String>,
     links: Vec<(String, String)>,
+    away: Vec<String>,
     unreadable: Vec<String>,
 }
 
@@ -349,7 +404,11 @@ fn list(dir: &str, wanted: &(dyn Fn(&str) -> bool + Sync), skip: &(dyn Fn(&str, 
             // points nowhere just now (a junction onto a drive that's unplugged) counts as unreadable, as an unplugged
             // root does, so the saves under it aren't taken for gone: it only covers the link's own path.
             let Ok(meta) = fs::metadata(&path) else {
-                if !skip(file_name(&path), parent) || wanted(&path) {
+                let (folder, file) = (!skip(file_name(&path), parent), wanted(&path));
+                if folder && !file {
+                    out.away.push(path.clone());
+                }
+                if folder || file {
                     out.unreadable.push(path);
                 }
                 continue;
@@ -358,8 +417,7 @@ fn list(dir: &str, wanted: &(dyn Fn(&str) -> bool + Sync), skip: &(dyn Fn(&str, 
                 if !skip(file_name(&path), parent) {
                     // One that works but can't be worked out (some virtual drives) is walked as it's written: the
                     // depth limit still stops a link back up its own tree.
-                    let real = fs::canonicalize(&path).ok().and_then(|r| r.to_str().map(path_key));
-                    let real = real.unwrap_or_else(|| path_key(&path));
+                    let real = really_at(&path).unwrap_or_else(|| path_key(&path));
                     out.links.push((path, real));
                 }
             } else if wanted(&path) {
@@ -580,6 +638,7 @@ mod tests {
                 found(r"C:\m\a.bwproject", 1, 1),
             ],
             unreadable: vec![r"C:\m\Busy".to_owned()],
+            ..Found::default()
         };
         let mut keyless = known(4, r"C:\M\KEYLESS.flp", 1, 1);
         keyless.reread = true;

@@ -1415,6 +1415,45 @@ struct Drive {
     size: u64,
 }
 
+/// The name Windows keeps for the drive `path` is on (links followed), whatever letter it has: another drive given the
+/// same letter has another. For a memory card or a USB stick Windows may keep it for the reader, whichever card is in
+/// it, so the number the card was given when it was formatted goes after it. `None` when Windows can't say (a network
+/// drive), and on a Mac or Linux.
+pub fn drive_id(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let (root, id) = volume_of_path(&crate::really(path))?;
+        Some(card_number(&root).map_or_else(|| id.clone(), |card| format!("{id}{card:08x}")))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Windows: the number the card or stick in the drive starting at `root` (ending in a 0) was given when it was
+/// formatted; `None` for any other kind of drive, or when Windows can't say.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn card_number(root: &[u16]) -> Option<u32> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    /// What Windows calls a drive whose card or stick is taken out.
+    const DRIVE_REMOVABLE: u32 = 2;
+    // SAFETY: `root` ends in a 0.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_REMOVABLE {
+        return None;
+    }
+    let mut number = 0u32;
+    // SAFETY: `root` ends in a 0, `number` is a number to write to, and the names and numbers left out may be, as the
+    // call allows (their room is given as 0).
+    let said = unsafe {
+        GetVolumeInformationW(root.as_ptr(), null_mut(), 0, &mut number, null_mut(), null_mut(), null_mut(), 0)
+    };
+    (said != 0).then_some(number)
+}
+
 /// Windows: where the drive holding `real` starts ("C:\", or the folder a drive is mounted in, ending in a 0 as Windows
 /// reads it), and its id (the `{…}` of `\\?\Volume{…}\`): the same id is the same drive, whatever letter or folder it's
 /// reached by. `None` when Windows can't say.

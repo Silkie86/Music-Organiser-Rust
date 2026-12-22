@@ -7,12 +7,13 @@
 #[path = "../../mo-formats/tests/common/bitwig.rs"]
 mod bitwig_fixtures;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
-use mo_app::space_bitwig::{Copies, Fixes, Fixing, fix, look};
+use mo_app::space_bitwig::{Copies, Fixes, Fixing, Originals, fix, look};
 use mo_app::space_fix_note;
 use mo_formats::bitwig::{self, Field, Object, Slot, Text, Value};
 use mo_space::key;
@@ -81,8 +82,10 @@ fn the_copies_in_each_project_are_found_and_listed_biggest_first() {
     let store = dir.join("data").join(mo_space::prints::FILE_NAME);
     // Settings names the Bitwig Studio folder: its Library comes first, before the one in Documents.
     let studios = [studio.clone(), documents.join("Bitwig Studio")];
-    let found =
-        look(&roots, &studios, &[], &mut index, Some(&store), None, &stop, |done, of| heard.push((done, of))).unwrap();
+    let found = look(&roots, &studios, &[], &mut index, Some(&store), Originals::NONE, &stop, |done, of| {
+        heard.push((done, of))
+    })
+    .unwrap();
     assert_eq!(heard, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
     assert_eq!(found.folders, 4);
     assert_eq!(
@@ -115,15 +118,33 @@ fn the_copies_in_each_project_are_found_and_listed_biggest_first() {
     assert_eq!((found.bytes(), found.count()), (4096 + 8192 + 2048 + 4096 + 4096, 5));
 
     // After a restart (a new index) the fingerprints kept in the store give the same copies.
-    let restarted =
-        look(&roots, &[documents.join("Bitwig Studio")], &[], &mut None, Some(&store), None, &stop, |_, _| {}).unwrap();
+    let restarted = look(
+        &roots,
+        &[documents.join("Bitwig Studio")],
+        &[],
+        &mut None,
+        Some(&store),
+        Originals::NONE,
+        &stop,
+        |_, _| {},
+    )
+    .unwrap();
     assert_eq!(summary(&restarted), summary(&found));
 
     // The next look keeps the Library it read: a multisample added since is found, and one taken out isn't.
     write(&studio, "Library/Multisamples/Own.multisample", &own);
     fs::remove_file(studio.join("Library/Multisamples/Pads.multisample")).unwrap();
-    let again = look(&roots, &[documents.join("Bitwig Studio")], &[], &mut index, Some(&store), None, &stop, |_, _| {})
-        .unwrap();
+    let again = look(
+        &roots,
+        &[documents.join("Bitwig Studio")],
+        &[],
+        &mut index,
+        Some(&store),
+        Originals::NONE,
+        &stop,
+        |_, _| {},
+    )
+    .unwrap();
     let names: Vec<(String, usize)> = again.projects.iter().map(|p| (p.name(), p.copies.len())).collect();
     assert_eq!(
         names,
@@ -137,7 +158,7 @@ fn without_projects_or_a_library_nothing_is_read() {
     let stop = AtomicBool::new(false);
     // No project keeps copies of multisamples.
     write(&dir, "Projects/Sketch/Sketch.bwproject", b"project");
-    let found = look(&[dir.join("Projects")], &[], &[], &mut None, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&[dir.join("Projects")], &[], &[], &mut None, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     assert_eq!(found, Copies::default());
     // Copies, but no Bitwig Studio folder above them and none in Documents: there's no Library to compare them with.
     write(&dir, "Projects/Song/Song.bwproject", b"project");
@@ -149,7 +170,7 @@ fn without_projects_or_a_library_nothing_is_read() {
         &[],
         &mut index,
         None,
-        None,
+        Originals::NONE,
         &stop,
         |_, _| {},
     )
@@ -183,15 +204,123 @@ fn single_sample_copies_are_found_through_the_sounds_library() {
             .collect()
     };
     let stop = AtomicBool::new(false);
-    let found =
-        look(std::slice::from_ref(&projects), &[], &[], &mut None, None, Some(&named), &stop, |_, _| {}).unwrap();
+    let found = look(
+        std::slice::from_ref(&projects),
+        &[],
+        &[],
+        &mut None,
+        None,
+        Originals { named: Some(&named), whole: true },
+        &stop,
+        |_, _| {},
+    )
+    .unwrap();
     assert_eq!(
         summary(&found),
         vec![("707".to_string(), 3000, vec![("ukg_snr_blaze-2-2-3.wav".to_string(), "ukg_snr_blaze.wav".to_string())])]
     );
     // Without the Sounds library, the samples folder isn't looked through.
-    let found = look(&[projects], &[], &[], &mut None, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&[projects], &[], &[], &mut None, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     assert!(found.projects.is_empty());
+}
+
+/// ZC#0 of the whole-app review of Dec 2026: another song that plays this project's copy of a sample keeps it, though it
+/// has a file of its own by the same name; and until every Bitwig save was read again to see which do, single samples
+/// stay as multisamples do.
+#[test]
+fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
+    use mo_app::space_bitwig::{ToFree, free, rows_for};
+    use mo_library::song_writes::{BitwigReread, OwedSave};
+    let dir = fixtures("mo-app-space-bitwig-sample-elsewhere");
+    let projects = dir.join("K/Bitwig Studio/Projects");
+    let kick = [5u8; 3000];
+    write(&dir, "F/Samples/Kick-01.wav", &kick);
+    write(&projects, "Song/samples/Kick-01.wav", &kick);
+    write(&projects, "Song/Song.bwproject", b"project");
+    let copy = projects.join("Song/samples/Kick-01.wav");
+    // The other song, with samples/Kick-01.wav of its own, plays Song's by its full path.
+    let playing = |project: Vec<u8>, file: &Path| -> Vec<u8> {
+        let mut doc = bitwig::decode(project).unwrap();
+        let mut reference = Object::new(0x2a);
+        reference.fields.push(Field { id: 0x3b, value: Value::Str(Text::new(&file.to_string_lossy())) });
+        let reference = doc.add(reference);
+        let mut sample = Object::new(0x4a6);
+        sample.fields.push(Field { id: 0x512, value: Value::Str(Text::new("Kick-01.wav")) });
+        sample.fields.push(Field { id: 0xd3a, value: Value::Str(Text::new("")) });
+        sample.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
+        let sample = doc.add(sample);
+        let root = doc.root.unwrap();
+        doc.obj_mut(root).fields.push(Field { id: 0x7f11, value: Value::Obj(Slot::Obj(sample)) });
+        bitwig::encode(&doc, None).unwrap()
+    };
+    let other = projects.join("Other/Other.bwproject");
+    write(&projects, "Other/Other.bwproject", &playing(bitwig_fixtures::bitwig_collected_bytes(true), &copy));
+    let rows: Vec<(String, String)> = bitwig::read(&other)
+        .unwrap()
+        .samples
+        .into_iter()
+        .map(|sample| (sample, other.to_string_lossy().into_owned()))
+        .collect();
+
+    let pack = dir.join("F/Samples/Kick-01.wav");
+    let named = |name: &str| -> Vec<String> {
+        if name.eq_ignore_ascii_case("Kick-01.wav") { vec![pack.to_string_lossy().into_owned()] } else { Vec::new() }
+    };
+    let stop = AtomicBool::new(false);
+    let originals = Originals { named: Some(&named), whole: true };
+    let found = look(std::slice::from_ref(&projects), &[], &[], &mut None, None, originals, &stop, |_, _| {}).unwrap();
+    let song = found.projects.iter().find(|p| p.copies.iter().any(|c| Path::new(&c.in_project) == copy)).unwrap();
+    let plain = bitwig_fixtures::bitwig_template(bitwig_fixtures::Template::default());
+    write(&projects, "Song/Song (fixed).bwproject", &playing(plain, &pack));
+    let mut job = ToFree {
+        project: song.clone(),
+        checked: vec![(projects.join("Song/Song.bwproject"), projects.join("Song/Song (fixed).bwproject"))],
+        libraries: Vec::new(),
+        choices: mo_library::songs::SongChoices::default(),
+        elsewhere: Ok(Vec::new()),
+        reread: BitwigReread::Done,
+        older_fixed: Vec::new(),
+    };
+    let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
+    let owed = |path: &str, names: Option<&[&str]>| OwedSave {
+        path: path.into(),
+        left_out: names.map(|n| n.iter().map(|n| (*n).to_owned()).collect()),
+    };
+    // One that can't use it, and two that may: by the name of a file of its own, or as nothing of it is known.
+    let (cant, may) =
+        (owed("Q:\\Old.bwproject", Some(&["hat.wav"])), owed("Q:\\May.bwproject", Some(&["kick-01.wav"])));
+    let unknown = owed("Q:\\Damaged.bwproject", None);
+    // Not all read again yet: nothing goes, and it says why.
+    for (reread, why) in [
+        (BitwigReread::Waiting, "still reading your Bitwig saves again"),
+        (BitwigReread::Owed(vec![cant.clone(), may.clone()]), "Q:\\May.bwproject couldn't be read again"),
+        (BitwigReread::Owed(vec![may, unknown]), "Q:\\May.bwproject and 1 other Bitwig save couldn't be read again"),
+        (BitwigReread::NotOwn, "doesn't keep its own song library yet"),
+        (BitwigReread::Unknown, "couldn't be read just now"),
+    ] {
+        job.reread = reread;
+        let done = free(&job, &bin, &stop);
+        assert!(done.removed.is_empty() && !done.problems.is_empty(), "{:?}", job.reread);
+        assert!(done.problems.iter().all(|p| p.why.contains(why)), "{:?}: {:?}", job.reread, done.problems);
+    }
+    // Read again: the library knows who plays it.
+    job.reread = BitwigReread::Done;
+    job.elsewhere = Ok(rows_for(&job, &rows));
+    let done = free(&job, &bin, &stop);
+    assert!(done.removed.is_empty(), "{:?}", done.problems);
+    assert!(
+        done.problems.iter().any(|p| p.why.contains("Other.bwproject uses Kick-01.wav too")),
+        "{:?}",
+        done.problems
+    );
+    assert_eq!(fs::read(&copy).unwrap(), kick);
+    // FLBW#0 of the review's second look: nobody plays it, and the one save never read again can't either. That one
+    // doesn't hold it up for good.
+    job.elsewhere = Ok(Vec::new());
+    job.reread = BitwigReread::Owed(vec![cant]);
+    let done = free(&job, &bin, &stop);
+    assert_eq!(done.removed.len(), 1, "{:?}", done.problems);
+    assert!(!copy.exists() && pack.is_file());
 }
 
 #[test]
@@ -203,8 +332,8 @@ fn a_stop_stops_it_and_the_next_look_starts_again() {
     write(&studio, "Projects/Song/multi-samples/Kicks-2.multisample", b"kicks");
     let roots = [studio.join("Projects")];
     let mut index = None;
-    assert!(look(&roots, &[], &[], &mut index, None, None, &AtomicBool::new(true), |_, _| {}).is_err());
-    let found = look(&roots, &[], &[], &mut index, None, None, &AtomicBool::new(false), |_, _| {}).unwrap();
+    assert!(look(&roots, &[], &[], &mut index, None, Originals::NONE, &AtomicBool::new(true), |_, _| {}).is_err());
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &AtomicBool::new(false), |_, _| {}).unwrap();
     assert_eq!(found.count(), 1);
 }
 
@@ -264,7 +393,7 @@ fn fix_writes_a_fixed_project_beside_the_ticked_saves_and_the_next_look_sees_it(
     let roots = [studio.join("Projects")];
     let stop = AtomicBool::new(false);
     let mut index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let saves: Vec<String> = found.projects[0].saves.iter().map(|s| name(&s.path)).collect();
     assert_eq!(saves, ["Song v2.bwproject", "Song v1.bwproject"]);
 
@@ -284,8 +413,8 @@ fn fix_writes_a_fixed_project_beside_the_ticked_saves_and_the_next_look_sees_it(
 
     // The next look sees it fixed on disk, which counts from then on, so nothing is ticked; the older save can be
     // ticked and fixed too.
-    let again = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
-    fixes.looked();
+    let again = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
+    fixes.looked(HashSet::new());
     assert!(fixes.fixing.is_empty());
     let newest = &again.projects[0].saves[0];
     assert_eq!((newest.is_fixed(), newest.fixed.clone().map(|f| f.0)), (true, Some(fixed.clone())));
@@ -313,7 +442,7 @@ fn fix_writes_a_fixed_project_beside_the_ticked_saves_and_the_next_look_sees_it(
     let other = studio.join("Projects/Other");
     write(&other, "multi-samples/Kicks-3.multisample", kicks);
     project(&other.join("Other.bwproject"), "Snare.multisample", 30);
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let other = found.projects.iter().find(|p| p.name() == "Other").unwrap();
     let job = mo_app::space_bitwig::ToFix {
         save: other.saves[0].path.clone(),
@@ -397,7 +526,7 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     let roots = [studio.join("Projects")];
     let stop = AtomicBool::new(false);
     let mut index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
 
     // Each song's newest save is fixed.
     let mut fixes = Fixes::default();
@@ -408,7 +537,7 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     for job in &jobs {
         assert!(matches!(fix(job, &note, &stop), Fixing::Written(_)));
     }
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     assert!(fixes.to_fix(&found).is_empty() && fixes.to_free(&found).is_empty(), "nothing is checked out of the box");
     assert_eq!(free_button(Some(&found), &fixes, false), None);
 
@@ -427,17 +556,19 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     let behind: Vec<String> = left_behind(&jobs[0]).iter().map(|p| name(p)).collect();
     assert_eq!(behind, ["Song v2.bwproject", "Song v1.bwproject", "Song v2-1.bwproject"]);
     let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
-    // Until the library has read every Bitwig save again for multisamples outside their folders, a multisample copy
-    // stays (FS-5).
+    // Until the library has read every Bitwig save again for the samples outside their folders, a copy stays (FS-5).
     let mut not_read = jobs[0].clone();
     not_read.reread = mo_library::song_writes::BitwigReread::Waiting;
     let done = free(&not_read, &bin, &stop);
     assert!(done.removed.is_empty() && !done.problems.is_empty(), "{:?}", done.problems);
     assert!(done.problems.iter().all(|p| p.why.contains("still reading")), "{:?}", done.problems);
-    not_read.reread = mo_library::song_writes::BitwigReread::Owed(2);
+    // Nor a multisample while any save couldn't be: which it plays from outside its folder wasn't listed before.
+    let old = mo_library::song_writes::OwedSave { path: "Q:\\Old.bwproject".into(), left_out: Some(HashSet::new()) };
+    not_read.reread = mo_library::song_writes::BitwigReread::Owed(vec![old]);
     let done = free(&not_read, &bin, &stop);
+    assert!(done.removed.is_empty(), "{:?}", done.problems);
     assert!(
-        done.problems.iter().any(|p| p.why.contains("2 Bitwig saves couldn't be read again")),
+        done.problems.iter().all(|p| p.why.contains("Old.bwproject couldn't be read again")),
         "{:?}",
         done.problems
     );
@@ -486,7 +617,7 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     // but the fixed songs still use the old one, so the copy stays (FS-2).
     let multisamples = studio.join("Library/Multisamples");
     fs::rename(multisamples.join("Kicks.multisample"), multisamples.join("Kicks renamed.multisample")).unwrap();
-    let renamed = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let renamed = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let renamed_jobs = asked(fixes.to_free(&renamed));
     assert_eq!(renamed_jobs.len(), 1);
     let done = free(&renamed_jobs[0], &bin, &stop);
@@ -573,6 +704,75 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     }
 }
 
+/// The whole-app review of 19 Dec, SF-3: a copy of the song for another DAW (Open a copy) names the sample where the
+/// project's own copy is, and the library leaves the export folder out.
+#[test]
+fn a_copy_of_the_song_made_for_another_daw_keeps_the_copies_it_uses() {
+    use mo_app::space_bitwig::{Project, ToFree, exports_using, free};
+    use mo_convert::export::{Daw, copy_for};
+    let dir = fixtures("mo-app-space-bitwig-exports");
+    let song = dir.join("Projects/Night");
+    write(&song, "samples/Tone.wav", b"RIFF tone");
+    write(&song, "samples/Other.wav", b"RIFF other");
+    write(&dir, "Pack/Tone.wav", b"RIFF tone");
+    write(&dir, "Pack/Other.wav", b"RIFF other");
+    let save = song.join("Night v1.2.bwproject");
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mo-formats/tests/fixtures/recipe/bitwig/MO Recipe 04 audio clip.bwproject");
+    fs::write(&save, fs::read(recipe).unwrap()).unwrap();
+    let copy = |name: &str| mo_space::bitwig::LibraryCopy {
+        in_project: song.join("samples").join(name).to_string_lossy().into_owned(),
+        library_file: dir.join("Pack").join(name).to_string_lossy().into_owned(),
+        bytes: 9,
+    };
+    let modified = fs::metadata(&save).unwrap().modified().ok();
+    let fixed = song.join("Night v1.2 (fixed).bwproject");
+    fs::write(&fixed, b"BtWg").unwrap();
+    let job = ToFree {
+        project: Project {
+            folder: song.clone(),
+            copies: vec![copy("Tone.wav"), copy("Other.wav")],
+            saves: vec![mo_space::bitwig::Save { path: save.clone(), modified, below: false, fixed: None }],
+        },
+        checked: vec![(save.clone(), fixed)],
+        libraries: Vec::new(),
+        choices: Default::default(),
+        elsewhere: Ok(Vec::new()),
+        reread: mo_library::song_writes::BitwigReread::Done,
+        older_fixed: Vec::new(),
+    };
+    let exports = dir.join("Exports");
+    let set = exports.to_string_lossy().into_owned();
+    let asked = |set: &str| exports_using(&job, Some(set), None);
+    // The folder set isn't there: it can't be told, so nothing goes.
+    let why = asked(&set).unwrap_err();
+    assert!(why.contains("Exports isn't there"), "{why}");
+    fs::create_dir_all(&exports).unwrap();
+    assert_eq!(asked(&set), Ok(Vec::new()), "no copy made of it");
+    assert_eq!(exports_using(&job, None, None), Ok(Vec::new()), "nowhere to make one");
+
+    let tone = job.project.copies[0].in_project.clone();
+    for daw in [Daw::FlStudio, Daw::StudioOne, Daw::AbletonLive] {
+        let made = copy_for(&save, &exports, daw, &|_| Some(tone.clone())).unwrap();
+        let using = asked(&set).unwrap();
+        assert_eq!(using.len(), 1, "{daw:?}: {using:?}");
+        assert_eq!((key(&using[0].0), &using[0].1), (key(&tone), &made.file.to_string_lossy().into_owned()));
+        // The copy it uses stays, and it says why.
+        let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
+        let done = free(&ToFree { elsewhere: Ok(using), ..job.clone() }, &bin, &AtomicBool::new(false));
+        let why = done.problems.iter().find(|p| p.path == tone).map(|p| p.why.as_str()).unwrap();
+        assert!(why.ends_with("uses Tone.wav too, so it stays."), "{why}");
+        assert!(Path::new(&tone).is_file());
+        // One that can't be read, or only in part, could use any of them.
+        let whole = fs::read(&made.file).unwrap();
+        for damaged in [b"damaged".as_slice(), &whole[..whole.len() / 2]] {
+            fs::write(&made.file, damaged).unwrap();
+            assert!(asked(&set).unwrap_err().contains("can't read"), "{daw:?}");
+        }
+        fs::remove_file(&made.file).unwrap();
+    }
+}
+
 /// A Recycle Bin that, as the first copy goes, has the song saved again in Bitwig (one Ctrl+S while Free runs).
 struct SavedMeanwhile<'a> {
     bin: FolderBin,
@@ -609,12 +809,12 @@ fn a_save_made_while_free_the_space_runs_keeps_the_rest() {
     let roots = [studio.join("Projects")];
     let stop = AtomicBool::new(false);
     let mut index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let mut fixes = Fixes::default();
     for job in fixes.to_fix(&found) {
         assert!(matches!(fix(&job, &note, &stop), Fixing::Written(_)));
     }
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     fixes.set_tick(Some(&found), save.clone(), true);
     let mut jobs = fixes.to_free(&found);
     assert_eq!(jobs.len(), 1);
@@ -658,7 +858,7 @@ fn a_fixed_project_that_still_uses_a_copy_found_later_is_fixed_again_and_its_cop
     let roots = [studio.join("Projects")];
     let stop = AtomicBool::new(false);
     let mut index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let mut fixes = Fixes::default();
     let jobs = fixes.to_fix(&found);
     assert_eq!(jobs.len(), 1);
@@ -669,7 +869,7 @@ fn a_fixed_project_that_still_uses_a_copy_found_later_is_fixed_again_and_its_cop
     // The Library gets the snare: the look lists both copies, and the song is still fixed.
     write(&studio, "Library/Multisamples/Snare.multisample", snare);
     index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     assert_eq!(found.projects[0].copies.len(), 2);
     assert!(fixes.to_fix(&found).is_empty());
     fixes.set_tick(Some(&found), save.clone(), true);
@@ -687,7 +887,7 @@ fn a_fixed_project_that_still_uses_a_copy_found_later_is_fixed_again_and_its_cop
     // Fix is offered again, from the fixed project: the next one points the snare at the Library too.
     fixes.still_uses(still, std::slice::from_ref(&save));
     index = None;
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
     let jobs = fixes.to_fix(&found);
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].from.as_deref(), Some(first.as_path()));
@@ -698,8 +898,8 @@ fn a_fixed_project_that_still_uses_a_copy_found_later_is_fixed_again_and_its_cop
     fixes.finished();
 
     // Heard, the snare goes too: the first fixed project is an older one of the song, so it's left behind with it.
-    let found = look(&roots, &[], &[], &mut index, None, None, &stop, |_, _| {}).unwrap();
-    fixes.looked();
+    let found = look(&roots, &[], &[], &mut index, None, Originals::NONE, &stop, |_, _| {}).unwrap();
+    fixes.looked(HashSet::new());
     fixes.set_tick(Some(&found), save.clone(), true);
     let mut jobs = fixes.to_free(&found);
     assert_eq!(jobs[0].checked, [(save.clone(), second.clone())]);

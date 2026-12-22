@@ -690,6 +690,88 @@ fn another_samples_name_the_same_as_a_renamed_copy_is_left_alone() {
     assert!(names.iter().any(|n| n == "Clap-2.wav") && !names.iter().any(|n| n == "Clap.wav"), "{names:?}");
 }
 
+/// The whole-app review of 22 Dec, ZC-5: a song in "2025/Untitled" also uses a kick kept in "2024/Untitled", a project
+/// folder of the same name with another sound under the same file name. Only this project's own copy is pointed at the
+/// original: the other one keeps its path, whether it's there now or only its size tells it apart.
+#[test]
+fn a_sample_in_another_folder_of_the_same_name_is_left_alone() {
+    let root = folder("relink same-named folder");
+    let (dir, other) = (root.join("2025").join("Untitled"), root.join("2024").join("Untitled"));
+    let pack = root.join("Pack");
+    for d in [&dir.join("samples"), &other.join("samples"), &pack] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let write = |path: PathBuf, bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    for (copy, original) in [("Kick-2.wav", "Kick.wav"), ("Snare-2.wav", "Snare.wav"), ("Hat-2.wav", "Hat.wav")] {
+        write(dir.join("samples").join(copy), format!("RIFF {original}").as_bytes());
+        write(pack.join(original), format!("RIFF {original}").as_bytes());
+    }
+    // As long as this project's kick, so only its bytes tell them apart.
+    let other_kick = write(other.join("samples").join("Kick-2.wav"), b"RIFF kick.wav");
+    // The other folder's snare is the same sound as this one's.
+    let same_snare = write(other.join("samples").join("Snare-2.wav"), b"RIFF Snare.wav");
+    let (kick, snare) = (pack.join("Kick.wav"), pack.join("Snare.wav"));
+    let here = |name: &str| dir.join("samples").join(name).to_string_lossy().into_owned();
+
+    let mut doc = bitwig::decode(fixtures::bitwig_template(fixtures::Template::default())).unwrap();
+    // This project's own.
+    sample_file(&mut doc, "Kick-2.wav", "samples/Kick-2.wav", r"I:\2025\Untitled\samples\Kick-2.wav", &[], 13);
+    sample_file(&mut doc, "Snare-2.wav", "samples/Snare-2.wav", &here("Snare-2.wav"), &[], 14);
+    // The other folder's kick, by its path, and with an older place of it that's gone.
+    let gone_kick = r"I:\2024\Untitled\samples\Kick-2.wav";
+    sample_file(&mut doc, "Kick-2.wav", "", &other_kick, &[], 13);
+    sample_file(&mut doc, "Kick-2.wav", "", &other_kick, &[gone_kick], 13);
+    // Its drive isn't there now: another size than this project's kick.
+    sample_file(&mut doc, "Kick-2.wav", "", gone_kick, &[], 99);
+    // The same bytes, and a place that's gone with the copy's size (this project, saved on another drive): the copy.
+    sample_file(&mut doc, "Snare-2.wav", "", &same_snare, &[], 14);
+    sample_file(&mut doc, "Hat-2.wav", "", r"I:\2025\Untitled\samples\Hat-2.wav", &[], 12);
+    // Named by a text of another kind (a layout not known here).
+    let mut unknown = Object::new(0x7f20);
+    unknown.fields.push(text(0x7f21, &other_kick));
+    unknown.fields.push(text(0x7f22, &here("Kick-2.wav")));
+    let unknown = doc.add(unknown);
+    let root_id = doc.root.unwrap();
+    doc.objects[unknown.0 as usize].parent = Some((root_id, 0x7f23));
+    doc.obj_mut(root_id).fields.push(Field { id: 0x7f23, value: Value::Obj(Slot::Obj(unknown)) });
+    let zip = doc.zip().map(<[u8]>::to_vec);
+    let project = dir.join("Untitled.bwproject");
+    std::fs::write(&project, bitwig::encode(&doc, zip.as_deref()).unwrap()).unwrap();
+
+    let relinks = [
+        Relink { copy: dir.join("samples").join("Kick-2.wav"), library: kick.clone() },
+        Relink { copy: dir.join("samples").join("Snare-2.wav"), library: snare.clone() },
+        Relink { copy: dir.join("samples").join("Hat-2.wav"), library: pack.join("Hat.wav") },
+    ];
+    let fixed = mo_convert::relink::fix_bitwig_project_in(&project, &relinks, &[]).unwrap();
+    let back = bitwig::decode(std::fs::read(&fixed.file).unwrap()).unwrap();
+    let original = |p: &Path| {
+        let full = p.to_string_lossy().into_owned();
+        (p.file_name().unwrap().to_string_lossy().into_owned(), String::new(), full, Vec::<String>::new())
+    };
+    let left = |path: &str, before: &[&str]| {
+        ("Kick-2.wav".to_owned(), String::new(), path.to_owned(), before.iter().map(|b| (*b).to_owned()).collect())
+    };
+    assert_eq!(sample_file_texts(&back, 0), original(&kick), "this project's own kick");
+    assert_eq!(sample_file_texts(&back, 1), original(&snare));
+    assert_eq!(sample_file_texts(&back, 2), left(&other_kick, &[]), "the other project's kick");
+    assert_eq!(sample_file_texts(&back, 3), left(&other_kick, &[gone_kick]), "by an older place too");
+    assert_eq!(sample_file_texts(&back, 4), left(gone_kick, &[]), "its drive isn't there");
+    assert_eq!(sample_file_texts(&back, 5), original(&snare), "the same sound");
+    assert_eq!(sample_file_texts(&back, 6), original(&pack.join("Hat.wav")), "saved on another drive");
+    let unknown = back.objects.iter().find(|o| o.class == 0x7f20).unwrap();
+    let text_of = |id| match unknown.get(id) {
+        Some(Value::Str(t)) => t.as_str().to_owned(),
+        other => panic!("no text {id:#x}: {other:?}"),
+    };
+    assert_eq!((text_of(0x7f21), text_of(0x7f22)), (other_kick, kick.to_string_lossy().into_owned()));
+    // The kick copy stays: the fixed project still has its name in the other kick's path (on the safe side).
+    assert_eq!(fixed.changed, relinks[1..], "{:?}", fixed.left);
+}
+
 /// What a Fix cut off by the app closing left half-written, under any "(fixed N)" name of the save, is cleared when
 /// the save is fixed again, once it's old: another save's, or one still being written, is left (the whole-app review
 /// of 19 Nov, FS-9).

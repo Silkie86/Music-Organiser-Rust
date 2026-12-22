@@ -31,7 +31,7 @@ use mo_sounds::{SoundsDb, StarPoint};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 
 use super::sky::{Shine, Sky};
-use super::{CHOICES, FEED, HERE, PAGE, click_on, clicked, did, pick, play_picked};
+use super::{CHOICES, FEED, HERE, PAGE, Page, click_on, clicked, did, pick, play_picked};
 use crate::gpu;
 use crate::{AppWindow, GalaxyLabel, SoundsData, SweptLine, Theme, TrailDot};
 
@@ -104,6 +104,8 @@ pub(super) struct Galaxy {
     colours: Option<Arc<Vec<i32>>>,
     /// The map being read or laid out, and what stops it.
     loading: Option<Arc<AtomicBool>>,
+    /// The last map asked for couldn't be made: it's asked for again as the galaxy comes back on show.
+    failed: bool,
     note: String,
     /// The part of the map on show, and a press on it.
     view: View,
@@ -157,6 +159,7 @@ impl Default for Galaxy {
             stars: None,
             colours: None,
             loading: None,
+            failed: false,
             note: String::new(),
             view: View::default(),
             scale: 1.0,
@@ -1054,6 +1057,26 @@ fn swept_step(app: &AppWindow, by: i32) {
     }
 }
 
+/// The Swept card's lines: the sounds on the trail, newest first, as they are now (with the type you gave them since
+/// the list was read).
+fn swept_lines(p: &Page) -> Vec<SweptLine> {
+    let g = &p.galaxy;
+    g.trail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &at)| {
+            let now = p.list.now(at)?;
+            Some(SweptLine {
+                name: now.sound.name().into(),
+                kind: now.sound_type.into(),
+                colour: list::type_colour(now.sound_type),
+                current: i == g.trail_at,
+                place: i32::try_from(at).unwrap_or(-1),
+            })
+        })
+        .collect()
+}
+
 /// The trail on the map (a line through the swept stars and a dot on each, fainter with age) and on the Swept card.
 /// Shown again after [`forget`] lets the trail go, so the card doesn't go on with lines whose places were in the old
 /// list: a drag from one carried whatever sound took that place (the whole-app review of 14 Nov, SO-5).
@@ -1085,22 +1108,7 @@ pub(super) fn show_trail(app: &AppWindow) {
         };
         let dots: Vec<TrailDot> =
             on_view.iter().filter(|d| near(d)).map(|&(x, y, fade)| TrailDot { x, y, fade }).collect();
-        let lines: Vec<SweptLine> = g
-            .trail
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &at)| {
-                let s = p.list.sound(at)?;
-                Some(SweptLine {
-                    name: s.name().into(),
-                    kind: s.sound_type.as_str().into(),
-                    colour: list::type_colour(&s.sound_type),
-                    current: i == g.trail_at,
-                    place: i32::try_from(at).unwrap_or(-1),
-                })
-            })
-            .collect();
-        (path, dots, lines)
+        (path, dots, swept_lines(&p))
     });
     let data = app.global::<SoundsData>();
     data.set_galaxy_trail(path.into());
@@ -1285,6 +1293,7 @@ pub(super) fn forget(g: &mut Galaxy) {
     // A picture of the old library still on its way is too old to show.
     g.drawn_id = g.asked;
     g.count = 0;
+    g.failed = false;
     g.note = String::new();
 }
 
@@ -1312,13 +1321,45 @@ pub(super) fn places_moved(g: &mut Galaxy, to: impl Fn(usize) -> Option<usize>) 
     }
 }
 
+impl Galaxy {
+    /// Whether the map is to be asked for as the view comes on show: none is in or on its way, or the last one asked
+    /// for couldn't be made.
+    fn wants_map(&self) -> bool {
+        (self.stars.is_none() || self.failed) && self.loading.is_none()
+    }
+
+    /// The map asked for couldn't be made: the page says so, rather than that it's still reading.
+    fn couldnt(&mut self) {
+        self.loading = None;
+        self.failed = true;
+        self.note = "The galaxy couldn't be made (the log says why). Come back to it to try once more.".to_owned();
+    }
+
+    /// Lets go of a press still held. Whether one was.
+    fn let_go(&mut self) -> bool {
+        let held = self.view.pressed();
+        self.view.release(true);
+        self.cancelled = false;
+        self.doubled = false;
+        self.sweep = Sweep::default();
+        held
+    }
+}
+
+/// The galaxy came back on show, by its view or its page: a mouse button held as it went isn't held any more. Nobody
+/// says so (the page is taken away with whatever held the mouse), and the map then stuck to the mouse with no button
+/// down, and took no new click.
+pub(super) fn let_go(app: &AppWindow) {
+    if PAGE.with(|p| p.borrow_mut().galaxy.let_go()) {
+        SWEEP_TIMER.with(Timer::stop);
+        app.global::<SoundsData>().set_galaxy_grabbing(false);
+    }
+}
+
 /// The view came on show (or a new library did while it was): reads the map the first time.
 pub(super) fn shown(app: &AppWindow) {
     let _doing = crate::watchdog::doing("Galaxy: came on show");
-    let start = PAGE.with(|p| {
-        let p = p.borrow();
-        p.galaxy.stars.is_none() && p.galaxy.loading.is_none()
-    });
+    let start = PAGE.with(|p| p.borrow().galaxy.wants_map());
     if start {
         // The old library's picture goes; the new map is on its way.
         let data = app.global::<SoundsData>();
@@ -1361,6 +1402,7 @@ fn load(app: &AppWindow, fresh: bool) {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         g.loading = Some(cancel.clone());
+        g.failed = false;
         g.note = if fresh { "Laying out the galaxy afresh…" } else { "Reading the galaxy…" }.to_owned();
         let space = galaxy::space(g.placing, &index);
         // This session's map for it, unless it's to be laid out afresh.
@@ -1407,8 +1449,17 @@ fn load(app: &AppWindow, fresh: bool) {
                 let updated = background::on_pool(|| galaxy::update(&index, space, saved, fresh, &progress, &cancel));
                 let job = job.and_then(|j| j.into_inner().ok());
                 let Some(u) = updated else {
-                    if let Some(job) = job {
-                        job.done("Stopped");
+                    // It gives none when a newer ask stopped it, or when a fingerprint couldn't be read.
+                    let stopped = cancel.load(Ordering::Relaxed);
+                    if !stopped {
+                        log::warning("Sounds", "Couldn't make the galaxy: a fingerprint couldn't be read");
+                    }
+                    match job {
+                        Some(job) if stopped => job.done("Stopped"),
+                        Some(job) => {
+                            job.failed("A fingerprint couldn't be read. Come back to the galaxy to try again.")
+                        }
+                        None => {}
                     }
                     return None;
                 };
@@ -1440,7 +1491,11 @@ fn load(app: &AppWindow, fresh: bool) {
                 return None;
             }
             g.loading = None;
-            let Some(b) = brought else { return Some(None) };
+            // Still the newest ask, so nothing stopped it: it couldn't be made.
+            let Some(b) = brought else {
+                g.couldnt();
+                return Some(None);
+            };
             let n = b.stars.iter().filter(|s| s.is_some()).count();
             g.note = if n == 0 {
                 "No sounds on the map yet: the analysis hasn't heard any.".to_owned()
@@ -1472,7 +1527,8 @@ fn load(app: &AppWindow, fresh: bool) {
     }
     let c = mine;
     let started = background::spawn("Galaxy", move || {
-        let brought = work();
+        // Guarded, so the page hears of it when it breaks (the log has the whole of it).
+        let brought = background::guarded(work).ok().flatten();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
                 arrive(&app, brought, &c);
@@ -1481,6 +1537,8 @@ fn load(app: &AppWindow, fresh: bool) {
     });
     if let Err(e) = started {
         log::error("Sounds", &format!("Couldn't start the galaxy: {e}"));
+        PAGE.with(|p| p.borrow_mut().galaxy.couldnt());
+        show_note(app);
     }
 }
 
@@ -2165,6 +2223,49 @@ mod tests {
         assert!(g.set_for.is_none() && g.light.is_none());
         // The pack still on its way is 3: [`packed`] takes only one newer than `set_got` and no newer than asked.
         assert!(3 <= g.set_got && g.set_got == g.set_asked, "{} {}", g.set_got, g.set_asked);
+    }
+
+    #[test]
+    fn a_press_held_as_the_page_goes_is_let_go() {
+        let mut g = Galaxy::default();
+        g.view.press(10.0, 10.0, Hold::Pan);
+        g.view.moved(20.0, 10.0);
+        g.sweep.waiting = Some(3);
+        assert!(g.let_go());
+        assert!(!g.view.pressed() && g.sweep.waiting.is_none());
+        // The mouse moving over the map again is only that, and there's nothing more to let go.
+        assert!(matches!(g.view.moved(60.0, 10.0), Moved::Hover));
+        assert!(!g.let_go());
+    }
+
+    #[test]
+    fn a_galaxy_that_couldnt_be_made_says_so_and_is_tried_again() {
+        let mut g = Galaxy { loading: Some(Arc::default()), note: "Reading the galaxy…".into(), ..Galaxy::default() };
+        assert!(!g.wants_map(), "on its way");
+        g.couldnt();
+        assert!(g.note.contains("couldn't be made"), "{}", g.note);
+        assert!(g.wants_map());
+        // Also with the map of another way of placing still there.
+        g.stars = Some(Arc::default());
+        assert!(g.wants_map());
+        g.failed = false;
+        assert!(!g.wants_map());
+    }
+
+    #[test]
+    fn a_swept_sound_shows_the_type_you_gave_it_since() {
+        use super::super::tests::sound;
+        use super::super::{Library, LikedWeights, yours};
+        use mo_sounds::compact::yours::Change;
+        let lib =
+            Library::new(vec![sound(1, "Pack/1.wav"), sound(2, "Pack/2.wav")], Vec::new(), &LikedWeights::default());
+        let mut p = Page { list: lib.list.clone(), places: lib.places.clone(), ..Page::default() };
+        p.galaxy.trail = vec![1, 0];
+        assert_eq!(swept_lines(&p).iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["Kick"; 2]);
+        yours::take(&mut p, 2, Change::Type(Some("Snare".into())), 1);
+        let lines = swept_lines(&p);
+        assert_eq!((lines[0].kind.as_str(), lines[0].colour), ("Snare", list::type_colour("Snare")));
+        assert_eq!(lines[1].kind, "Kick");
     }
 
     #[test]

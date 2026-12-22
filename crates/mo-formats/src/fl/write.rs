@@ -28,7 +28,7 @@ use super::events::{
     self, EV_CHANNEL_NEW, EV_PATTERN_NAME, EV_PATTERN_NEW, EV_PATTERN_NOTES, EV_PLAYLIST, EV_PLUGIN_NAME,
     EV_SAMPLE_PATH, EV_TEMPO, EV_TITLE, Event,
 };
-use crate::arrangement::{Arrangement, AudioPart, LaneKind, PreviewClip, PreviewNote};
+use crate::arrangement::{Arrangement, BeforeStart, LaneKind, PreviewClip, from_song_start};
 
 /// FL Studio 25's empty project (recipe save 01).
 const TEMPLATE: &[u8] = include_bytes!("../../tests/fixtures/recipe/fl/MO Recipe 01 empty.flp");
@@ -71,6 +71,11 @@ const BEFORE_CHANNEL_NAME: u8 = 212;
 pub struct Written {
     pub bytes: Vec<u8>,
     pub left_out: Vec<String>,
+    /// The notes that play in what was written, counted as [`Arrangement::note_count`] counts them, and the audio
+    /// clips: what the project must read back with. Less than the song's own where something didn't fit (tracks after
+    /// the 500th, patterns after the 999th, clips outside the playlist), which [`Written::left_out`] says.
+    pub notes: usize,
+    pub audio: usize,
 }
 
 /// A channel to write: an empty Sampler for a track's notes, or an audio clip channel for a file.
@@ -114,10 +119,14 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     let mut same_pattern: HashMap<(u16, Vec<[u8; 24]>, u32), u16> = HashMap::new();
     let mut empty_pattern: HashMap<(String, u32), u16> = HashMap::new();
     let mut stretched = false;
+    let mut reversed = false;
+    let mut outside = false;
+    let mut notes_written = 0usize;
+    let mut audio_written = 0usize;
     let mut automation = false;
     let mut too_many_patterns = false;
     let mut gain = false;
-    let mut early_notes = 0usize;
+    let mut before = BeforeStart::default();
     // A pattern is whole bars of the song's time signature.
     let bar = ticks(song.signature.beats()).unwrap_or(4 * PPQ as u32).max(1);
 
@@ -137,19 +146,12 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
         let track = (TRACKS - 1 - track_names.len()) as u16;
         track_names.push((lane.name.clone(), lane.muted));
         let mut sampler: Option<u16> = None;
+        let lane = from_song_start(lane, 60.0 / tempo, &mut before);
         for clip in &lane.clips {
-            // A clip that starts before the song does (a Studio One part a 20th of a beat early, seen on Solomon's
-            // songs) starts with the song instead: FL's playlist has nothing before its start.
-            let from_start;
-            let clip = if clip.start < 0.0 && clip.start + clip.length > 0.0 {
-                let (moved, early) = from_song_start(clip, 60.0 / tempo);
-                early_notes += early;
-                from_start = moved;
-                &from_start
-            } else {
-                clip
+            let Some(at) = ticks(clip.start) else {
+                outside = true;
+                continue;
             };
-            let Some(at) = ticks(clip.start) else { continue };
             if !clip.notes.is_empty() {
                 let channel = *sampler.get_or_insert_with(|| {
                     channels.push(Channel::Sampler(lane.name.clone()));
@@ -173,6 +175,11 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
                 };
                 // FL repeats a pattern clip longer than its pattern: the clip stops where its notes' bars do.
                 let length = clip_ticks(clip).min(key.2);
+                // Every note of the clip counts, one `pattern_notes` had to leave out too: that's a mistake, and the
+                // copy's check must see it.
+                if !lane.muted && !clip.muted {
+                    notes_written += clip.notes.iter().filter(|n| !n.muted).count();
+                }
                 items.push(Item { at, length, what: PATTERN_BASE + number, track, muted: clip.muted, audio: None });
             } else if clip.audio.is_empty() && clip.points.is_empty() {
                 // A clip with nothing in it (an empty pattern laid out as a section): an empty pattern of its name,
@@ -200,17 +207,20 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
                     channels.push(Channel::Audio(part.path.clone()));
                     (channels.len() - 1) as u16
                 });
-                let Some(part_at) = ticks(clip.start + part.start) else { continue };
+                let Some(part_at) = ticks(clip.start + part.start) else {
+                    outside = true;
+                    continue;
+                };
                 let rate = part.seconds_per_beat.unwrap_or(60.0 / tempo);
-                if (rate - 60.0 / tempo).abs() > 1e-6 || part.semitones != 0.0 || part.reversed {
-                    stretched = true;
-                }
+                stretched |= (rate - 60.0 / tempo).abs() > 1e-6 || part.semitones != 0.0;
+                reversed |= part.reversed;
                 gain |= part.gain_db != 0.0;
                 let from = (part.from * 1000.0) as f32;
                 let to = ((part.from + part.length * rate) * 1000.0) as f32;
                 let (fade_in, fade_out) = clip.fades_of(part);
                 let ms = |beats: f64| (beats * 60_000.0 / tempo) as f32;
                 let (fade_in, fade_out) = (ms(fade_in), ms(fade_out));
+                audio_written += 1;
                 items.push(Item {
                     at: part_at,
                     length: ticks(part.length).unwrap_or(0).max(1),
@@ -224,23 +234,23 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     }
     if stretched {
         left_out.push(
-            "Audio that's stretched, transposed or reversed plays at its own speed and pitch: FL stretches it in the \
-             channel's settings."
+            "Audio that's stretched or transposed plays at its own speed and pitch: FL stretches it in the channel's \
+             settings."
                 .into(),
         );
+    }
+    if reversed {
+        left_out.push("Reversed audio: it plays forwards.".into());
     }
     if gain {
         left_out.push("Audio clips' own volume: they play at full volume.".into());
     }
-    if early_notes > 0 {
-        left_out.push(format!(
-            "Where {} before the song's start play{}: on its very start.",
-            if early_notes == 1 { "a note".to_owned() } else { format!("{early_notes} notes") },
-            if early_notes == 1 { "s" } else { "" }
-        ));
-    }
+    left_out.extend(before.moved_notes());
     if automation {
         left_out.push("Automation.".into());
+    }
+    if outside || before.left_out {
+        left_out.push("Clips outside FL's playlist (before the song's start, or past its end).".into());
     }
     if too_many_patterns {
         left_out.push(format!("Clips after the first {PATTERNS} different ones (FL holds no more patterns)."));
@@ -256,62 +266,12 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     }
     items.sort_by_key(|i| (i.at, std::cmp::Reverse(i.track)));
     let bytes = assemble(song, title, created, &channels, &patterns, &items, &track_names);
-    Written { bytes, left_out }
+    Written { bytes, left_out, notes: notes_written, audio: audio_written }
 }
 
 /// The tempo the copy is written at: the song's, inside FL's range (120 when it isn't a number).
 fn tempo_of(song: &Arrangement) -> f64 {
     if song.tempo.is_finite() { song.tempo.clamp(SLOWEST, FASTEST) } else { 120.0 }
-}
-
-/// A clip that starts before the song, from the song's start: its notes where they were (one before the start on the
-/// start), its audio cut at the start. Also how many notes were moved to the start. `spb` is the song's seconds a beat,
-/// for audio that doesn't say its own.
-fn from_song_start(clip: &PreviewClip, spb: f64) -> (PreviewClip, usize) {
-    let shift = clip.start;
-    let mut early = 0;
-    let notes = clip
-        .notes
-        .iter()
-        .map(|n| {
-            let start = n.start + shift;
-            if start < 0.0 {
-                early += 1;
-            }
-            PreviewNote { start: start.max(0.0), ..*n }
-        })
-        .collect();
-    let audio = clip
-        .audio
-        .iter()
-        .filter_map(|p| {
-            let start = p.start + shift;
-            if start >= 0.0 {
-                return Some(AudioPart { start, ..p.clone() });
-            }
-            let cut = -start;
-            if p.length <= cut {
-                return None;
-            }
-            // A reversed part plays from its end back to `from`, so cutting its start leaves `from` where it is.
-            let from = if p.reversed { p.from } else { p.from + cut * p.seconds_per_beat.unwrap_or(spb) };
-            Some(AudioPart { start: 0.0, length: p.length - cut, from, ..p.clone() })
-        })
-        .collect();
-    let moved = PreviewClip {
-        name: clip.name.clone(),
-        start: 0.0,
-        length: clip.length + shift,
-        muted: clip.muted,
-        notes,
-        audio,
-        points: Vec::new(),
-        colour: clip.colour,
-        fade_in: (clip.fade_in + shift).max(0.0),
-        fade_out: clip.fade_out.min(clip.length + shift),
-        parts: clip.parts.clone(),
-    };
-    (moved, early)
 }
 
 /// Beats in the written project's ticks, when they're a place in the song (not before its start or past FL's end).

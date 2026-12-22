@@ -30,6 +30,7 @@ use mo_app::background::{self, Newest};
 use mo_app::finder::Kind;
 use mo_app::log;
 use mo_app::places::Place;
+use mo_app::plugins::went::Went;
 use mo_app::plugins::{
     self, Chip, Filters, Group, NEEDED_COUNT_CHOICES, Plugins, Sort, State, UNUSED_YEARS_CHOICES, copy_lines,
     no_copies_note, search_url,
@@ -68,18 +69,21 @@ struct Page {
     years: Vec<(i32, usize)>,
     /// Counts the reads of copies, so one for a plugin picked before is dropped.
     copies_asked: u64,
+    /// The plugin whose copies were asked for last, by name: its lines are the ones up, or on their way.
+    copies_of: Option<String>,
     shortcuts: Shortcuts,
     feed: Feed,
     /// Clean up for the picked plugin, if one is open, and what this session's clean-ups sent to the Recycle Bin.
     clean: Option<clean::Cleaning>,
     binned: Vec<clean::Binned>,
-    /// The plugin files this session's uninstalls removed: left out of every read (a later read finds them gone too).
-    uninstalled: Vec<String>,
+    /// The plugin files this session's uninstalls removed: left out of every read until your plugins are measured
+    /// again (a later read finds them gone too, unless they're installed again).
+    uninstalled: Vec<Went>,
     /// What this session's clean-ups removed that isn't in your Recycle Bin (no Put back for it): left out too.
-    removed_for_good: Vec<String>,
+    removed_for_good: Vec<Went>,
     /// The folders this session's moves swapped for a link: their room is on the other drive now, so they're left out
-    /// of every read too.
-    moved: Vec<String>,
+    /// too.
+    moved: Vec<Went>,
     /// How many of this session's moves have finished, whatever came of them: each leaves an old copy beside its link
     /// for Space to look for ([`moves_this_session`]). What a move cut off left is found here ([`moving`]'s half
     /// copies).
@@ -125,7 +129,7 @@ enum Wanted {
 /// The library, whether to read it whatever ([`read_again`]), and what Space's clean-ups have in the Recycle Bin then
 /// (a change there is shown by a fresh read, as the library itself doesn't change): none until the Space page has
 /// looked in the bin this run, when the reader reads what they kept instead ([`crate::space::plugin_files_in_bin`]).
-type ReadJob = (PathBuf, bool, Option<Vec<String>>);
+type ReadJob = (PathBuf, bool, Option<Vec<Went>>);
 type CopiesJob = (u64, PathBuf, String);
 
 thread_local! {
@@ -407,7 +411,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
     // What the last read was of: the library, its files then ([`mo_library::list_copy::stamp_of`]), Space's Recycle
     // Bin and the day (what counts as unused moves with it). A visit while all are the same keeps the list on the page
     // rather than read the whole library again.
-    type Of = (PathBuf, String, Vec<String>, chrono::NaiveDate);
+    type Of = (PathBuf, String, Vec<Went>, chrono::NaiveDate);
     let mut last: Option<Of> = None;
     let reader = Newest::start("Plugins read", move |(path, whatever, in_bin): ReadJob| {
         let started = std::time::Instant::now();
@@ -524,6 +528,14 @@ pub fn shown(app: &AppWindow) {
     links::look(app);
 }
 
+/// The Songs watch kept new saves, or looked again at which plugins are installed: the page is read again while it's on
+/// show, unless nothing was written to its library (off it, coming back to it does that).
+pub fn songs_changed(app: &AppWindow) {
+    if app.get_place() == Place::Plugins.index() as i32 {
+        ask_read(false);
+    }
+}
+
 /// The library is read again even if it hasn't changed (Put back: what came back shows again).
 pub(crate) fn read_again() {
     ask_read(true);
@@ -610,7 +622,7 @@ pub fn escape(app: &AppWindow) -> bool {
 }
 
 /// A read of the library has arrived (`built`), read while Space's clean-ups had what's at `in_bin` in the Recycle Bin.
-fn arrived(app: &AppWindow, built: Result<Plugins, String>, in_bin: Vec<String>) {
+fn arrived(app: &AppWindow, built: Result<Plugins, String>, in_bin: Vec<Went>) {
     let _doing = crate::watchdog::doing("Plugins: show the list");
     let data = app.global::<PluginsData>();
     match built {
@@ -651,7 +663,8 @@ fn arrived(app: &AppWindow, built: Result<Plugins, String>, in_bin: Vec<String>)
                 p.folder_fixes = fresh.apply_folder_fixes(&p.folder_fixes);
             });
             fresh.forget_gone();
-            clean::forget_binned(&mut fresh);
+            // What this session's clean-ups, uninstalls and moves took, by when your plugins were measured (review ZB-1).
+            fresh.forget_went(&gone_this_session());
             // A moved folder's link may have stopped working since the last read (its drive came back under another
             // letter, an update put a real folder back): looked at each read, as it's quick (review PM-2).
             links::look(app);
@@ -669,7 +682,7 @@ fn arrived(app: &AppWindow, built: Result<Plugins, String>, in_bin: Vec<String>)
             }
             // And the plugin files Space's clean-ups sent to the Recycle Bin, as Space leaves them out: as Space has
             // them now, once it has looked in the bin.
-            fresh.forget_paths(&crate::space::plugin_files_in_bin().unwrap_or(in_bin));
+            fresh.forget_went(&crate::space::plugin_files_in_bin().unwrap_or(in_bin));
             fresh.refilter();
             // What another page asked for before the first read comes first; with every unused plugin asked for, the
             // plugin picked before stays picked only when it's among them.
@@ -824,12 +837,12 @@ pub fn finish_up() {
     clean::finish_sending();
 }
 
-/// Where this session's Clean ups, uninstalls and moves took things from: Space leaves them out of the plugins it
-/// counts, as this page does.
-pub fn gone_this_session() -> Vec<String> {
+/// Where this session's Clean ups, uninstalls and moves took things from, and when (with what earlier runs' clean-ups
+/// here left in the Recycle Bin): Space leaves them out of the plugins it counts, as this page does.
+pub fn gone_this_session() -> Vec<Went> {
     PAGE.with(|p| {
         let p = p.borrow();
-        let binned = p.binned.iter().flat_map(|b| b.done.removed.iter().map(|r| r.path.clone()));
+        let binned = p.binned.iter().flat_map(|b| Went::all(&b.done));
         let left_out = p.uninstalled.iter().chain(&p.removed_for_good).chain(&p.moved).cloned();
         binned.chain(left_out).collect()
     })
@@ -1177,15 +1190,21 @@ fn fill_uses(app: &AppWindow) {
 }
 
 fn ask_copies(app: &AppWindow) {
-    let job = PAGE.with(|p| {
+    let (job, same) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         p.copies_asked += 1;
-        let name = p.picked.and_then(|r| p.plugins.as_ref()?.rows.get(r)).map(|r| r.name.clone())?;
-        Some((p.copies_asked, p.library.clone(), name))
+        let name = p.picked.and_then(|r| p.plugins.as_ref()?.rows.get(r)).map(|r| r.name.clone());
+        let same = name.is_some() && p.copies_of == name;
+        p.copies_of.clone_from(&name);
+        (name.map(|name| (p.copies_asked, p.library.clone(), name)), same)
     });
-    let data = app.global::<PluginsData>();
-    data.set_copies(ModelRc::new(VecModel::from(Vec::<CopyRow>::new())));
-    data.set_copies_note("Reading…".into());
+    // The page is read again after each save the Songs watch keeps: the same plugin's lines stay up until the new ones
+    // are here, or the card would blink at every Ctrl+S.
+    if !same {
+        let data = app.global::<PluginsData>();
+        data.set_copies(ModelRc::new(VecModel::from(Vec::<CopyRow>::new())));
+        data.set_copies_note("Reading…".into());
+    }
     if let Some(job) = job {
         COPIES.with(|c| {
             if let Some(c) = c.borrow().as_ref() {

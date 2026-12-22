@@ -18,7 +18,7 @@ use mo_app::background::{self, Newest};
 use mo_app::bitwig_convert::{self as bitwig, Converted};
 use mo_app::daw_copy;
 use mo_app::finder::{self, Kind};
-use mo_app::live::{Live, LiveDetails, Updated};
+use mo_app::live::{Live, LiveDetails, Looked, Updated};
 use mo_app::log;
 use mo_app::places::Place;
 use mo_app::shell;
@@ -30,7 +30,7 @@ use mo_library::scan::is_project_file;
 use mo_library::song_fields::{self, Change};
 use mo_library::songs::DEFAULT_RUN_GAP_MONTHS;
 use mo_library::watch::{Changes, FolderWatch};
-use mo_library::{Library, STATUSES, SaveDetail, Todo};
+use mo_library::{Library, LibraryError, STATUSES, SaveDetail, Todo};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 
 use crate::filters::FilterModels;
@@ -186,26 +186,21 @@ pub fn read_ahead(path: PathBuf, own: bool) -> Ahead {
 }
 
 /// Starts the page's thread: it reads the library at `path` at once ([`load`]), waits to be told its window, puts
-/// the list there and then keeps it up to date ([`watch`]). A read that fails is logged as it fails, and shown once
-/// there's a window. If it's never told a window (the window couldn't be made), it ends.
+/// the list there and then keeps it up to date ([`watch`]). A read that fails is logged as it fails, shown once
+/// there's a window, and tried again until it works ([`load_again`]). If it's never told a window (the window couldn't
+/// be made), it ends.
 fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc::Sender<slint::Weak<AppWindow>>> {
     let (window, told) = mpsc::channel::<slint::Weak<AppWindow>>();
     background::spawn("Songs", move || {
-        let loaded = load(&path, details, own);
+        let loaded = load(&path, details.clone(), own);
         if let Err(e) = &loaded {
-            log::warning("Songs", e);
+            log::warning("Songs", &e.to_string());
         }
         let Ok(weak) = told.recv() else { return };
-        let Loaded { mut live, songs, found, years } = match loaded {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                let _ = weak.upgrade_in_event_loop(move |app| {
-                    let data = app.global::<SongsData>();
-                    data.set_message(CANT_READ.into());
-                    data.set_message_text(e.into());
-                });
-                return;
-            }
+        let loaded = loaded.or_else(|e| load_again(&path, &details, own, &weak, e));
+        let Ok(Loaded { mut live, songs, found, years }) = loaded else {
+            mo_app::live::cant_catch_up();
+            return;
         };
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
@@ -216,6 +211,62 @@ fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc
         watch(&mut live, &weak, &path);
     })?;
     Ok(window)
+}
+
+/// How long after the library couldn't be read it's tried again: twice as long each time, up to [`LOAD_AGAIN_MOST`].
+const LOAD_AGAIN: Duration = Duration::from_secs(3);
+const LOAD_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// How many reads in a row the disk must fail before the library counts as damaged: a drive slow to wake, or a loose
+/// cable, reads it on the next try.
+const FAILED_READS: u32 = 4;
+
+/// The library at `path` couldn't be read, as `e` says: the page says so, and it's read again a few seconds later, and
+/// on, until it can be. Another program holding it for a moment as the app started (a backup tool, a virus checker, a
+/// second copy of the app) ended the page for the whole run (the whole-app review of 22 Dec, ZD-6). An error only when
+/// it's no use: the library is damaged (the next start puts it back from its backup copy, which a card says), or the
+/// window is closing.
+fn load_again(
+    path: &Path,
+    details: &LiveDetails,
+    own: bool,
+    weak: &slint::Weak<AppWindow>,
+    mut e: LibraryError,
+) -> Result<Loaded, LibraryError> {
+    let mut wait = LOAD_AGAIN;
+    let mut failed_reads = 0;
+    loop {
+        failed_reads = if e.is_failed_read() { failed_reads + 1 } else { 0 };
+        let damaged = e.is_damaged() && (failed_reads == 0 || failed_reads >= FAILED_READS);
+        let why = e.to_string();
+        let text = if damaged {
+            mo_app::song_library::damaged(path, &why)
+        } else {
+            format!("{why}. It's tried again by itself.")
+        };
+        let said = weak.upgrade_in_event_loop(move |app| {
+            let data = app.global::<SongsData>();
+            data.set_message(CANT_READ.into());
+            if damaged {
+                damaged_card(&text);
+            }
+            data.set_message_text(text.into());
+        });
+        if damaged || said.is_err() {
+            return Err(e);
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(LOAD_AGAIN_MOST);
+        let before = e.to_string();
+        match load(path, details.clone(), own) {
+            Ok(loaded) => return Ok(loaded),
+            Err(again) => e = again,
+        }
+        // Said once in the log while it stays the same.
+        if e.to_string() != before {
+            log::warning("Songs", &e.to_string());
+        }
+    }
 }
 
 /// How long FL Studio has had each song open, from the details the library at `path` keeps of its newest FL save:
@@ -280,12 +331,13 @@ fn fit_songs(songs: &Songs) -> Vec<mo_app::midi_fits::SongChoice> {
 
 /// Reads the library at `path` and makes the page's list from it, to be kept in the library if it's the app's own
 /// songs.db (`own`, as the app found at its start). Why not, when it can't be read.
-fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> {
+fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, LibraryError> {
     let began = Instant::now();
     let read = Library::open_read_only(path)
         .and_then(|lib| Live::load(&lib, DEFAULT_RUN_GAP_MONTHS, details))
         // Missing samples are looked for in the Sounds library beside it last (rule 13).
         .map(|live| live.with_sounds(sound_library::database_beside(path)))
+        .map(|live| live.with_fix_note(mo_app::space_fix_note::file()))
         // What's read is kept in the app's own songs.db, as the app found at its start: asked again here, a songs.db
         // held by another write just then left the whole run unable to keep anything (review SG-2). library.db is
         // never written.
@@ -296,7 +348,7 @@ fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> 
                 live
             }
         });
-    let live = read.map_err(|e| e.to_string())?;
+    let live = read?;
     let read_in = began.elapsed();
     let songs = live.songs();
     let found = Arc::new(finder::songs(&songs, Local::now().naive_local()));
@@ -484,7 +536,11 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     let to_tell = tx.clone();
     let watch_tell = tx.clone();
     // Held so the loop below waits rather than ends if the watch can't start: the catch-up and the retries still run.
-    let _still_here = tx;
+    // And what a look through some folders just in case is told by ([`LookAgain`]).
+    let look_tell = tx;
+    let mut look_again = LookAgain::default();
+    // The folder links the watch was last told of ([`FolderWatch::follow`]).
+    let mut links_watched: Vec<String> = Vec::new();
     // How long FL Studio had each song open, once the list is on show and what you give songs is taken (so a star
     // given meanwhile waits for this, rather than being refused): the first pass shows the list again with it.
     let mut minutes_found = learn_minutes(live, library);
@@ -509,7 +565,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     }
     let mut watch = match watching {
         Ok(w) => {
-            log::info("Songs", &format!("Watching {} project folders", w.count()));
+            log::info("Songs", &watching_line(w.count(), w.waiting()));
             Some(w)
         }
         Err(e) => {
@@ -528,11 +584,15 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     let mut keep_again_at: Option<Instant> = None;
     // Whether a card said that what you give songs isn't kept this time: once a run is enough.
     let mut said_held = false;
+    // The same for a library found damaged as something is kept in it ([`say_damaged`]).
+    let mut said_damaged = false;
     // What came while the thread was busy, still to do ([`next`]).
     let mut waiting: VecDeque<Told> = VecDeque::new();
     // The start-up catch-up found saves songs.db didn't have, and the pages that took their saves from it before
     // (Presets, Curves, MIDI) haven't been told yet: they are once it's kept.
     let mut tell_pages = false;
+    // Saves the folder watch saw were read, and the curves haven't been told yet: they are once it's kept.
+    let mut tell_curves = false;
     // Until when a save the catch-up couldn't read first time (still being written, locked), read by a later try,
     // still counts as the catch-up's: the pages are told of it too.
     let mut catch_up_tries_until: Option<Instant> = None;
@@ -547,8 +607,17 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         let mut gave = Gave::default();
         // A try again at saves that couldn't be read, not a change the folder watch saw.
         let mut tried_again = false;
+        // What a look through some folders just in case found.
+        let mut looked = None;
         let changes = match next(&rx, &mut waiting, wait) {
-            Ok(Told::Changed(changes)) => Some(changes),
+            Ok(Told::Changed(mut changes)) => {
+                look_again.add(&mut changes);
+                (changes != Changes::default()).then_some(changes)
+            }
+            Ok(Told::Looked(found)) => {
+                looked = Some(*found);
+                None
+            }
             Ok(Told::Give(given)) => {
                 gave.keep(live, given);
                 None
@@ -616,6 +685,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             match take_up_folders(live, library, &watch_tell, &mut watch) {
                 Ok(added) => {
                     folders_again_at = None;
+                    // A new watch hasn't heard of the links.
+                    links_watched.clear();
                     if !added.is_empty() {
                         if live.is_empty() {
                             say_looking(weak);
@@ -656,6 +727,27 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 );
             }
         }
+        if let Some(looked) = looked {
+            let folders = looked.folders.join(", ");
+            let found = live.looked(looked);
+            if !found.is_empty() {
+                log::info(
+                    "Watch",
+                    &format!(
+                        "Looked through {folders} again: {} read, {} moved, {} gone{}{}",
+                        found.read.len(),
+                        found.moved.len(),
+                        found.gone,
+                        mended_line(found.mended),
+                        quiet_line(found.quiet)
+                    ),
+                );
+            }
+            // A drive that came back brings what changed on it while it was away, as the start's catch-up does: the
+            // pages that took their saves from songs.db hear of it once it's kept.
+            tell_pages |= look_again.ended() && found.for_card();
+            updated = updated.and(found);
+        }
         // What you gave songs meanwhile is kept before the catch-up or a keep can make it wait (review SG-11). Once
         // the app is closing nothing more is read.
         let closing = gave.take_waiting(live, &rx, &mut waiting);
@@ -693,6 +785,17 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             tell_pages = true;
         }
         let closing = gave.take_waiting(live, &rx, &mut waiting);
+        if let Some(why) = gave.damaged.take() {
+            say_damaged(library, &why, weak, &mut said_damaged);
+        }
+        if !closing {
+            look_again.start(live, &look_tell);
+            // Links the walks found in the project folders, watched on their own where the system needs that.
+            if let Some(watch) = watch.as_ref().filter(|_| live.links() != links_watched) {
+                links_watched = live.links().to_vec();
+                watch.follow(links_watched.clone());
+            }
+        }
         // Kept in songs.db with each change, or a while after it couldn't be kept. As the app closes, only when you gave
         // a song something just now: a save it went to that the library hadn't taken yet (just read) has it here only
         // till it's kept.
@@ -722,6 +825,12 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                     kept_now = true;
                     None
                 }
+                // Trying again doesn't help: the next start puts the library back, and reads what isn't in it.
+                Some(Err(e)) if e.is_damaged() => {
+                    log::warning("Songs", &format!("{e}: saves not kept yet are read again at the next start"));
+                    say_damaged(library, &e.to_string(), weak, &mut said_damaged);
+                    None
+                }
                 Some(Err(e)) if closing => {
                     log::warning(
                         "Songs",
@@ -736,15 +845,25 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 None => None,
             };
         }
+        tell_curves |= updated.for_card();
+        if kept_now && !closing && !tell_pages && std::mem::take(&mut tell_curves) {
+            let _ = weak.upgrade_in_event_loop(|app| crate::presets::songs_saved(&app));
+        }
         // Presets, Curves and MIDI read their saves from songs.db, and since they're read just after the start that's
         // before this catch-up: saves made as new files while the app was closed were missing from them for the whole
         // run (the 19 November 2026 review's RA-1 and RA-2). Told once, and only when songs.db has them.
         if tell_pages && kept_now && !closing {
             tell_pages = false;
+            tell_curves = false;
             let _ = weak.upgrade_in_event_loop(|app| {
                 crate::midi::songs_caught_up(&app);
                 crate::presets::songs_caught_up(&app);
             });
+        }
+        // The Plugins page counts which songs use what, and which plugins are missing: read again when new saves are
+        // kept or the plugins installed were looked at again (the whole-app review of 22 Dec, ZB-2 and ZB-4).
+        if (kept_now || updated.rechecked > 0) && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::plugins::songs_changed(&app));
         }
         // A first look that found no projects: the page stops saying it's looking, and says where folders are added
         // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
@@ -803,6 +922,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
 /// closing (it says back once what you gave songs is kept).
 enum Told {
     Changed(Changes),
+    // What a look through some project folders just in case found ([`LookAgain`]).
+    Looked(Box<Looked>),
     Give(Given),
     // "Not now" on the Dust off card, for the song with this key.
     PutOff(String),
@@ -818,6 +939,66 @@ enum Told {
     // A project folder was added or taken off on Settings › Folders.
     FoldersChanged,
     Finish(mpsc::Sender<()>),
+}
+
+/// The project folders to look through again though nothing says a save changed in them ([`Changes::again`]): one look
+/// at a time, on a thread of its own, so what you give songs meanwhile never waits for it.
+#[derive(Default)]
+struct LookAgain {
+    /// Still to be looked through, and whether one of them came back after it was away.
+    folders: Vec<String>,
+    came_back: bool,
+    /// A look is under way, and whether one of its folders came back.
+    looking: bool,
+    looking_at_back: bool,
+}
+
+impl LookAgain {
+    /// Takes the folders to look through out of `changes`.
+    fn add(&mut self, changes: &mut Changes) {
+        for folder in std::mem::take(&mut changes.back) {
+            log::info("Watch", &format!("{folder} is there: it's watched from now on, and looked through"));
+            self.came_back = true;
+        }
+        for folder in std::mem::take(&mut changes.again) {
+            if !self.folders.contains(&folder) {
+                self.folders.push(folder);
+            }
+        }
+    }
+
+    /// Starts looking through what's waiting, unless a look is under way: `tell` hears what it found.
+    fn start(&mut self, live: &Live, tell: &mpsc::Sender<Told>) {
+        if self.looking || self.folders.is_empty() {
+            return;
+        }
+        let look = live.look(&std::mem::take(&mut self.folders));
+        self.looking_at_back = std::mem::take(&mut self.came_back);
+        let tell = tell.clone();
+        match background::spawn("Songs: look again", move || {
+            let _ = tell.send(Told::Looked(Box::new(look.run())));
+        }) {
+            Ok(_) => self.looking = true,
+            Err(e) => log::warning("Watch", &format!("Couldn't look through the project folders again: {e}")),
+        }
+    }
+
+    /// The look under way has ended: whether one of its folders had come back.
+    fn ended(&mut self) -> bool {
+        self.looking = false;
+        std::mem::take(&mut self.looking_at_back)
+    }
+}
+
+/// The log's words for the project folders being watched: `watched` of them as the watch began, and `waiting` that
+/// weren't there then.
+fn watching_line(watched: usize, waiting: usize) -> String {
+    let waits = match waiting {
+        0 => String::new(),
+        1 => " (1 isn't there now: it's watched once it is)".to_owned(),
+        n => format!(" ({n} aren't there now: they're watched once they are)"),
+    };
+    format!("Watching {watched} project folders{waits}")
 }
 
 /// A project folder was added or taken off on Settings and the page's thread hasn't taken it up yet ([`watch`]).
@@ -856,7 +1037,7 @@ fn take_up_folders(
             let _ = to_watch.send(Told::Changed(c));
         }) {
             Ok(w) => {
-                log::info("Songs", &format!("Watching {} project folders", w.count()));
+                log::info("Songs", &watching_line(w.count(), w.waiting()));
                 *watch = Some(w);
             }
             Err(e) => log::warning(
@@ -899,18 +1080,29 @@ struct Gave {
     not_kept: Vec<String>,
     /// Shown, but held here only until the app closes ([`mo_app::live::ChangeMade::held_only`], review SG-2).
     held: bool,
+    /// Why one wasn't kept, when that's the library being damaged ([`say_damaged`]).
+    damaged: Option<String>,
 }
 
 impl Gave {
+    /// One couldn't be kept: `what` for the log, and why for its card.
+    fn refused(&mut self, what: &str, e: &LibraryError) {
+        let why = e.to_string();
+        log::warning("Songs", &format!("{what}: {why}"));
+        if e.is_damaged() {
+            self.damaged = Some(why);
+            self.not_kept.push("The song library is damaged: close the app and open it again.".to_owned());
+        } else {
+            self.not_kept.push(why);
+        }
+    }
+
     /// Keeps `given` ([`Live::give`]). Why it can't be kept goes in the log now and on a card with the list.
     fn keep(&mut self, live: &mut Live, given: Given) {
         self.any = true;
         match live.give(&given.song, &given.save_ids, &given.change) {
             Ok(made) => self.held |= made.held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep what the song was given: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep what the song was given", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -921,10 +1113,7 @@ impl Gave {
         self.any = true;
         match live.put_away(id, mtime) {
             Ok(held_only) => self.held |= held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep the stage guess put away: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep the stage guess put away", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -934,10 +1123,7 @@ impl Gave {
         self.any = true;
         match live.put_off(key) {
             Ok(held_only) => self.held |= held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep the song off the Dust off card: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep the song off the Dust off card", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -1012,6 +1198,24 @@ const NOT_KEPT: &str = "Couldn't keep that for the song";
 const HELD_ONLY: &str = "Shown until the app closes";
 const HELD_ONLY_WHY: &str = "The app isn't keeping what you give songs on their cards (status, stars, hearts, tags, to-dos) \
                              in its song library this time, so it lasts only until the app closes.";
+
+/// The song library at `library` was found damaged (`why`) as something was kept in it: noted for the next start to put
+/// right, and said on a card, once a run (`said`).
+fn say_damaged(library: &Path, why: &str, weak: &slint::Weak<AppWindow>, said: &mut bool) {
+    if !std::mem::replace(said, true) {
+        let text = mo_app::song_library::damaged(library, why);
+        let _ = weak.upgrade_in_event_loop(move |_| damaged_card(&text));
+    }
+}
+
+/// The card that says the song library was found damaged, and what to do (`text`), on the window's thread.
+fn damaged_card(text: &str) {
+    FEED.with(|f| {
+        if let Some(feed) = f.borrow().as_ref() {
+            mo_app::song_library::say_damaged(text, feed);
+        }
+    });
+}
 
 /// A card that says what couldn't be done (`title`) and why, on the window's thread.
 fn failed_card(title: &str, why: &str) {
@@ -1422,9 +1626,13 @@ fn change(weak: &slint::Weak<AppWindow>, f: impl FnOnce(&mut Filters)) {
     refresh(&app);
 }
 
-/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`. The other
-/// filters go, archived songs included, so every song counted on the plugin's card is there.
+/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`: in the
+/// list, as Next up only has those with a to-do and the board folds older ideas away (the whole-app review of 22 Dec,
+/// ZE-0). The other filters go, except Hide archived.
 pub fn show_only(app: &AppWindow, label: &str, saves: HashSet<i64>) {
+    let data = app.global::<SongsData>();
+    data.set_next_up(false);
+    data.set_board(false);
     // Every other filter goes, but "hide archived" is a choice the user keeps.
     PAGE.with(|p| {
         let mut p = p.borrow_mut();
@@ -2477,7 +2685,8 @@ fn open_as_copy(page: &Page, save: &mo_library::Save, daw: daw_copy::Daw) {
             .and_then(|setting| bitwig::export_folder(setting.as_deref(), bitwig::documents().as_deref()));
         let locator = sound_library::locator(Some(&sound_library::database_beside(&db)));
         let made = root.and_then(|root| {
-            background::on_pool(move || {
+            // The convert pool, as Open in Bitwig: a long song's copy doesn't hold up the pages' quick jobs.
+            background::on_convert_pool(move || {
                 let find = |sample: &str| locator.locate_to_use(sample, &path);
                 // A damaged song can make a reader give up: that's one warning, and the card says so.
                 mo_catch::catch(std::panic::AssertUnwindSafe(|| {
@@ -2492,7 +2701,10 @@ fn open_as_copy(page: &Page, save: &mo_library::Save, daw: daw_copy::Daw) {
                 let exe = chosen.as_deref().filter(|e| shell::usable_exe(e));
                 let file = copy.file.to_string_lossy().into_owned();
                 match shell::run(&shell::open(&file, exe, shell::Os::THIS)) {
-                    Ok(()) => job.done(&copy.message),
+                    Ok(()) => match shell::sent_with(chosen.as_deref(), exe.is_some(), shell::Os::THIS) {
+                        Some(with) => job.done(&format!("{} {with}", copy.message)),
+                        None => job.done(&copy.message),
+                    },
                     Err(e) => {
                         log::warning("Copy for DAW", &format!("{file}: {e}"));
                         job.failed(&format!("{} It couldn't be opened in {}: {e}", copy.message, daw.name()));
@@ -2642,6 +2854,50 @@ fn copy_path(path: &str) {
 mod tests {
     use super::*;
 
+    /// The whole-app review of 22 Dec, ZD-3 and ZD-4: folders where the system may have dropped changes, or that came
+    /// back, are looked through on a thread of their own, one look at a time, and what's found is taken in.
+    #[test]
+    fn folders_to_look_through_again_are_one_look_at_a_time_away_from_the_page() {
+        let dir = std::env::temp_dir().join(format!("mo-ui-look-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = dir.join("Projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let songs = mo_library::songs_db::start_new(&dir, std::slice::from_ref(&projects)).unwrap().library;
+        let Ok(Loaded { mut live, .. }) = load(&songs, LiveDetails::default(), true) else { panic!("it should read") };
+        let mut flp = b"FLhd".to_vec();
+        flp.extend([6, 0, 0, 0, 0, 0, 3, 0, 96, 0]);
+        flp.extend(b"FLdt");
+        flp.extend([0; 4]);
+        std::fs::write(projects.join("Night Drive.flp"), flp).unwrap();
+        let folder = projects.display().to_string();
+        let mut look = LookAgain::default();
+        let (tx, rx) = mpsc::channel();
+        look.start(&live, &tx);
+        assert!(!look.looking, "nothing to look through");
+        let mut changes = Changes { again: vec![folder.clone()], back: vec![folder.clone()], ..Changes::default() };
+        look.add(&mut changes);
+        assert_eq!(changes, Changes::default(), "nothing left for the page's own walk");
+        look.start(&live, &tx);
+        // Another while that's under way waits for it.
+        look.add(&mut Changes { again: vec![folder.clone()], ..Changes::default() });
+        look.start(&live, &tx);
+        assert_eq!((look.looking, look.folders.len()), (true, 1));
+        let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
+        assert_eq!(live.looked(*looked).read, ["Night Drive"]);
+        assert!(look.ended(), "its folder had come back");
+        look.start(&live, &tx);
+        let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
+        assert!(live.looked(*looked).is_empty() && !look.ended(), "nothing changed since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_says_which_project_folders_arent_there_yet() {
+        assert_eq!(watching_line(5, 0), "Watching 5 project folders");
+        assert_eq!(watching_line(4, 1), "Watching 4 project folders (1 isn't there now: it's watched once it is)");
+        assert!(watching_line(3, 2).ends_with("(2 aren't there now: they're watched once they are)"));
+    }
+
     /// Review SZ-1: the live tests' project is offered to fit to, though the list leaves it out; the recipe's saves
     /// aren't offered at all.
     #[test]
@@ -2724,9 +2980,12 @@ mod tests {
                 Told::PutOff(key) | Told::Bounces(key, _) => key,
                 Told::Finish(_) => "closing".to_owned(),
                 Told::PutAway(..) => "put away".to_owned(),
-                Told::Changed(_) | Told::AllBounces(_) | Told::Shapes(_) | Told::ShapesDone | Told::FoldersChanged => {
-                    "folders".to_owned()
-                }
+                Told::Changed(_)
+                | Told::Looked(_)
+                | Told::AllBounces(_)
+                | Told::Shapes(_)
+                | Told::ShapesDone
+                | Told::FoldersChanged => "folders".to_owned(),
             });
         }
         assert_eq!(order, ["a", "b", "closing", "folders"]);
@@ -2837,6 +3096,13 @@ mod tests {
         let (mut live, mut gave) = (loaded.live, Gave::default());
         gave.keep(&mut live, Given { song: "a song".to_owned(), save_ids: vec![1], change: Change::Rating(3) });
         assert!(gave.any && gave.held && gave.not_kept.is_empty());
+        // One a damaged library couldn't take is told apart from any other refused, so it's put right at the next start
+        // (the review of the 22 Dec fixes).
+        let refused = |why: &str| LibraryError::Write { path: library.clone(), why: why.to_owned() };
+        gave.refused("Couldn't keep it", &refused("no room"));
+        assert!(gave.damaged.is_none() && gave.not_kept[0].contains("no room"));
+        gave.refused("Couldn't keep it", &refused("database disk image is malformed"));
+        assert!(gave.damaged.is_some_and(|why| why.contains("malformed")) && gave.not_kept[1].contains("damaged"));
         // A library that can't be read says why, for the page to show; nothing crashes.
         assert!(load(&dir.join("gone").join("library.db"), LiveDetails::default(), false).is_err());
         // Started with no window and no event loop: the read needs neither. Never told a window (it couldn't be

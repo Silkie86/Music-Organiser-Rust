@@ -369,7 +369,7 @@ fn read_playlist(flp: &Flp<'_>) -> Playlist {
         });
     }
 
-    let placed = playlist.map(playlist_items).unwrap_or_default();
+    let placed = playlist.map(playlist_items).unwrap_or_default().items;
     let top = top_slot(&flp.version, placed.iter().map(|i| i.slot).max().unwrap_or(0));
     let mut placed: Vec<_> = placed.into_iter().filter(|i| i.length > 0).collect();
     placed.sort_by_key(|i| i.at);
@@ -462,9 +462,11 @@ fn playlist_view(song: &FlSong, pl: &Playlist, tempo: f64) -> Arrangement {
     let beats = |ticks: f64| ticks / ppq(pl.ppq);
     let channels: HashMap<u32, &FlChannel> = song.channels.iter().map(|c| (c.index, c)).collect();
     let part_names = part_names(&channels, pl);
-    // A channel switched off in the Channel rack (its green light) plays nothing: its notes and clips stay in the
-    // picture, marked muted, as the converter mutes its track.
-    let off = |ch: u32| channels.get(&ch).is_some_and(|c| !c.enabled);
+    // A channel switched off in the Channel rack (its green light), or whose mixer insert is muted, plays nothing: its
+    // notes and clips stay in the picture, marked muted, as the converter mutes its track.
+    let silent: HashSet<u32> =
+        song.channels.iter().filter(|c| !c.enabled || song.silenced_by(c.insert).is_some()).map(|c| c.index).collect();
+    let off = |ch: u32| silent.contains(&ch);
     let mut by_track: BTreeMap<u32, Vec<&Placement>> = BTreeMap::new();
     for item in &pl.items {
         by_track.entry(item.track).or_default().push(item);
@@ -581,7 +583,11 @@ fn playlist_view(song: &FlSong, pl: &Playlist, tempo: f64) -> Arrangement {
     if budget.ran_out {
         notes.push(TOO_MANY_NOTES.to_owned());
     }
-    if pl.items.iter().all(|i| i.pattern.is_none()) && pl.patterns.values().any(|p| !p.notes.is_empty()) {
+    // One that couldn't be read isn't empty: `read` says so, with the notes' own trouble.
+    if !song.playlist_unread
+        && pl.items.iter().all(|i| i.pattern.is_none())
+        && pl.patterns.values().any(|p| !p.notes.is_empty())
+    {
         notes.push(
             "No patterns are in the playlist: FL Studio plays them in pattern mode. \"As it opens in Bitwig\" lays \
              them out one after another."
@@ -624,6 +630,8 @@ fn by_channel(song: &FlSong, pl: &Playlist, tempo: f64) -> Arrangement {
         let playing = (!c.notes.is_empty() || !c.clips.is_empty() || !audio.contains(&c.index))
             && (c.instrument.is_some() || !c.sample.is_empty());
         let colour = channel_colour(&pl.channel_colours, c.index);
+        // Switched off in the Channel rack, or its mixer insert is muted: the converter mutes its track.
+        let silent = !c.enabled || song.silenced_by(c.insert).is_some();
         if !c.clips.is_empty() || playing {
             let mut lane = PreviewLane::new(c.name.clone(), LaneKind::Instrument);
             lane.detail = match (&c.instrument, c.sample.is_empty()) {
@@ -632,8 +640,7 @@ fn by_channel(song: &FlSong, pl: &Playlist, tempo: f64) -> Arrangement {
                 (None, true) => String::new(),
             };
             lane.colour = colour;
-            // Switched off in the Channel rack: the converter mutes its track.
-            lane.muted = !c.enabled;
+            lane.muted = silent;
             lane.clips = c
                 .clips
                 .iter()
@@ -669,7 +676,7 @@ fn by_channel(song: &FlSong, pl: &Playlist, tempo: f64) -> Arrangement {
                 file_name(&c.sample).to_owned()
             };
             lane.colour = colour;
-            lane.muted = !c.enabled;
+            lane.muted = silent;
             lane.clips = c
                 .audio_clips
                 .iter()

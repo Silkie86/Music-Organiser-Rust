@@ -595,6 +595,8 @@ pub struct Showing {
     /// whether there's anything for it to carry: with the Slices on, only once a slice is picked.
     pub drag_text: String,
     pub can_drag: bool,
+    /// What it carries is the sound's own file, not a copy: nothing is edited and no part is picked.
+    pub drags_itself: bool,
     /// The Save button: what it says ("Save copy", "Saving…", "Saved"), whether it can be pressed (saved, it still
     /// can: a copy that has gone since is made again), and whether the copy of these very edits is saved. Beside it,
     /// how the last save went, in two lines: "Saved in Edited sounds" over the copy's name, or (`save_failed`)
@@ -659,6 +661,7 @@ impl Default for Showing {
             levels: Levels::default(),
             drag_text: "Drag the edit".to_owned(),
             can_drag: true,
+            drags_itself: false,
             save_text: SAVE_COPY.to_owned(),
             can_save: false,
             saved: false,
@@ -1842,6 +1845,8 @@ fn showing(s: &mut Strip, plays: bool) -> Showing {
         "Drag the edit".to_owned()
     };
     show.can_drag = !slicing || slices::picked(o).is_some();
+    // As [`carry`] has it.
+    show.drags_itself = !slicing && o.pick.is_none() && o.edits.now.is_empty() && o.source.span.is_none();
     // The Save button, and how the save of these very edits went.
     show.can_save = o.original.is_some() && show.has_edits;
     match copy_of(o, copy.as_ref()).map(|c| &c.state) {
@@ -2880,9 +2885,11 @@ mod tests {
             host.shown().drag_text
         };
         assert_eq!(words(), "Drag the sound");
+        assert!(host.shown().drags_itself);
         drag_handle(&host);
         host.strip.borrow_mut().sound.as_mut().unwrap().pick = Some((0.1, 0.4));
         assert_eq!(words(), "Drag the part");
+        assert!(!host.shown().drags_itself);
         drag_handle(&host);
         host.strip.borrow_mut().sound.as_mut().unwrap().pick = None;
         assert_eq!(run_action(&host, REVERSE), Some(true));
@@ -2890,7 +2897,15 @@ mod tests {
         drag_handle(&host);
         // A part of a sound with no edits is a trim of it: an edit all the same.
         assert_eq!(*host.carried.borrow(), ["the sound", "an edit", "an edit"]);
-        assert!(host.shown().can_drag);
+        assert!(host.shown().can_drag && !host.shown().drags_itself);
+        // All that's read of a sound too long to edit whole is a part of it: a copy, with no edits either.
+        let mut long = strip(1_000, Vec::new());
+        long.sound.as_mut().unwrap().source.span = Some((60.0, 61.0));
+        let host = Fake::on(long);
+        show(&host);
+        assert!(!host.shown().drags_itself);
+        drag_handle(&host);
+        assert_eq!(*host.carried.borrow(), ["its part"]);
     }
 
     #[test]

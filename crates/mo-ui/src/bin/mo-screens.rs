@@ -506,8 +506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &app,
         "Uninstall Kontakt 7?",
         "12 projects use it. They'll open with Kontakt 7 missing.",
-        "This runs its own uninstaller, the same one Windows Settings, Apps uses. It opens in its own window and may \
-         ask questions.",
+        "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo it. It \
+         opens in its own window and may ask questions.",
         &[
             ("Native Instruments · 1.20 GB", "Native Instruments Kontakt 7", "", "", true, true),
             ("Native Instruments · 1.31 GB", "Native Instruments Kontakt 8", "", "", true, false),
@@ -3642,6 +3642,7 @@ fn sample_songs_removed(
             when: WHEN,
             done: Done { problems: Vec::new(), ..done },
             plugin: None,
+            lost: Vec::new(),
         }],
     )
 }
@@ -3764,8 +3765,14 @@ fn sample_removed(found: &mo_app::space_spare::Found) -> (mo_app::space_spare::R
     };
     let spare = mo_app::space_spare::SPARE_COPIES;
     let list = vec![
-        Binned { kind: spare.to_owned(), when: BEFORE, done: older, plugin: None },
-        Binned { kind: spare.to_owned(), when: WHEN, done: Done { problems: Vec::new(), ..done }, plugin: None },
+        Binned { kind: spare.to_owned(), when: BEFORE, done: older, plugin: None, lost: Vec::new() },
+        Binned {
+            kind: spare.to_owned(),
+            when: WHEN,
+            done: Done { problems: Vec::new(), ..done },
+            plugin: None,
+            lost: Vec::new(),
+        },
     ];
     (removing, list)
 }
@@ -3806,7 +3813,13 @@ fn sample_old_removed(found: &mo_app::space_old::Found) -> (mo_app::space_old::R
     let old = mo_app::space_old::OLD_COPIES;
     (
         removing,
-        vec![Binned { kind: old.to_owned(), when: WHEN, done: Done { problems: Vec::new(), ..done }, plugin: None }],
+        vec![Binned {
+            kind: old.to_owned(),
+            when: WHEN,
+            done: Done { problems: Vec::new(), ..done },
+            plugin: None,
+            lost: Vec::new(),
+        }],
     )
 }
 

@@ -276,6 +276,7 @@ pub fn measure(
     let mut backups: Vec<(String, u64, NaiveDateTime)> = Vec::new();
     let mut unused_audio: Vec<(String, u64)> = Vec::new();
     let mut cache: Option<String> = None;
+    let mut fixed_beside = false;
     let mut seen: HashSet<String> = HashSet::new();
     let used_full: HashSet<String> = used_audio.iter().map(|u| key(u)).collect();
     let used_names: HashSet<String> = used_audio.iter().map(|u| case::key(file_name(u))).collect();
@@ -299,18 +300,30 @@ pub fn measure(
                 // yours, and so are your own versions there ("Backups\MySong v3.flp").
                 add(&mut report.backups, f.size);
                 backups.push((path, f.size, f.modified));
+            } else if is_lives_backup(folders, name) {
+                // Counted with them, but never offered, nor left out of the backup: it's a save you made.
+                add(&mut report.backups, f.size);
             } else if studio_one && folders.first().is_some_and(|d| case::eq_ignore_case(d, "Cache")) {
                 add(&mut report.caches, f.size);
                 cache = Some(dir.join(folders.first().map_or("Cache", |d| d.as_str())).to_string_lossy().into_owned());
             } else if is_audio_path(&path) {
                 add(&mut report.audio, f.size);
-                if !used_full.contains(&path_key) && !used_names.contains(&case::key(name)) {
+                if !used_full.contains(&path_key)
+                    && !used_names.contains(&case::key(name))
+                    && !is_lives_frozen_audio(folders)
+                {
                     unused_audio.push((path, f.size));
                 }
             } else {
+                // The only project file that's neither a save nor an autosave here is one Fix wrote ([`fixed_of`]).
+                fixed_beside |= is_project_file(&path);
                 add(&mut report.other, f.size);
             }
         }
+    }
+    // What a "(fixed)" project the library hasn't read uses isn't known, so no audio is called unused beside one.
+    if fixed_beside {
+        unused_audio.clear();
     }
     // Saves outside the folder (or all of them, when the song shares its folder) count on their own.
     for s in saves {
@@ -470,14 +483,24 @@ pub fn thin<'a>(saves: &'a [SongSave], sitting_hours: u32, real: &RealDates) -> 
         .collect()
 }
 
+/// Whether the file at `path` is a "(fixed)" Bitwig project beside the save it was written from, one of the song's
+/// (`save_keys`), as Space's Fix names it: the song's own, though its list leaves one out that's still as Fix wrote it.
+fn fixed_of(path: &Path, save_keys: &HashSet<String>) -> bool {
+    let p = path.to_string_lossy();
+    case::eq_ignore_case(extension(&p), ".bwproject")
+        && crate::bitwig::fixed_from(stem(&p)).is_some_and(|from| {
+            save_keys.contains(&key(&path.with_file_name(format!("{from}.bwproject")).to_string_lossy()))
+        })
+}
+
 /// What takes room in `folder` and the folders in it, when the folder is the song's own; `None` when it isn't. It's the
 /// song's own when it's none of your project folders and every project file in it, or in a folder in it, is one of the
-/// song's saves (`save_keys`) or an autosave its DAW made, OneDrive's online-only ones too (another song's save that's
-/// only online takes no room here, but it's still there). Bitwig and Studio One give each song a folder; FL Studio
-/// songs often share one, and another song kept in a folder inside this one has its own autosaves there. Only the
-/// DAW's own autosaves don't count: a project of yours in a "Backups" folder (an old version, or another song) may use
-/// audio here that this song's saves don't. A link to another place isn't walked (it can't be shown to hold only the
-/// song's saves), nor a folder that can't be read.
+/// song's saves (`save_keys`), one Fix wrote beside one of them ([`fixed_of`]) or an autosave its DAW made, OneDrive's
+/// online-only ones too (another song's save that's only online takes no room here, but it's still there). Bitwig and
+/// Studio One give each song a folder; FL Studio songs often share one, and another song kept in a folder inside this
+/// one has its own autosaves there. Only the DAW's own autosaves don't count: a project of yours in a "Backups" folder
+/// (an old version, or another song) may use audio here that this song's saves don't. A link to another place isn't
+/// walked (it can't be shown to hold only the song's saves), nor a folder that can't be read.
 ///
 /// The walk stops at the first project file that isn't the song's, so a folder of many songs isn't walked to its end
 /// for each of them, and what the walk meets after that file isn't kept. What `walked` gives for the folder (a walk
@@ -504,7 +527,10 @@ fn own_folder_files(
         let p = path.to_string_lossy();
         is_project_file(&p)
             && !save_keys.contains(&key(&p))
-            && !relative_parts(dir, path).split_last().is_some_and(|(name, folders)| is_daws_autosave(folders, name))
+            && !fixed_of(path, save_keys)
+            && !relative_parts(dir, path)
+                .split_last()
+                .is_some_and(|(name, folders)| is_daws_autosave(folders, name) || is_lives_backup(folders, name))
     };
     if let Some(walked) = walked.and_then(|w| w(folder, &anothers)) {
         if stop.load(Ordering::Relaxed) {
@@ -544,14 +570,45 @@ fn own_folder_files(
 
 /// Whether a project file in the song's folder (in `folders` below it, called `name`) is one its DAW made by itself,
 /// by the DAW's own way of naming them: FL Studio's "(autosave)" and "(overwritten at …)" copies, Bitwig's
-/// auto-backups folder, Studio One's History folder. Any other project file is yours, even in a folder called "Backup"
-/// (the C# app took every project file in a Backup(s), History or Autosave(s) folder for an autosave).
+/// auto-backups folder and Studio One's History folder. Any other project file is yours, even in a folder called
+/// "Backup" (the C# app took every project file in a Backup(s), History or Autosave(s) folder for an autosave). The
+/// sets Live keeps aren't among these: [`is_lives_backup`].
 pub(crate) fn is_daws_autosave(folders: &[String], name: &str) -> bool {
     let in_folder = |want: &str| folders.iter().any(|d| case::eq_ignore_case(d, want));
     let ext = case::to_lower(extension(name));
     is_autosave_file(name)
         || (ext == ".bwproject" && in_folder("auto-backups"))
         || (ext == ".song" && in_folder("History"))
+}
+
+/// Whether a set in the song's folder (in `folders` below it, called `name`) is one Live keeps in its Backup folder,
+/// with its time in the name ([`lives_backup_name`]). It's the song's, so it doesn't make the folder a shared one (the
+/// whole-app review of 19 Dec, AB-3: with these taken for another song's, nearly no Ableton song had its folder to
+/// itself). But it isn't an autosave: Live puts the save you made before there each time you save again, and for a
+/// song saved over in one set these are the only older versions. So it's never offered for the Recycle Bin, and it goes
+/// into the backup.
+fn is_lives_backup(folders: &[String], name: &str) -> bool {
+    case::eq_ignore_case(extension(name), ".als")
+        && folders.last().is_some_and(|d| case::eq_ignore_case(d, "Backup"))
+        && lives_backup_name(stem(name))
+}
+
+/// Whether a set's name (without its ending) ends as Live names the ones it keeps in its Backup folder each time you
+/// save: "Song [2026-12-01 101500]". A set of yours you put in a folder called Backup has no such mark.
+fn lives_backup_name(stem: &str) -> bool {
+    let Some((song, mark)) = stem.rsplit_once(" [") else { return false };
+    const MARK: &[u8] = b"0000-00-00 000000]";
+    !song.is_empty()
+        && mark.len() == MARK.len()
+        && mark.bytes().zip(MARK).all(|(c, m)| if *m == b'0' { c.is_ascii_digit() } else { c == *m })
+}
+
+/// Whether audio in the song's folder (in `folders` below it) is what Live made of a frozen track: it keeps those in
+/// `Samples/Processed/Freeze`. The set plays them, but the reader leaves them out of the samples it says a set uses
+/// (mo_formats::ableton), so they're never offered as audio no save uses.
+fn is_lives_frozen_audio(folders: &[String]) -> bool {
+    matches!(folders, [.., processed, freeze]
+        if case::eq_ignore_case(processed, "Processed") && case::eq_ignore_case(freeze, "Freeze"))
 }
 
 /// FL Studio's autosaves of the song: "Song (autosave).flp" and "Song (overwritten at 2213h05).flp" in a Backup folder

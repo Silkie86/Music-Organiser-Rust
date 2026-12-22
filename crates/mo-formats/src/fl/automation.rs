@@ -97,8 +97,8 @@ impl FlAutomation {
 }
 
 /// An automation clip's points (event 234): a 21-byte header with the count at 17, then 24 bytes a point: f64 beats
-/// since the previous point, f64 value (0..1), f32 tension, u32 flags. Curves between points (tension) aren't kept;
-/// the points are joined by straight lines.
+/// since the previous point, f64 value (0..1), f32 tension, u32 flags. The curve between two points (its tension and
+/// kind) isn't kept: the points are joined by straight lines, and [`has_shaped_lines`] says where FL's aren't.
 pub(super) fn automation_points(d: &[u8]) -> Vec<FlPoint> {
     let mut points = Vec::new();
     if d.len() < 21 {
@@ -117,6 +117,24 @@ pub(super) fn automation_points(d: &[u8]) -> Vec<FlPoint> {
         points.push(FlPoint { beat, value: value.clamp(0.0, 1.0) });
     }
     points
+}
+
+/// Whether an automation clip's points (event 234) are joined by anything but plain straight lines, where the value
+/// changes: a point with a tension, or with flags other than a new clip's own (0 on its first point, 0x02000000 on its
+/// last; recipe save 03, FL 25.2.5). What each kind of line looks like isn't known (no save that has one was looked at),
+/// so this only serves to say that the curve is drawn straight.
+pub(super) fn has_shaped_lines(d: &[u8]) -> bool {
+    /// All of the flags but their top byte, which is 2 on a plain clip's last point.
+    const KIND: u32 = 0x00FF_FFFF;
+    let count = automation_points(d).len();
+    let records = d.get(21..).unwrap_or_default().as_chunks::<24>().0;
+    let points: Vec<(f64, bool)> = records
+        .iter()
+        .take(count)
+        .map(|p| (f64_at(p, 8).unwrap_or(0.0), f32_at(p, 16).abs() > 1e-6 || u32_at(p, 20) & KIND != 0))
+        .collect();
+    // Whether a point's tension is of the line before it or after it isn't known either: either one moving counts.
+    points.windows(2).any(|w| matches!(w, [a, b] if (a.0 - b.0).abs() > 1e-6 && (a.1 || b.1)))
 }
 
 /// The mixer's settings (event 225): 12 bytes each, u32 0, u32 the setting's target (as an automation link names it)

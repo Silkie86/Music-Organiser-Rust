@@ -36,8 +36,9 @@ fn above_midi(r: &[u8]) -> bool {
     (TOP_MIDI_KEY + 1..=TOP_FL_KEY).contains(&u16_at(r, 12))
 }
 
-/// What's wrong with a song's notes, for its warnings: notes above MIDI's top key, left out, and damaged note events,
-/// read up to the damage (rule 9). Empty when nothing is.
+/// What's wrong with a song's notes, for its warnings: a playlist that couldn't be read, or not all of it
+/// ([`super::song::PLAYLIST_UNREAD`]), notes above MIDI's top key, left out, and damaged note events, read up to the
+/// damage (rule 9). Empty when nothing is.
 pub fn trouble(flp: &Flp<'_>) -> Vec<String> {
     let known = super::channels(flp);
     let (mut above, mut damaged) = (0, 0);
@@ -46,7 +47,7 @@ pub fn trouble(flp: &Flp<'_>) -> Vec<String> {
         above += e.data.chunks_exact(size).filter(|r| above_midi(r)).count();
         damaged += usize::from(!e.data.len().is_multiple_of(size));
     }
-    let mut said = Vec::new();
+    let mut said: Vec<String> = super::song::playlist_trouble(flp).map(str::to_owned).into_iter().collect();
     if above > 0 {
         let notes = if above == 1 { "1 note is".to_owned() } else { format!("{above} notes are") };
         said.push(format!("{notes} above G10, the top of MIDI's keys, so they're left out."));

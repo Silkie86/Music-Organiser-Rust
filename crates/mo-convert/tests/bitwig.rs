@@ -137,6 +137,8 @@ fn song() -> FlSong {
         ],
         muted_tracks: Vec::new(),
         curves: Default::default(),
+        shaped_lines: Vec::new(),
+        playlist_unread: false,
         warning: None,
     }
 }
@@ -358,13 +360,14 @@ fn an_inserts_effects_go_after_the_instrument_and_the_master_inserts_on_the_mast
     s.channels[0].insert = 3;
     let off = FlPlugin { enabled: false, ..effect("Pro-L 2", "VST2", "1181700674", 0) };
     s.inserts = vec![
-        FlInsert { index: 0, name: String::new(), effects: vec![off], fader: None, pan: None },
+        FlInsert { index: 0, name: String::new(), effects: vec![off], fader: None, pan: None, muted: false },
         FlInsert {
             index: 3,
             name: "Keys bus".into(),
             effects: vec![effect("Pro-Q 3", "VST3", "72C4DB717A4D459AB97E51745D84B39D", 0)],
             fader: None,
             pan: None,
+            muted: false,
         },
     ];
     let (doc, _, _) = convert(&s, &bitwig_template(Template::default()));
@@ -387,7 +390,8 @@ fn an_effect_slot_switched_on_and_off_is_an_on_off_lane_of_switch_points() {
     s.channels.remove(0);
     s.channels[0].insert = 3;
     let eq = FlPlugin { name: "Pro-Q 3".into(), device_id: "1".into(), slot: Some(2), ..serum() };
-    s.inserts = vec![FlInsert { index: 3, name: "Keys bus".into(), effects: vec![eq], fader: None, pan: None }];
+    s.inserts =
+        vec![FlInsert { index: 3, name: "Keys bus".into(), effects: vec![eq], fader: None, pan: None, muted: false }];
     s.automation = vec![FlAutomation {
         channel: None,
         insert: Some(3),
@@ -450,7 +454,8 @@ fn an_insert_fader_is_a_volume_lane_and_the_master_inserts_is_on_the_master() {
     let mut s = song();
     s.channels.remove(0);
     s.channels[0].insert = 3;
-    s.inserts = vec![FlInsert { index: 3, name: "Keys bus".into(), effects: vec![], fader: None, pan: None }];
+    s.inserts =
+        vec![FlInsert { index: 3, name: "Keys bus".into(), effects: vec![], fader: None, pan: None, muted: false }];
     let fader = |name: &str, insert| FlAutomation {
         channel: None,
         insert: Some(insert),

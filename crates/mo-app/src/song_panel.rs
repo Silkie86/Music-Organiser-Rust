@@ -354,8 +354,8 @@ impl Go {
 }
 
 /// The song's Health strip, worst first: a file that can't be read or has gone, what's missing, then the questions
-/// about songs that may be saves of one. Answering those (Join, Keep apart) and Fix need the app to keep its own
-/// library, so for now the strip shows where to look. The counts come from the save as just read when there is one
+/// about songs that may be saves of one, when they're asked: not yet, as nothing on the card answers them
+/// (`crate::live::Live` says when). The counts come from the save as just read when there is one
 /// (`detail`), so they agree with the tabs.
 pub fn health(songs: &Songs, row: usize, detail: Option<&SaveDetail>) -> Vec<HealthItem> {
     let Some(r) = songs.rows.get(row) else { return Vec::new() };

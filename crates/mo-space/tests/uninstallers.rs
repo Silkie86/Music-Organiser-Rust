@@ -44,6 +44,13 @@ fn uninstallers_are_matched_by_name_and_never_a_daws() {
     );
     assert_eq!(split(r#""C:\Odd\no end quote"#), (r"C:\Odd\no end quote".into(), String::new()));
     assert_eq!(split("uninstall"), ("uninstall".into(), String::new()));
+    // Old InstallShield installers: the program is Windows' RunDll32, and the setup.exe further on is what it's passed.
+    let passed =
+        r#"C:\PROGRA~1\COMMON~1\INSTAL~1\engine\Ctor.dll,LaunchSetup "C:\Program Files\Synth\setup.exe" -l0x9"#;
+    for program in ["RunDll32", "rundll32.exe", r"C:\Windows\system32\RunDll32.EXE"] {
+        assert_eq!(split(&format!("{program} {passed}")), (program.into(), passed.into()));
+    }
+    assert!(can_run(&format!("RunDll32 {passed}")));
 }
 
 #[test]

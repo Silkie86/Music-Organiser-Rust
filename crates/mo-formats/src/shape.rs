@@ -12,8 +12,11 @@ use regex::Regex;
 
 use crate::arrangement::{Arrangement, LaneKind};
 
-/// Goes up by one whenever what a shape is read as changes (rule 7): the library reads every kept shape again.
-pub const VERSION: u32 = 2;
+/// Goes up by one whenever what a shape is read as changes (rule 7): the library reads every kept shape again. 3 (the
+/// whole-app review of Dec 2026) measures a Bitwig song kept only in the clip launcher as one with nothing arranged
+/// (AB-7), leaves the tracks of a deactivated group out of its mixer (ZF#6), and gives an FL song whose playlist can't be
+/// read no shape (ZF#1).
+pub const VERSION: u32 = 3;
 
 /// What a save holds, counted.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -66,6 +69,10 @@ pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>)
         "flp" => {
             let flp = crate::fl::events::load(raw.as_ref()).ok()?;
             let song = crate::fl::song::read_song_with(&flp, false);
+            // A playlist that couldn't be read has no arrangement to measure: no shape, rather than an empty song's.
+            if song.playlist_unread {
+                return None;
+            }
             let view = crate::fl::arrangement::playlist_of(&flp, &song);
             // Each setting moved once, however many clips move it.
             let mut moving: Vec<String> = song
@@ -85,7 +92,9 @@ pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>)
                 return None;
             }
             let views = crate::bitwig::arrangement::read(&doc);
-            let view = views.first()?;
+            // The arranger, never the clip launcher's scenes: they come first when nothing is arranged, one after
+            // another as if they were a song, and an idea in the launcher looked like a whole arrangement (AB-7).
+            let view = views.iter().find(|v| v.view == crate::bitwig::arrangement::VIEW)?;
             // Lanes on a muted or deactivated track, and muted clips, move nothing.
             let automation = view
                 .lanes
