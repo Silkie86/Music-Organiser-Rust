@@ -364,8 +364,20 @@ impl YourSounds {
 
     /// Picks `sound` for `song`'s instrument `name`, or none to go back to the one matched to it. The song moves to
     /// the end, and the songs changed longest ago go past [`SONGS_KEPT`].
+    ///
+    /// Sounds found by a save and not the song's key may still be another song's: the one this save was split off (the
+    /// 22 Dec 2026 review's LISTS#5). So this song starts from a copy, and that one keeps its own under its key. It's
+    /// no longer found by the save, which is this song's now: else a sound put back to the matched one would come back
+    /// from there. (After a rename nothing asks for the old key again, and it goes once enough songs were changed since.)
     pub fn pick(&mut self, song: &PickedFor, name: &str, sound: Option<Sound>) {
-        let mut sounds = self.place(song).map(|at| self.songs.remove(at).sounds).unwrap_or_default();
+        let found = self.place(song);
+        let mut sounds = match found.and_then(|at| self.songs.get_mut(at)) {
+            Some(other) if other.key != song.key => {
+                other.save = None;
+                other.sounds.clone()
+            }
+            _ => found.map(|at| self.songs.remove(at).sounds).unwrap_or_default(),
+        };
         match sound {
             Some(sound) => {
                 sounds.insert(name.to_owned(), sound);
@@ -647,9 +659,9 @@ mod tests {
         let renamed = song("new", &[9, 7, 6]);
         assert_eq!(yours.of(&renamed).get("Keys"), Some(&Sound::Program(0)));
         assert!(yours.of(&song("another", &[3])).is_empty());
-        // The next pick is kept with those, under the key it has now: one entry, not two.
+        // The next pick is kept with those, under the key it has now.
         yours.pick(&renamed, "Kick", Some(Sound::Hit(36)));
-        assert_eq!(yours.setting(), r#"[["new",{"Keys":"p0","Kick":"h36"},9]]"#);
+        assert_eq!(yours.setting(), r#"[["old",{"Keys":"p0"}],["new",{"Keys":"p0","Kick":"h36"},9]]"#);
         // Joined to a song with sounds of its own: those of the song it's now part of.
         yours.pick(&song("host", &[20]), "Keys", Some(Sound::Program(5)));
         assert_eq!(yours.of(&song("host", &[20, 9, 7])).get("Keys"), Some(&Sound::Program(5)));
@@ -658,6 +670,29 @@ mod tests {
         assert_eq!(before.of(&song("a", &[1])).get("Keys"), Some(&Sound::Program(4)));
         assert_eq!(before.of(&song("b", &[1])).get("Keys"), Some(&Sound::Program(5)));
         assert!(before.of(&song("c", &[1])).is_empty());
+    }
+
+    /// The 22 Dec review's LISTS#5: a save split off a song took all the sounds picked for that song with it.
+    #[test]
+    fn a_save_split_off_a_song_leaves_the_song_its_sounds() {
+        let song = |key: &str, saves: &[i64]| PickedFor { key: key.to_owned(), saves: saves.to_vec() };
+        let mut yours = YourSounds::default();
+        let night = song("night", &[2, 1]);
+        yours.pick(&night, "Keys", Some(Sound::Program(0)));
+        yours.pick(&night, "Bass", Some(Sound::Program(38)));
+        let (split, night) = (song("save:2", &[2]), song("night", &[1]));
+        let had = yours.of(&night);
+        assert_eq!((had.len(), &yours.of(&split)), (2, &had), "it starts with the song's");
+        yours.pick(&split, "Keys", Some(Sound::Program(5)));
+        let mut yours = YourSounds::from_setting(Some(&yours.setting()));
+        assert_eq!(yours.of(&night), had);
+        assert_eq!(yours.of(&split).get("Keys"), Some(&Sound::Program(5)));
+        assert_eq!(yours.of(&split).get("Bass"), Some(&Sound::Program(38)));
+        // All put back to the matched ones: they stay so, and the song's own are still there.
+        yours.pick(&split, "Keys", None);
+        yours.pick(&split, "Bass", None);
+        assert!(yours.of(&split).is_empty());
+        assert_eq!(yours.of(&night), had);
     }
 
     #[test]
