@@ -396,6 +396,41 @@ fn a_folder_without_a_copy_beside_one_that_has_it_isnt_installed_everywhere() {
     assert_eq!(fl_state(&folders), ScriptState::Installed);
 }
 
+/// A chosen folder on a drive that isn't plugged in neither makes the link look missing nor stops the install where
+/// Bitwig is (the review of 22 Dec, LINKS#3).
+#[test]
+fn a_bitwig_folder_that_isnt_there_now_is_left_out_while_another_is() {
+    let root = fixture("away");
+    let source = root.join(BITWIG_EXTENSION_NAME);
+    extension(&source, "3.34");
+    let documents = root.join("Documents");
+    let there = documents.join("Bitwig Studio");
+    fs::create_dir_all(&there).unwrap();
+    let k = root.join("K").join("Bitwig Studio");
+    let look = || {
+        let users = bitwig_user_folders(Some(&k.display().to_string()), std::slice::from_ref(&documents));
+        let mut folders = bitwig_extension_folders(&users, None);
+        let away = leave_out_away(&mut folders);
+        (users, folders, away)
+    };
+    let (users, folders, away) = look();
+    assert_eq!((folders.as_slice(), away.as_slice()), (&[there.join("Extensions")][..], &[k.clone()][..]));
+    let done = install_bitwig(&source, &folders, &users);
+    assert_eq!((done.installed.went.as_slice(), done.installed.failed.len()), (folders.as_slice(), 0));
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::Installed);
+    assert!(!k.exists(), "nothing is made where the drive would be");
+    // Plugged in again: it counts, though its Extensions folder isn't made yet.
+    fs::create_dir_all(&k).unwrap();
+    let (_, folders, away) = look();
+    assert_eq!((folders.len(), away.len()), (2, 0));
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::SomeWithout);
+    // With neither there, the chosen one stays: it's where the link would go.
+    fs::remove_dir_all(&k).unwrap();
+    fs::remove_dir_all(&there).unwrap();
+    let (_, folders, away) = look();
+    assert_eq!((folders.as_slice(), away.len()), (&[k.join("Extensions")][..], 0));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_listed_twice_through_a_link_is_done_once() {
