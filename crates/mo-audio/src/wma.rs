@@ -114,7 +114,7 @@ mod windows_mf {
             stretch.iter_mut().for_each(Vec::clear);
             for frame in bytes.chunks_exact(4 * count) {
                 for (ch, s) in stretch.iter_mut().zip(frame.as_chunks::<4>().0) {
-                    ch.push(f32::from_le_bytes(*s));
+                    ch.push(crate::read::sane(f32::from_le_bytes(*s)));
                 }
             }
             parts.push(&stretch, each)
@@ -137,7 +137,7 @@ mod windows_mf {
             let room = wanted.saturating_sub(channels[0].len());
             for frame in bytes.chunks_exact(4 * count).take(room) {
                 for (ch, s) in channels.iter_mut().zip(frame.as_chunks::<4>().0) {
-                    ch.push(f32::from_le_bytes(*s));
+                    ch.push(crate::read::sane(f32::from_le_bytes(*s)));
                 }
             }
             channels[0].len() < wanted

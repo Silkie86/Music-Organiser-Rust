@@ -42,7 +42,17 @@ pub use write::write_wav;
 /// (streams joined one after another), and AAC files with a frame damaged into something the decoder doesn't do (the
 /// whole-app review of 19 Nov, SN-11 and SN-18). 4: MP3s joined end to end, read whole, and files that say they're
 /// shorter than they are (a fragmented M4A) given their whole length (the whole-app review of 26 Nov, AD-2 and AD-4).
-pub const READS: i64 = 4;
+/// 5: WAV and AIFF files with a chunk of an odd size and no spare byte after it (the review of 22 Dec, ZK-0), and the
+/// sounds an app before this one marked unreadable though they only couldn't be reached for a moment (ZH-1).
+pub const READS: i64 = 5;
+
+/// The kinds of file (extensions) a reader since number `reads` ([`READS`]) reads otherwise than it did, so a sound it
+/// read before may sound another way now: the sound library listens to those again, once. 4 read more of MP3s joined end
+/// to end, and of files that say they're shorter than they are, but what had been listened to by then was left as it
+/// was, with the length and the galaxy place of its first part (the review of 22 Dec 2026, ZH-2).
+pub fn read_anew_since(reads: i64) -> &'static [&'static str] {
+    if reads < 5 { &["mp3", "m4a", "aac"] } else { &[] }
+}
 
 /// Whether this computer can decode this sound file (by its extension, ignoring case): WAV, AIFF, MP3, FLAC, M4A,
 /// OGG and AAC everywhere, WMA on Windows only. A sound it can't decode can be listed but not played or analysed.

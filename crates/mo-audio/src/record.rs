@@ -203,7 +203,9 @@ impl Recording {
 /// (two copies of the plugin, in one DAW or two, saving takes named for the same second), or one a cut-off save left,
 /// so the next name is tried. Before, both saves took the same name and wrote into one part file, so one take was lost
 /// and the other spoilt (the whole-app review of 26 Nov, XD-1). The part becomes the take only while nothing else has
-/// taken its name; else it's left, and `mend_parts` saves it later.
+/// taken its name; else it's left, and `mend_parts` saves it later. So it does when the part can't be given its name (a
+/// virus checker holding it): the take is whole in it by then, and nothing records it again. Tries that for up to half
+/// a second, so never on the UI or audio threads.
 pub fn save(mut take: AudioData, trim: Option<f32>, folder: &Path, name: &str) -> Result<PathBuf, AudioError> {
     if let Some(level) = trim {
         if crate::trim::sound_span(&take, level).is_none() {
@@ -245,12 +247,35 @@ pub fn save(mut take: AudioData, trim: Option<f32>, folder: &Path, name: &str) -
             format!("{} was made meanwhile, so the take is kept in {}", path.display(), part.display()),
         )));
     }
-    if let Err(e) = std::fs::rename(&part, &path) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e.into());
-    }
+    give_name(&part, &path)?;
     Ok(path)
 }
+
+/// Gives the take written whole in `part` its name, `path`. When that can't be done, `part` stays, and the error says
+/// so (deleted then, the take was lost for good: AE-2, the review of 19 Dec 2026).
+fn give_name(part: &Path, path: &Path) -> Result<(), AudioError> {
+    let mut tries = 1;
+    while let Err(e) = std::fs::rename(part, path) {
+        if tries == RENAME_TRIES {
+            return Err(AudioError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} couldn't be given its name, so the take is kept in {}: {e}",
+                    path.display(),
+                    part.display()
+                ),
+            )));
+        }
+        tries += 1;
+        std::thread::sleep(RENAME_WAIT);
+    }
+    Ok(())
+}
+
+/// How often [`save`] tries to give a take its name, and how long it waits between: whatever holds a file just written
+/// (a virus checker, a search index) lets it go within moments.
+const RENAME_TRIES: u32 = 10;
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The size of the WAV header [`crate::write_wav`] writes, before the samples.
 const HEAD: u64 = 44;
@@ -507,6 +532,21 @@ mod tests {
         // One being written just now is left.
         std::fs::write(dir.join("Recording 2026-11-15 22-00-00.wav.part"), &bytes).unwrap();
         assert!(mend_parts(&dir, std::time::Duration::from_secs(600), is_take).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_take_that_cant_have_its_name_is_kept_and_says_where() {
+        let dir = std::env::temp_dir().join(format!("mo-audio-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("Recording.wav.part");
+        std::fs::write(&part, b"a take").unwrap();
+        let why = give_name(&part, &dir.join("gone").join("Recording.wav")).unwrap_err().to_string();
+        assert!(why.contains(&format!("the take is kept in {}", part.display())), "{why}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"a take");
+        give_name(&part, &dir.join("Recording.wav")).unwrap();
+        assert_eq!(std::fs::read(dir.join("Recording.wav")).unwrap(), b"a take");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
