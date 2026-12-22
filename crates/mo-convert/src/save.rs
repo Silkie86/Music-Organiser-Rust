@@ -355,11 +355,13 @@ impl Staged {
         out.sync_all().map_err(saving)?;
         drop(out);
         let back = std::fs::read(&staged.0).map_err(|e| format!("Couldn't check {}: {e}", file.display()))?;
+        // A new file's name has nothing on it to leave.
+        let kept = if file.exists() { "it's left as it was" } else { "no copy was made" };
         if back != bytes {
-            return Err(format!("{} didn't save as written, so it's left as it was", file.display()));
+            return Err(format!("{} didn't save as written, so {kept}", file.display()));
         }
         if let Some(p) = problem(&back) {
-            return Err(format!("{} came out wrong ({p}), so it's left as it was", file.display()));
+            return Err(format!("{} came out wrong ({p}), so {kept}", file.display()));
         }
         Ok(staged)
     }
@@ -450,6 +452,24 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the checked copy went");
         assert_eq!(save_checked_while(&file, b"a new convert", |_| None, || true), Ok(true));
         assert_eq!(std::fs::read(&file).unwrap(), b"a new convert");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WR-1 (the whole-app review of Dec 2026): a new file that doesn't check out has nothing to leave as it was.
+    #[test]
+    fn a_save_that_doesnt_check_out_says_what_is_left() {
+        let dir = std::env::temp_dir().join(format!("mo-convert-save-wrong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrong = |_: &[u8]| Some("a note is gone".to_owned());
+        let new = save_checked_new(&dir.join("New.flp"), b"a copy", wrong).unwrap_err();
+        assert!(new.ends_with("New.flp came out wrong (a note is gone), so no copy was made"), "{new}");
+        let file = dir.join("Song.bwproject");
+        std::fs::write(&file, b"saved in Bitwig").unwrap();
+        let old = save_checked_while(&file, b"a new convert", wrong, || true).unwrap_err();
+        assert!(old.ends_with("(a note is gone), so it's left as it was"), "{old}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved in Bitwig");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-made is left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -314,3 +314,62 @@ fn a_clip_that_starts_before_the_song_starts_with_it() {
     assert_eq!(back.lanes[1].clips[0].start, 0.0);
     assert!((part.from - 1.0).abs() < 1e-3 && (part.length - 4.0).abs() < 1e-3, "{part:?}");
 }
+
+/// The whole-app review of Dec 2026, WR-5: reversed audio was only said as a stretch that FL can be set to do.
+#[test]
+fn reversed_audio_is_said_apart_from_stretched_audio() {
+    let left_out = |part: AudioPart| {
+        let mut song = made_up_song();
+        song.lanes[2].clips[0].audio = vec![AudioPart { path: r"C:\Loop.wav".into(), length: 2.0, ..part }];
+        let written = write::write(&song, "Loops", 46_000.0);
+        // Three clips of notes, every note of them muted one way or another.
+        assert_eq!((written.notes, written.audio), (0, 1));
+        written.left_out.into_iter().filter(|l| l.contains("udio")).collect::<Vec<_>>()
+    };
+    let backwards = "Reversed audio: it plays forwards.";
+    let stretch = "Audio that's stretched or transposed plays at its own speed and pitch: FL stretches it in the \
+                   channel's settings.";
+    // 100 BPM: 0.6 seconds a beat is its own speed.
+    let own = Some(0.6);
+    assert!(left_out(AudioPart { seconds_per_beat: own, ..AudioPart::default() }).is_empty());
+    assert_eq!(left_out(AudioPart { seconds_per_beat: own, reversed: true, ..AudioPart::default() }), [backwards]);
+    assert_eq!(left_out(AudioPart { seconds_per_beat: own, semitones: 2.0, ..AudioPart::default() }), [stretch]);
+    let both = AudioPart { seconds_per_beat: Some(0.3), reversed: true, ..AudioPart::default() };
+    assert_eq!(left_out(both), [stretch, backwards]);
+}
+
+/// WR-1: what's written is counted, and a clip with no place in the playlist is said, so a copy can be checked against
+/// what's in it.
+#[test]
+fn a_clip_before_the_song_is_said_and_only_what_is_written_is_counted() {
+    let clip = |start: f64| PreviewClip {
+        start,
+        length: 4.0,
+        notes: vec![note(0.0, 1.0, 60, 40000, false), note(1.0, 1.0, 62, 40000, true)],
+        ..PreviewClip::default()
+    };
+    let part = |start: f64| AudioPart { path: r"C:\Loop.wav".into(), start, length: 1.0, ..AudioPart::default() };
+    let mut keys = PreviewLane::new("Keys", LaneKind::Instrument);
+    keys.clips = vec![clip(-8.0), clip(0.0), clip(4.0)];
+    let mut loops = PreviewLane::new("Loops", LaneKind::Audio);
+    // Its first part ends before the song starts, its second is in it.
+    loops.clips =
+        vec![PreviewClip { start: -4.0, length: 8.0, audio: vec![part(0.0), part(6.0)], ..PreviewClip::default() }];
+    let mut song = Arrangement { lanes: vec![keys, loops], markers: Vec::new(), ..made_up_song() };
+    let written = write::write(&song, "Early", 46_000.0);
+    let outside = |w: &write::Written| w.left_out.iter().any(|l| l.starts_with("Clips outside FL's playlist"));
+    assert!(outside(&written), "{:?}", written.left_out);
+    let back = view_of(&written.bytes);
+    let audio: usize = back.lanes.iter().flat_map(|l| &l.clips).map(|c| c.audio.len()).sum();
+    assert_eq!((back.note_count(), audio), (2, 1));
+    assert_eq!((written.notes, written.audio), (2, 1));
+
+    song.lanes[0].clips.remove(0);
+    song.lanes[1].clips[0].audio.remove(0);
+    assert!(!outside(&write::write(&song, "Early", 46_000.0)));
+
+    // A note that isn't in its clip is no limit of FL's: it's counted, though it can't be written, so the check fails.
+    song.lanes[0].clips[0].notes.push(note(9.0, 1.0, 64, 40000, false));
+    let written = write::write(&song, "Early", 46_000.0);
+    assert_eq!((written.notes, view_of(&written.bytes).note_count()), (3, 2));
+}

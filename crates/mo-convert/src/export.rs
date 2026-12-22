@@ -45,8 +45,10 @@ impl Daw {
         project.extension().is_some_and(|e| e.eq_ignore_ascii_case(self.extension()))
     }
 
-    /// The song as a project for this DAW, to go in `folder`; and what couldn't go across.
-    fn write(self, song: &Arrangement, title: &str, folder: &Path) -> (Vec<u8>, Vec<String>) {
+    /// The song as a project for this DAW, to go in `folder`; what couldn't go across; and the notes and audio clips
+    /// it must read back with: the song's own, or for FL Studio those that fit (it holds 500 tracks and 999 patterns,
+    /// and a song past that is copied without the rest, which is said).
+    fn write(self, song: &Arrangement, title: &str, folder: &Path) -> (Vec<u8>, Vec<String>, (usize, usize)) {
         // What Studio One and Live keep about each audio file, from its header, when it's on this computer.
         let format = |path: &str| {
             crate::sample::format_of(Path::new(path)).map(|(rate, channels, seconds)| {
@@ -56,16 +58,16 @@ impl Daw {
         match self {
             Daw::FlStudio => {
                 let w = mo_formats::fl::write::write(song, title, delphi_now());
-                (w.bytes, w.left_out)
+                (w.bytes, w.left_out, (w.notes, w.audio))
             }
             Daw::StudioOne => {
                 let w = mo_formats::studio_one::write::write(song, title, &format);
-                (w.bytes, w.left_out)
+                (w.bytes, w.left_out, counts(song))
             }
             // A set has no title of its own: its file's name is its name.
             Daw::AbletonLive => {
                 let w = mo_formats::ableton::write::write(song, &format, Some(&folder.to_string_lossy()));
-                (w.bytes, w.left_out)
+                (w.bytes, w.left_out, counts(song))
             }
         }
     }
@@ -135,7 +137,7 @@ pub fn copy_for(
     let missing = find_samples(&mut song, find);
     let stem = paths::stem(&project.to_string_lossy()).to_owned();
     let folder = file_for(project, export_root, daw, &stem).parent().map(Path::to_path_buf).unwrap_or_default();
-    let (bytes, mut left_out) = daw.write(&song, &stem, &folder);
+    let (bytes, mut left_out, wanted) = daw.write(&song, &stem, &folder);
     if bytes.is_empty() {
         return Err("The new project couldn't be put together.".into());
     }
@@ -145,8 +147,7 @@ pub fn copy_for(
             missing.join(", ")
         ));
     }
-    let wanted = counts(&song);
-    // Read back as the app reads that DAW's projects, from the disk: every note and audio clip must be there.
+    // Read back as the app reads that DAW's projects, from the disk: every note and audio clip written must be there.
     let check = |file: &Path, written: &[u8]| -> Option<String> {
         let back = arrangement::read_bytes(file, written);
         match back.first() {
@@ -182,7 +183,7 @@ pub fn copy_for(
     Err("Every name for the copy is taken.".into())
 }
 
-/// The song's notes and audio clips, as a written copy must keep them.
+/// The song's notes that play and its audio clips, as a written copy must keep them.
 fn counts(song: &Arrangement) -> (usize, usize) {
     let audio = song.lanes.iter().flat_map(|l| &l.clips).map(|c| c.audio.len()).sum();
     (song.note_count(), audio)
@@ -272,6 +273,45 @@ mod tests {
             "{:?}",
             info.samples
         );
+    }
+
+    /// The whole-app review of Dec 2026, WR-1: a copy past what FL Studio holds was checked against the whole song, so
+    /// every one was turned down.
+    #[test]
+    fn a_song_with_more_tracks_than_fl_studio_holds_is_copied_without_the_rest_and_says_so() {
+        use mo_formats::arrangement::{LaneKind, PreviewClip, PreviewLane, PreviewNote, TimeSignature};
+        let d = dir("past-fl");
+        let lanes = (0..502u32)
+            .map(|i| {
+                let mut lane = PreviewLane::new(format!("Track {i}"), LaneKind::Instrument);
+                let note = PreviewNote {
+                    start: 0.0,
+                    length: 1.0,
+                    key: (i % 100) as u8,
+                    velocity: 40_000,
+                    muted: false,
+                    step: false,
+                    part: 0,
+                };
+                lane.clips = vec![PreviewClip { length: 4.0, notes: vec![note], ..PreviewClip::default() }];
+                lane
+            })
+            .collect();
+        let song = Arrangement {
+            view: "too many tracks",
+            tempo: 120.0,
+            signature: TimeSignature::FOUR_FOUR,
+            lanes,
+            markers: Vec::new(),
+            notes: Vec::new(),
+        };
+        let file = d.join("Big.als");
+        std::fs::write(&file, mo_formats::ableton::write::write(&song, &|_| None, None).bytes).unwrap();
+        assert_eq!(arrangement::read(&file).unwrap()[0].note_count(), 502);
+        let copy = copy_for(&file, &d.join("Exports"), Daw::FlStudio, &as_named).unwrap();
+        assert!(copy.message.contains("Tracks after the first 500"), "{}", copy.message);
+        assert_eq!(arrangement::read(&copy.file).unwrap()[0].note_count(), 500);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// Recipe save 02 with nothing in its playlist: FL plays its pattern in pattern mode.
