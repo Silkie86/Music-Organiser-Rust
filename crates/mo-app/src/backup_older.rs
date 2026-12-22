@@ -12,6 +12,7 @@ use chrono::{Months, NaiveDateTime, NaiveTime};
 use mo_backup::older::{Kept, Removed, Run, Why, freed};
 use mo_space::size::size_text;
 
+use crate::backup::There;
 use crate::songs::{plural, thousands};
 
 /// What's known of the older versions on the backup drive.
@@ -48,11 +49,21 @@ const CHOICES: [(&str, u32, &str); 5] = [
 pub struct Lines {
     /// The room they take ("842 MB"); empty when there are none, or they can't be seen.
     pub size: String,
-    /// "in 1,204 older versions", beside the size.
+    /// "in 1,204 versions", beside the size.
     pub count: String,
+    /// In their place when there are none or they can't be seen: "None yet", "On J:, so not in reach now".
     pub note: String,
+    /// What they are, and which backups they're from: the tooltip.
+    pub tip: String,
     /// The Remove menu; empty when there's nothing to remove.
     pub choices: Vec<Choice>,
+}
+
+/// In their place when the backup drive isn't plugged in: "On J:, so not in reach now". With the drive there but the
+/// backup's folder gone: "J:\\Backup isn't there any more".
+pub fn away(backup: &std::path::Path, there: There) -> String {
+    let gone = there.line(backup).filter(|_| there == There::NoFolder);
+    gone.unwrap_or_else(|| format!("On {}, so not in reach now", crate::backup::drive_label(backup)))
 }
 
 /// The runs a choice takes: those that began before the day it gives (`None`: every run). The start of that day, so a
@@ -72,22 +83,24 @@ fn count(runs: &[&Run]) -> (usize, u64) {
     (files, freed(runs.iter().flat_map(|r| &r.versions)))
 }
 
+/// What older versions are.
+const WHAT: &str = "When a backup replaces a small file you changed, the copy it replaced is kept here, for ever: a file \
+    you saved over by mistake can still be found.";
+
 /// The card's words. `drive_picked` is whether a backup drive is picked at all.
 pub fn lines(drive_picked: bool, state: KeptState<'_>, now: NaiveDateTime) -> Lines {
-    let note = |text: &str| Lines { note: text.to_owned(), ..Lines::default() };
+    let note = |text: &str| Lines { note: text.to_owned(), tip: WHAT.to_owned(), ..Lines::default() };
     if !drive_picked {
-        return note("Pick a backup drive to see the older versions it keeps.");
+        return note("No backup drive yet");
     }
     let kept = match state {
-        KeptState::Waiting => return note("Looking at the older versions on the backup drive…"),
+        KeptState::Waiting => return note("Looking…"),
         KeptState::Failed(why) => return note(why),
         KeptState::Ready(kept) => kept,
     };
     let files = kept.files();
     if files == 0 {
-        return note(
-            "None yet. When a backup replaces a small file you changed, the copy it replaced is kept here, for ever.",
-        );
+        return note("None yet");
     }
     let runs: Vec<&Run> = kept.runs.iter().filter(|r| !r.versions.is_empty()).collect();
     let first = runs.first().map(|r| r.when.format("%-d %b %Y").to_string()).unwrap_or_default();
@@ -106,8 +119,9 @@ pub fn lines(drive_picked: bool, state: KeptState<'_>, now: NaiveDateTime) -> Li
         .collect();
     Lines {
         size: size_text(kept.bytes()),
-        count: format!("in {}", plural(files, "older version")),
-        note: format!("{from} Kept for ever, so a file you saved over by mistake can still be found."),
+        count: format!("in {}", plural(files, "version")),
+        note: String::new(),
+        tip: format!("{WHAT}\n{from}"),
         choices,
     }
 }
@@ -238,8 +252,8 @@ mod tests {
         let k = kept();
         let l = lines(true, KeptState::Ready(&k), now);
         assert_eq!(l.size, "3.91 KB");
-        assert_eq!(l.count, "in 5 older versions");
-        assert!(l.note.starts_with("From 3 backups, the first on 1 Jun 2025. Kept for ever"), "{}", l.note);
+        assert_eq!((l.count.as_str(), l.note.as_str()), ("in 5 versions", ""));
+        assert!(l.tip.ends_with("\nFrom 3 backups, the first on 1 Jun 2025."), "{}", l.tip);
         let menu: Vec<(&str, bool)> = l.choices.iter().map(|c| (c.what.as_str(), c.enabled)).collect();
         assert_eq!(
             menu,
@@ -254,7 +268,7 @@ mod tests {
         // Kept within the last month only: the older choices can't be picked.
         let recent = Kept { runs: vec![run("2026-11-01 10:00", &[10])], others: 0 };
         let l = lines(true, KeptState::Ready(&recent), now);
-        assert!(l.note.starts_with("From one backup, on 1 Nov 2026."));
+        assert!(l.tip.ends_with("\nFrom one backup, on 1 Nov 2026."));
         assert_eq!(l.choices.iter().filter(|c| c.enabled).count(), 1);
         assert_eq!(l.choices[0].what, "More than a year old · none");
     }
@@ -262,7 +276,7 @@ mod tests {
     #[test]
     fn the_card_says_why_when_there_is_nothing_to_show() {
         let now = at("2026-11-03 14:40");
-        assert!(lines(false, KeptState::Waiting, now).note.starts_with("Pick a backup drive"));
+        assert!(lines(false, KeptState::Waiting, now).note.starts_with("No backup drive yet"));
         assert!(lines(true, KeptState::Waiting, now).note.starts_with("Looking"));
         let failed = lines(true, KeptState::Failed("The backup drive isn't plugged in"), now);
         assert_eq!(failed.note, "The backup drive isn't plugged in");
@@ -309,7 +323,7 @@ mod tests {
         old.versions[0].shared = shared(2);
         let k = Arc::new(Kept { runs: vec![old], others: 0 });
         let l = lines(true, KeptState::Ready(&k), now);
-        assert_eq!((l.size.as_str(), l.count.as_str()), ("500 bytes", "in 2 older versions"));
+        assert_eq!((l.size.as_str(), l.count.as_str()), ("500 bytes", "in 2 versions"));
         assert!(ask(&k, "older-all", now).unwrap().question.starts_with("Remove all 2 older versions (500 bytes)?"));
     }
 

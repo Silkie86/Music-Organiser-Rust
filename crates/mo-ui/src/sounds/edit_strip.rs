@@ -556,7 +556,7 @@ pub(super) fn wire(app: &AppWindow) {
 /// The strip's tips, with each tool's key from the shortcut list (rule 15).
 pub(super) fn show_keys(app: &AppWindow, keys: &Shortcuts) {
     let data = app.global::<SoundEdit>();
-    let key = |id: &str| SharedString::from(keys.key_of(id));
+    let key = |id: &str| SharedString::from(keys.shown_key(id));
     data.set_play_key(key("app.play"));
     data.set_edit_key(key(strip::EDIT));
     data.set_undo_key(key(strip::UNDO));
@@ -619,6 +619,11 @@ pub(super) fn toggle_play(app: &AppWindow) -> bool {
 /// A key let go: O stops the original.
 pub(super) fn key_up(app: &AppWindow, text: &str) {
     strip::key_up(&host(app), &crate::key_name(text, false, false, false, false));
+}
+
+/// The page can't see a key let go any more: the original stops as if O was.
+pub(super) fn keys_gone(app: &AppWindow) {
+    strip::hear_original(&host(app), false);
 }
 
 /// The page's ticker, while the strip's play plays: `at` is where the player is (seconds into what it plays; none
@@ -773,14 +778,14 @@ fn put_up(app: &AppWindow, shown: u64, number: Option<u64>, drawing: canvas::Dra
     }
 }
 
-/// A graphics card was handed over (the window opened, or the card was reset): the screen's painter is set up on it,
+/// A graphics card was handed over (the window is up): the screen's painter is set up on it,
 /// away from the window's thread, and the screen is drawn again on it once it's ready (by the processor until then).
 pub(super) fn graphics_ready(app: &AppWindow) {
     gpu::prepare(app, "Edit strip", &CARD, |gpu| Canvas::new(&gpu.device, &gpu.queue, Kind::Picture), redraw);
     redraw(app);
 }
 
-/// The card went (the window closed, or the card was reset): the painter goes with it, at once, even as the window
+/// The card went (the window closed): the painter goes with it, at once, even as the window
 /// itself goes.
 pub(super) fn card_gone() {
     CARD.with(|c| c.borrow_mut().gone());

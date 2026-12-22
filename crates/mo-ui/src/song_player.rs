@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mo_app::activity::Feed;
 use mo_app::bounces::{clock, resume_at};
 use mo_app::{background, log};
 use slint::ComponentHandle;
@@ -34,11 +35,14 @@ struct Bar {
 thread_local! {
     static BAR: RefCell<Bar> = RefCell::new(Bar::default());
     static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
+    /// Where a bounce that can't be played says why.
+    static FEED: RefCell<Option<Feed>> = const { RefCell::new(None) };
 }
 
 /// Wires the bar's buttons.
-pub fn connect(app: &AppWindow) {
+pub fn connect(app: &AppWindow, feed: &Feed) {
     WINDOW.with(|w| *w.borrow_mut() = Some(app.as_weak()));
+    FEED.with(|f| *f.borrow_mut() = Some(feed.clone()));
     let bar = app.global::<SongPlayer>();
     let weak = app.as_weak();
     bar.on_toggle(move || {
@@ -109,6 +113,7 @@ fn start(path: String, from: f64) {
         b.opened = false;
     });
     let wanted = move || ASKED.load(Ordering::SeqCst) == ask;
+    let file = path.clone();
     let started = background::spawn("Song player", move || {
         // How long it is, from the file's header (the stream reads on as it plays).
         let seconds = mo_audio::read(Path::new(&path), 0.001).map_or(0.0, |a| a.file_seconds);
@@ -130,19 +135,32 @@ fn start(path: String, from: f64) {
                     });
                     with_window(|app| show_place(app, from));
                 }
-                Err(why) => {
-                    log::warning("Songs", &format!("Couldn't play {path}: {why}"));
-                    BAR.with(|b| b.borrow_mut().key = None);
-                    with_window(|app| app.global::<SongPlayer>().set_playing(false));
-                }
+                Err(why) => couldnt_play(&path, &why),
             }
         });
     });
     if let Err(e) = started {
-        log::warning("Songs", &format!("Couldn't start playing a bounce: {e}"));
-        BAR.with(|b| b.borrow_mut().key = None);
-        with_window(|app| app.global::<SongPlayer>().set_playing(false));
+        couldnt_play(&file, &e.to_string());
     }
+}
+
+/// The bounce at `path`, on the bar by now, can't be played: a card says why, and the bar shows it paused. The bounce it
+/// was to take over from was still playing, under the new one's name and with the bar saying paused, so nothing but the
+/// bar's × stopped it: it stops here.
+fn couldnt_play(path: &str, why: &str) {
+    log::warning("Songs", &format!("Couldn't play {path}: {why}"));
+    BAR.with(|b| b.borrow_mut().key = None);
+    let player = crate::sounds::player();
+    if player.playing().is_some_and(|k| k.starts_with(SONG_KEY)) {
+        player.stop();
+    }
+    with_window(|app| app.global::<SongPlayer>().set_playing(false));
+    let name = Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+    FEED.with(|f| {
+        if let Some(feed) = f.borrow().as_ref() {
+            feed.start(&format!("Couldn't play {name}"), "").failed(why);
+        }
+    });
 }
 
 /// Space on the Songs page (F1 Q2 C): pauses the bar when it's playing the bounce at `path`, else plays it there, of

@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use mo_formats::NoteEvent;
-use mo_formats::arrangement::{Arrangement, LaneKind, PreviewClip};
+use mo_formats::arrangement::{Arrangement, LaneKind, MOST_BEATS, PreviewClip};
 use mo_formats::midi::write::lengthen_steps;
 use mo_midi::gm::{GmSound, PROGRAM_NAMES};
 use mo_midi::{PPQ, Role};
@@ -182,7 +182,9 @@ const STEP_LONGEST: i64 = PPQ;
 
 /// Every instrument the arrangement plays, each with the notes it plays and a sound matched to it, in the order
 /// their tracks come. Instruments named alike (two tracks called "Keys") play as one, with one sound. None for a
-/// song with no notes that play.
+/// song with no notes that play. A damaged save's clips further out than any song goes ([`MOST_BEATS`]) are left out,
+/// and none plays past there: the sums on their places went past what a number holds, here or in the synth, and Play
+/// then waited for ever (the 19 December 2026 review's GM-3).
 pub fn voices(a: &Arrangement) -> Vec<Voice> {
     let mut order: Vec<String> = Vec::new();
     let mut by_name: HashMap<String, (Option<u32>, String, Vec<NoteEvent>)> = HashMap::new();
@@ -191,8 +193,9 @@ pub fn voices(a: &Arrangement) -> Vec<Voice> {
         if lane.muted || lane.disabled || lane.layer || matches!(lane.kind, LaneKind::Automation | LaneKind::Group) {
             continue;
         }
-        for clip in lane.clips.iter().filter(|c| !c.muted && !c.notes.is_empty()) {
-            let (start, end) = (ticks(clip.start), ticks(clip.end()));
+        let in_reach = |c: &&PreviewClip| c.start.is_finite() && c.start.abs() <= MOST_BEATS;
+        for clip in lane.clips.iter().filter(|c| !c.muted && !c.notes.is_empty()).filter(in_reach) {
+            let (start, end) = (ticks(clip.start), ticks(clip.end().min(MOST_BEATS)));
             for (part, notes) in clip_parts(clip) {
                 let name = clip.parts.get(usize::from(part)).filter(|_| !clip.parts.is_empty()).unwrap_or(&lane.name);
                 let placed: Vec<NoteEvent> = notes
@@ -279,12 +282,31 @@ pub fn sound_of(voice: &Voice, yours: &HashMap<String, Sound>) -> Sound {
     yours.get(&voice.name).copied().unwrap_or(voice.matched)
 }
 
-/// The sounds you picked for each song's instruments, by the song's key (`mo_library::Song::key`, the same for
-/// every save of it), the song changed last at the end. Kept in the app's own settings ([`SOUNDS_KEY`]) as a JSON
-/// list of `[song, {instrument: code}]`.
+/// The song sounds are picked for: its key (`mo_library::Song::key`, the same for every save of it), and the ids of its
+/// saves in the library, the newest first. The key changes when the song's folder is moved or renamed, or it's joined
+/// to another song; a save keeps its id, so what you picked is found by either (the 19 December 2026 review's GM-5),
+/// as a song put off the Dust off card is (`mo_library::dust_off::PutOff`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickedFor {
+    pub key: String,
+    pub saves: Vec<i64>,
+}
+
+/// One song's sounds, as they're kept.
+#[derive(Clone, Debug, PartialEq)]
+struct SongSounds {
+    /// The song's key when a sound was picked last, and its newest save then (none in a setting kept before the save
+    /// was).
+    key: String,
+    save: Option<i64>,
+    sounds: HashMap<String, Sound>,
+}
+
+/// The sounds you picked for each song's instruments, the song changed last at the end. Kept in the app's own settings
+/// ([`SOUNDS_KEY`]) as a JSON list of `[key, {instrument: code}, save]` (without the save, in one kept before it was).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct YourSounds {
-    songs: Vec<(String, HashMap<String, Sound>)>,
+    songs: Vec<SongSounds>,
 }
 
 impl YourSounds {
@@ -297,12 +319,15 @@ impl YourSounds {
         let songs = list
             .iter()
             .filter_map(|entry| {
-                let [Value::String(song), Value::Object(sounds)] = entry.as_array()?.as_slice() else { return None };
+                let [Value::String(key), Value::Object(sounds), save @ ..] = entry.as_array()?.as_slice() else {
+                    return None;
+                };
                 let sounds: HashMap<String, Sound> = sounds
                     .iter()
                     .filter_map(|(name, code)| Some((name.clone(), Sound::from_code(code.as_str()?)?)))
                     .collect();
-                (!sounds.is_empty()).then(|| (song.clone(), sounds))
+                let save = save.first().and_then(Value::as_i64);
+                (!sounds.is_empty()).then(|| SongSounds { key: key.clone(), save, sounds })
             })
             .collect();
         YourSounds { songs }
@@ -312,27 +337,52 @@ impl YourSounds {
         let list: Vec<Value> = self
             .songs
             .iter()
-            .map(|(song, sounds)| {
-                let mut names: Vec<(&String, &Sound)> = sounds.iter().collect();
+            .map(|song| {
+                let mut names: Vec<(&String, &Sound)> = song.sounds.iter().collect();
                 names.sort_by_key(|(name, _)| *name);
                 let map: serde_json::Map<String, Value> =
                     names.into_iter().map(|(name, sound)| (name.clone(), Value::String(sound.code()))).collect();
-                Value::Array(vec![Value::String(song.clone()), Value::Object(map)])
+                let mut entry = vec![Value::String(song.key.clone()), Value::Object(map)];
+                entry.extend(song.save.map(Value::from));
+                Value::Array(entry)
             })
             .collect();
         Value::Array(list).to_string()
     }
 
+    /// Where `song`'s sounds are among those kept: by its key, else by one of its saves (it was moved or renamed since;
+    /// for a song joined of two that each have some, the ones changed last). What was left under its key as the song
+    /// went on under another ([`YourSounds::pick`]) gives way to what goes by its save, should it be back where it was.
+    fn place(&self, song: &PickedFor) -> Option<usize> {
+        let by_key = self.songs.iter().position(|s| s.key == song.key);
+        let by_save = self.songs.iter().rposition(|s| s.save.is_some_and(|save| song.saves.contains(&save)));
+        let let_go = |at: usize| self.songs.get(at).is_some_and(|s| s.save.is_none());
+        by_key.filter(|&at| by_save.is_none() || !let_go(at)).or(by_save)
+    }
+
     /// What you picked for `song`'s instruments.
-    pub fn of(&self, song: &str) -> HashMap<String, Sound> {
-        self.songs.iter().find(|(s, _)| s == song).map(|(_, sounds)| sounds.clone()).unwrap_or_default()
+    pub fn of(&self, song: &PickedFor) -> HashMap<String, Sound> {
+        self.place(song).and_then(|at| self.songs.get(at)).map(|s| s.sounds.clone()).unwrap_or_default()
     }
 
     /// Picks `sound` for `song`'s instrument `name`, or none to go back to the one matched to it. The song moves to
     /// the end, and the songs changed longest ago go past [`SONGS_KEPT`].
-    pub fn pick(&mut self, song: &str, name: &str, sound: Option<Sound>) {
-        let at = self.songs.iter().position(|(s, _)| s == song);
-        let mut sounds = at.map(|at| self.songs.remove(at).1).unwrap_or_default();
+    ///
+    /// Sounds found by a save and not the song's key may still be another song's: the one this save was split off (the
+    /// 22 Dec 2026 review's LISTS#5). So this song starts from a copy, and that one keeps its own under its key. It's
+    /// no longer found by the save, which is this song's now: else a sound put back to the matched one would come back
+    /// from there. After a rename or a move, what's under the old key goes once enough songs were changed since, or as
+    /// the song is back there and gets another pick.
+    pub fn pick(&mut self, song: &PickedFor, name: &str, sound: Option<Sound>) {
+        let found = self.place(song);
+        let mut sounds = match found.and_then(|at| self.songs.get_mut(at)) {
+            Some(other) if other.key != song.key => {
+                other.save = None;
+                other.sounds.clone()
+            }
+            _ => found.map(|at| self.songs.remove(at).sounds).unwrap_or_default(),
+        };
+        self.songs.retain(|s| s.key != song.key);
         match sound {
             Some(sound) => {
                 sounds.insert(name.to_owned(), sound);
@@ -342,7 +392,7 @@ impl YourSounds {
             }
         }
         if !sounds.is_empty() {
-            self.songs.push((song.to_owned(), sounds));
+            self.songs.push(SongSounds { key: song.key.clone(), save: song.saves.first().copied(), sounds });
         }
         if self.songs.len() > SONGS_KEPT {
             let over = self.songs.len() - SONGS_KEPT;
@@ -504,10 +554,18 @@ mod tests {
     /// The 19 Dec review, YT-2: sums past what a number holds stopped the thread, and Play waited for it for ever.
     #[test]
     fn a_damaged_songs_clip_as_far_off_as_a_number_goes_stops_nothing() {
-        for start in [1.0e16, 1.0e300, -1.0e300] {
+        for start in [1.0e16, 1.0e300, -1.0e300, f64::INFINITY] {
             let far = clip(start, 4.0, vec![note(0.0, 1.0, 60), note(2.0, 1.0e300, 62)]);
-            let _ = voices(&song(vec![lane("Far", vec![far])]));
+            assert!(voices(&song(vec![lane("Far", vec![far])])).is_empty(), "{start}");
         }
+        // One in reach that says it's as long as a number goes plays no further than a song can go, which the synth
+        // can count in its frames (GM-3).
+        let long = clip(8.0, 1.0e300, vec![note(0.0, 1.0e300, 60), note(1.0e200, 1.0, 62)]);
+        let voices =
+            voices(&song(vec![lane("Long", vec![long]), lane("Keys", vec![clip(0.0, 4.0, vec![note(0.0, 1.0, 60)])])]));
+        assert_eq!(voices.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Long", "Keys"]);
+        let [only] = voices[0].notes.as_slice() else { panic!("{:?}", voices[0].notes) };
+        assert_eq!(only.start + only.length, MOST_BEATS as i64 * PPQ);
     }
 
     #[test]
@@ -568,30 +626,85 @@ mod tests {
 
     #[test]
     fn your_sounds_are_kept_by_song_and_the_oldest_go_first() {
+        let song = |key: &str| PickedFor { key: key.to_owned(), saves: Vec::new() };
         let mut yours = YourSounds::default();
-        yours.pick("song a", "Keys", Some(Sound::Program(0)));
-        yours.pick("song a", "Kick", Some(Sound::Hit(36)));
-        yours.pick("song b", "Drums", Some(Sound::Kit));
+        yours.pick(&song("song a"), "Keys", Some(Sound::Program(0)));
+        yours.pick(&song("song a"), "Kick", Some(Sound::Hit(36)));
+        yours.pick(&song("song b"), "Drums", Some(Sound::Kit));
         let text = yours.setting();
         let back = YourSounds::from_setting(Some(&text));
         assert_eq!(back, yours);
-        assert_eq!(back.of("song a").get("Kick"), Some(&Sound::Hit(36)));
-        assert!(back.of("song c").is_empty());
+        assert_eq!(back.of(&song("song a")).get("Kick"), Some(&Sound::Hit(36)));
+        assert!(back.of(&song("song c")).is_empty());
         // Back to the matched one: gone, and a song with none left goes too.
         let mut back = back;
-        back.pick("song b", "Drums", None);
-        assert!(back.of("song b").is_empty());
+        back.pick(&song("song b"), "Drums", None);
+        assert!(back.of(&song("song b")).is_empty());
         assert!(!back.setting().contains("song b"));
         for n in 0..SONGS_KEPT + 5 {
-            back.pick(&format!("s{n}"), "Keys", Some(Sound::Program(1)));
+            back.pick(&song(&format!("s{n}")), "Keys", Some(Sound::Program(1)));
         }
-        assert!(back.of("song a").is_empty());
-        assert_eq!(back.of(&format!("s{}", SONGS_KEPT + 4)).get("Keys"), Some(&Sound::Program(1)));
+        assert!(back.of(&song("song a")).is_empty());
+        assert_eq!(back.of(&song(&format!("s{}", SONGS_KEPT + 4))).get("Keys"), Some(&Sound::Program(1)));
         // What can't be read is no pick.
         for bad in ["oops", "{}", r#"[["a", {"Keys": "p999", "Kick": "h12"}], [1, 2]]"#] {
             assert_eq!(YourSounds::from_setting(Some(bad)), YourSounds::default(), "{bad}");
         }
         assert_eq!(YourSounds::from_setting(None), YourSounds::default());
+    }
+
+    /// The 19 December 2026 review's GM-5: a song's folder renamed gives it another key, and its sounds were lost.
+    #[test]
+    fn your_sounds_stay_with_a_song_thats_renamed_moved_or_joined() {
+        let song = |key: &str, saves: &[i64]| PickedFor { key: key.to_owned(), saves: saves.to_vec() };
+        let mut yours = YourSounds::default();
+        yours.pick(&song("old", &[7, 6]), "Keys", Some(Sound::Program(0)));
+        let mut yours = YourSounds::from_setting(Some(&yours.setting()));
+        // Renamed, with a newer save made since.
+        let renamed = song("new", &[9, 7, 6]);
+        assert_eq!(yours.of(&renamed).get("Keys"), Some(&Sound::Program(0)));
+        assert!(yours.of(&song("another", &[3])).is_empty());
+        // The next pick is kept with those, under the key it has now.
+        yours.pick(&renamed, "Kick", Some(Sound::Hit(36)));
+        assert_eq!(yours.setting(), r#"[["old",{"Keys":"p0"}],["new",{"Keys":"p0","Kick":"h36"},9]]"#);
+        // Back where it was: with all of them, and none that was put back since.
+        let mut back = yours.clone();
+        assert_eq!(back.of(&song("old", &[9, 7, 6])).get("Kick"), Some(&Sound::Hit(36)));
+        back.pick(&song("old", &[9, 7, 6]), "Keys", None);
+        assert_eq!(back.setting(), r#"[["new",{"Keys":"p0","Kick":"h36"}],["old",{"Kick":"h36"},9]]"#);
+        back.pick(&song("old", &[9, 7, 6]), "Kick", None);
+        assert!(back.of(&song("old", &[9, 7, 6])).is_empty());
+        // Joined to a song with sounds of its own: those of the song it's now part of.
+        yours.pick(&song("host", &[20]), "Keys", Some(Sound::Program(5)));
+        assert_eq!(yours.of(&song("host", &[20, 9, 7])).get("Keys"), Some(&Sound::Program(5)));
+        // A setting kept before the save was still reads, by its key alone.
+        let before = YourSounds::from_setting(Some(r#"[["a", {"Keys": "p4"}], ["b", {"Keys": "p5"}, "x"]]"#));
+        assert_eq!(before.of(&song("a", &[1])).get("Keys"), Some(&Sound::Program(4)));
+        assert_eq!(before.of(&song("b", &[1])).get("Keys"), Some(&Sound::Program(5)));
+        assert!(before.of(&song("c", &[1])).is_empty());
+    }
+
+    /// The 22 Dec review's LISTS#5: a save split off a song took all the sounds picked for that song with it.
+    #[test]
+    fn a_save_split_off_a_song_leaves_the_song_its_sounds() {
+        let song = |key: &str, saves: &[i64]| PickedFor { key: key.to_owned(), saves: saves.to_vec() };
+        let mut yours = YourSounds::default();
+        let night = song("night", &[2, 1]);
+        yours.pick(&night, "Keys", Some(Sound::Program(0)));
+        yours.pick(&night, "Bass", Some(Sound::Program(38)));
+        let (split, night) = (song("save:2", &[2]), song("night", &[1]));
+        let had = yours.of(&night);
+        assert_eq!((had.len(), &yours.of(&split)), (2, &had), "it starts with the song's");
+        yours.pick(&split, "Keys", Some(Sound::Program(5)));
+        let mut yours = YourSounds::from_setting(Some(&yours.setting()));
+        assert_eq!(yours.of(&night), had);
+        assert_eq!(yours.of(&split).get("Keys"), Some(&Sound::Program(5)));
+        assert_eq!(yours.of(&split).get("Bass"), Some(&Sound::Program(38)));
+        // All put back to the matched ones: they stay so, and the song's own are still there.
+        yours.pick(&split, "Keys", None);
+        yours.pick(&split, "Bass", None);
+        assert!(yours.of(&split).is_empty());
+        assert_eq!(yours.of(&night), had);
     }
 
     #[test]

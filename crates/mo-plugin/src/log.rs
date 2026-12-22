@@ -86,7 +86,7 @@ pub fn line(area: &str, message: &str) {
         // The writing thread is running: it takes this line too.
         return;
     }
-    crate::threads::background("mo-plugin-log", move || {
+    let running = crate::threads::background("mo-plugin-log", move || {
         // Marked as stopped however the thread ends, so the next line starts a new one.
         struct Stopped<'a>(&'a AtomicBool);
         impl Drop for Stopped<'_> {
@@ -105,6 +105,10 @@ pub fn line(area: &str, message: &str) {
             }
         }
     });
+    if !running {
+        // The system wouldn't make the thread (it's out of memory): the next line tries again, and takes this one.
+        log.writing.store(false, Ordering::Release);
+    }
 }
 
 impl Log {

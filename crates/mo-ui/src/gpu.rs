@@ -6,7 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::LocalKey;
 use std::time::{Duration, Instant};
@@ -34,10 +35,131 @@ thread_local! {
     static AFTER_FRAME: RefCell<Vec<Once>> = const { RefCell::new(Vec::new()) };
     /// Counts the frames drawn with the graphics card, so a drag out can tell whether one has been drawn since.
     static FRAMES: Cell<u64> = const { Cell::new(0) };
+    /// How many errors the card had given ([`ERRORS`]) as Slint began drawing the frame it's drawing now.
+    static ERRORS_BEFORE: Cell<u32> = const { Cell::new(0) };
+    /// The frames the card refused, while it refuses every one (see [`after_frame`]).
+    static REFUSED: Cell<Option<Refused>> = const { Cell::new(None) };
 }
 
 /// A hold on the first card handed over, kept until the process ends (see `connect`).
 static LAST_HOLD: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
+
+/// Why the graphics card was lost, once it has been (see [`lost`]).
+static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why the card the window is drawn with was lost, once that has happened: its driver was reset or replaced, or the
+/// card ran out of memory in the middle of its work, or went on refusing every frame ([`after_frame`]). Slint doesn't
+/// go on after that (it neither looks for the card again nor draws another way): its window loop ends with an error at
+/// the next frame, or crashes in the middle of one (its drawing library asks the card for memory and takes for granted
+/// that it's given), and either way the app opens again by itself (`main`, [`crate::startup::after_error`]).
+pub fn lost() -> Option<&'static str> {
+    LOST.get().map(String::as_str)
+}
+
+/// How many errors the card has given this run that nothing was listening for ([`checked`] hears its own work's).
+static ERRORS: AtomicU32 = AtomicU32::new(0);
+
+/// How many of them the log gets: a card with no memory left can say the same at every frame.
+const ERRORS_SAID: u32 = 5;
+
+/// From now on the log says when card `device` is lost, and [`lost`] knows. wgpu tells nobody else: what's asked of a
+/// lost card fails without a word. And what else the card can't do, with nothing listening for it (no memory left for
+/// one of Slint's own pictures, or to send it a frame), is written down and counted: wgpu ends the app over it
+/// otherwise.
+fn watch_for_loss(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, said| {
+        // Destroyed is the app letting go of it.
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            now_lost(said);
+        }
+    });
+    device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+        let before = ERRORS.fetch_add(1, Ordering::Relaxed);
+        if before < ERRORS_SAID {
+            let last = if before + 1 == ERRORS_SAID { " (any more in this run aren't written down)" } else { "" };
+            log::error("Graphics", &format!("The graphics card couldn't do what was asked: {e}{last}"));
+        }
+    }));
+}
+
+/// The card is lost, and why: only the first time counts.
+fn now_lost(why: String) {
+    if LOST.set(why).is_ok() {
+        log::error("Graphics", &format!("The graphics card was lost: {}", lost().unwrap_or_default()));
+    }
+}
+
+/// How long the card may refuse every frame before it counts as lost.
+const REFUSED_FOR: Duration = Duration::from_secs(2);
+
+/// A frame the card refused is drawn again this much later.
+const DRAW_AGAIN: Duration = Duration::from_millis(200);
+
+/// Longer than this without a frame and those refused before don't count any more: nothing was drawn because nothing
+/// was asked for (the window was minimised, the PC slept), not because the card refused it.
+const NOT_DRAWN_FOR: Duration = Duration::from_secs(1);
+
+/// The frames the card refused one after another, with none drawn between.
+#[derive(Clone, Copy)]
+struct Refused {
+    /// When the first was refused, and the last.
+    first: Instant,
+    last: Instant,
+}
+
+/// What a frame's end asks for ([`after_frame`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Then {
+    /// It was drawn.
+    Nothing,
+    /// The card refused it: once more, a moment later.
+    DrawAgain,
+    /// It has refused every one for too long.
+    GiveUp,
+}
+
+/// What to do after a frame, `refused` or drawn, which began at `began` and has just ended (`now`); `before` keeps the
+/// ones refused before it. The card draws a frame whole or not at all: with one picture in it that the card had no
+/// memory for, nothing of the window is drawn, and Slint keeps that picture for as long as it's on show. So a window
+/// that stays empty is given up, and opens again, rather than standing there with nothing in it.
+fn after_frame(refused: bool, before: &mut Option<Refused>, began: Instant, now: Instant) -> Then {
+    if !refused {
+        *before = None;
+        return Then::Nothing;
+    }
+    // Until this one began, not until it ended: a card short of memory can take long over a frame.
+    let first = before.filter(|b| began.saturating_duration_since(b.last) <= NOT_DRAWN_FOR).map_or(now, |b| b.first);
+    *before = Some(Refused { first, last: now });
+    if now.saturating_duration_since(first) >= REFUSED_FOR { Then::GiveUp } else { Then::DrawAgain }
+}
+
+/// Slint has drawn the frame it began at `began`: when the card refused it, it's drawn again, and after
+/// [`REFUSED_FOR`] of nothing else the card is let go of, which ends the window's loop at the next frame as a card lost
+/// by itself does ([`lost`]).
+fn frame_ended(app: &slint::Weak<AppWindow>, began: Instant) {
+    let refused = ERRORS.load(Ordering::Relaxed) != ERRORS_BEFORE.with(Cell::get);
+    let mut before = REFUSED.with(Cell::get);
+    let then = after_frame(refused, &mut before, began, Instant::now());
+    REFUSED.with(|r| r.set(before));
+    let wait = match then {
+        Then::Nothing => return,
+        Then::DrawAgain => DRAW_AGAIN,
+        Then::GiveUp => Duration::ZERO,
+    };
+    let app = app.clone();
+    // Not from inside Slint's drawing.
+    slint::Timer::single_shot(wait, move || {
+        if then == Then::GiveUp
+            && let Some((gpu, _)) = current()
+        {
+            now_lost(format!("it drew nothing for {} seconds (its memory may be full)", REFUSED_FOR.as_secs()));
+            gpu.device.destroy();
+        }
+        if let Some(app) = app.upgrade() {
+            app.window().request_redraw();
+        }
+    });
+}
 
 /// How many frames the graphics card has drawn so far (none at all when the window isn't drawn with it).
 pub fn frames_drawn() -> u64 {
@@ -92,9 +214,10 @@ enum Found {
 
 /// Starts looking for the graphics card on a thread of its own, the first thing the app does. Finding one and making
 /// its device takes a while on Windows (loading the drivers), and nothing else needs to wait for it until the window
-/// is made ([`choose`]).
-pub fn look_ahead() {
-    let found = std::thread::Builder::new().name("Graphics card".to_owned()).spawn(find);
+/// is made ([`choose`]). `opened_again`: the app was started by itself because the card was lost ([`find_again`]).
+pub fn look_ahead(opened_again: bool) {
+    let look = if opened_again { find_again } else { find };
+    let found = std::thread::Builder::new().name("Graphics card".to_owned()).spawn(look);
     if let (Ok(found), Ok(mut ahead)) = (found, AHEAD.lock()) {
         *ahead = Some(found);
     }
@@ -152,6 +275,53 @@ fn find() -> Found {
         Some(config) => Found::Card(config, steps.join("; ")),
         None if software => Found::Software,
         None => Found::NoCard(format!("{why} ({})", steps.join("; "))),
+    }
+}
+
+/// How long a copy the app opened again by itself waits before its first look: a new driver takes a moment before it
+/// answers.
+const CARD_WAIT: Duration = Duration::from_secs(3);
+
+/// How long it goes on looking while there's no card: a driver being installed can take the card away for longer than
+/// a moment, and a copy that finds none draws on the processor for as long as it's open.
+const BACK_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long between two looks.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// [`find`] for a copy the app opened again by itself, because the card was lost: looks again while there's none, for
+/// [`BACK_WITHIN`] at most. There's no window yet, so a small box says what the app waits for, in a program of its own
+/// ([`crate::startup::waiting_box`]); it goes when the card is back, and its OK opens the app without the card.
+fn find_again() -> Found {
+    // Slint looks for a card that's named (see `find`): there's nothing to wait for here.
+    if std::env::var_os("WGPU_ADAPTER_NAME").is_some() {
+        return find();
+    }
+    std::thread::sleep(CARD_WAIT);
+    let until = Instant::now() + BACK_WITHIN;
+    let mut said: Option<crate::startup::WaitingBox> = None;
+    look_until(find, || {
+        let said = said.get_or_insert_with(|| crate::startup::waiting_box(BACK_WITHIN));
+        // Looked at often, so its OK opens the app at once.
+        let next = Instant::now() + LOOK_EVERY;
+        while Instant::now() < next {
+            if said.pressed() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Instant::now() < until
+    })
+}
+
+/// Looks for the card with `look` until it's there, or `go_on` (asked after each look without one) says to settle for
+/// what there is.
+fn look_until(mut look: impl FnMut() -> Found, mut go_on: impl FnMut() -> bool) -> Found {
+    loop {
+        let found = look();
+        if !matches!(found, Found::Software | Found::NoCard(_)) || !go_on() {
+            return found;
+        }
     }
 }
 
@@ -214,17 +384,17 @@ fn try_one(asked: wgpu::InstanceDescriptor, name: &str, steps: &mut Vec<String>)
 
 /// Asks Slint to draw the window with wgpu, before any window is made, on the card [`look_ahead`] found (or finds it
 /// now, if that didn't start). When there's no card to draw with, or `MO_DRAW_CPU` is set, the window is drawn the
-/// usual way and the views draw on the processor.
-pub fn choose() {
+/// usual way and the views draw on the processor. Says whether the window is to be drawn with a card.
+pub fn choose() -> bool {
     let ahead = AHEAD.lock().ok().and_then(|mut a| a.take());
     let config = match settle(ahead.map(std::thread::JoinHandle::join), find) {
         Found::Asked => {
             log::info("Graphics", "MO_DRAW_CPU is set: the views draw on the processor");
-            return;
+            return false;
         }
         Found::Software => {
             log::warning("Graphics", "Only a software graphics card here, so the views draw on the processor");
-            return;
+            return false;
         }
         Found::Panicked => {
             log::warning(
@@ -232,7 +402,7 @@ pub fn choose() {
                 "Looking for the graphics card went wrong (see the crash above), so the window and the views draw \
                  on the processor",
             );
-            return;
+            return false;
         }
         Found::Card(config, steps) => {
             log::info("Graphics", &format!("Found the graphics card: {steps}"));
@@ -250,7 +420,9 @@ pub fn choose() {
             "Graphics",
             &format!("Couldn't draw with the graphics card, so the views draw on the processor: {e}"),
         );
+        return false;
     }
+    true
 }
 
 /// What the look-ahead found: its answer; when it panicked, [`Found::Panicked`], never a second look on the window's
@@ -264,7 +436,8 @@ fn settle(joined: Option<std::thread::Result<Found>>, find: fn() -> Found) -> Fo
 }
 
 /// Takes the card from Slint once the window is up, and lets it go when the window does. Each time a card is handed
-/// over, the views draw again on it. It also times each frame Slint draws, for the `[Frames]` lines.
+/// over, the views draw again on it. One that's lost isn't handed over again (see [`lost`]). It also times each frame
+/// Slint draws, for the `[Frames]` lines.
 pub fn connect(app: &AppWindow) {
     let weak = app.as_weak();
     let set = app.window().set_rendering_notifier(move |state, api| match state {
@@ -272,6 +445,7 @@ pub fn connect(app: &AppWindow) {
             let GraphicsAPI::WGPU30 { device, queue, .. } = api else { return };
             let info = device.adapter_info();
             log::info("Graphics", &format!("Drawing with {} ({:?}, {:?})", info.name, info.backend, info.device_type));
+            watch_for_loss(device);
             GPU.with(|g| *g.borrow_mut() = Some(Gpu { device: device.clone(), queue: queue.clone() }));
             // The first card's device and queue are never let go: Slint lets go of its own in the window thread's
             // last tidy-up when the app closes, and in a debug build wgpu then reaches for a thread-local of its own
@@ -295,16 +469,19 @@ pub fn connect(app: &AppWindow) {
         // pictures in starts again with each frame.
         RenderingState::BeforeRendering => {
             DRAWING_SINCE.with(|d| d.set(Some(std::time::Instant::now())));
+            ERRORS_BEFORE.with(|n| n.set(ERRORS.load(Ordering::Relaxed)));
             crate::watchdog::drawing(true);
             crate::waves::frame_starts();
         }
         RenderingState::AfterRendering => {
             crate::watchdog::drawing(false);
-            if let Some(since) = DRAWING_SINCE.with(Cell::take) {
-                mo_app::frame_timing::drawn(since.elapsed(), crate::page_name());
+            let began = DRAWING_SINCE.with(Cell::take);
+            if let Some(began) = began {
+                mo_app::frame_timing::drawn(began.elapsed(), crate::page_name());
             }
             FRAMES.with(|f| f.set(f.get() + 1));
             crate::startup::frame_drawn();
+            frame_ended(&weak, began.unwrap_or_else(Instant::now));
             // Not from inside Slint's drawing: at the event loop's next turn, once this frame is on screen.
             let waiting = AFTER_FRAME.with(|q| std::mem::take(&mut *q.borrow_mut()));
             if !waiting.is_empty() {
@@ -629,5 +806,143 @@ mod tests {
         assert!(matches!(settle(None, panics), Found::Panicked));
         assert!(matches!(settle(Some(Ok(Found::Software)), panics), Found::Software));
         assert!(matches!(settle(None, || Found::Asked), Found::Asked));
+    }
+
+    // The review of 22 Dec (LINKS#1): opened again while a driver goes in, the app looks for the card more than once.
+    #[test]
+    fn a_card_thats_away_a_while_is_looked_for_again() {
+        let card = || Found::Card(Box::new(WGPUConfiguration::Automatic(WGPUSettings::default())), String::new());
+        // How many looks it takes when the card is back at look `back`, and nobody waits after look `patience`.
+        let looks = |back: usize, patience: usize| {
+            let made = Cell::new(0);
+            let found = look_until(
+                || {
+                    made.set(made.get() + 1);
+                    match made.get() {
+                        n if n >= back => card(),
+                        1 => Found::NoCard("none".to_owned()),
+                        _ => Found::Software,
+                    }
+                },
+                || made.get() < patience,
+            );
+            (made.get(), matches!(found, Found::Card(..)))
+        };
+        assert_eq!(looks(1, 5), (1, true), "there already");
+        assert_eq!(looks(4, 5), (4, true), "back after a while");
+        assert_eq!(looks(9, 5), (5, false), "not for ever");
+        // Asked to draw on the processor, or looking crashed: looking again wouldn't change that.
+        assert!(matches!(look_until(|| Found::Asked, || panic!("not asked")), Found::Asked));
+        assert!(matches!(look_until(|| Found::Panicked, || panic!("not asked")), Found::Panicked));
+    }
+
+    /// What comes of each of `frames`, given by when it began and ended (in milliseconds) and whether the card refused it.
+    fn after_frames(frames: &[(u64, u64, bool)]) -> Vec<Then> {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut before = None;
+        frames.iter().map(|&(began, ended, no)| after_frame(no, &mut before, at(began), at(ended))).collect()
+    }
+
+    // The review of 22 Dec (LINKS#0): a card with no memory left for a picture in the window draws nothing of it.
+    #[test]
+    fn a_card_that_refuses_every_frame_is_given_up() {
+        use Then::{DrawAgain, GiveUp, Nothing};
+        // The first is refused at 1010: two seconds of nothing drawn are over at 3010.
+        let frames = [
+            (0, 10, false),
+            (1000, 1010, true),
+            (1600, 1610, true),
+            (2300, 2310, true),
+            (2990, 3000, true),
+            (3000, 3010, true),
+        ];
+        assert_eq!(after_frames(&frames), [Nothing, DrawAgain, DrawAgain, DrawAgain, DrawAgain, GiveUp]);
+        // One is drawn after all: counted from the next refused one.
+        let frames = [(1000, 1010, true), (1600, 1610, false), (2300, 2310, true), (3000, 3010, true)];
+        assert_eq!(after_frames(&frames), [DrawAgain, Nothing, DrawAgain, DrawAgain]);
+        // A card short of memory can take a second and more over each frame: it's given up all the same.
+        assert_eq!(
+            after_frames(&[(0, 1500, true), (1700, 3200, true), (3400, 4900, true)]),
+            [DrawAgain, DrawAgain, GiveUp]
+        );
+    }
+
+    // The review of 22 Dec (FIXES1#2): time in which no frame was asked for isn't time the card refused them.
+    #[test]
+    fn refused_frames_far_apart_dont_count_together() {
+        use Then::{DrawAgain, GiveUp};
+        // Refused once, then minimised before it's drawn again, and brought back ten minutes later.
+        let back = 600_000;
+        let frames = [
+            (0, 10, true),
+            (back, back + 10, true),
+            (back + 700, back + 710, true),
+            (back + 1400, back + 1410, true),
+            (back + 2000, back + 2010, true),
+        ];
+        assert_eq!(after_frames(&frames), [DrawAgain, DrawAgain, DrawAgain, DrawAgain, GiveUp]);
+    }
+
+    /// A picture the card has no memory for is counted, where wgpu would end the app; and what's drawn along with it
+    /// isn't drawn at all, which is why [`after_frame`] is there. Needs a graphics card (a software one will do), so
+    /// it's run by hand.
+    #[test]
+    #[ignore]
+    fn a_picture_the_card_has_no_room_for_doesnt_end_the_app() {
+        use crate::canvas::testing::{card, read_back};
+        let Some((device, queue)) = card() else {
+            eprintln!("No graphics card here, not even a software one: nothing to fill");
+            return;
+        };
+        watch_for_loss(&device);
+        let texture = |size: wgpu::Extent3d, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let small = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+        let window = texture(small, wgpu::TextureFormat::Rgba8Unorm);
+        // Draws the window red, and copies `picture` when there's one.
+        let draw = |picture: Option<&wgpu::Texture>| {
+            let view = window.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::RED), store: wgpu::StoreOp::Store },
+                })],
+                ..wgpu::RenderPassDescriptor::default()
+            }));
+            if let Some(picture) = picture {
+                let to = texture(small, picture.format());
+                encoder.copy_texture_to_texture(picture.as_image_copy(), to.as_image_copy(), small);
+            }
+            queue.submit(Some(encoder.finish()));
+            read_back(&device, &queue, &window).get_pixel(0, 0).0
+        };
+        let errors = || ERRORS.load(Ordering::Relaxed);
+        let before = errors();
+        let side = device.limits().max_texture_dimension_2d;
+        let layers = device.limits().max_texture_array_layers;
+        let huge = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers };
+        let picture = texture(huge, wgpu::TextureFormat::Rgba32Float);
+        assert!(errors() > before, "the card had room for {huge:?}");
+        assert!(lost().is_none(), "one picture too many isn't a card lost");
+        let before = errors();
+        assert_eq!(draw(Some(&picture)), [0, 0, 0, 0], "nothing of the frame is drawn");
+        assert!(errors() > before);
+        assert_eq!(draw(None), [255, 0, 0, 255], "the next one is");
     }
 }

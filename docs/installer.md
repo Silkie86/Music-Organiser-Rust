@@ -27,7 +27,8 @@ built.
 - The installer writes only its own files: the app, the Bitwig extension beside it (`extensions\`) and the CLAP plugin
   (`plugins\DAWmate.clap`). The app puts them into the DAWs itself (Solomon, 2026-11-25), a little after it starts
   (`mo_app::daw_links`): at its first start, the FL Studio script and the Bitwig extension go into the DAWs whose
-  folders are there, and the plugin into `Common Files\CLAP`, where every DAW finds it (Solomon, 2026-11-25). Only
+  folders are there (one that couldn't be written is said on a card and tried again at each start), and the plugin
+  into `Common Files\CLAP`, where every DAW finds it (Solomon, 2026-11-25). Only
   that copy needs an administrator, so Windows asks Yes for it, once for each version (No: not asked again until the
   next version). After an update, the copies already in place are updated, unless a newer version put them in. One
   the DAW has open (Bitwig keeps its extension and plugins open) waits for a start when the DAW is closed. Uninstall
@@ -35,8 +36,8 @@ built.
   Each link keeps which version put it in, only once every folder took it, so one that couldn't be written (a copy
   Bitwig had open) is tried again later, and then only the copies that aren't the app's own yet; a link or plugin you
   took out stays out. Settings › DAWs can still install or take out the links by hand (and then the look leaves them
-  alone that run; Take out there counts as the first look, so the link isn't put back). The plugin has no row there
-  yet. A launcher build never does this by itself, nor does a run whose settings can't be kept, and a test plugin put
+  alone that run; Take out there counts as the first look, so the link isn't put back). The plugin has a row there too:
+  Install (or Update) and Take out, each with Windows' Yes, and Take out keeps it out until Install. A launcher build never does this by itself, nor does a run whose settings can't be kept, and a test plugin put
   in by hand (`tools/dev/install-test-plugin.ps1`, which takes the app's own plugin out) keeps the app from putting
   the plugin in too; the app's own goes back in once it's gone (the script's `-Remove` puts it back itself). The
   plugin now shows in DAWs as "DAWmate" (its ID is unchanged, so songs that have it still load it).

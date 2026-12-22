@@ -366,6 +366,71 @@ fn a_folder_whose_copy_cant_be_replaced_at_the_last_step_fails_alone() {
     assert!(!b.join(format!("{BITWIG_EXTENSION_NAME}.mo-part")).exists(), "no part file stays");
 }
 
+/// A folder chosen or found after the link went in has no copy of it: that's said, rather than that it's installed,
+/// and Install puts it there (ZR-1 of the 21 Dec review).
+#[test]
+fn a_folder_without_a_copy_beside_one_that_has_it_isnt_installed_everywhere() {
+    let root = fixture("some-without");
+    let source = root.join(BITWIG_EXTENSION_NAME);
+    extension(&source, "3.34");
+    let (documents, k) = (root.join("Documents").join("Extensions"), root.join("K").join("Extensions"));
+    install_bitwig(&source, std::slice::from_ref(&documents), &[]);
+    let folders = vec![k.clone(), documents.clone()];
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::SomeWithout);
+    assert_eq!(bitwig_without(&folders), std::slice::from_ref(&k));
+    install_bitwig(&source, &folders, &[]);
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::Installed);
+    assert!(bitwig_without(&folders).is_empty());
+    // One that's older counts first: Update puts the app's own in all of them.
+    extension(&documents.join(BITWIG_EXTENSION_NAME), "3.30");
+    fs::remove_file(k.join(BITWIG_EXTENSION_NAME)).unwrap();
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::Outdated);
+
+    // FL Studio's script the same.
+    let (one, two) = (root.join("FL"), root.join("FL 2"));
+    install_fl(std::slice::from_ref(&one));
+    let folders = vec![one, two.clone()];
+    assert_eq!(fl_state(&folders), ScriptState::SomeWithout);
+    assert_eq!(fl_without(&folders), [two]);
+    install_fl(&folders);
+    assert_eq!(fl_state(&folders), ScriptState::Installed);
+}
+
+/// A chosen folder on a drive that isn't plugged in neither makes the link look missing nor stops the install where
+/// Bitwig is (the review of 22 Dec, LINKS#3).
+#[test]
+fn a_bitwig_folder_that_isnt_there_now_is_left_out_while_another_is() {
+    let root = fixture("away");
+    let source = root.join(BITWIG_EXTENSION_NAME);
+    extension(&source, "3.34");
+    let documents = root.join("Documents");
+    let there = documents.join("Bitwig Studio");
+    fs::create_dir_all(&there).unwrap();
+    let k = root.join("K").join("Bitwig Studio");
+    let look = || {
+        let users = bitwig_user_folders(Some(&k.display().to_string()), std::slice::from_ref(&documents));
+        let mut folders = bitwig_extension_folders(&users, None);
+        let away = leave_out_away(&mut folders);
+        (users, folders, away)
+    };
+    let (users, folders, away) = look();
+    assert_eq!((folders.as_slice(), away.as_slice()), (&[there.join("Extensions")][..], &[k.clone()][..]));
+    let done = install_bitwig(&source, &folders, &users);
+    assert_eq!((done.installed.went.as_slice(), done.installed.failed.len()), (folders.as_slice(), 0));
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::Installed);
+    assert!(!k.exists(), "nothing is made where the drive would be");
+    // Plugged in again: it counts, though its Extensions folder isn't made yet.
+    fs::create_dir_all(&k).unwrap();
+    let (_, folders, away) = look();
+    assert_eq!((folders.len(), away.len()), (2, 0));
+    assert_eq!(bitwig_state(&source, &folders), ScriptState::SomeWithout);
+    // With neither there, the chosen one stays: it's where the link would go.
+    fs::remove_dir_all(&k).unwrap();
+    fs::remove_dir_all(&there).unwrap();
+    let (_, folders, away) = look();
+    assert_eq!((folders.as_slice(), away.len()), (&[k.join("Extensions")][..], 0));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_listed_twice_through_a_link_is_done_once() {
@@ -588,6 +653,73 @@ fn a_mac_plugin_bundle_goes_in_whole_and_is_checked_file_by_file() {
     let done = install_clap(&bundle, &other);
     assert!(done.went.is_empty() && done.failed.len() == 1, "{done:?}");
     assert_eq!(fs::read(other.join(CLAP_PLUGIN_NAME)).unwrap(), b"a file");
+}
+
+/// Finder opened on the plugin's folder leaves its `.DS_Store` there (and a drive that can't keep a Mac's marks gets
+/// `._` files): the plugin is still the app's own, updates again and again, and can be taken out (MC-5, YD-3).
+#[test]
+fn a_mac_plugin_bundle_finder_was_opened_on_is_still_the_apps_own() {
+    let root = fixture("mac-clap-finder");
+    let (_, bundle) = mac_app(&root, b"plugin 1");
+    let folder = root.join("CLAP");
+    let inside = folder.join(CLAP_PLUGIN_NAME);
+    let finder = || {
+        fs::write(inside.join(".DS_Store"), b"how it showed").unwrap();
+        fs::write(inside.join("._Contents"), b"marks").unwrap();
+        fs::write(inside.join("Contents").join(".DS_Store"), b"how it showed").unwrap();
+    };
+    assert!(install_clap(&bundle, &folder).failed.is_empty());
+    finder();
+    assert_eq!(clap_state(&bundle, &folder), ScriptState::Installed, "nothing of the plugin changed");
+    for version in [&b"plugin 2"[..], b"plugin 3"] {
+        fs::write(bundle.join("Contents").join("MacOS").join("DAWmate"), version).unwrap();
+        assert_eq!(clap_state(&bundle, &folder), ScriptState::Outdated);
+        let done = install_clap(&bundle, &folder);
+        assert!(done.failed.is_empty() && done.left.is_empty(), "{done:?}");
+        assert_eq!(clap_state(&bundle, &folder), ScriptState::Installed);
+        let names: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [CLAP_PLUGIN_NAME], "the old one is gone, nothing is left beside the new one");
+        finder();
+    }
+    take_out_clap_bundle(&folder).unwrap();
+    assert!(!clap_plugin_there(&folder));
+
+    // One with something of someone's in it: the new one goes in, and the old one, which stays, is told of.
+    assert!(install_clap(&bundle, &folder).failed.is_empty());
+    fs::write(inside.join("notes.txt"), b"mine").unwrap();
+    let done = install_clap(&bundle, &folder);
+    assert_eq!(done.went, std::slice::from_ref(&folder));
+    assert_eq!(done.left.len(), 1, "{done:?}");
+    assert_eq!(done.left[0].0, folder.join("DAWmate.clap.mo-old"));
+    assert_eq!(fs::read(done.left[0].0.join("notes.txt")).unwrap(), b"mine");
+}
+
+/// A Mac's CLAP folder that's a link to another drive (or is in one): neither Take out nor the look's clearing removes
+/// anything through it (rule 28; MC-6).
+#[cfg(unix)]
+#[test]
+fn a_mac_plugin_bundle_is_never_taken_out_through_a_link() {
+    let root = fixture("mac-clap-linked-folder");
+    let (_, bundle) = mac_app(&root, b"plugin");
+    let theirs = root.join("SSD").join("CLAP");
+    assert!(install_clap(&bundle, &theirs).failed.is_empty());
+    fs::create_dir_all(theirs.join("DAWmate.clap.mo-old").join("Contents")).unwrap();
+    let plug_ins = root.join("Library").join("Plug-Ins");
+    fs::create_dir_all(&plug_ins).unwrap();
+    std::os::unix::fs::symlink(&theirs, plug_ins.join("CLAP")).unwrap();
+    std::os::unix::fs::symlink(root.join("SSD"), root.join("Linked")).unwrap();
+    for folder in [plug_ins.join("CLAP"), root.join("Linked").join("CLAP")] {
+        assert!(through_a_link(&folder.join(CLAP_PLUGIN_NAME)));
+        assert!(clear_clap_leftovers(&folder).is_empty());
+        assert!(take_out_clap_bundle(&folder).unwrap_err().to_string().contains("through a link"));
+        assert!(theirs.join("DAWmate.clap.mo-old").is_dir() && clap_plugin_there(&theirs), "all still there");
+    }
+    // By its own path, both go.
+    assert!(!through_a_link(&theirs.join(CLAP_PLUGIN_NAME)));
+    take_out_clap_bundle(&theirs).unwrap();
+    assert!(!theirs.join("DAWmate.clap.mo-old").exists() && !clap_plugin_there(&theirs));
+    // Nothing there at all: nothing to take out, and nothing wrong.
+    take_out_clap_bundle(&root.join("nowhere").join("CLAP")).unwrap();
 }
 
 #[cfg(unix)]

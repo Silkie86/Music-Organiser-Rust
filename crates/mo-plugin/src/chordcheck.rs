@@ -10,8 +10,9 @@
 //!   and "all notes off", go into a ring ([`rtrb`]: no waiting, no memory asked for), each with its beat: the DAW
 //!   song's while it plays, or the plugin's own count at the DAW's tempo while it's stopped. It also says which of
 //!   the block's events Thru passes on ([`Catch::passes`]).
-//! - A low-priority thread of its own ([`Checker::start`]) takes them into the take under way ([`Take`]) and reads the
-//!   last [`READ_BARS`] bars about ten times a second.
+//! - A low-priority thread of its own ([`Checker::start`]) looks about ten times a second at what came and takes it
+//!   into the take under way ([`Take`]). It reads the last [`READ_BARS`] bars when a key or the pedal moved, once more
+//!   on the look after that, and at each new bar while a key sounds ([`Steps::step`]).
 //! - The panel shows the newest [`Heard`] (`window.rs`, the Chords tab).
 
 use crate::takes::{Ended, Label};
@@ -102,10 +103,19 @@ enum Does {
         velocity: u16,
         on: bool,
     },
-    Pedal(bool),
+    /// The sustain pedal: down (half way or more), and whether it's all the way up.
+    Pedal {
+        channel: u16,
+        down: bool,
+        up: bool,
+    },
+    /// The channel's bend, and whether it's back in the middle. Chord check doesn't read it.
+    Bend {
+        channel: u16,
+        middle: bool,
+    },
     AllOff,
-    /// Something else for an instrument (a controller, a bend, an expression): Thru passes it on, Chord check doesn't
-    /// read it.
+    /// Something else for an instrument (a controller, an expression): Thru passes it on, Chord check doesn't read it.
     Other,
 }
 
@@ -152,9 +162,11 @@ fn does(event: CoreEventSpace) -> Option<(u32, Does)> {
                     Does::Key { channel, key: data1, velocity: velocity::from_7(data2).max(1), on: true }
                 }
                 0x90 | 0x80 => Does::Key { channel, key: data1, velocity: 0, on: false },
-                0xB0 if data1 == 64 => Does::Pedal(data2 >= 64),
+                0xB0 if data1 == 64 => Does::Pedal { channel, down: data2 >= 64, up: data2 == 0 },
                 // All sound off, all notes off.
                 0xB0 if data1 == 120 || data1 == 123 => Does::AllOff,
+                // Its low seven bits, then its high ones: 8192 is the middle.
+                0xE0 => Does::Bend { channel, middle: data1 == 0 && data2 == 64 },
                 _ => Does::Other,
             };
             (e.header().time(), does)
@@ -168,8 +180,9 @@ fn does(event: CoreEventSpace) -> Option<(u32, Does)> {
             let does = match (first >> 28, (first >> 20) & 0x0F) {
                 (4, 0x9) => Does::Key { channel, key: data1, velocity: ((second >> 16) as u16).max(1), on: true },
                 (4, 0x8) => Does::Key { channel, key: data1, velocity: 0, on: false },
-                (4, 0xB) if data1 == 64 => Does::Pedal(second >= 0x8000_0000),
+                (4, 0xB) if data1 == 64 => Does::Pedal { channel, down: second >= 0x8000_0000, up: second == 0 },
                 (4, 0xB) if data1 == 120 || data1 == 123 => Does::AllOff,
+                (4, 0xE) => Does::Bend { channel, middle: second == 0x8000_0000 },
                 _ => Does::Other,
             };
             (e.header().time(), does)
@@ -187,6 +200,10 @@ pub struct Catch {
     /// Thru: for each key, the channels whose note on it was passed on and not yet let go (a bit a channel), so its
     /// note-off is passed on even after Thru is switched off, and no note is left sounding after the plugin.
     passed: [u16; 128],
+    /// And the channels whose pedal went on pressed and isn't all the way up again there yet, and those whose bend
+    /// went on and isn't back in the middle.
+    pedalled: u16,
+    bent: u16,
     checker: Arc<Checker>,
 }
 
@@ -206,9 +223,9 @@ impl Catch {
             let beat = start + f64::from(offset) * clock.beats_a_frame;
             let came = match does {
                 Does::Key { key, velocity, on, .. } => Came::Key { key, velocity, on, beat },
-                Does::Pedal(down) => Came::Pedal { down, beat },
+                Does::Pedal { down, .. } => Came::Pedal { down, beat },
                 Does::AllOff => Came::AllOff { beat },
-                Does::Other => continue,
+                Does::Bend { .. } | Does::Other => continue,
             };
             let _ = self.to.push(came);
         }
@@ -217,7 +234,8 @@ impl Catch {
 
     /// Whether Thru passes `event` on out of the plugin, in order with the rest of the block's. With Thru on, every
     /// event of the note input's (notes, the pedal and other controllers, bends, expressions). With it off, only
-    /// what lets go of a note passed on while it was on, and every "all notes off", so nothing is left sounding.
+    /// what lets go of what was passed on while it was on (a note, the pedal, a bend), and every "all notes off", so
+    /// nothing is left sounding or out of tune.
     pub fn passes(&mut self, event: &UnknownEvent) -> bool {
         let Some((_, does)) = event.as_core_event().and_then(does) else { return false };
         let thru = self.checker.thru.load(Ordering::Relaxed);
@@ -240,9 +258,25 @@ impl Catch {
                 self.passed = [0; 128];
                 true
             }
-            Does::Pedal(_) | Does::Other => thru,
+            Does::Pedal { channel, down, up } => goes_back(&mut self.pedalled, channel, up, !down, thru),
+            Does::Bend { channel, middle } => goes_back(&mut self.bent, channel, middle, middle, thru),
+            Does::Other => thru,
         }
     }
+}
+
+/// Whether Thru passes on a move of the pedal or a bend on `channel`: every one with Thru on; with it off, only a move
+/// that `lets_go`, and only until it's all the way back (`back`), when one was passed on that wasn't (`away`, a bit a
+/// channel). An "all notes off" doesn't lift a pedal, so it changes none of this.
+fn goes_back(away: &mut u16, channel: u16, back: bool, lets_go: bool, thru: bool) -> bool {
+    let bit = 1u16 << (channel & 0x0F);
+    let passes = thru || (lets_go && *away & bit != 0);
+    if back {
+        *away &= !bit;
+    } else if thru {
+        *away |= bit;
+    }
+    passes
 }
 
 /// One take: the notes from the first one pressed, on a grid of bars from where it started.
@@ -266,7 +300,9 @@ pub struct Take {
 }
 
 /// The grid for bars of `quarters` quarter notes: on quarter beats when a bar is a whole number of them, else on
-/// eighths (7/8 is 7 eighths) or sixteenths, so the reader's bar lines are the song's.
+/// eighths (7/8 is 7 eighths) or sixteenths, so the reader's bar lines are the song's. A 6/8 bar is three quarters
+/// here, not six eighths: people's charts in 6/8 played as music (the bench's Billboard sets, 22 Dec 2026) read better
+/// so with chords alone, and as well with a bass.
 fn grid_for(quarters: f64) -> Grid {
     for (ticks, beats_a_quarter) in [(PPQ, 1.0), (PPQ / 2, 2.0), (PPQ / 4, 4.0)] {
         let beats = quarters * beats_a_quarter;
@@ -396,20 +432,24 @@ impl Take {
     /// The notes sounding after tick `from` and up to `beat`, cut to start at `from` at the earliest (those still
     /// sounding as sounding until then), in order of start. Only the notes that reach past `from` are copied.
     pub fn notes_from(&self, from: i64, beat: f64) -> Vec<Note> {
-        let now = self.tick(beat).max(from + 1);
+        self.notes_until(from, self.tick(beat).max(from + 1))
+    }
+
+    /// [`Take::notes_from`], up to tick `until`: a key still sounding sounds until then.
+    fn notes_until(&self, from: i64, until: i64) -> Vec<Note> {
         let sounding = self.sounding.iter().enumerate().filter_map(|(key, s)| {
             let (start, velocity, _) = (*s)?;
-            Some(Note { start, length: (now - start).max(1), key: u8::try_from(key).ok()?, velocity })
+            Some(Note { start, length: (until - start).max(1), key: u8::try_from(key).ok()?, velocity })
         });
         let mut notes: Vec<Note> = self
             .notes
             .iter()
             .copied()
             .chain(sounding)
-            .filter(|n| n.end() > from && n.start < now)
+            .filter(|n| n.end() > from && n.start < until)
             .map(|n| {
                 let start = n.start.max(from);
-                Note { start, length: n.end().min(now) - start, ..n }
+                Note { start, length: n.end().min(until) - start, ..n }
             })
             .collect();
         notes.sort_by_key(|n| (n.start, n.key));
@@ -422,8 +462,11 @@ impl Take {
         let bar = self.grid.bar();
         let this_bar = now.div_euclid(bar);
         let from = (this_bar - (READ_BARS - 1)).max(0) * bar;
+        // A key still down is read as held to the end of the bar being played. Ended now, a chord struck a moment ago
+        // would be a sliver, which the reader gives to the chord before it.
+        let until = (this_bar + 1) * bar;
         let notes: Vec<Note> =
-            self.notes_from(from, beat).into_iter().map(|n| Note { start: n.start - from, ..n }).collect();
+            self.notes_until(from, until).into_iter().map(|n| Note { start: n.start - from, ..n }).collect();
         let sounding: Vec<String> = self.sounding_keys().into_iter().map(mo_app::midi::note_name).collect();
         let mut heard = Heard { sounding, take_bars: this_bar + 1, song: self.song, ..Heard::default() };
         let parts = [Part { role: Role::Harmony, notes: &notes }];
@@ -590,7 +633,7 @@ impl Checker {
         self.nap.wake();
         let me = Arc::clone(self);
         background("mo-plugin-chords", move || me.read_on(run, from));
-        Catch { to, own: 0.0, passed: [0; 128], checker: Arc::clone(self) }
+        Catch { to, own: 0.0, passed: [0; 128], pedalled: 0, bent: 0, checker: Arc::clone(self) }
     }
 
     /// The DAW stopped the track's audio: the reading thread ends.
@@ -743,6 +786,9 @@ pub struct Steps {
     now: Option<Now>,
     pub take: Option<Take>,
     changed: bool,
+    /// It was read on the last look as it had changed: a chord played a little ahead of its beat hadn't begun by the
+    /// reader's count then, and has now, so it's read once more.
+    just_read: bool,
     /// The bar the take was last read in: a chord sounding is read again each bar, so the strip moves on.
     read_in: i64,
     /// The takes that ended, with the beat each ended on, for [`crate::takes::Ended`].
@@ -807,10 +853,11 @@ impl Steps {
             return None;
         }
         let bar = take.tick(beat).max(0).div_euclid(take.grid().bar());
-        if !self.changed && !(take.sounds() && bar != self.read_in) {
+        let again = std::mem::take(&mut self.just_read);
+        if !self.changed && !(take.sounds() && (again || bar != self.read_in)) {
             return None;
         }
-        self.changed = false;
+        self.just_read = std::mem::take(&mut self.changed);
         self.read_in = bar;
         Some(take.read(reader, beat))
     }
@@ -1017,6 +1064,125 @@ mod tests {
         assert!(catch.passes(MidiEvent::new(0, 0, [0xB0, 123, 0]).as_ref()), "all notes off always goes");
         assert!(!catch.passes(MidiEvent::new(0, 0, [0xE0, 0, 64]).as_ref()), "a bend with Thru off doesn't");
         checker.stop();
+    }
+
+    #[test]
+    fn thru_turned_off_still_lifts_the_pedal_and_puts_a_bend_back() {
+        use clack_plugin::events::event_types::{Midi2Event, MidiEvent};
+        let checker = Arc::new(Checker::default());
+        let mut catch = checker.start();
+        let mut goes = |midi: [u8; 3]| catch.passes(MidiEvent::new(0, 0, midi).as_ref());
+        let thru = |on| checker.thru.store(on, Ordering::Release);
+        // The pedal down and a bend up, on the first channel and on the third.
+        for channel in [0u8, 2] {
+            assert!(goes([0xB0 | channel, 64, 127]) && goes([0xE0 | channel, 0, 100]));
+        }
+        thru(false);
+        assert!(goes([0xB0, 123, 0]), "all notes off goes, and doesn't lift a pedal");
+        // Moves that don't let go stay here; so does a pedal and a bend never passed on.
+        assert!(!goes([0xB0, 64, 100]) && !goes([0xE0, 0, 90]));
+        assert!(!goes([0xB1, 64, 0]) && !goes([0xE1, 0, 64]));
+        // Coming up by steps (a pedal that says how far down it is): all the way to the top. Then no more.
+        assert!(goes([0xB0, 64, 40]) && goes([0xB0, 64, 0]) && !goes([0xB0, 64, 0]));
+        assert!(goes([0xE0, 0, 64]) && !goes([0xE0, 0, 64]));
+        // The other channel's is still to come.
+        assert!(goes([0xB2, 64, 0]) && goes([0xE2, 0, 64]));
+        // Pressed with Thru off, it never went on, and neither does its coming up.
+        assert!(!goes([0xB0, 64, 127]) && !goes([0xB0, 64, 0]));
+        // MIDI 2.0's: a 32-bit value, the bend's middle at half of it.
+        let mut goes = |first: u32, value: u32| catch.passes(Midi2Event::new(0, 0, [first, value, 0, 0]).as_ref());
+        let (pedal, bend) = (0x40B0_4000, 0x40E0_0000);
+        thru(true);
+        assert!(goes(pedal, u32::MAX) && goes(bend, 0x9000_0000));
+        thru(false);
+        assert!(!goes(pedal, 0x9000_0000) && goes(pedal, 0) && !goes(pedal, 0));
+        assert!(!goes(bend, 0x8000_0001) && goes(bend, 0x8000_0000) && !goes(bend, 0x8000_0000));
+        checker.stop();
+    }
+
+    /// What the panel shows at each of the reading thread's looks (every 100 ms, the first `late` of a second in) as
+    /// `played` is played at 120 BPM in blocks of 10 ms, with the beat of each look.
+    fn shown_live(played: &[Came], beats: f64, late: f64) -> Vec<(f64, Option<String>)> {
+        let of = |c: &Came| match c {
+            Came::Now(Now { beat, .. })
+            | Came::Key { beat, .. }
+            | Came::Pedal { beat, .. }
+            | Came::AllOff { beat, .. } => *beat,
+        };
+        let mut played: Vec<Came> = played.to_vec();
+        played.sort_by(|a, b| of(a).total_cmp(&of(b)));
+        let (mut steps, mut reader) = (Steps::default(), ChordReader::new());
+        let (mut shown, mut out) = (None, Vec::new());
+        let (mut next, mut block) = (0, 0);
+        let mut look = late * 2.0;
+        while look < beats {
+            let mut came = Vec::new();
+            while f64::from(block) * 0.02 < look {
+                let start = f64::from(block) * 0.02;
+                came.push(free(start));
+                while let Some(c) = played.get(next).filter(|c| of(c) < start + 0.02) {
+                    came.push(*c);
+                    next += 1;
+                }
+                block += 1;
+            }
+            if let Some(heard) = steps.step(&came, &mut reader) {
+                shown = heard.name;
+            }
+            out.push((look, shown.clone()));
+            look += 0.2;
+        }
+        out
+    }
+
+    /// A chord's keys, one after another over about 20 ms, down at `from` and up at `to`.
+    fn rolled(keys: &[u8], from: f64, to: f64) -> Vec<Came> {
+        keys.iter().enumerate().flat_map(|(i, &k)| [press(k, from + 0.01 * i as f64), lift(k, to)]).collect()
+    }
+
+    #[test]
+    fn the_chord_played_shows_while_its_held_not_the_one_before() {
+        // The chord to show from each beat on, and what's played: a bar each, let go as the next is played, joined up,
+        // and a hair before the beat; keys held on from the bar before with more played over them.
+        let four = [
+            ("Am7", [45, 60, 64, 67]),
+            ("Dm7", [50, 60, 65, 69]),
+            ("G7", [43, 59, 62, 65]),
+            ("Cmaj7", [48, 59, 64, 67]),
+        ];
+        let bars = |early: f64, late: f64| -> Vec<Came> {
+            let bar = |i: usize| i as f64 * 4.0;
+            let each = |(i, (_, keys)): (usize, &(&str, [u8; 4]))| {
+                // A key the next chord has too comes up in time to be played again.
+                let again = |key: &u8| four.get(i + 1).is_some_and(|(_, next)| next.contains(key));
+                let (shared, own): (Vec<u8>, Vec<u8>) = keys.iter().partition(|&key| again(key));
+                let (from, to) = ((bar(i) - early).max(0.0), bar(i + 1));
+                [rolled(&own, from, to + late), rolled(&shared, from, to - early.max(-late) - 0.02)].concat()
+            };
+            four.iter().enumerate().flat_map(each).collect()
+        };
+        let names: Vec<(f64, &str)> = four.iter().enumerate().map(|(i, (name, _))| (i as f64 * 4.0, *name)).collect();
+        let c9 = [rolled(&[48, 52], 0.0, 8.0), rolled(&[58, 62], 4.0, 8.0)].concat();
+        let d7 = [rolled(&[36], 0.0, 8.0), rolled(&[60, 64, 67], 0.0, 3.95), rolled(&[62, 66, 69], 4.0, 8.0)].concat();
+        type Case<'a> = (&'a str, Vec<Came>, f64, Vec<(f64, &'a str)>);
+        let cases: [Case; 5] = [
+            ("let go", bars(0.0, -0.05), 16.0, names.clone()),
+            ("joined", bars(0.0, 0.1), 16.0, names.clone()),
+            ("early", bars(0.06, -0.1), 16.0, names),
+            ("C E, then Bb D over it", c9, 8.0, vec![(4.0, "C9")]),
+            ("C in the bass, D F# A over it", d7, 8.0, vec![(4.0, "D7")]),
+        ];
+        for (what, played, beats, chords) in cases {
+            for late in 0..10 {
+                for (at, shown) in shown_live(&played, beats, f64::from(late) / 100.0) {
+                    // From an eighth note after the chord began, up to the next one.
+                    let Some((from, name)) = chords.iter().rev().find(|(from, _)| *from <= at + 0.1) else { continue };
+                    if at >= from + 0.5 {
+                        assert_eq!(shown.as_deref(), Some(*name), "{what}: at beat {at}, looks {late}0 ms late");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

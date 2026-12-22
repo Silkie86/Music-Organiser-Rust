@@ -288,8 +288,8 @@ pub fn folder_groups(
         FolderGroup {
             title: "Projects",
             list: Some(FolderList::Projects),
-            note: "Searched for Bitwig, FL Studio and Studio One projects, subfolders too. Autosaves, backups and the \
-                   demo songs that came with your DAWs are skipped.",
+            note: "Searched for Bitwig, FL Studio, Studio One and Ableton Live projects, subfolders too. Autosaves, backups \
+                   and the demo songs that came with your DAWs are skipped.",
             folders: projects,
             empty: "No project folders yet.",
         },
@@ -382,8 +382,9 @@ pub fn sample_folder_state(folder: &str, state: Option<&ScanState>, today: Naive
 /// The line under the Folders tab's title.
 pub const FOLDERS_NOTE: &str = "The folders the app looks in, and at the bottom the one it puts exports in. Adding \
     or removing one never moves or deletes anything on disk, and a project folder taken off keeps its songs listed. \
-    The Songs page looks through a new project folder straight away and lists its saves once they're read, and Sounds \
-    looks through a new sample folder for sounds straight away.";
+    The Songs page looks through a new project folder straight away and lists its saves once they're read, Sounds \
+    looks through a new sample folder for sounds straight away, and MIDI reads a new folder of MIDI files straight \
+    away, or when you first open its page.";
 
 /// The folder picker's title for a list.
 pub fn pick_title(list: FolderList) -> &'static str {
@@ -396,8 +397,8 @@ pub fn pick_title(list: FolderList) -> &'static str {
 }
 
 /// What a folder change to `list` did, in words: none when it changed nothing worth saying. A project folder says
-/// when Songs takes it up, as the tab's line does (review X1-1), and a sample folder that Sounds looks through it now,
-/// when it does (`scanning`, review X2-4).
+/// when Songs takes it up, as the tab's line does (review X1-1), a sample folder that Sounds looks through it now,
+/// when it does (`scanning`, review X2-4), and a MIDI folder when MIDI reads it (the 19 December 2026 review's ZL-1).
 pub fn folder_change_note(
     list: FolderList,
     added: bool,
@@ -421,6 +422,13 @@ pub fn folder_change_note(
             (true, false) if list == FolderList::Samples && scanning => {
                 format!("Added {folder}. Sounds is looking through it for new sounds: its row says how far it is.")
             }
+            (true, false) if list == FolderList::Midi && scanning => {
+                format!("Added {folder}. MIDI is reading it: the rail on the left says how far it is.")
+            }
+            // Its page hasn't been opened yet, and reads every folder then.
+            (true, false) if list == FolderList::Midi => {
+                format!("Added {folder}. MIDI reads it when you open its page.")
+            }
             (true, false) => format!("Added {folder}."),
             (true, true) => {
                 format!("Added {folder}. Songs is looking through it and lists its saves once they're read.")
@@ -439,9 +447,9 @@ pub fn folder_change_note(
 
 /// The Folders tab's card on where exports go: its title and what it's for.
 pub const EXPORTS_TITLE: &str = "Exports";
-pub const EXPORTS_NOTE: &str = "Where the app puts what it makes for you: kits from Sounds (in Kits), songs converted \
-    for Bitwig and presets exported on Presets (in a folder named after each song), and MIDI parts sent to Bitwig (in \
-    MIDI browser). If the folder you choose isn't there when you export (its drive unplugged, say), the export stops \
+pub const EXPORTS_NOTE: &str = "Where the app puts what it makes for you: kits from Sounds (in Kits), copies of \
+    songs for another DAW and presets exported on Presets (in a folder named after each song), MIDI parts sent to \
+    Bitwig (in MIDI browser), and trimmed copies of sounds (in Trimmed sounds). If the folder you choose isn't there when you export (its drive unplugged, say), the export stops \
     and says so, rather than going anywhere else.";
 
 /// The folder picker's title for the export folder.
@@ -701,18 +709,20 @@ pub fn bitwig_status(checked: &Result<mo_dawlink::bitwig::Hello, mo_dawlink::bit
     DawStatus { daw: "Bitwig Studio", state, ok, facts }
 }
 
-/// FL Studio's row: whether the DAWmate script is installed (none while it's being looked at), and where it
-/// goes. Talking to FL Studio through it comes later in phase 5.
-pub fn fl_status(state: Option<ScriptState>, folders: &[PathBuf]) -> DawStatus {
+/// FL Studio's row: whether the DAWmate script is installed (none while it's being looked at), where it goes, and how to
+/// set FL Studio up for Play in FL Studio on the MIDI page, which plays through the port the script is on. `without`:
+/// the folders with no copy of it ([`mo_dawlink::scripts::fl_without`]).
+pub fn fl_status(state: Option<ScriptState>, folders: &[PathBuf], without: &[PathBuf]) -> DawStatus {
     let fact = |what, value: String| Fact { what, value, button: None };
-    let (state, ok) = match state {
+    let (words, ok) = match state {
         None => ("Looking\u{2026}", false),
         Some(_) if folders.is_empty() => ("No FL Studio folder found", false),
         Some(ScriptState::Installed) => ("Script installed", true),
         Some(ScriptState::Outdated) => ("Script out of date", false),
+        Some(ScriptState::SomeWithout) => ("Script not in every folder", false),
         Some(ScriptState::NotInstalled) => ("Script not installed", false),
     };
-    let mut facts: Vec<Fact> = folders.iter().map(|f| fact("Goes into", f.display().to_string())).collect();
+    let mut facts = goes_into(state, folders, without);
     if folders.is_empty() {
         facts.push(fact(
             "Looked in",
@@ -721,23 +731,28 @@ pub fn fl_status(state: Option<ScriptState>, folders: &[PathBuf]) -> DawStatus {
                 .to_owned(),
         ));
     }
-    facts.push(fact(
-        "Then",
-        "FL Studio loads the script when it starts. Its MIDI port is set in FL Studio's MIDI settings, as before. \
-         The app can't talk to FL Studio through it yet."
-            .to_owned(),
-    ));
-    DawStatus { daw: "FL Studio", state: state.to_owned(), ok, facts }
+    facts.push(fact("Then", format!("FL Studio loads the script when it starts. {}", crate::daw_links::FL_SET_UP)));
+    DawStatus { daw: "FL Studio", state: words.to_owned(), ok, facts }
+}
+
+/// The folders a link goes into, a line each; with a copy in some of them only, the ones without say so.
+fn goes_into(state: Option<ScriptState>, folders: &[PathBuf], without: &[PathBuf]) -> Vec<Fact> {
+    let line = |f: &PathBuf| match state {
+        Some(ScriptState::SomeWithout) if without.contains(f) => format!("{} (not in it yet)", f.display()),
+        _ => f.display().to_string(),
+    };
+    folders.iter().map(|f| Fact { what: "Goes into", value: line(f), button: None }).collect()
 }
 
 /// The lines Bitwig's row adds for the extension the app installs: whether the one in Bitwig's folders is the app's
 /// own, and where it goes. `built` is the app's own copy's version (none inside when its manifest doesn't say), or
-/// none when the app has no copy (the launcher builds it when a JDK is installed). Gives the Install button's words
-/// too, or "" for none.
+/// none when the app has no copy (the launcher builds it when a JDK is installed). `without`: the folders with no copy
+/// of it ([`mo_dawlink::scripts::bitwig_without`]). Gives the Install button's words too, or "" for none.
 pub fn bitwig_extension_facts(
     state: Option<ScriptState>,
     built: Option<Option<String>>,
     folders: &[PathBuf],
+    without: &[PathBuf],
 ) -> (Vec<Fact>, &'static str) {
     let fact = |what, value: String| Fact { what, value, button: None };
     let Some(state) = state else { return (Vec::new(), "") };
@@ -757,6 +772,7 @@ pub fn bitwig_extension_facts(
         "Extension",
         match state {
             ScriptState::Installed => format!("The app's own{version} is installed"),
+            ScriptState::SomeWithout => format!("The app's own{version} is installed, but not in every folder"),
             ScriptState::Outdated => format!("Another copy is installed; the app has{version}"),
             ScriptState::NotInstalled => format!("Not installed; the app has{version}"),
         },
@@ -767,13 +783,20 @@ pub fn bitwig_extension_facts(
         facts.push(fact("Goes into", "No Bitwig Studio folder found in Documents: choose it".to_owned()));
         return (facts, "");
     }
-    facts.extend(folders.iter().map(|f| fact("Goes into", f.display().to_string())));
+    facts.extend(goes_into(Some(state), folders, without));
     let button = match state {
-        ScriptState::NotInstalled => "Install",
+        ScriptState::NotInstalled | ScriptState::SomeWithout => "Install",
         ScriptState::Outdated => "Update",
         ScriptState::Installed => "Install again",
     };
     (facts, button)
+}
+
+/// Bitwig's user folders that aren't there now and so are left out, a line each on its row
+/// ([`mo_dawlink::scripts::leave_out_away`]).
+pub fn bitwig_away_facts(away: &[PathBuf]) -> Vec<Fact> {
+    let line = |f: &PathBuf| Fact { what: "Left out", value: format!("{} isn't there now", f.display()), button: None };
+    away.iter().map(line).collect()
 }
 
 /// How the app's CLAP plugin stands, for its row on the DAWs tab (the 26 Nov review's DK-2): found away from the
@@ -849,7 +872,8 @@ pub fn plugin_row(look: Option<&PluginLook>) -> PluginRow {
         match look.state {
             ScriptState::Installed => ("Plugin in", true, ""),
             ScriptState::Outdated => ("Plugin out of date", false, "Update"),
-            ScriptState::NotInstalled => ("Plugin not in", false, "Install"),
+            // One folder, so never in some of them.
+            ScriptState::NotInstalled | ScriptState::SomeWithout => ("Plugin not in", false, "Install"),
         }
     };
     if !look.can_ask && (!install.is_empty() || !look.files.is_empty()) {
@@ -945,6 +969,9 @@ pub fn bitwig_folder_note(folder: Option<&Path>, looks: bool, kept: bool) -> Str
             " It has no Extensions, Library or Projects folder in it, so check it's the one Bitwig uses before you press \
              Install.",
         );
+    } else {
+        // Choosing puts nothing in: the extension goes there with Install (ZR-1 of the 21 Dec review).
+        note.push_str(" If the extension isn't in it yet, press Install to put it there.");
     }
     if !kept {
         note.push_str(" It's only kept until the app closes: your settings file couldn't be read.");
@@ -952,12 +979,19 @@ pub fn bitwig_folder_note(folder: Option<&Path>, looks: bool, kept: bool) -> Str
     note
 }
 
-/// What installing the Bitwig extension did, in words.
-pub fn bitwig_installed_note(done: &BitwigInstalled) -> String {
+/// What installing the Bitwig extension did, in words. `was`: how it stood before. Only one that was there already is
+/// one Bitwig runs, and swaps for the new one by itself; a first one is added in Bitwig by hand, once.
+pub fn bitwig_installed_note(done: &BitwigInstalled, was: Option<ScriptState>) -> String {
     let mut out = String::new();
     if !done.installed.went.is_empty() {
+        let then = match was {
+            Some(ScriptState::Installed | ScriptState::Outdated) => {
+                "Bitwig picks it up by itself (restart Bitwig if it doesn't)."
+            }
+            _ => crate::daw_links::BITWIG_ADD,
+        };
         out = format!(
-            "Installed the Bitwig extension in {}. Bitwig picks it up by itself (restart Bitwig if it doesn't).",
+            "Installed the Bitwig extension in {}. {then}",
             done.installed.went.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" and ")
         );
     }
@@ -1163,11 +1197,13 @@ pub fn programs_line(setting: impl Fn(&str) -> Option<String>, changed_here: imp
     format!("Open uses {}", lines.join("; "))
 }
 
-/// Under the DAW rows: where the scripts are installed from for now.
-pub const DAWS_NOTE: &str = "The scripts that let the app talk to Bitwig and FL Studio. Checking Bitwig only \
-    reads. Install puts the app's own copy in the DAW's folders: on FL Studio's row its script (keeping your setting \
-    for letting the app make changes), on Bitwig's its extension (close Bitwig first on Windows). Take out asks \
-    first, then takes only the app's own files out of that DAW's folders again (FL Studio's setting goes with them).";
+/// Behind the DAWs tab's "i": what its rows are for, and what Install and Take out do.
+pub const DAWS_NOTE: &str = "The app's links to Bitwig and FL Studio, and its DAWmate plugin for every DAW that takes \
+    CLAP plug-ins. The installed app puts them in by itself a little after its first start, and updates them. Checking \
+    Bitwig only reads. Install puts the app's own copy in the DAW's folders: on FL Studio's row its script (keeping \
+    your setting for letting the app make changes), on Bitwig's its extension (close Bitwig first on Windows), on the \
+    plugin's row the plugin (Windows asks first). Take out asks first, then takes only the app's own files out again \
+    (FL Studio's setting goes with them); what you take out stays out until you press Install.";
 
 pub const SLINT_CREDIT: &str =
     concat!(crate::product::name_literal!(), "'s screens are made with Slint, under its royalty-free licence.");
@@ -1472,7 +1508,7 @@ mod tests {
     #[test]
     fn folder_changes_are_said_plainly() {
         let samples = FolderList::Samples;
-        // A sample folder says Sounds looks through it now, when it does (review X2-4); a MIDI folder says no more.
+        // A sample folder says Sounds looks through it now, when it does (review X2-4).
         assert_eq!(
             folder_change_note(samples, true, r"E:\Songs", Ok(true), true).as_deref(),
             Some(r"Added E:\Songs. Sounds is looking through it for new sounds: its row says how far it is.")
@@ -1482,7 +1518,17 @@ mod tests {
             Some(r"Added E:\Songs.")
         );
         let midi = FolderList::Midi;
-        assert_eq!(folder_change_note(midi, true, r"E:\Packs", Ok(true), false).as_deref(), Some(r"Added E:\Packs."));
+        // A MIDI folder says when it's read: now, or as the page is first opened (the 19 December 2026 review's ZL-1).
+        assert_eq!(
+            folder_change_note(midi, true, r"E:\Packs", Ok(true), true).as_deref(),
+            Some(r"Added E:\Packs. MIDI is reading it: the rail on the left says how far it is.")
+        );
+        assert_eq!(
+            folder_change_note(midi, true, r"E:\Packs", Ok(true), false).as_deref(),
+            Some(r"Added E:\Packs. MIDI reads it when you open its page.")
+        );
+        let plugins = FolderList::Plugins;
+        assert_eq!(folder_change_note(plugins, true, r"E:\VST3", Ok(true), false).as_deref(), Some(r"Added E:\VST3."));
         assert_eq!(
             folder_change_note(samples, true, r"E:\Songs", Ok(false), false).as_deref(),
             Some(r"E:\Songs is already on the list.")
@@ -1522,12 +1568,22 @@ mod tests {
     #[test]
     fn fl_row_says_whether_the_script_is_in() {
         let folder = PathBuf::from(r"I:\FL Studio\Settings\Hardware\DAWmate");
-        assert_eq!(fl_status(None, &[]).state, "Looking\u{2026}");
-        assert_eq!(fl_status(Some(ScriptState::NotInstalled), &[]).state, "No FL Studio folder found");
-        let row = fl_status(Some(ScriptState::Installed), std::slice::from_ref(&folder));
+        assert_eq!(fl_status(None, &[], &[]).state, "Looking\u{2026}");
+        assert_eq!(fl_status(Some(ScriptState::NotInstalled), &[], &[]).state, "No FL Studio folder found");
+        let row = fl_status(Some(ScriptState::Installed), std::slice::from_ref(&folder), &[]);
         assert_eq!((row.state.as_str(), row.ok), ("Script installed", true));
         assert_eq!(row.facts[0].value, folder.display().to_string());
-        assert_eq!(fl_status(Some(ScriptState::Outdated), std::slice::from_ref(&folder)).state, "Script out of date");
+        // What Play in FL Studio on the MIDI page needs is said here, in order (ZX-13, ZU-9 of the 21 Dec review).
+        let then = &row.facts.last().unwrap().value;
+        assert!(then.contains("loopMIDI") && then.contains("MIDI page") && !then.contains("can't talk"), "{then}");
+        let old = fl_status(Some(ScriptState::Outdated), std::slice::from_ref(&folder), &[]);
+        assert_eq!(old.state, "Script out of date");
+        // A second FL Studio folder found later has no script yet: said, and which one.
+        let two = [folder.clone(), PathBuf::from("K:")];
+        let part = fl_status(Some(ScriptState::SomeWithout), &two, &two[1..]);
+        assert_eq!((part.state.as_str(), part.ok), ("Script not in every folder", false));
+        assert_eq!(part.facts[0].value, folder.display().to_string());
+        assert_eq!(part.facts[1].value, "K: (not in it yet)");
         let done = Installed {
             went: vec![folder.clone()],
             failed: vec![(PathBuf::from("K:"), "not there".into())],
@@ -1544,24 +1600,52 @@ mod tests {
     #[test]
     fn bitwig_extension_lines_say_what_install_would_do() {
         let folder = PathBuf::from(r"K:\Bitwig Studio\Extensions");
-        assert_eq!(bitwig_extension_facts(None, None, &[]), (Vec::new(), ""));
+        assert_eq!(bitwig_extension_facts(None, None, &[], &[]), (Vec::new(), ""));
         let (facts, button) =
-            bitwig_extension_facts(Some(ScriptState::NotInstalled), None, std::slice::from_ref(&folder));
+            bitwig_extension_facts(Some(ScriptState::NotInstalled), None, std::slice::from_ref(&folder), &[]);
         assert_eq!(button, "");
         assert!(facts[0].value.contains("JDK"));
         let (facts, button) = bitwig_extension_facts(
             Some(ScriptState::Outdated),
             Some(Some("3.18".into())),
             std::slice::from_ref(&folder),
+            &[],
         );
         assert_eq!(button, "Update");
         assert_eq!(facts[0].value, "Another copy is installed; the app has 3.18");
         assert_eq!(facts[1].value, folder.display().to_string());
+        // A folder chosen since has no copy yet: never "is installed", and Install puts it there (ZR-1).
+        let two = [folder.clone(), PathBuf::from("Documents")];
+        let (facts, button) =
+            bitwig_extension_facts(Some(ScriptState::SomeWithout), Some(Some("3.34".into())), &two, &two[..1]);
+        assert_eq!(button, "Install");
+        assert_eq!(facts[0].value, "The app's own 3.34 is installed, but not in every folder");
+        assert_eq!(facts[1].value, format!("{} (not in it yet)", folder.display()));
+        assert_eq!(facts[2].value, "Documents");
+        // A folder on a drive that isn't plugged in is named (LINKS#3 of the 22 Dec review).
+        let away = bitwig_away_facts(&[PathBuf::from(r"K:\Bitwig Studio")]);
+        assert_eq!((away.len(), away[0].value.as_str()), (1, r"K:\Bitwig Studio isn't there now"));
         let done = BitwigInstalled {
             installed: Installed { failed: vec![(folder.clone(), "in use".into())], ..Installed::default() },
             removed: vec![],
         };
-        assert!(bitwig_installed_note(&done).ends_with("If Bitwig is open, close it, then press Install again."));
+        let note = bitwig_installed_note(&done, Some(ScriptState::Outdated));
+        assert!(note.ends_with("If Bitwig is open, close it, then press Install again."), "{note}");
+        // The first time, it's added in Bitwig by hand; an update Bitwig picks up by itself (ZX-5).
+        let done = BitwigInstalled {
+            installed: Installed { went: vec![folder.clone()], ..Installed::default() },
+            removed: vec![],
+        };
+        for (was, first) in [
+            (Some(ScriptState::NotInstalled), true),
+            (Some(ScriptState::SomeWithout), true),
+            (Some(ScriptState::Outdated), false),
+            (Some(ScriptState::Installed), false),
+        ] {
+            let note = bitwig_installed_note(&done, was);
+            assert_eq!(note.contains("Add controller"), first, "{note}");
+            assert_eq!(note.contains("by itself"), !first, "{note}");
+        }
         // Take out asks first, naming every file that goes, and says what it did.
         assert_eq!(take_out_ask(true, &[]), "");
         assert_eq!(plugin_take_out_ask(&[], false), "");
@@ -1582,7 +1666,7 @@ mod tests {
              Studio is open, close it, then press Take out again."
         );
         // None found: the card's Choose folder… is the way, never the retired app.
-        let (facts, button) = bitwig_extension_facts(Some(ScriptState::NotInstalled), Some(None), &[]);
+        let (facts, button) = bitwig_extension_facts(Some(ScriptState::NotInstalled), Some(None), &[], &[]);
         assert_eq!(button, "");
         assert_eq!(facts[1].value, "No Bitwig Studio folder found in Documents: choose it");
     }
@@ -1613,10 +1697,14 @@ mod tests {
         assert_eq!(bitwig_folder_from_pick(&root, is_dir), (root.clone(), false));
 
         let note = bitwig_folder_note(Some(&studio), true, true);
-        assert_eq!(note, format!("Your Bitwig Studio folder is {} now.", studio.display()));
+        let install = "If the extension isn't in it yet, press Install to put it there.";
+        assert_eq!(note, format!("Your Bitwig Studio folder is {} now. {install}", studio.display()));
         let note = bitwig_folder_note(Some(&root), false, true);
         assert!(note.ends_with("so check it's the one Bitwig uses before you press Install."), "{note}");
-        assert_eq!(bitwig_folder_note(None, false, true), "Your Bitwig Studio folder is the one in Documents again.");
+        assert_eq!(
+            bitwig_folder_note(None, false, true),
+            format!("Your Bitwig Studio folder is the one in Documents again. {install}")
+        );
         let note = bitwig_folder_note(None, false, false);
         assert!(note.ends_with("only kept until the app closes: your settings file couldn't be read."), "{note}");
     }

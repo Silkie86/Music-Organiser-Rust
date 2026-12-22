@@ -6,9 +6,9 @@
 # anyone with a DAW can try: no launcher, no drive letters, no Claude, no test projects.
 
 == Start
-tester.install | Install DAWmate and open it | It installs without an administrator question and opens in a few seconds | Windows: 1) Run the DAWmate setup you were sent (if Windows shows a blue box, click More info, then Run anyway). 2) Keep the folders it suggests unless you'd like your data elsewhere. 3) Finish, then open DAWmate from the Start menu. Mac: drag DAWmate into Applications and open it from there
-tester.folders | In Settings > Folders, add the folders where your projects and your samples are | Songs lists your projects within a minute and Sounds fills with your samples | 1) Click Settings at the bottom left, then Folders. 2) Under Projects press Add a folder... and pick the folder your DAW saves songs in (DAWmate already looks in the usual FL Studio, Bitwig and Studio One folders). 3) Under Samples press Add a folder... and pick your sample folders. 4) Click Songs and Sounds and watch them fill
-tester.close | Use the app for a while, then close it | It closes at once and opens again next time as you left it | Use a few pages for five minutes or so, close DAWmate (the window's X on Windows, Cmd+Q on a Mac), then open it again
+tester.install | Install DAWmate and open it | It installs without an administrator question and opens in a few seconds. About half a minute after the first start Windows asks once whether DAWmate may put its plugin in the shared plugin folder: Yes or No, both are fine | Windows: 1) Run the DAWmate setup you were sent (if Windows shows a blue box, click More info, then Run anyway). 2) Keep the folders it suggests unless you'd like your data elsewhere. 3) Finish, then open DAWmate from the Start menu. Mac: drag DAWmate into Applications and open it from there
+tester.folders | In Settings > Folders, add the folders where your projects and your samples are | Songs lists your projects within a minute and Sounds fills with your samples | 1) Click Settings at the bottom left, then Folders. 2) Under Projects press Add a folder... and pick the folder your DAW saves songs in (DAWmate already looks in the usual FL Studio, Bitwig and Studio One folders; Ableton Live has no usual folder, so add yours). 3) Under Samples press Add a folder... and pick your sample folders. 4) Click Songs and Sounds and watch them fill
+tester.close | Use the app for a while, then close it | It closes at once, and opens again at the size and place you left it | Use a few pages for five minutes or so, close DAWmate (the window's X on Windows, Cmd+Q on a Mac), then open it again
 
 == Songs
 tester.songs | Open Songs, search for a song and pick a few chips | The list fills at once and the search and chips narrow it | 1) Click Songs on the left. 2) Type part of a song's name in the search box. 3) Click a few chips under it (a DAW, a year, a key) and watch the list get shorter
@@ -29,12 +29,15 @@ tester.presets | Open Presets and look through your presets | Your synths' prese
 == Space
 tester.space | Open Space and wait for the cards to fill | The sizes look about right and nothing is removed unless you ask | Click Space and wait a little: each card says how much room something takes. Much of what can go starts ticked: untick what you want to keep. Nothing goes until you press a card's button, and Put back returns what went
 
+== Backup
+tester.backup | Back up a few songs to another drive, then get one back | The round light turns green, and the song comes back in a new folder with its samples | 1) Click Backup, press Pick a drive... and pick a spare drive or a folder on it. 2) Press Add a folder and pick one with a few songs. 3) Press Back up now and wait for the green tick. 4) Click Songs beside What goes, then one of your songs. 5) On its card press Get it back: it goes into a new folder, never over your own
+
 == DAWs
-tester.daw-link | If you use Bitwig or FL Studio, link it in Settings > DAWs | Its row says it's linked once the DAW is open | 1) Click Settings, then DAWs. 2) Press Install on Bitwig's or FL Studio's row (Studio One needs no link). 3) Open (or restart) the DAW. 4) Back in DAWmate the row says Linked or installed
+tester.daw-link | If you use Bitwig or FL Studio, check its link in Settings > DAWs | Its row says it's linked once the DAW is open | 1) Click Settings, then DAWs. DAWmate puts the links in by itself, about half a minute after its first start (Studio One needs none). 2) If Bitwig's or FL Studio's row still says Not installed, press Install on it. 3) Open (or restart) the DAW. 4) In Bitwig, the first time: Settings > Controllers, then add DAWmate (DAW link). 5) Back in DAWmate the row says Linked or installed
 
 == Reporting
 tester.help | On any page, click the ? beside Settings at the bottom left | A short note says what the page is for, with its keys | Click a page on the left, then the ? at the bottom left. Press Esc to close it. Try it on a page you're not sure about
-tester.notes | Press F12 when something looks wrong, write what happened and press Save | The note and a picture of the screen are saved in the notes folder, to send on | 1) Press F12 anywhere in the app. 2) Write what you did and what went wrong. 3) Press Save. 4) The note and its picture are in the notes folder inside DAWmate's data folder (Settings > Developer shows where): send them on with a word about this step
+tester.notes | Press F12 when something looks wrong, write what happened and press Save | The note and a picture of the screen are saved in the notes folder, to send on | 1) Press F12 anywhere in the app. 2) Write what you did and what went wrong. 3) Press Save. 4) The note and its picture are in the notes folder (the Notes button at the bottom of Settings > General opens it): send them on with a word about this step
 
 == Self-check
 # Marked by the app itself (mo_app::self_check), once a day and from Run the self-check; never by hand.

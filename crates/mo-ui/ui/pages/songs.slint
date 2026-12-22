@@ -3,6 +3,7 @@
 import { ListView, ListBox, Fit } from "../list.slint";
 import { ArrangementPreview } from "arrangement.slint";
 import { SongPlayer } from "../player.slint";
+import { SettingsData } from "settings.slint";
 import { Theme, AppKeys, Type, Space, PageHeader, Well, Panel, SearchBox, ToggleChip, FilterPicks, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, Stars, YearRange, YearBar, Caps, ColumnHead, Heart, CloseButton, TabBar, LinkText, StudioButton, ActionKey, MenuLine, MenuCard, Groove, MenuItem, RightClickMenu, NoticeStrip, EmptyState, SidePanel, StarsPick, HeartToggle, TagChip, WordBox, MenuChip, Icons, CheckLine, TickSquare, Widths, Seam, SignCount, Tip, SignButton, DragCard } from "../studio.slint";
 
 // One line of the list: a heading ("This week", "2019") when `heading` isn't empty, else a song.
@@ -26,7 +27,7 @@ export struct SongLine {
     todos: int,
     // How long FL Studio has had it open ("41 h"); empty when not known.
     time: string,
-    // Its newest bounce, which the line's speaker button plays; empty when it has none.
+    // Its bounce, which the line's speaker button plays: the first on its card. Empty when it has none.
     bounce: string,
 }
 
@@ -84,6 +85,8 @@ export struct BoardColumn {
     count: string,
     older: int,
     more: int,
+    // At the most cards a column shows, with songs left over: "Showing 600 of 1,240. ...". "" otherwise.
+    rest: string,
     cards: [BoardCard],
 }
 
@@ -181,6 +184,8 @@ export global SongsData {
     // line under it.
     in property <string> message: "Reading your library…";
     in property <string> message-text;
+    // The library has no songs: a button under it goes to Settings › Folders.
+    in property <bool> can-add;
     // How many songs the filters let through: with none, the list says so and offers to clear them.
     in property <int> shown;
     in-out property <string> search;
@@ -195,8 +200,12 @@ export global SongsData {
     // Only songs with a bounce, or only those with none yet.
     in property <bool> has-sound;
     in property <bool> no-sound;
-    // The picked song's bounces, newest first.
+    // The picked song's bounces, newest first; the mix before them all when its tracks were exported one by one.
     in property <[BounceLine]> song-sounds;
+    // More bounces than the card shows at first (a song exported track by track has dozens): "Show all 41", or back to
+    // the first few. "" while they all show.
+    in property <string> more-sounds;
+    callback show-more-sounds();
     in property <bool> hide-archived;
     in property <bool> any-filter;
     // "Using Serum", while the list shows only the songs of one plugin (the Plugins page's Show in Songs).
@@ -290,8 +299,16 @@ export global SongsData {
     callback show-presets();
     callback close-panel();
     // You give the picked song something, kept for the song (all its saves): `what` is "status" (one of `statuses`),
-    // "stars" ("0" to "5"), "favourite" (turned over), "add-tag" or "remove-tag" (the tag).
-    callback give(string, string);
+    // "stars" ("0" to "5"), "favourite" (turned over), "add-tag" or "remove-tag" (the tag). False when it was refused (a
+    // to-do that's too long; a card says why), so the box keeps the words.
+    callback give(string, string) -> bool;
+    // The words typed in the card's to-do and tag boxes and not yet given: the page keeps them for their song while
+    // another is picked.
+    in-out property <string> todo-typed;
+    in-out property <string> tag-typed;
+    // Goes up each time another song is picked. The picked song's place in the list (`selected`) also moves when the
+    // list is made again, with the same song on show.
+    in property <int> picks;
     in property <[string]> statuses;
     in property <[SongTag]> song-tags;
     // The picked song's to-dos ("add-todo" with the words, "tick-todo" and "remove-todo" with a line's `n`), and
@@ -303,8 +320,8 @@ export global SongsData {
     callback not-now(int);
     // Play one of the picked song's bounces on the player bar.
     callback play-sound(string);
-    // The speaker on the song at `row` of the page's rows: plays its newest bounce on the player bar, or pauses it when
-    // that's what plays. The line isn't picked for it.
+    // The speaker on the song at `row` of the page's rows: plays its bounce (the first on its card) on the player bar,
+    // or pauses it when that's what plays. The line isn't picked for it.
     callback play-row(int);
     in property <string> todos-left;
     // Next up instead of the list: every to-do left on the songs the filters show, under each song's name.
@@ -323,8 +340,13 @@ export global SongsData {
     // A card is being carried: the board isn't filled again under it until it's let go (then `board-shown`).
     in-out property <bool> board-dragging;
     callback board-shown();
-    // A card dragged to another column, or its guess's arrow pressed: the song at that row gets that status.
+    // A card dropped on another column: the song carried (at that row when it was picked up) gets that status.
     callback board-move(int, string);
+    // A guess's arrow: the song at that row gets that status.
+    callback board-take(int, string);
+    // The last move in words ("Night Drive moved to Mixing"), with an Undo for a few seconds; "" for none.
+    in-out property <string> board-moved;
+    callback board-undo();
     // A card is picked up: its song (at that row now) is the one a drop moves, wherever the list puts it meanwhile.
     callback board-carry(int);
     // A card's x: its guess is put away for this save.
@@ -360,8 +382,8 @@ component TabRoom inherits VerticalLayout {
     changed preferred-height => { self.wants = self.preferred-height; }
 }
 
-// The picked song's bounces (the sound files exported of it, found beside its saves), newest first, each with a play
-// button: it plays on the player bar along the bottom of the window.
+// The picked song's bounces (the sound files exported of it, found beside its saves), as `song-sounds` orders them,
+// each with a play button: it plays on the player bar along the bottom of the window.
 component SoundCard inherits Rectangle {
     border-radius: Theme.radius;
     border-width: 1px;
@@ -427,6 +449,16 @@ component SoundCard inherits Rectangle {
                 vertical-alignment: center;
             }
         }
+        if SongsData.more-sounds != "": HorizontalLayout {
+            padding-left: Space.xs;
+            alignment: start;
+            LinkText {
+                text: SongsData.more-sounds;
+                tint: Theme.muted;
+                font-size: Type.meta;
+                clicked => { SongsData.show-more-sounds(); }
+            }
+        }
     }
 }
 
@@ -435,6 +467,18 @@ component SoundCard inherits Rectangle {
 component TodoCard inherits Rectangle {
     // Whether its box has the keys (SongPanel's `todo-keys`).
     in-out property <bool> box-keys;
+    // The box as it is now, for SongPanel to keep in sight.
+    out property <bool> box-has-keys: box.has-keys;
+    out property <length> box-top: box.absolute-position.y;
+    out property <length> box-height: box.height;
+    // A to-do taken off leaves the list at once and the next moves up under the mouse: a click straight after (a
+    // double click) waits, so it can't take that one too, as on Next up.
+    property <bool> resting;
+    Timer {
+        interval: 400ms;
+        running: root.resting;
+        triggered => { root.resting = false; }
+    }
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.edge;
@@ -476,12 +520,18 @@ component TodoCard inherits Rectangle {
             date: t.date;
             remove-tip: "Take it off the list";
             ticked => { SongsData.give("tick-todo", t.n); }
-            removed => { SongsData.give("remove-todo", t.n); }
+            removed => {
+                if (!root.resting) {
+                    root.resting = true;
+                    SongsData.give("remove-todo", t.n);
+                }
+            }
         }
         HorizontalLayout {
             padding-top: SongsData.song-todos.length > 0 ? Space.xs : 0px;
-            WordBox {
+            box := WordBox {
                 horizontal-stretch: 1;
+                text <=> SongsData.todo-typed;
                 hint: "Add a to-do";
                 tip: "Type what's left to do on this song and press Enter";
                 // Not while another app's window is in front: the box gets them back with the window.
@@ -491,8 +541,8 @@ component TodoCard inherits Rectangle {
                     }
                 }
                 accepted(text) => {
-                    if (text != "") {
-                        SongsData.give("add-todo", text);
+                    // Refused (too long): the words stay, to be made shorter.
+                    if (text != "" && SongsData.give("add-todo", text)) {
                         self.text = "";
                     }
                 }
@@ -504,6 +554,14 @@ component TodoCard inherits Rectangle {
 // Dust off: a few songs you spent real time on in FL Studio and left (not finished, not saved for six months), a new
 // few each week. The heading orders the whole list that way; the moon puts a song off the card for three months.
 component DustOffCard inherits VerticalLayout {
+    // A song put off leaves the card at once and the next moves up under the mouse: a click straight after (a double
+    // click) waits, so it can't put that one off too, or open it, as on Next up.
+    property <bool> resting;
+    Timer {
+        interval: 400ms;
+        running: root.resting;
+        triggered => { root.resting = false; }
+    }
     padding-left: Space.xs;
     padding-right: Space.xs;
     padding-top: Space.sm;
@@ -523,10 +581,16 @@ component DustOffCard inherits VerticalLayout {
     for d in SongsData.dust-lines: dust-line := ListLine {
         height: 34px;
         selected: d.row == SongsData.selected;
-        clicked => { SongsData.select(d.row); }
+        clicked => {
+            if (!root.resting) {
+                SongsData.select(d.row);
+            }
+        }
         double-clicked => {
-            SongsData.select(d.row);
-            SongsData.open();
+            if (!root.resting) {
+                SongsData.select(d.row);
+                SongsData.open();
+            }
         }
         HorizontalLayout {
             padding-left: Space.md;
@@ -558,7 +622,12 @@ component DustOffCard inherits VerticalLayout {
                     icon: Icons.moon;
                     quiet: true;
                     tip: "Not now: off this card for 3 months";
-                    clicked => { SongsData.not-now(d.row); }
+                    clicked => {
+                        if (!root.resting) {
+                            root.resting = true;
+                            SongsData.not-now(d.row);
+                        }
+                    }
                 }
             }
         }
@@ -568,6 +637,8 @@ component DustOffCard inherits VerticalLayout {
 // Next up: every to-do left on the songs the filters show, under each song's name. A tick gives it to its song; a
 // click on a song's name opens its card.
 component NextUpList inherits Rectangle {
+    // A song's name clicked: the page takes the keys back to its list, from the search box say.
+    callback picked;
     property <length> line-height: 34px;
     // A ticked to-do leaves the list at once and the next moves up into its place: a click straight after (a double
     // click) waits, so it can't tick that one too.
@@ -590,7 +661,10 @@ component NextUpList inherits Rectangle {
                 x: Space.xs;
                 width: parent.width - 2 * Space.xs;
                 selected: line.row == SongsData.selected;
-                clicked => { SongsData.select(line.row); }
+                clicked => {
+                    SongsData.select(line.row);
+                    root.picked();
+                }
                 double-clicked => {
                     SongsData.select(line.row);
                     SongsData.open();
@@ -670,7 +744,6 @@ component ListSwitch inherits HorizontalLayout {
         clicked => {
             SongsData.next-up = false;
             SongsData.board = true;
-            SongsData.board-shown();
         }
     }
     ToggleChip {
@@ -692,7 +765,38 @@ component ListSwitch inherits HorizontalLayout {
 // newest save looks further along than its status says carries a gold spark with that stage: its arrow moves it
 // there, its x puts the guess away for this save, and the reasons are in its tooltip (mock-up agreed 27 Nov 2026).
 component SongsBoard inherits Rectangle {
+    // How much of its right side the picked song's panel lies over.
+    in property <length> covered;
+    // A card clicked: the page takes the keys back to itself, from the search box say.
+    callback picked;
     background: Theme.background;
+    // Filled as it comes on show. A page changed by its key while a card was held took the board away with the card
+    // never let go: the board then stayed as it was, and the next arrow moved the song that had been carried.
+    init => {
+        SongsData.board-dragging = false;
+        SongsData.board-moved = "";
+        SongsData.board-shown();
+    }
+    // An arrow or × takes its card's guess away at once, and with the arrow the next card moves up under the mouse: a
+    // click straight after (a double click) waits, so it can't move that one too, or open it, as on Next up.
+    property <bool> resting;
+    Timer {
+        interval: 400ms;
+        running: root.resting;
+        triggered => { root.resting = false; }
+    }
+    // The last card moved is said for a few seconds, each one anew.
+    property <string> moved: SongsData.board-moved;
+    changed moved => {
+        if (self.moved != "") {
+            moved-shown.restart();
+        }
+    }
+    moved-shown := Timer {
+        interval: 8s;
+        running: root.moved != "";
+        triggered => { SongsData.board-moved = ""; }
+    }
     property <length> gap: Space.sm;
     property <length> folded: 40px;
     property <int> open-count: SongsData.board-archived-open ? 7 : 6;
@@ -710,8 +814,11 @@ component SongsBoard inherits Rectangle {
     property <int> drag-from: -1;
     property <length> drag-x;
     property <length> drag-y;
-    // The column under the pointer while dragging.
-    property <int> drag-to: root.dragging ? root.column-at(root.drag-x) : -1;
+    // The column under the pointer while dragging; none off the board or over the song's panel, where letting go
+    // leaves the song as it was (it went to the nearest column before, Archived even).
+    property <length> drag-seen-x: root.drag-x + cols.content-x;
+    property <int> drag-to: root.dragging && root.drag-seen-x >= 0px && root.drag-seen-x <= root.width - root.covered
+        && root.drag-y >= 0px && root.drag-y <= root.height ? root.column-at(root.drag-x) : -1;
 
     pure function column-at(x: length) -> int {
         clamp(Math.floor(x / (root.column-width + root.gap)), 0, SongsData.board-columns.length - 1)
@@ -837,10 +944,17 @@ component SongsBoard inherits Rectangle {
                             root.dragging = false;
                             SongsData.board-shown();
                         }
-                        clicked => { SongsData.select(card.row); }
+                        clicked => {
+                            if (!root.resting) {
+                                SongsData.select(card.row);
+                                root.picked();
+                            }
+                        }
                         double-clicked => {
-                            SongsData.select(card.row);
-                            SongsData.open();
+                            if (!root.resting) {
+                                SongsData.select(card.row);
+                                SongsData.open();
+                            }
                         }
                         // The DAW's colour down its left edge.
                         Rectangle {
@@ -922,7 +1036,12 @@ component SongsBoard inherits Rectangle {
                                         tint: Theme.warning;
                                         boxed: true;
                                         tip: "Move it to " + card.guess;
-                                        clicked => { SongsData.board-move(card.row, card.guess); }
+                                        clicked => {
+                                            if (!root.resting) {
+                                                root.resting = true;
+                                                SongsData.board-take(card.row, card.guess);
+                                            }
+                                        }
                                     }
                                 }
                                 VerticalLayout {
@@ -930,7 +1049,12 @@ component SongsBoard inherits Rectangle {
                                     SignButton {
                                         icon: Icons.clear;
                                         tip: "Not for this save";
-                                        clicked => { SongsData.board-put-away(card.row); }
+                                        clicked => {
+                                            if (!root.resting) {
+                                                root.resting = true;
+                                                SongsData.board-put-away(card.row);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -939,6 +1063,15 @@ component SongsBoard inherits Rectangle {
                     if column.more > 0: StudioButton {
                         text: "Show more · " + column.more;
                         clicked => { SongsData.board-show(at); }
+                    }
+                    // Its width given, not left to the layout: a wrapping line inside an `if` counts as one line there.
+                    if column.rest != "": Text {
+                        width: root.column-width - 2 * Space.sm;
+                        text: column.rest;
+                        color: Theme.muted;
+                        font-size: Type.meta;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
                     if column.status == "Idea" && (column.older > 0 || SongsData.board-all-ideas): StudioButton {
                         text: SongsData.board-all-ideas ? "Last year only" : "Show " + column.older + " older";
@@ -950,8 +1083,10 @@ component SongsBoard inherits Rectangle {
     }
     }
     if SongsData.board-columns.length > 0 && root.dragging: Rectangle {
-        x: clamp(root.drag-x + cols.content-x - root.column-width / 2, 0px, root.width - self.width);
+        x: clamp(root.drag-seen-x - root.column-width / 2, 0px, root.width - self.width);
         y: clamp(root.drag-y - 20px, 0px, root.height - self.height);
+        // Faint where letting go does nothing.
+        opacity: root.drag-to >= 0 ? 1 : 0.4;
         width: root.column-width;
         height: 44px;
         border-radius: Theme.radius;
@@ -970,6 +1105,43 @@ component SongsBoard inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    // Where a card went, and a way back: a card let go in the wrong column may be out of sight by then.
+    if root.moved != "": Rectangle {
+        x: max(0px, (root.width - root.covered - self.width) / 2);
+        y: root.height - self.height - Space.md;
+        width: min(said.preferred-width, root.width - root.covered);
+        height: 44px;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.edge;
+        background: Theme.surface-raised;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: Theme.shadow;
+        // Clicks beside the button stop here, off the cards under it.
+        TouchArea { }
+        said := HorizontalLayout {
+            padding-left: Space.md;
+            padding-right: Space.sm;
+            spacing: Space.md;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.moved;
+                color: Theme.text;
+                font-size: Type.body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                StudioButton {
+                    text: "Undo";
+                    clicked => { SongsData.board-undo(); }
+                }
+            }
+        }
+    }
 }
 
 // The picked song: what it is, its counts and its tabs. Its status, stars, heart and tags are the song's, on all its
@@ -984,10 +1156,39 @@ component SongPanel inherits Panel {
     // Too narrow for a list line's name to share its line with a date or what's wrong (about 250 px in the narrowest
     // window): those go on the line below. The panel's width is set by hand, so this doesn't depend on itself.
     property <bool> narrow: root.width < 400px;
-    // The song on show, by its place in the library's list. When another is picked, the panel goes back to its top,
-    // so the new song opens at its name, as it opens on Overview. A new tab keeps the place, as the tabs are in sight.
-    property <int> song-row: SongsData.selected;
-    changed song-row => { flick.content-y = 0; }
+    // When another song is picked, the panel goes back to its top, so the new song opens at its name, as it opens on
+    // Overview. A new tab keeps the place, as the tabs are in sight, and so does the list made again with this song at
+    // another place in it (a save of any other song does that).
+    property <int> picks: SongsData.picks;
+    changed picks => { flick.content-y = 0; }
+    // The tag box and the to-do box keep the keys when what's above them grows and pushes them down, out of sight (each
+    // to-do added does): Slint takes the keys from a part out of sight at the next key, even Enter's own release, and
+    // then nothing had them, so no key worked until a click. The panel scrolls after the box as it moves in the panel or
+    // the panel's height changes, never as the panel is scrolled (as the Sounds card does: `SidePanel.held-at`).
+    property <length> tag-box-at: tag-box.has-keys ? root.held-at(tag-box.absolute-position.y) : 0px;
+    changed tag-box-at => { root.keep-box(); }
+    property <length> todo-box-at: todo.box-has-keys ? root.held-at(todo.box-top) : 0px;
+    changed todo-box-at => { root.keep-box(); }
+    changed height => { root.keep-box(); }
+    pure function held-at(y: length) -> length {
+        y - flick.absolute-position.y - flick.content-y
+    }
+    function keep-box() {
+        if (tag-box.has-keys) {
+            root.reveal(tag-box.absolute-position.y, tag-box.absolute-position.y + tag-box.height);
+        } else if (todo.box-has-keys) {
+            root.reveal(todo.box-top, todo.box-top + todo.box-height);
+        }
+    }
+    function reveal(top: length, bottom: length) {
+        let shown-top = flick.absolute-position.y;
+        let shown-bottom = shown-top + flick.height;
+        if (bottom > shown-bottom) {
+            flick.content-y = max(flick.height - flick.content-height, flick.content-y - (bottom - shown-bottom));
+        } else if (top < shown-top) {
+            flick.content-y = min(0px, flick.content-y + (shown-top - top));
+        }
+    }
     // Ctrl+T (projects.tag): the keys go to the tag box, with anything typed in it picked.
     property <int> tag-asked: SongsData.tag-asked;
     changed tag-asked => { tag-box.focus-all(); }
@@ -1114,6 +1315,7 @@ component SongPanel inherits Panel {
                 }
                 tag-box := WordBox {
                     width: 160px;
+                    text <=> SongsData.tag-typed;
                     hint: "Add a tag";
                     tip: "Type a tag and press Enter: it's kept for the song, on all its saves";
                     key: SongsData.tag-key.key;
@@ -1124,8 +1326,10 @@ component SongPanel inherits Panel {
                         }
                     }
                     accepted(text) => {
-                        SongsData.give("add-tag", text);
-                        self.text = "";
+                        // Refused (too long): the words stay, to be made shorter.
+                        if (SongsData.give("add-tag", text)) {
+                            self.text = "";
+                        }
                     }
                 }
             }
@@ -1216,7 +1420,7 @@ component SongPanel inherits Panel {
             if SongsData.song-sounds.length > 0: SoundCard {
                 vertical-stretch: 0;
             }
-            TodoCard {
+            todo := TodoCard {
                 vertical-stretch: 0;
                 box-keys <=> root.todo-keys;
             }
@@ -1318,6 +1522,7 @@ component SongPanel inherits Panel {
                     }
                     ArrangementPreview {
                         vertical-stretch: 1;
+                        key-plays: SongsData.song-sounds.length == 0;
                     }
                     if SongsData.runs.length > 1: Caps {
                         text: "RUNS";
@@ -1631,8 +1836,9 @@ export component SongsPage inherits Rectangle {
             text <=> SongsData.search;
             edited(t) => { SongsData.search-edited(t); }
             key(k) => {
-                // Down goes on into the list, as on Sounds and MIDI, when it has a song to go to.
-                if (k == Key.DownArrow && SongsData.shown > 0) {
+                // Down goes on into the list, as on Sounds and MIDI, when it has a song to go to (not under Next up or
+                // the board, where the list isn't on show).
+                if (k == Key.DownArrow && SongsData.shown > 0 && !SongsData.next-up && !SongsData.board) {
                     keys.focus();
                     SongsData.step(1);
                     return true;
@@ -1655,6 +1861,11 @@ export component SongsPage inherits Rectangle {
                 // so wide the panel gets under 480 px, but always as wide as its usual width.
                 property <length> list-third: clamp((self.width - 16px) / 3, 380px, Fit.narrow-max);
                 property <length> list-most: max(self.list-third, self.width - 16px - 480px);
+                // The panel's width over the board: two fifths of the room until its edge is dragged; at the most what
+                // it has beside the list.
+                property <length> board-card-most: self.width - keys.width - 16px;
+                property <length> board-card: min(self.board-card-most,
+                    Widths.songs-board-card > 0 ? Widths.songs-board-card : max(480px, self.width * 0.4));
                 // Up and Down step through the list once it has the keys (a line clicked, or Down from the search box).
                 // Esc goes on to the window, whose one step back (app.escape) clears the search, then puts the panel away.
                 keys := FocusScope {
@@ -1668,7 +1879,7 @@ export component SongsPage inherits Rectangle {
                         ? clamp(Widths.songs-list, Widths.least("songs.list"), area.list-most)
                         : area.list-third;
                     key-pressed(event) => {
-                        // Not under Next up: the list it would step through isn't on show.
+                        // Not under Next up or the board: the list it would step through isn't on show.
                         if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta || SongsData.next-up
                             || SongsData.board) {
                             return reject;
@@ -1694,6 +1905,8 @@ export component SongsPage inherits Rectangle {
                         if SongsData.message != "": EmptyState {
                             title: SongsData.message;
                             text: SongsData.message-text;
+                            action: SongsData.can-add ? "Add folders\u{2026}" : "";
+                            act => { SettingsData.open-folders(); }
                         }
                         if SongsData.message == "": HorizontalLayout {
                             ListBox {
@@ -1827,10 +2040,10 @@ export component SongsPage inherits Rectangle {
                                                                 font-weight: 500;
                                                             }
                                                             if line.favourite: Heart { y: (parent.height - self.height) / 2; }
-                                                            // A bounce to play: a click plays its newest on the player
-                                                            // bar (or pauses it), without picking the line. Lit in the
-                                                            // accent while it's what plays. It hangs in a box as wide
-                                                            // as its sign and with no height of its own, so the line
+                                                            // A bounce to play: a click plays the first on its card on
+                                                            // the player bar (or pauses it), the line not picked. Lit
+                                                            // in the accent while it's what plays. It hangs in a box as
+                                                            // wide as its sign and with no height of its own, so the line
                                                             // keeps the room and height it had with the plain sign
                                                             // (nothing moves, the name isn't cut any shorter); its
                                                             // click area reaches a little past the box.
@@ -1844,7 +2057,7 @@ export component SongsPage inherits Rectangle {
                                                                     // As big as the to-do sign beside it.
                                                                     sign-size: 13px;
                                                                     tint: on ? Theme.accent : Theme.muted;
-                                                                    tip: on ? "Pause this song's bounce" : "Play this song's newest bounce on the player bar";
+                                                                    tip: on ? "Pause this song's bounce" : "Play this song's bounce on the player bar";
                                                                     clicked => { SongsData.play-row(line.row); }
                                                                 }
                                                             }
@@ -1995,6 +2208,7 @@ export component SongsPage inherits Rectangle {
                             VerticalLayout {
                                 NextUpList {
                                     vertical-stretch: 1;
+                                    picked => { keys.focus(); }
                                 }
                             }
                         }
@@ -2006,12 +2220,12 @@ export component SongsPage inherits Rectangle {
                     y: 0;
                     width: parent.width;
                     height: parent.height;
+                    covered: root.card-shown ? area.board-card : 0px;
+                    picked => { keys.focus(); }
                 }
                 if root.card-shown: SongPanel {
                     // Over the board, at the right: narrower there, so most of the board stays in sight.
-                    x: SongsData.board && SongsData.message == ""
-                        ? parent.width - min(parent.width - keys.width - 16px, max(480px, parent.width * 0.4))
-                        : keys.width + 16px;
+                    x: SongsData.board && SongsData.message == "" ? parent.width - area.board-card : keys.width + 16px;
                     drop-shadow-blur: SongsData.board ? 24px : 0px;
                     drop-shadow-color: Theme.shadow;
                     y: 0;
@@ -2040,6 +2254,18 @@ export component SongsPage inherits Rectangle {
                     now: keys.width;
                     most: max(self.least, min(Widths.most("songs.list"), area.list-most));
                     resizing(w) => { Widths.songs-list = w; }
+                }
+                // Over the board, the panel's own left edge.
+                if root.card-shown && SongsData.board && SongsData.message == "": Seam {
+                    x: parent.width - area.board-card - self.width;
+                    width: 12px;
+                    height: parent.height;
+                    part: "songs.board-card";
+                    grows: -1;
+                    now: area.board-card;
+                    least: min(Widths.least("songs.board-card"), area.board-card-most);
+                    most: min(Widths.most("songs.board-card"), area.board-card-most);
+                    resizing(w) => { Widths.songs-board-card = w; }
                 }
                 // A song line's right-click menu: the panel's buttons, each with its key (rule 15; review X3-24).
                 song-menu := RightClickMenu {

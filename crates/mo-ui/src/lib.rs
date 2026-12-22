@@ -127,7 +127,8 @@ pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> R
     app.on_key(move |text, ctrl, shift, alt, meta, repeat| {
         key_pressed(&weak, &key_feed, &key_name(&text, ctrl, shift, alt, meta), repeat)
     });
-    // The same keys from a search box, for the ones it would only use to move its cursor (Ctrl+Up and Ctrl+Down).
+    // The same keys from a text box, for the ones it would only use to move its cursor (Ctrl+Up and Ctrl+Down from a
+    // page's search, Ctrl+PageUp and Ctrl+PageDown from any).
     let weak = app.as_weak();
     let key_feed = feed.clone();
     app.global::<AppKeys>().on_key(move |text, ctrl, shift, alt, meta, repeat| {
@@ -156,8 +157,11 @@ pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> R
 /// so an unused key goes on.
 fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> bool {
     let _doing = watchdog::doing("a key");
+    // Ctrl+K is open over the page.
+    let finder_open = weak.upgrade().is_some_and(|app| app.global::<FinderData>().get_open());
     // Settings › Shortcuts listening for a new key: this press is the key, not a shortcut.
     if settings::listening()
+        && !finder_open
         && let Some(app) = weak.upgrade()
     {
         return repeat || settings::key_pressed(&app, key);
@@ -171,6 +175,20 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
             }
             true
         });
+    }
+    // A key Ctrl+K doesn't use itself must not work on the page behind it, out of sight: only its own key, full screen
+    // and the keys that go to a page (its own lines show them; going there closes it) go on, and Esc closes it.
+    if finder_open {
+        return match shortcuts.action_for(key) {
+            Some(id) if matches!(id, "app.jump" | "app.fullScreen") || goes_to_a_page(id) => {
+                repeat || run(id, weak, feed, false)
+            }
+            Some("app.escape") => weak.upgrade().is_some_and(|app| {
+                finder::close(&app);
+                true
+            }),
+            _ => false,
+        };
     }
     // A page's own key beats an app-wide one, when there's something for it to do; otherwise the key goes on.
     if let Some(app) = weak.upgrade()
@@ -228,6 +246,11 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
         return is_built(id);
     }
     run(id, weak, feed, repeat)
+}
+
+/// Whether the action `id` only goes to a page of the rail: by name, or the one above or below.
+fn goes_to_a_page(id: &str) -> bool {
+    matches!(id, "app.prevPage" | "app.nextPage") || Place::ALL.iter().any(|p| p.shortcut_id() == id)
 }
 
 /// Ctrl+K: the pages, Settings tabs and actions to jump to, and how to open them. Songs, sounds, presets, MIDI parts
@@ -366,8 +389,8 @@ fn show_places(app: &AppWindow, shortcuts: &Shortcuts) {
     app.global::<FinderData>().set_daw_key(mo_app::shortcuts::shown("Ctrl+Enter").into());
 }
 
-/// The Songs and Backup pages' buttons' tooltips, and the MIDI page's Read MIDI again's key: what each does and its
-/// key, from the one shortcut list (rule 15).
+/// The Songs and Backup pages' buttons' tooltips (and Backup's menus), and the MIDI page's Read MIDI again's key: what
+/// each does and its key, from the one shortcut list (rule 15).
 fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     let action = |id: &str| ActionKey { what: what_of(id).into(), key: shortcuts.shown_key(id).into() };
     let data = app.global::<SongsData>();
@@ -377,9 +400,7 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     data.set_copy_key(action("projects.copyPath"));
     data.set_favourite_key(action("projects.favourite"));
     data.set_tag_key(action("projects.tag"));
-    let backup = app.global::<BackupData>();
-    backup.set_run_key(action("backup.now"));
-    backup.set_stop_key(action("backup.stop"));
+    backup::show_keys(app, shortcuts);
     app.global::<MidiData>().set_read_again_key(shortcuts.shown_key("midi.readAgain").into());
     app.global::<AppKeys>().set_list_top_key(shortcuts.shown_key("app.listTop").into());
 }
@@ -403,6 +424,9 @@ pub(crate) fn go_to(app: &AppWindow, index: i32) {
     if Place::from_index(before).is_some_and(presets_page) && !presets_page(place) {
         presets::left(app);
     }
+    if before == Place::Sounds.index() && place != Place::Sounds {
+        sounds::keys_gone(app);
+    }
     // The section first, so the page never shows the other place's list for a frame.
     match place {
         Place::Presets => presets::show_section(app, mo_app::presets::Section::Sounds),
@@ -422,7 +446,7 @@ pub(crate) fn go_to(app: &AppWindow, index: i32) {
         sounds::came_on_show(app);
     }
     if place == Place::Backup {
-        backup::shown();
+        backup::shown(app);
     }
     if place == Place::Plugins {
         plugins::shown(app);
@@ -578,11 +602,12 @@ fn coming(place: Place) -> &'static str {
 }
 
 /// The places with a list, which Home takes back to its top.
-const LISTED: [Place; 6] = [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins];
+const LISTED: [Place; 7] =
+    [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins, Place::Backup];
 
 /// The places with a search box, which Ctrl+F puts the keys in. Settings has one on its Shortcuts tab only
 /// ([`settings::on_shortcuts`]).
-const SEARCHED: [Place; 6] = [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins];
+const SEARCHED: [Place; 7] = LISTED;
 
 /// Whether the page on show has its search box in sight, for Ctrl+F.
 fn searched_here() -> bool {
@@ -612,7 +637,7 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         // Where everything the app removes goes first, from any page.
         "app.recycleBin" => files::open_recycle_bin(feed),
         // Space plays the picked sound on the Sounds page, loops the picked part on the MIDI page, auditions the
-        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's newest bounce on Songs (review SZ-3),
+        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's bounce on Songs (review SZ-3),
         // or its MIDI from the arrangement when it has no bounce (and stops the arrangement while that plays);
         // elsewhere it's left for the page (a button, a text box).
         "app.play" => {
@@ -626,19 +651,28 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
                 || (songs && arrangement_play::toggle_play(&app));
         }
         // Ctrl+F: the keys go to the page's search box, its words picked (review X3-22). The page on show sees the
-        // count change; a page without a search box lets the key go on. Not while Ctrl+K or the F12 note is open, as
-        // the keys would go to a box under it; the key sheet closes first, so the search is in sight.
+        // count change; a page without a search box lets the key go on. Not while the F12 note is open, as the keys
+        // would go to a box under it (Ctrl+K lets no such key through: `key_pressed`); the key sheet closes first, so
+        // the search is in sight.
         "app.search" => {
-            if app.global::<FinderData>().get_open() || app.get_note_open() || !searched_here() {
+            if app.get_note_open() || !searched_here() {
                 return false;
             }
             app.set_sheet_open(false);
+            // Backup's searches its songs: they come on show with it.
+            if place() == Some(Place::Backup) {
+                backup::to_search(&app);
+            }
             let keys = app.global::<AppKeys>();
             keys.set_search(keys.get_search().wrapping_add(1));
         }
         // Esc: one step back, in the same order on every page (review X3-12), and first what plays stops, whichever
         // page started it.
         "app.escape" => {
+            // A card held on the Songs board first: it's what the hand is on.
+            if place() == Some(Place::Songs) && songs::stop_carrying(&app) {
+                return true;
+            }
             if stop_what_plays(&app) {
                 return true;
             }
@@ -649,18 +683,16 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
                 Some(Place::Midi) => midi::escape(&app),
                 Some(Place::Plugins) => plugins::escape(&app),
                 Some(Place::Space) => space::escape(&app),
+                Some(Place::Backup) => backup::escape(&app),
                 Some(Place::Settings) => settings::escape(&app),
-                _ => false,
+                None => false,
             };
         }
         // Home: the list on show back to its top, as the button over its corner does (Solomon's F12 note of 11
         // Nov). The list on show sees the count change. Off the places with lists the key goes on, and so it does
-        // while Ctrl+K or the F12 note is open over the page.
+        // while the F12 note is open over the page.
         "app.listTop" => {
-            if app.global::<FinderData>().get_open()
-                || app.get_note_open()
-                || !place().is_some_and(|p| LISTED.contains(&p))
-            {
+            if app.get_note_open() || !place().is_some_and(|p| LISTED.contains(&p)) {
                 return false;
             }
             let keys = app.global::<AppKeys>();
@@ -700,6 +732,7 @@ fn step_list(app: &AppWindow, by: i32, held: bool) -> bool {
         Some(Place::Sounds) => app.global::<SoundsData>().invoke_step(by * 2, held),
         Some(Place::Midi) => app.global::<MidiData>().invoke_step(by),
         Some(Place::Plugins) => app.global::<PluginsData>().invoke_step(by),
+        Some(Place::Backup) => return backup::step(app, by),
         Some(Place::Presets | Place::Curves) => {
             let data = app.global::<PresetsData>();
             if data.get_section() == 0 {

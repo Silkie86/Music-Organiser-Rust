@@ -28,6 +28,7 @@ clack-extensions = { version = "0.2", features = [
     "preset-discovery",
     "raw-window-handle_06",
     "remote-controls",
+    "render",
     "state",
     "track-info",
 ] }
@@ -105,6 +106,7 @@ clack-extensions = { version = "0.2", features = [
     "params",
     "preset-discovery",
     "remote-controls",
+    "render",
     "state",
 ] }
 # The MIDI tab's test makes a small MIDI index of made-up files, as the app's indexer does.

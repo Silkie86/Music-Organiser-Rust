@@ -20,8 +20,8 @@ pub struct Part {
     /// Its name in the setting: `<page>.<part>`.
     pub name: &'static str,
     /// Its width until you drag it, and again after a double-click on its edge. 0 where the page works it out (the
-    /// Songs list, a third of the room; a song's track names, by the view's width): then the page is given 0, and its
-    /// own width is used.
+    /// Songs list, a third of the room; the song's panel over the board; a song's track names, by the view's width):
+    /// then the page is given 0, and its own width is used.
     pub usual: f32,
     /// The least and the most it may be: enough for what it shows, and not so much the rest of the page goes.
     pub least: f32,
@@ -53,6 +53,7 @@ pub const PARTS: &[Part] = &[
     part("midi.card", 420.0, 320.0, 2400.0),
     part("plugins.card", 420.0, 320.0, 2400.0),
     part("space.card", 380.0, 320.0, 2400.0),
+    part("backup.card", 336.0, 300.0, 2400.0),
     // The filter column on the left of a page's list.
     part("sounds.filters", 208.0, 160.0, 360.0),
     part("presets.filters", 208.0, 160.0, 360.0),
@@ -65,6 +66,8 @@ pub const PARTS: &[Part] = &[
     part("sounds.edit", 320.0, 240.0, 900.0),
     // The Songs list beside the song's panel. Its usual width is none: the page gives it a third of the room then.
     part("songs.list", 0.0, 320.0, 1200.0),
+    // The song's panel over the board. None usual: the page gives it two fifths of the room then.
+    part("songs.board-card", 0.0, 400.0, 2400.0),
     // The Curves list beside the curve editor. None usual: the page gives it about a fifth of the room then.
     part("curves.list", 0.0, 220.0, 720.0),
     // The track names in a song's arrangement: usual 118 or 172 by the view's width, worked out by the view.
@@ -90,10 +93,13 @@ pub const PARTS: &[Part] = &[
     part("songs.status", 150.0, 70.0, 320.0),
     part("songs.saved", 90.0, 90.0, 220.0),
     part("songs.time", 40.0, 36.0, 140.0),
-    // The Backup page's song list: its height, dragged by its bottom edge, and its columns.
-    part("backup.songs", 320.0, 160.0, 1200.0),
-    part("backup.saved", 90.0, 70.0, 220.0),
-    part("backup.size", 72.0, 48.0, 180.0),
+    // The Backup page's folders: what's new in each, and how much of it goes.
+    part("backup.new", 164.0, 84.0, 320.0),
+    part("backup.goes", 74.0, 60.0, 180.0),
+    // Its songs.
+    part("backup.saved", 132.0, 70.0, 220.0),
+    part("backup.size", 76.0, 48.0, 180.0),
+    part("backup.state", 104.0, 92.0, 220.0),
 ];
 
 /// The file in the data folder where the CLAP plugin keeps its parts' widths (`mo-plugin`'s `widths`), written whole
@@ -188,7 +194,7 @@ mod tests {
         for (i, p) in all.iter().enumerate() {
             // A usual width of 0 only where the page works one out (the Songs list's third of the room): anywhere else
             // the part would be given no width at all.
-            let worked_out = p.name == "songs.list" || p.name == "curves.list" || p.name == "songs.tracks";
+            let worked_out = ["songs.list", "songs.board-card", "curves.list", "songs.tracks"].contains(&p.name);
             assert!(if worked_out { p.usual == 0.0 } else { p.least <= p.usual && p.usual <= p.most }, "{}", p.name);
             assert!(p.least <= p.most, "{}", p.name);
             assert!(p.name.contains('.') && !p.name.contains(['=', ';']), "{}", p.name);
@@ -215,7 +221,7 @@ mod tests {
     fn a_card_dragged_to_its_usual_width_is_kept() {
         let mut w = Widths::default();
         let cards: Vec<&str> = PARTS.iter().filter(|p| p.is_card()).map(|p| p.name).collect();
-        assert_eq!(cards, ["sounds.card", "presets.card", "midi.card", "plugins.card", "space.card"]);
+        assert_eq!(cards, ["sounds.card", "presets.card", "midi.card", "plugins.card", "space.card", "backup.card"]);
         assert!(PLUGIN_PARTS.iter().all(|p| !p.is_card()));
         assert_eq!(w.width("sounds.card"), 0.0);
         assert_eq!(w.set("sounds.card", 400.2), 400.0);

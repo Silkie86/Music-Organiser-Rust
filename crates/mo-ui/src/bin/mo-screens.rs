@@ -121,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // Every part at its usual width: the made-up settings keep none.
     mo_ui::widths::connect(&app);
+    // `mo-screens <folder> backup`: only the Backup page's pictures, at twice the size, for looking at it closely.
+    if std::env::args().nth(2).as_deref() == Some("backup") {
+        return backup_shots(&app, &window, &out, 2);
+    }
     // The Space page, from made-up drives: it only reads the real ones when it's shown in the app.
     mo_ui::space::connect(&app, out.join("no library.db"), feed.clone());
     mo_ui::space::show_sample(&app, sample_space(), "");
@@ -141,6 +145,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shots.push(("midi-playing.png".into(), capture(&window)));
     app.global::<mo_ui::MidiData>().set_playing(false);
     midi_right_click_while_playing(&app)?;
+    // A part's right-click menu, as wide as its longest line (Play in FL Studio, with its key).
+    let before = capture(&window);
+    right_click(&window, 600.0, 210.0);
+    let menu = capture(&window);
+    if before == menu {
+        return Err("midi-menu.png: the right click on the first part opened nothing; has the list moved?".into());
+    }
+    shots.push(("midi-menu.png".into(), menu));
+    click(&window, 600.0, 20.0);
+    hover(&window, -1.0, -1.0);
     // Playing through the track selected in Bitwig.
     mo_ui::midi::run_action(&app, "midi.playBitwig");
     app.global::<mo_ui::MidiData>().set_daw_note("Playing through \u{201c}Bass\u{201d} in Bitwig.".into());
@@ -397,54 +411,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The first part picked again, as the pictures that follow have the page.
     mo_ui::midi::pick_row(&app, 0);
 
-    // The Backup page, filled with made-up folders.
-    app.set_place(Place::Backup.index() as i32);
-    mo_ui::backup::show_lines(&app, mo_ui::backup::sample_lines());
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(false));
-    mo_ui::backup::show_songs(&app, &mo_ui::backup::sample_songs(), &mo_app::backup::SongView::default());
-    shots.push(("backup.png".into(), capture(&window)));
-    // The song list, under the folders: the page turned down to it.
-    capture(&window);
-    scroll(&window, 400.0, 500.0, -PAGE_DOWN);
-    shots.push(("backup-songs.png".into(), capture(&window)));
-    scroll(&window, 400.0, 500.0, PAGE_DOWN);
-    // The Remove older versions menu, opened.
-    let before = capture(&window);
-    // The card's words above the button take two lines or three, as the made-up backups' first date (a year ago
-    // today) is shorter or longer: the button is at one of the two heights.
-    let mut after = before.clone();
-    for y in REMOVE_OLDER_BUTTON.1 {
-        click(&window, REMOVE_OLDER_BUTTON.0, y);
-        after = capture(&window);
-        if before != after {
-            break;
-        }
-    }
-    if before == after {
-        return Err("backup-older-menu.png: the menu didn't open; has the Remove older versions button moved?".into());
-    }
-    shots.push(("backup-older-menu.png".into(), after));
-    // A click beside the menu closes it. Then the question asked before any go, the page turned down to show it.
-    click(&window, 600.0, 20.0);
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(true));
-    // Drawn twice first, so the page is laid out with the question's wrapped lines before it's turned down.
-    capture(&window);
-    capture(&window);
-    scroll(&window, 700.0, 500.0, -PAGE_DOWN);
-    shots.push(("backup-remove-older.png".into(), capture(&window)));
-    scroll(&window, 700.0, 500.0, PAGE_DOWN);
-    // The warning about files gone from your folders, folded to its line, then opened.
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(false));
-    mo_ui::backup::show_gone(&app, &mo_ui::backup::sample_gone());
-    capture(&window);
-    shots.push(("backup-gone.png".into(), capture(&window)));
-    app.global::<mo_ui::BackupData>().set_gone_open(true);
-    capture(&window);
-    shots.push(("backup-gone-open.png".into(), capture(&window)));
-    app.global::<mo_ui::BackupData>().set_gone_open(false);
-    mo_ui::backup::show_gone(&app, &mo_app::backup_gone::Warning::default());
-    // The mouse moved away: left where Backup's clicks put it, the tip of what's under it stays up over the next page.
-    hover(&window, -1.0, -1.0);
+    // The Backup page, in each of its states.
+    backup_shots(&app, &window, &out, 1)?;
     // The Plugins page, from made-up songs: a plugin picked, on each of its card's tabs.
     mo_ui::plugins::connect(&app, out.join("no library.db"), feed.clone(), &Shortcuts::default());
     app.set_place(Place::Plugins.index() as i32);
@@ -726,7 +694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     songs.invoke_clear();
     // A song line's right-click menu (Night Drive, an FL Studio song): the panel's buttons with their keys (X3-24).
     let before = capture(&window);
-    right_click(&window, 400.0, 290.0);
+    right_click(&window, 560.0, 230.0);
     let menu = capture(&window);
     if before == menu {
         return Err("songs-menu.png: the right click on Night Drive opened nothing; has the list moved?".into());
@@ -928,7 +896,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bar.set_place(0.32);
     bar.set_time("1:12 / 3:42".into());
     shots.push(("songs-sound.png".into(), capture(&window)));
-    // Copper Lines' newest bounce playing, started from its line's speaker (the review of 26 Nov, SZ-3): that speaker
+    // Copper Lines' bounce playing, started from its line's speaker (the review of 26 Nov, SZ-3): that speaker
     // is lit (and its line on the card), Slow Orbit's is not. Shown as playing only: nothing is played here.
     bar.set_playing(true);
     shots.push(("songs-row-playing.png".into(), capture(&window)));
@@ -1024,6 +992,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", path.display());
     }
     app.set_note_open(false);
+    note_checks(&app, &window, &out)?;
+    songs_boxes_and_board(&app, &window, &out)?;
     // After the shots: it leaves a line picked on each of those pages.
     opened_in_sight(&app, &window)?;
     lists_keep_their_place(&app, &window)?;
@@ -1596,6 +1566,163 @@ fn keys_come_back_checks(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow)
     if wrong.is_empty() { Ok(()) } else { Err(format!("keys: {}", wrong.join("; "))) }
 }
 
+/// The F12 note (the 22 Dec review's ZU#0 and ZU#1): a note longer than its box scrolls with what's typed, so the
+/// last words are in sight (note-long.png); and opened over Ctrl+K, which closes, it has the keys. As the app opens it,
+/// but without its files: the real one would show the draft kept on this computer.
+fn note_checks(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    start_on_songs(app);
+    press(app, "k", true);
+    capture(window);
+    app.set_note_text("".into());
+    mo_ui::finder::close(app);
+    app.set_note_open(true);
+    capture(window);
+    for line in 1..=12 {
+        type_in(app, window, &format!("Line {line}"));
+    }
+    let typed = app.get_note_text();
+    let before = capture(window);
+    for c in "The last words".chars() {
+        press(app, c.to_string(), false);
+    }
+    let after = capture(window);
+    let path = out.join("note-long.png");
+    image::save_buffer(&path, &after, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+    println!("{}", path.display());
+    app.set_note_open(false);
+    app.set_note_text("".into());
+    capture(window);
+    if !typed.starts_with("Line 1\nLine 2\n") {
+        return Err(format!("note: over Ctrl+K it didn't get the keys: {typed:?}").into());
+    }
+    // Wider than the cursor, which blinks.
+    if changed_box(&before, &after).is_none_or(|(_, _, width, _)| width < 40) {
+        return Err("note: the thirteenth line typed isn't in sight".into());
+    }
+    Ok(())
+}
+
+/// The Songs card's to-do box keeps the keys as the to-dos added push it down the card in a short window, as the
+/// Sounds card's tag box does (the 22 Dec review's ZE#2), and a tag longer than its box slides along with the cursor
+/// (songs-long-tag.png, ZU#6); an arrow on the board says what it moved (songs-board-moved.png) and Undo puts it back
+/// (BG-8); the empty page's button goes to Settings, Folders (songs-empty.png, ZX#12); and a theme's tooltip shows
+/// there (tip-theme.png, MM-1).
+fn songs_boxes_and_board(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let songs = app.global::<mo_ui::SongsData>();
+    let saved = |name: &str, pixels: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+        let path = out.join(name);
+        image::save_buffer(&path, pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    start_on_songs(app);
+    songs.invoke_clear();
+    // Two more letters at the end of words too long for the box move all of them along; Home brings their start back.
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    capture(window);
+    press(app, "t", true);
+    let typed = |words: &str| {
+        for c in words.chars() {
+            press(app, c.to_string(), false);
+        }
+        capture(window)
+    };
+    let long = typed("for the long drive home with the windows do");
+    let longer = typed("wn");
+    saved("songs-long-tag.png", &longer)?;
+    let slid = changed_box(&long, &longer);
+    let end = {
+        press(app, slint::platform::Key::Home, false);
+        changed_box(&longer, &capture(window))
+    };
+    songs.set_tag_typed("".into());
+    for moved in [slid, end] {
+        if moved.is_none_or(|(_, _, width, _)| !(100..170).contains(&width)) {
+            return Err(format!("tag box: long words didn't slide inside it: {slid:?}, then with Home {end:?}").into());
+        }
+    }
+    window.set_size(PhysicalSize::new(WIDTH, SHORT));
+    capture(window);
+    capture(window);
+    let (x, y) = TODO_BOX;
+    click(window, x, y);
+    capture(window);
+    let had = songs.get_song_todos().row_count();
+    for n in 1..=12 {
+        type_in(app, window, &format!("Another thing to do {n}"));
+    }
+    let added = songs.get_song_todos().row_count() - had;
+    press(app, slint::platform::Key::Escape, false);
+    capture(window);
+    let closed = !mo_ui::songs::has_pick();
+    let worked = keys_work(app, window, "once Esc closed the song's card from its to-do box");
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    capture(window);
+    if added != 12 {
+        return Err(format!("to-do box: 12 to-dos typed after a click at {x}, {y} added {added}").into());
+    }
+    if !closed {
+        return Err("to-do box: Esc in it, empty, didn't close the song's card".into());
+    }
+    worked?;
+
+    songs.set_board(true);
+    capture(window);
+    let count = |at: usize| songs.get_board_columns().row_data(at).map(|c| c.count.to_string()).unwrap_or_default();
+    let was = (count(0), count(3));
+    let night = mo_ui::songs::sample_row("Night Drive").and_then(|r| i32::try_from(r).ok()).unwrap_or(-1);
+    songs.invoke_board_take(night, "Mixing".into());
+    saved("songs-board-moved.png", &capture(window))?;
+    let (moved, said) = ((count(0), count(3)), songs.get_board_moved().to_string());
+    songs.invoke_board_undo();
+    capture(window);
+    let back = (count(0), count(3));
+    songs.set_board(false);
+    capture(window);
+    if moved == was || back != was || said != "Night Drive moved to Mixing" || !songs.get_board_moved().is_empty() {
+        return Err(
+            format!("board: Idea and Mixing held {was:?}, then {moved:?} ({said:?}), and after Undo {back:?}").into()
+        );
+    }
+
+    songs.set_message("No songs in the library yet".into());
+    songs.set_message_text("Add the folders your projects are in on Settings \u{203a} Folders.".into());
+    songs.set_can_add(true);
+    let empty = capture(window);
+    songs.set_message("".into());
+    songs.set_message_text("".into());
+    songs.set_can_add(false);
+    saved("songs-empty.png", &empty)?;
+    let settings = app.global::<mo_ui::SettingsData>();
+    settings.invoke_open_folders();
+    capture(window);
+    let tab = settings.get_tab();
+    if app.get_place() != Place::Settings.index() as i32 || tab != mo_app::settings::Tab::Folders.index() as i32 {
+        return Err(format!("empty page: Add folders\u{2026} went to place {}, tab {tab}", app.get_place()).into());
+    }
+    settings.invoke_tab_picked(mo_app::settings::Tab::General.index() as i32);
+    capture(window);
+    hover(window, 490.0, 260.0);
+    let before = capture_after(window, Duration::from_millis(150));
+    let tip = capture_after(window, Duration::from_millis(750));
+    hover(window, -1.0, -1.0);
+    saved("tip-theme.png", &tip)?;
+    if changed_box(&before, &tip).is_none_or(|(_, _, width, _)| width < 60) {
+        return Err("tip-theme.png: no tooltip came up on the Studio theme".into());
+    }
+    start_on_songs(app);
+    capture(window);
+    Ok(())
+}
+
 /// Whether F1 opens the key sheet now, or what went wrong `after` what.
 fn keys_work(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow, after: &str) -> Result<(), String> {
     if f1_works(app, window) { Ok(()) } else { Err(format!("{after}, F1 did nothing: no part had the keys")) }
@@ -1735,6 +1862,23 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
         wrong.push(format!("Esc on Shortcuts left its search's words {:?}", searched()));
         empty_search();
     }
+    // "No key" under the mouse, which shows only with the mouse on its line, stays there and takes the click (it
+    // blinked, and half its clicks did nothing: the 22 Dec review's RC#0).
+    let keyless = || settings.get_key_lines().iter().filter(|l| l.key == "None").map(|l| l.id).collect::<Vec<_>>();
+    let before = keyless();
+    let (x, y) = KEY_LINE_NO_KEY;
+    for _ in 0..3 {
+        hover(window, x, y);
+        capture(window);
+    }
+    click(window, x, y);
+    capture(window);
+    hover(window, -1.0, -1.0);
+    match keyless().into_iter().find(|id| !before.contains(id)) {
+        Some(id) => settings.invoke_default_key(id),
+        None => wrong.push(format!("a click on No key at {x}, {y} on Shortcuts took no key away")),
+    }
+    capture(window);
     // Words typed in the search, then the General tab: the box goes with its tab.
     if found {
         press(app, "f", true);
@@ -1755,6 +1899,244 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }
+
+/// The Backup page from made-up data, in each of its states, its pictures saved `scale` times the size (nothing on them
+/// moves, they're only sharper).
+fn backup_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mo_app::backup::There;
+    use mo_ui::backup::{self as page, Sample};
+    let data = app.global::<mo_ui::BackupData>();
+    let sized = |(across, down): (u32, u32)| {
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+        window.set_size(PhysicalSize::new(across * scale, down * scale));
+    };
+    let shot = |(across, down): (u32, u32)| {
+        let size = (across * scale, down * scale);
+        // Once to lay the lists out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        capture_sized(window, size, Duration::from_millis(400))
+    };
+    let save = |name: &str, (across, down): (u32, u32)| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let pixels = shot((across, down));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, across * scale, down * scale, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(pixels)
+    };
+    const USUAL: (u32, u32) = (WIDTH, HEIGHT);
+    let state = |of: Sample| {
+        let (settings, overview) = page::sample(of);
+        page::show_overview(app, &overview, &settings, None, false);
+        page::show_choices(app, &settings);
+        page::show_older(
+            app,
+            match of {
+                Sample::Away => page::sample_no_older(Some((r"J:\Backup", There::NoDrive))),
+                Sample::FolderGone => page::sample_no_older(Some((r"J:\Backup", There::NoFolder))),
+                Sample::First => page::sample_no_older(None),
+                Sample::Running => page::OlderCard { ready: false, ..page::sample_older(false) },
+                _ => page::sample_older(false),
+            },
+        );
+    };
+    sized(USUAL);
+    show_place(app, Place::Backup);
+    data.set_songs_picked(0);
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), mo_app::backup::State::New);
+    page::show_song_card(app, &page::sample_song(false));
+    page::show_files(app, &page::sample_files());
+
+    // The four pictures of the mock-up: at rest, what goes by song with a song picked, a backup going, and its drive
+    // not plugged in; then no room on it.
+    state(Sample::AtRest);
+    save("backup.png", USUAL)?;
+    data.set_view(1);
+    data.set_side(1);
+    save("backup-songs.png", USUAL)?;
+    // The song being got back, and back.
+    let getting = Some((0.38, "18.3 of 48.2 MB".to_owned()));
+    page::show_song_card(app, &page::SongPanel { getting, ..page::sample_song(false) });
+    save("backup-song-getting-back.png", USUAL)?;
+    page::show_song_card(app, &page::sample_song(true));
+    save("backup-song-got-back.png", USUAL)?;
+    // Songs that are only on the backup among them, one picked; only those, with the mouse resting on one's words; and
+    // a name that isn't in the folders, with the backup not there to look in.
+    let new = mo_app::backup::State::New;
+    page::show_songs(app, &page::sample_songs_held(), &sample_song_view(), new);
+    data.set_songs_picked(3);
+    page::show_song_card(app, &page::sample_song_held());
+    save("backup-songs-gone.png", USUAL)?;
+    let mut gone = page::sample_songs_held();
+    gone.rows.retain(|r| r.held.is_some_and(|why| why != mo_app::backup::NotGoing::FolderOff));
+    let only_gone = mo_app::backup::SongView { only_gone: true, ..sample_song_view() };
+    page::show_songs(app, &gone, &only_gone, new);
+    data.set_songs_picked(-1);
+    data.set_side(0);
+    let before = shot(USUAL);
+    let (x, y) = GONE_SONG;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-songs-only-gone.png", USUAL)? == before {
+        return Err(format!("backup-songs-only-gone.png: nothing at {x}, {y} says why it's there").into());
+    }
+    hover(window, -1.0, -1.0);
+    state(Sample::Away);
+    data.set_songs_search("harbour".into());
+    page::show_songs(app, &page::sample_songs_none(), &sample_song_view(), mo_app::backup::State::NotThere);
+    save("backup-songs-not-found.png", USUAL)?;
+    data.set_songs_search("".into());
+    state(Sample::AtRest);
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), new);
+    data.set_songs_picked(0);
+    page::show_song_card(app, &page::sample_song(false));
+    data.set_view(0);
+    data.set_side(0);
+    state(Sample::Running);
+    // Its line in the rail, as the run itself gives it.
+    let rail =
+        mo_ui::CardInfo { id: 1, title: "Backing up".into(), detail: "1.4 of 2.2 GB".into(), progress: 0.64, state: 0 };
+    let was = app.get_jobs();
+    app.set_jobs(slint::ModelRc::new(slint::VecModel::from(vec![rail])));
+    save("backup-running.png", USUAL)?;
+    app.set_jobs(was);
+    state(Sample::Away);
+    save("backup-not-plugged-in.png", USUAL)?;
+    state(Sample::NoRoom);
+    save("backup-no-room.png", USUAL)?;
+    // Nothing new; nothing new, but not everything goes; and the first time, with no drive and no folders.
+    state(Sample::AllBackedUp);
+    save("backup-all-there.png", USUAL)?;
+    state(Sample::NotAll);
+    save("backup-not-everything.png", USUAL)?;
+    state(Sample::First);
+    save("backup-first-time.png", USUAL)?;
+    // Being looked at again; its folder gone from a drive that's there; samples on a drive that isn't; and a long line
+    // about the last backup, cut short before the buttons.
+    state(Sample::Looking);
+    save("backup-looking.png", USUAL)?;
+    state(Sample::FolderGone);
+    save("backup-folder-gone.png", USUAL)?;
+    // There again, but not looked in yet; new saves while a folder isn't plugged in; and the other format just picked.
+    state(Sample::FolderAgain);
+    save("backup-folder-again.png", USUAL)?;
+    state(Sample::NewAndAway);
+    save("backup-new-and-away.png", USUAL)?;
+    state(Sample::OtherFormat);
+    save("backup-format-switched.png", USUAL)?;
+    state(Sample::SamplesAway);
+    let before = save("backup-samples-away.png", USUAL)?;
+    // One that's gone for good has an × of its own.
+    let (x, y) = FORGET;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-forget.png", USUAL)? == before {
+        return Err(format!("backup-forget.png: no x at {x}, {y} on the folder that isn't plugged in").into());
+    }
+    hover(window, -1.0, -1.0);
+    let (settings, overview) = page::sample(Sample::Trouble);
+    page::show_overview(app, &overview, &settings, None, true);
+    let cut = save("backup-long-line.png", USUAL)?;
+    // All of it on the mouse, which underlines it as it opens a list.
+    let (x, y) = LONG_LINE;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-long-line-tip.png", USUAL)? == cut {
+        return Err(format!("backup-long-line-tip.png: nothing at {x}, {y} shows the whole line").into());
+    }
+    hover(window, -1.0, -1.0);
+
+    // The files behind a count, and the files gone from your folders.
+    state(Sample::AtRest);
+    data.set_side(2);
+    save("backup-files.png", USUAL)?;
+    data.set_side(0);
+    page::show_gone(app, &page::sample_gone());
+    save("backup-gone.png", USUAL)?;
+    data.set_gone_open(true);
+    save("backup-gone-open.png", USUAL)?;
+    data.set_gone_open(false);
+    page::show_gone(app, &mo_app::backup_gone::Warning::default());
+
+    // The Older versions menu, opened, and the question asked before any go.
+    let before = shot(USUAL);
+    let (x, y) = OLDER_REMOVE;
+    click(window, x, y);
+    if save("backup-older-menu.png", USUAL)? == before {
+        return Err(format!("backup-older-menu.png: the click at {x}, {y} opened no menu; has Remove moved?").into());
+    }
+    // A click beside the menu closes it.
+    click(window, 600.0, 20.0);
+    page::show_older(app, page::sample_older(true));
+    save("backup-remove-older.png", USUAL)?;
+    let removing = Some((mo_app::backup_older::removing_line(412, 1_463), 0.28));
+    page::show_older(app, page::OlderCard { ready: false, removing, ..page::sample_older(false) });
+    save("backup-removing-older.png", USUAL)?;
+    page::show_older(app, page::sample_older(false));
+    // The mouse resting on a sign says why it's there.
+    let (x, y) = SAME_DRIVE_LINE;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    save("backup-tip.png", USUAL)?;
+    // Moved away: left there, the tip would stay up over the next page.
+    hover(window, -1.0, -1.0);
+
+    // The narrowest window: one card under the other, and a picked song in the list's place.
+    let narrow = (NARROW, HEIGHT);
+    sized(narrow);
+    save("backup-narrow.png", narrow)?;
+    data.set_view(1);
+    data.set_side(0);
+    save("backup-narrow-songs.png", narrow)?;
+    page::show_songs(app, &page::sample_songs_held(), &sample_song_view(), mo_app::backup::State::New);
+    save("backup-narrow-songs-gone.png", narrow)?;
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), mo_app::backup::State::New);
+    data.set_side(1);
+    save("backup-narrow-song.png", narrow)?;
+    if !data.get_narrow() {
+        return Err("The Backup page doesn't say the window is narrow: Ctrl+F would leave a card over the songs".into());
+    }
+    // Remove older versions on the top card: its question is on the last card, which comes into sight.
+    data.set_view(0);
+    data.set_side(0);
+    state(Sample::NoRoom);
+    let before = shot(narrow);
+    page::show_older(app, page::sample_older(true));
+    if save("backup-narrow-remove-older.png", narrow)? == before {
+        return Err("backup-narrow-remove-older.png: the question asked is out of sight".into());
+    }
+    page::show_older(app, page::sample_older(false));
+    state(Sample::AtRest);
+    data.set_view(1);
+    data.set_side(1);
+    // And Solomon's own.
+    sized(WIDE);
+    save("wide-backup-songs.png", WIDE)?;
+    data.set_view(0);
+    data.set_side(0);
+    save("wide-backup.png", WIDE)?;
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    Ok(())
+}
+
+/// The song list as the page opens on it: the song worked on last first.
+fn sample_song_view() -> mo_app::backup::SongView {
+    mo_app::backup::SongView { order: mo_app::backup::SongOrder::Saved, ..Default::default() }
+}
+
+/// On the Backup page: its Older versions' Remove, and the folder on the backup's own drive.
+const OLDER_REMOVE: (f32, f32) = (1353.0, 661.0);
+const SAME_DRIVE_LINE: (f32, f32) = (330.0, 627.0);
+/// The × on the folder that isn't plugged in, and the words on the line of a song that's only on the backup.
+const FORGET: (f32, f32) = (1030.0, 648.0);
+const GONE_SONG: (f32, f32) = (950.0, 341.0);
+/// And the line about a last backup that couldn't take everything.
+const LONG_LINE: (f32, f32) = (500.0, 164.0);
 
 /// Every place once more in a window as wide as Solomon's screen (3440 x 1369, the size of his F12 notes' pictures),
 /// saved as wide-<place>.png: a page that only looks right at 1440 across stretches its lines' columns a screen
@@ -1964,8 +2346,8 @@ fn rail_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
 /// Keys pressed on the window as on a keyboard, and what they did (the 6 Nov review's X3-12 and X3-22, and the code
 /// review on them): the keys still work after Ctrl+F and a page change, Esc closes the key sheet before the page under
 /// it sees the key (and Ctrl+K over the sheet first), Esc stops what plays on another page, a held Esc takes one step,
-/// and Ctrl+F leaves Ctrl+K open. Each check starts on Songs with the keys on the window, so one going wrong doesn't
-/// hide another.
+/// Ctrl+F leaves Ctrl+K open, and a page's key goes there from it. Each check starts on Songs with the keys on the
+/// window, so one going wrong doesn't hide another.
 fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     use slint::platform::Key;
     let songs = app.global::<mo_ui::SongsData>();
@@ -1985,6 +2367,15 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     press(app, "1", true);
     if app.get_place() != Place::Songs.index() as i32 {
         return Err("keys: after Ctrl+F and Ctrl+2, Ctrl+1 didn't go back to Songs".into());
+    }
+    // The places above and below on the rail, from a search box too, which would take these keys to move its cursor.
+    for (key, from, to) in [(Key::PageDown, Place::Songs, Place::Sounds), (Key::PageUp, Place::Sounds, Place::Songs)] {
+        start_on(app, from);
+        press(app, "f", true);
+        press(app, key, true);
+        if app.get_place() != to.index() as i32 {
+            return Err(format!("keys: Ctrl+PageUp or Ctrl+PageDown in the search box went to {}", app.get_place()));
+        }
     }
     // Esc closes the key sheet, and the search under it, which has the keys, stays.
     start_on_songs(app);
@@ -2035,6 +2426,44 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     press(app, Key::Escape, false);
     if finder.get_open() {
         return Err("keys: Esc didn't close Ctrl+K".into());
+    }
+    // A page's key works with Ctrl+K open, as its lines show it, and closes it: Ctrl+2, the page below on the rail
+    // (which the box would take to move its cursor), and the page already on show.
+    let went: [(&str, slint::SharedString, Place); 3] = [
+        ("Ctrl+2", "2".into(), Place::Sounds),
+        ("Ctrl+PageDown", Key::PageDown.into(), Place::Sounds),
+        ("Ctrl+1", "1".into(), Place::Songs),
+    ];
+    for (name, key, place) in went {
+        start_on_songs(app);
+        press(app, "k", true);
+        if !finder.get_open() {
+            return Err(format!("keys: Ctrl+K didn't open before {name}"));
+        }
+        press(app, key, true);
+        if finder.get_open() || app.get_place() != place.index() as i32 {
+            let (open, at) = (finder.get_open(), app.get_place());
+            return Err(format!("keys: {name} with Ctrl+K open went to place {at} (Ctrl+K open: {open})"));
+        }
+    }
+    // A key of the page beneath does nothing: Ctrl+T doesn't go to the picked song's tag box.
+    start_on_songs(app);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    let asked = songs.get_tag_asked();
+    press(app, "t", true);
+    if songs.get_tag_asked() == asked {
+        return Err("keys: Ctrl+T on a picked song didn't go to its tag box".into());
+    }
+    let asked = songs.get_tag_asked();
+    press(app, "k", true);
+    press(app, "t", true);
+    if !finder.get_open() || songs.get_tag_asked() != asked {
+        return Err("keys: Ctrl+T with Ctrl+K open worked on the song beneath".into());
+    }
+    press(app, Key::Escape, false);
+    press(app, Key::Escape, false);
+    if finder.get_open() || mo_ui::songs::has_pick() {
+        return Err("keys: Esc twice didn't close Ctrl+K and then the song's panel".into());
     }
     // Ctrl+K over the key sheet closes first, then the sheet.
     start_on_songs(app);
@@ -4489,8 +4918,6 @@ fn sample_plugins() -> (mo_app::plugins::Plugins, Vec<mo_library::plugins::Scann
     (Plugins::new(read, day(2026, 11)), copies)
 }
 
-/// The Backup page's Remove older versions button, and how far the page is turned down to show the question it asks.
-const REMOVE_OLDER_BUTTON: (f32, [f32; 2]) = (1150.0, [816.0, 834.0]);
 /// The Presets page's Plugin menu: the first thing in its filter column.
 const PLUGIN_CHIP: (f32, f32) = (288.0, 152.0);
 /// A page's turn of the wheel: `-PAGE_DOWN` turns a page down, `PAGE_DOWN` up ([`scroll`]).
@@ -4758,6 +5185,15 @@ fn settings_shots(
     mo_ui::settings::show_plugin(app, launcher, false, false);
     capture(window);
     shots.push(("settings-daws-plugin-launcher.png".into(), capture(window)));
+    // On a Mac, being put in: nothing asks, and no word of Windows.
+    let on_mac = mo_app::settings::PluginLook {
+        folder: Some(std::path::PathBuf::from("/Users/you/Library/Audio/Plug-Ins/CLAP")),
+        mac: true,
+        ..plugin.clone()
+    };
+    mo_ui::settings::show_plugin(app, on_mac, true, false);
+    capture(window);
+    shots.push(("settings-daws-plugin-mac.png".into(), capture(window)));
     mo_ui::settings::show_plugin(app, plugin, false, false);
     scroll(window, 900.0, 500.0, PAGE_DOWN);
     // Further down, the program each DAW's songs open in: FL Studio's chosen here (an invented path, set before
@@ -5736,7 +6172,10 @@ fn click(window: &MinimalSoftwareWindow, x: f32, y: f32) {
 }
 
 /// Settings, Shortcuts: where the fourth line's "No key" button shows once the mouse is on the line.
-const KEY_LINE_NO_KEY: (f32, f32) = (1218.0, 421.0);
+const KEY_LINE_NO_KEY: (f32, f32) = (1200.0, 551.0);
+
+/// The box to add a to-do on the second sample song's card (Glass Harbour, with four to-dos).
+const TODO_BOX: (f32, f32) = (1000.0, 510.0);
 
 /// The Sounds list's year strip: the date's name at its top ("Changed"), which opens the Years by menu, and that
 /// menu's First used line (its fourth, under Made, Changed and Opened).

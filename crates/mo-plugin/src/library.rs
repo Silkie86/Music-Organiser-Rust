@@ -338,10 +338,14 @@ pub fn read_from(sounds_db: &Path) -> Read {
             let analysed = mo_sounds::count_clap_could_hear(&sounds, mo_sounds::compact::grow::new_since(&copy));
             // The copies the app's Hide duplicates found, read as they are (the plugin never looks for more).
             let same = mo_sounds::copies::known(&sounds, &sounds_db.with_file_name(mo_sounds::copies::FILE_NAME));
-            let mut library = Library::new(sounds);
-            if let Some(same) = &same {
-                library.list.set_copies(same);
-            }
+            // Spread over every core, at low priority: the DAW is playing.
+            let mut library = mo_app::background::on_pool(|| {
+                let mut library = Library::new(sounds);
+                if let Some(same) = &same {
+                    library.list.set_copies(same);
+                }
+                library
+            });
             library.from = Some((sounds_db.to_path_buf(), analysed));
             Read::Ready(Arc::new(library))
         }

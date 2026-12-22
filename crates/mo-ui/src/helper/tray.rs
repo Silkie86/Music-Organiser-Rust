@@ -46,6 +46,9 @@ struct Tray {
     icon: Option<HICON>,
     /// The colour and words shown now.
     shown: Option<([u8; 3], String)>,
+    /// Whether Windows took the icon when last told of it (none before the first time). At login the taskbar may not
+    /// answer in time: until it has taken it, each look puts the icon in again.
+    taken: Option<bool>,
     /// The message Explorer sends all windows when the taskbar comes back.
     taskbar_back: u32,
 }
@@ -104,7 +107,8 @@ fn show(helper: &Arc<Helper>) -> windows::core::Result<()> {
         )?;
         let taskbar_back = RegisterWindowMessageW(w!("TaskbarCreated"));
         TRAY.with(|t| {
-            *t.borrow_mut() = Some(Tray { helper: Arc::clone(helper), window, icon: None, shown: None, taskbar_back })
+            *t.borrow_mut() =
+                Some(Tray { helper: Arc::clone(helper), window, icon: None, shown: None, taken: None, taskbar_back })
         });
         refresh(true);
         SetTimer(Some(window), TIMER, LOOK_MS, None);
@@ -163,6 +167,7 @@ fn refresh_now(again: bool) {
         };
         let words = format!("{}: {}", mo_app::product::HELPER_NAME, helper::bitwig_words(state.as_ref()));
         let now = (colour, words);
+        let again = again || tray.taken != Some(true);
         if !again && tray.shown.as_ref() == Some(&now) {
             return None;
         }
@@ -173,19 +178,26 @@ fn refresh_now(again: bool) {
             tray.icon = make_icon(colour);
         }
         tray.shown = Some(now);
-        Some((icon_data(tray), old))
+        Some((icon_data(tray), old, again))
     });
-    let Some((data, old)) = told else { return };
+    let Some((data, old, again)) = told else { return };
     // SAFETY: `data` is filled in for this window's icon 1, with the icon the tray keeps; the icon it showed before
     // is only let go once Windows has the new one.
-    unsafe {
+    let taken = unsafe {
         // Adding fails when it's already there (Explorer kept it): it's changed instead.
-        if !again || !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+        let taken =
+            (again && Shell_NotifyIconW(NIM_ADD, &data).as_bool()) || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
         if let Some(old) = old {
             let _ = DestroyIcon(old);
         }
+        taken
+    };
+    let before = TRAY.with(|t| t.borrow_mut().as_mut().and_then(|tray| tray.taken.replace(taken)));
+    if !taken && before != Some(false) {
+        log::warning(
+            "Helper",
+            "Windows didn't take the icon by the clock: it's put in again every 2 seconds until it does",
+        );
     }
 }
 

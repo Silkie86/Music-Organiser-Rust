@@ -42,7 +42,7 @@ param(
 )
 
 # Raised whenever this script changes, so an older branch's copy never replaces a newer installed one.
-$LauncherVersion = 12
+$LauncherVersion = 13
 
 $ErrorActionPreference = 'Continue'   # git and cargo write progress to stderr, which Windows PowerShell treats as failure
 $GitHubRepo = 'Silkie86/Music-Organiser-Rust'
@@ -792,14 +792,26 @@ function Start-App([string]$Path) {
 }
 
 function Stop-App($Process) {
-    # Asks the app to close, so its session log ends with "Closed" and an open note keeps its draft; forces it only
-    # if it doesn't close within ten seconds.
+    # Asks the app to close, so what it still has to save is saved, its session log ends with "Closed" and an open note
+    # keeps its draft. One that isn't gone within ten seconds is asked how it is: while it says it's closing it's still
+    # saving or stopping its work, and gets as long as the app itself gives that (mo_app::one_copy::CLOSE_WAIT, 80
+    # seconds). One that doesn't say so, or doesn't answer, is forced.
     if (-not $Process -or $Process.HasExited) { return }
     $null = $Process.CloseMainWindow()
-    if (-not $Process.WaitForExit(10000)) {
-        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-        $Process.WaitForExit(5000) | Out-Null
+    if ($Process.WaitForExit(10000)) { return }
+    for ($try = 0; $try -lt 3; $try++) {
+        $hello = Get-AppHello
+        if ($hello -and $hello -isnot [string]) {
+            if ($hello.closing -eq $true -and $hello.pid -eq $Process.Id) {
+                Say 'The app is still saving: waiting for it to finish...' 'Yellow'
+                if ($Process.WaitForExit(80000)) { return }
+            }
+            break
+        }
+        if ($Process.WaitForExit(1000)) { return }
     }
+    Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+    $Process.WaitForExit(5000) | Out-Null
 }
 
 function Wait-ForNote {
@@ -818,11 +830,10 @@ function Wait-ForNote {
     }
 }
 
-function Get-InstalledOpen {
-    # The installed DAWmate's program, when that is the copy open now (closing counts: it may be restarting to
-    # update); 'busy' when something has the app's port but didn't say in time who it is; nothing when the port is
-    # free or a launcher build has it. The open copy answers on the app's one-copy port (mo_app::one_copy::PORT) with
-    # where it runs from, and an installed copy has the setup's uninstaller beside it (mo_app::update::installed).
+function Get-AppHello {
+    # What the open copy of the app says of itself on its one-copy port (mo_app::one_copy::PORT): where it runs from
+    # (exe), its process (pid) and whether it's closing. 'busy' when something has the port but didn't say in time who
+    # it is; nothing when the port is free.
     $client = $null
     try {
         $client = New-Object Net.Sockets.TcpClient
@@ -842,13 +853,25 @@ function Get-InstalledOpen {
         $stream.Write($ask, 0, $ask.Length)
         $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
         $hello = $reader.ReadLine() | ConvertFrom-Json
+        if ("$($hello.exe)") { return $hello }
+        return 'busy'
+    }
+    catch { return 'busy' }
+    finally { if ($client) { $client.Close() } }
+}
+
+function Get-InstalledOpen {
+    # The installed DAWmate's program, when that is the copy open now (closing counts: it may be restarting to
+    # update); 'busy' when something has the app's port but didn't say who it is; nothing when the port is free or a
+    # launcher build has it. An installed copy has the setup's uninstaller beside it (mo_app::update::installed).
+    $hello = Get-AppHello
+    if (-not $hello -or $hello -is [string]) { return $hello }
+    try {
         $exe = "$($hello.exe)"
-        if (-not $exe) { return 'busy' }
         if ([IO.File]::Exists([IO.Path]::Combine([IO.Path]::GetDirectoryName($exe), 'unins000.exe'))) { return $exe }
         return $null
     }
     catch { return 'busy' }
-    finally { if ($client) { $client.Close() } }
 }
 
 function Test-SetupRunning {

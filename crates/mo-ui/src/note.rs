@@ -341,6 +341,10 @@ pub fn open_note(app: &AppWindow) {
             None
         }
     };
+    // Ctrl+K, open over the page, is in the picture and then closes: left open, it kept the keys, and lay over the note.
+    crate::finder::close(app);
+    // A key held as it opens is let go in the note, out of the page's sight.
+    crate::sounds::keys_gone(app);
     app.set_note_has_picture(picture.is_some());
     app.set_note_include_picture(picture.is_some());
     PICTURE.with(|p| *p.borrow_mut() = picture);

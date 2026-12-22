@@ -11,6 +11,7 @@ use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
@@ -178,6 +179,26 @@ pub(crate) fn walk<T: Send>(
     stop: &AtomicBool,
     map: impl Fn(&Path, &Metadata) -> Option<T> + Sync,
 ) -> Result<Vec<T>, Stopped> {
+    walk_noting(folder, online_only, stop, map, |_, _| {})
+}
+
+/// What a walk goes by without looking inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Passed {
+    /// A folder it couldn't open, or something in one it couldn't look at.
+    Unread,
+    /// A link to another place.
+    Link,
+}
+
+/// [`walk`], telling `passed` each thing it goes by without looking inside (several threads at a time).
+fn walk_noting<T: Send>(
+    folder: &Path,
+    online_only: bool,
+    stop: &AtomicBool,
+    map: impl Fn(&Path, &Metadata) -> Option<T> + Sync,
+    passed: impl Fn(Passed, &Path) + Sync,
+) -> Result<Vec<T>, Stopped> {
     let mut found = Vec::new();
     if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok(found);
@@ -190,7 +211,7 @@ pub(crate) fn walk<T: Send>(
         if stop.load(Ordering::Relaxed) {
             return Err(Stopped);
         }
-        let read: Vec<Listing<T>> = level.par_iter().map(|dir| list(dir, online_only, stop, &map)).collect();
+        let read: Vec<Listing<T>> = level.par_iter().map(|dir| list(dir, online_only, stop, &map, &passed)).collect();
         level = Vec::new();
         for l in read {
             found.extend(l.found);
@@ -205,29 +226,56 @@ fn list<T>(
     online_only: bool,
     stop: &AtomicBool,
     map: &(impl Fn(&Path, &Metadata) -> Option<T> + Sync),
+    passed: &(impl Fn(Passed, &Path) + Sync),
 ) -> Listing<T> {
     let mut listing = Listing { found: Vec::new(), dirs: Vec::new() };
     // Stop is looked at before each folder is opened (a wide level can hold many thousands) and every 256 entries.
     if stop.load(Ordering::Relaxed) {
         return listing;
     }
-    let Ok(entries) = fs::read_dir(dir) else { return listing };
-    for (n, entry) in entries.flatten().enumerate() {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // One removed since the folder above it was read isn't there to look in.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return listing,
+        Err(_) => {
+            passed(Passed::Unread, dir);
+            return listing;
+        }
+    };
+    for (n, entry) in entries.enumerate() {
         if n % 256 == 255 && stop.load(Ordering::Relaxed) {
             break;
         }
+        // The rest of the folder can't be read (a failing drive): what's in it isn't all known. No further, as the
+        // system can say so for ever.
+        let Ok(entry) = entry else {
+            passed(Passed::Unread, dir);
+            break;
+        };
         // The entry's own type: a link is a link, wherever it points.
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            passed(Passed::Unread, &entry.path());
+            continue;
+        };
+        let path = entry.path();
         if kind.is_symlink() {
+            passed(Passed::Link, &path);
             continue;
         }
-        let path = entry.path();
         if kind.is_dir() {
             listing.dirs.push(path);
             continue;
         }
         // On Windows this comes from the folder listing itself, so a file that's only online isn't opened.
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    passed(Passed::Unread, &path);
+                }
+                continue;
+            }
+        };
         if !online_only && is_online_only(&meta) {
             continue;
         }
@@ -253,12 +301,44 @@ pub struct Walked {
     pub online_only: Vec<PathBuf>,
 }
 
+/// What a walk went by without looking inside, so whoever needs every file (a backup) can say what it may have missed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassedOver {
+    /// Folders that couldn't be opened or read to their end, and files that couldn't be looked at.
+    pub unread: Vec<PathBuf>,
+    /// Links to other places (junctions, symbolic links): what's behind one isn't part of the folder.
+    pub links: Vec<PathBuf>,
+}
+
 /// Every file in a folder and its folders, in one walk ([`Walked`]): those that take room here, and those only online.
 pub fn walked(folder: &Path, stop: &AtomicBool) -> Result<Walked, Stopped> {
-    let met = walk(folder, true, stop, |path, meta| {
+    walked_noting(folder, stop, |_, _| {})
+}
+
+/// [`walked`], with what it went by without looking inside.
+pub fn walked_and_passed(folder: &Path, stop: &AtomicBool) -> Result<(Walked, PassedOver), Stopped> {
+    let passed = Mutex::new(PassedOver::default());
+    let met = walked_noting(folder, stop, |what, path| {
+        let mut passed = passed.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = match what {
+            Passed::Unread => &mut passed.unread,
+            Passed::Link => &mut passed.links,
+        };
+        list.push(path.to_path_buf());
+    })?;
+    let mut passed = passed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The threads meet them in any order.
+    passed.unread.sort();
+    passed.links.sort();
+    Ok((met, passed))
+}
+
+fn walked_noting(folder: &Path, stop: &AtomicBool, passed: impl Fn(Passed, &Path) + Sync) -> Result<Walked, Stopped> {
+    let one = |path: &Path, meta: &Metadata| {
         let entry = FileEntry { path: path.to_path_buf(), size: meta.len(), modified: modified_of(meta) };
         Some((entry, is_online_only(meta)))
-    })?;
+    };
+    let met = walk_noting(folder, true, stop, one, passed)?;
     let mut out = Walked::default();
     for (entry, online_only) in met {
         if online_only {

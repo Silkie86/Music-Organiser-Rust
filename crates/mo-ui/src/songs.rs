@@ -68,6 +68,14 @@ struct Page {
     all_ideas: bool,
     /// How many cards each of the board's columns shows, by status ("Show more" adds [`BOARD_CARDS`]).
     board_cards: [usize; STATUSES.len()],
+    /// The board's last move, for its Undo: the song's key and the status it had.
+    moved: Option<(String, String)>,
+    /// The card lists every bounce of the picked song, not only the first [`SOUNDS_SHOWN`].
+    all_sounds: bool,
+    /// The song (its key) whose words the card's to-do and tag boxes hold.
+    typed_for: Option<String>,
+    /// The words left in those boxes when another song was picked, by song: put back when it's picked again.
+    typed: HashMap<String, (SharedString, SharedString)>,
 }
 
 /// Whether the board is on show, for the page's thread: guesses arriving while it's away wait ([`fill_board`]).
@@ -76,6 +84,9 @@ static BOARD_ON: AtomicBool = AtomicBool::new(false);
 /// The most cards a board column shows, however often "Show more" is pressed: past that, the search box and filters
 /// find a song quicker than scrolling (rule 12).
 const BOARD_MOST: usize = 600;
+
+/// How many of a song's bounces its card shows until "Show all" is pressed: a song exported track by track has dozens.
+const SOUNDS_SHOWN: usize = 5;
 
 /// How many cards a board column shows at first, and how many more each "Show more" adds: a column is a plain
 /// layout, not a list that makes only the lines in sight, so it's kept to a few screens (rule 12).
@@ -98,6 +109,10 @@ impl Default for Page {
             db: PathBuf::new(),
             all_ideas: false,
             board_cards: [BOARD_CARDS; STATUSES.len()],
+            moved: None,
+            all_sounds: false,
+            typed_for: None,
+            typed: HashMap::new(),
         }
     }
 }
@@ -247,6 +262,7 @@ fn load_again(
         let said = weak.upgrade_in_event_loop(move |app| {
             let data = app.global::<SongsData>();
             data.set_message(CANT_READ.into());
+            data.set_can_add(false);
             if damaged {
                 damaged_card(&text);
             }
@@ -511,6 +527,7 @@ fn say_looking(weak: &slint::Weak<AppWindow>) {
     let _ = weak.upgrade_in_event_loop(|app| {
         let data = app.global::<SongsData>();
         data.set_message(LOOKING.into());
+        data.set_can_add(false);
         data.set_message_text(LOOKING_TEXT.into());
     });
 }
@@ -519,6 +536,7 @@ fn say_looking(weak: &slint::Weak<AppWindow>) {
 fn say_empty(data: &SongsData, empty: bool) {
     data.set_message(if empty { NO_SONGS.into() } else { SharedString::new() });
     data.set_message_text(if empty { NO_SONGS_TEXT.into() } else { SharedString::new() });
+    data.set_can_add(empty);
 }
 
 /// Watches the project folders while the app is open and keeps the list up to date, on this background thread: each
@@ -864,6 +882,10 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         // kept or the plugins installed were looked at again (the whole-app review of 22 Dec, ZB-2 and ZB-4).
         if (kept_now || updated.rechecked > 0) && !closing {
             let _ = weak.upgrade_in_event_loop(|app| crate::plugins::songs_changed(&app));
+        }
+        // What a backup takes was worked out without them: also for a save not kept yet, which its folder has by now.
+        if (kept_now || updated.for_card() || updated.quiet > 0) && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::backup::songs_changed(&app));
         }
         // A first look that found no projects: the page stops saying it's looking, and says where folders are added
         // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
@@ -1286,8 +1308,9 @@ fn show_given(row: &mut SongRow, change: &Change) {
 /// You gave a song a status, stars, a heart, a tag or a to-do on its card, or ticked one of its to-dos on Next up
 /// (`at`, its place in the page's rows; the picked song when none). Rule 14: the song's, so every save of it gets it,
 /// its copies in other folders too. Shown at once, then kept by the page's thread ([`watch`]), which makes the list
-/// again; a card says so if it can't be kept.
-fn give(app: &AppWindow, at: Option<usize>, what: &str, value: &str) {
+/// again; a card says so if it can't be kept. False when it was refused before it showed (a to-do that's too long), so
+/// the box it was typed in keeps the words.
+fn give(app: &AppWindow, at: Option<usize>, what: &str, value: &str) -> bool {
     let failed = |why: &str| failed_card(NOT_KEPT, why);
     let now = Local::now().timestamp();
     let asked = PAGE.with(|p| {
@@ -1308,8 +1331,12 @@ fn give(app: &AppWindow, at: Option<usize>, what: &str, value: &str) {
     });
     let given = match asked {
         Some(Ok(given)) => given,
-        Some(Err(why)) => return failed(&why),
-        None => return,
+        Some(Err(why)) => {
+            failed(&why);
+            return false;
+        }
+        // Nothing to give (only spaces typed).
+        None => return true,
     };
     // The line in the list, Next up and the card show it now; the filters' counts follow when the list is made again.
     LINES.with(|l| l.notify.reset());
@@ -1324,6 +1351,7 @@ fn give(app: &AppWindow, at: Option<usize>, what: &str, value: &str) {
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         failed("the song list isn't being kept up to date just now; it shows again as it was when the app next starts");
     }
+    true
 }
 
 /// The log's words for saves read again only to mend their muted samples, if there were any.
@@ -1355,8 +1383,10 @@ fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>) {
     say_empty(&data, songs.rows.is_empty());
     let row = key.and_then(|k| songs.rows.iter().position(|r| r.song.key == k));
     // Read again only when the picked song's newest save changed: a save of another song leaves its panel as it is.
-    let same = PAGE.with(|p| {
+    let (same, picked_save) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
+        // The save picked on its Saves tab, by its place in the library.
+        let picked_save = p.picked.and_then(|i| p.songs.rows.get(i)).and_then(picked_older).map(|s| s.id);
         let old = p.picked.and_then(|i| p.songs.rows.get(i)).map(|r| &r.song.latest);
         let new = row.and_then(|i| songs.rows.get(i)).map(|r| &r.song.latest);
         let same = matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mtime == b.mtime && a.size == b.size
@@ -1373,11 +1403,12 @@ fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>) {
         // The old list (thousands of songs) is let go on the freeing thread, not the window's.
         background::free_later(std::mem::replace(&mut p.songs, songs));
         p.picked = if same { row } else { None };
-        same
+        (same, picked_save)
     });
     refresh(app);
     if same {
         data.set_selected(row.map_or(-1, |r| i32::try_from(r).unwrap_or(-1)));
+        follow_picked_save(app, picked_save);
         fill_panel(app);
     } else if let Some(row) = row {
         pick(app, Some(row));
@@ -1443,10 +1474,15 @@ fn wire_filters(app: &AppWindow) {
 fn wire_list(app: &AppWindow) {
     let data = app.global::<SongsData>();
     let weak = app.as_weak();
-    data.on_give(move |what, value| {
-        if let Some(app) = weak.upgrade() {
-            give(&app, None, &what, &value);
-        }
+    data.on_give(move |what, value| weak.upgrade().is_some_and(|app| give(&app, None, &what, &value)));
+    let weak = app.as_weak();
+    data.on_show_more_sounds(move || {
+        let Some(app) = weak.upgrade() else { return };
+        PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            p.all_sounds = !p.all_sounds;
+        });
+        fill_sounds(&app);
     });
     let weak = app.as_weak();
     data.on_play_sound(move |path| {
@@ -1467,8 +1503,8 @@ fn wire_list(app: &AppWindow) {
             not_now(&app, row);
         }
     });
-    // The board: a card dragged to another column, or its guess's arrow, gives its song that status; its x puts the
-    // guess away for this save; "Show all" and "Show more" show more of a column.
+    // The board: a card dropped on another column, or its guess's arrow, gives its song that status, with an Undo; its
+    // x puts the guess away for this save; "Show all" and "Show more" show more of a column.
     data.on_board_carry(|row| {
         PAGE.with(|p| {
             let mut p = p.borrow_mut();
@@ -1487,7 +1523,19 @@ fn wire_list(app: &AppWindow) {
             }
         });
         if let Some(row) = row {
-            give(&app, Some(row), "status", &status);
+            move_on(&app, row, &status);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_board_take(move |row, status| {
+        if let (Some(app), Ok(row)) = (weak.upgrade(), usize::try_from(row)) {
+            move_on(&app, row, &status);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_board_undo(move || {
+        if let Some(app) = weak.upgrade() {
+            move_back(&app);
         }
     });
     let weak = app.as_weak();
@@ -1722,8 +1770,13 @@ fn show_song(app: &AppWindow, row: usize) {
 }
 
 /// Picks the song above (`by` -1) or below (1) the one picked, the first one shown when none is, and brings it into
-/// sight: Up and Down on the list, and Down from the search box (review X3-8).
+/// sight: Up and Down on the list, Down from the search box (review X3-8), and Ctrl+Up and Ctrl+Down. Nothing under Next
+/// up or the board: the list isn't on show there, so it would open a song you can't see in it.
 fn step(app: &AppWindow, by: i32) {
+    let data = app.global::<SongsData>();
+    if data.get_next_up() || data.get_board() {
+        return;
+    }
     let next = PAGE.with(|p| {
         let p = p.borrow();
         p.view.step(p.picked, by)
@@ -1893,13 +1946,13 @@ fn look_in_folders(look: BounceLook) {
     });
 }
 
-/// Space on the Songs page ("Play or stop what's picked", your F1 Q2 C of 24 Nov): plays the picked song's newest
-/// bounce on the player bar, or pauses it when that's what plays. A song with none pauses what the bar plays. False
-/// when there's nothing to play or pause, so the key goes on to the page.
+/// Space on the Songs page ("Play or stop what's picked", your F1 Q2 C of 24 Nov): plays the picked song's bounce, the
+/// first on its card, on the player bar, or pauses it when that's what plays. A song with none pauses what the bar
+/// plays. False when there's nothing to play or pause, so the key goes on to the page.
 pub fn toggle_play(app: &AppWindow) -> bool {
-    let mut newest = None;
-    with_picked(|_, r| newest = newest_bounce(r));
-    match newest {
+    let mut bounce = None;
+    with_picked(|_, r| bounce = bounce_to_play(r));
+    match bounce {
         Some((path, title)) => {
             crate::song_player::play_or_pause(app, &path, &title);
             true
@@ -1909,18 +1962,19 @@ pub fn toggle_play(app: &AppWindow) -> bool {
     }
 }
 
-/// The speaker on a line of the list (the review of 26 Nov, SZ-3): plays the newest bounce of the song at `row` of the
+/// The speaker on a line of the list (the review of 26 Nov, SZ-3): plays the bounce of the song at `row` of the
 /// page's rows on the player bar, or pauses it when that's what plays, as Space does for the picked song. The line
 /// isn't picked for it, so a few songs can be heard one after another without their cards opening.
 fn play_row(app: &AppWindow, row: usize) {
-    let newest = PAGE.with(|p| p.borrow().songs.rows.get(row).and_then(newest_bounce));
-    if let Some((path, title)) = newest {
+    let bounce = PAGE.with(|p| p.borrow().songs.rows.get(row).and_then(bounce_to_play));
+    if let Some((path, title)) = bounce {
         crate::song_player::play_or_pause(app, &path, &title);
     }
 }
 
-/// A song's newest bounce (its path) and the song's name, to play on the bar; `None` when it has none.
-fn newest_bounce(r: &SongRow) -> Option<(String, String)> {
+/// The bounce of a song to play on the bar, the first on its card (its path), and the song's name; `None` when it has
+/// none. The newest, or the mix before the tracks exported with it (`mo_app::bounces`).
+fn bounce_to_play(r: &SongRow) -> Option<(String, String)> {
     r.bounces.first().map(|b| (b.path.clone(), r.song.name.clone()))
 }
 
@@ -1994,6 +2048,7 @@ fn fill_board(app: &AppWindow) {
                     } else {
                         i32::try_from(column.cards.len() - shown).unwrap_or(i32::MAX)
                     },
+                    rest: board_rest(shown, column.cards.len(), most).into(),
                     cards: ModelRc::from(board.cards(at)),
                 };
                 board.set_cards(at, cards);
@@ -2004,6 +2059,54 @@ fn fill_board(app: &AppWindow) {
             }
         });
     });
+}
+
+/// What a column says at its foot when it's at the most cards one shows ([`BOARD_MOST`]) and has more: its heading counts
+/// them all, and there's no "Show more" any longer. `shown` of its `of` cards show, `most` being the most it may now.
+fn board_rest(shown: usize, of: usize, most: usize) -> String {
+    if most < BOARD_MOST || shown >= of {
+        return String::new();
+    }
+    let n = mo_app::songs::thousands;
+    format!("Showing {} of {}. Search or filter to find the rest.", n(shown), n(of))
+}
+
+/// The board gives the song at `row` another status, and says where it went with an Undo.
+fn move_on(app: &AppWindow, row: usize, status: &str) {
+    let before = PAGE.with(|p| {
+        let p = p.borrow();
+        p.songs.rows.get(row).map(|r| (r.song.key.clone(), r.song.name.clone(), r.status.clone()))
+    });
+    let Some((key, name, was)) = before else { return };
+    if give(app, Some(row), "status", status) && was != status {
+        PAGE.with(|p| p.borrow_mut().moved = Some((key, was)));
+        app.global::<SongsData>().set_board_moved(format!("{name} moved to {status}").into());
+    }
+}
+
+/// Undo on the board: the song moved last gets the status it had, wherever the list has it now.
+fn move_back(app: &AppWindow) {
+    app.global::<SongsData>().set_board_moved(SharedString::new());
+    let back = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        let (key, was) = p.moved.take()?;
+        p.songs.rows.iter().position(|r| r.song.key == key).map(|row| (row, was))
+    });
+    if let Some((row, was)) = back {
+        give(app, Some(row), "status", &was);
+    }
+}
+
+/// Esc while a board card is carried: it stays where it was. Whether one was.
+pub fn stop_carrying(app: &AppWindow) -> bool {
+    let data = app.global::<SongsData>();
+    if !data.get_board_dragging() {
+        return false;
+    }
+    data.set_board_dragging(false);
+    // What changed while it was carried, and it's carried no more.
+    data.invoke_board_shown();
+    true
 }
 
 /// The board's columns and each one's cards, changed in place so a column keeps where it's scrolled to, and only the
@@ -2038,7 +2141,11 @@ impl Board {
     fn set_column(&mut self, at: usize, column: BoardColumn) {
         if at < self.columns.row_count() {
             let same = self.columns.row_data(at).is_some_and(|c| {
-                c.status == column.status && c.count == column.count && c.older == column.older && c.more == column.more
+                c.status == column.status
+                    && c.count == column.count
+                    && c.older == column.older
+                    && c.more == column.more
+                    && c.rest == column.rest
             });
             if !same {
                 self.columns.set_row_data(at, column);
@@ -2189,9 +2296,16 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     let (row, id) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         let row = row.filter(|r| *r < p.songs.rows.len());
-        if row.is_some() && row == p.picked {
+        let another = p.typed_for.as_deref() != row.and_then(|r| p.songs.rows.get(r)).map(|r| r.song.key.as_str());
+        if row.is_some() && row == p.picked && !another {
             // Already open: keep its tab and what has been read.
             return (row, None);
+        }
+        if another {
+            swap_typed(&data, &mut p, row);
+            p.all_sounds = false;
+            // Its panel opens at its top.
+            data.set_picks(data.get_picks().wrapping_add(1));
         }
         p.picked = row;
         p.asked += 1;
@@ -2213,7 +2327,10 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
-        crate::arrangement_play::for_song(&r.song.key);
+        crate::arrangement_play::for_song(mo_app::arrangement_play::PickedFor {
+            key: r.song.key.clone(),
+            saves: r.song.saves().chain(&r.song.copies).map(|s| s.id).collect(),
+        });
         crate::arrangement::show_song(app, Some(&r.song.latest.path), r.song.latest.file_missing);
     });
     READER.with(|slot| {
@@ -2221,6 +2338,22 @@ fn pick(app: &AppWindow, row: Option<usize>) {
             reader.ask((asked, id));
         }
     });
+}
+
+/// The card goes from one song to another (`row`, or none): words typed in its to-do and tag boxes and not given yet stay
+/// with the song they were typed for (rule 14), and the ones left for the other song come back. They'd have gone to it
+/// with the next Enter.
+fn swap_typed(data: &SongsData, p: &mut Page, row: Option<usize>) {
+    let left = (data.get_todo_typed(), data.get_tag_typed());
+    if let Some(key) = p.typed_for.take()
+        && !(left.0.is_empty() && left.1.is_empty())
+    {
+        p.typed.insert(key, left);
+    }
+    p.typed_for = row.and_then(|r| p.songs.rows.get(r)).map(|r| r.song.key.clone());
+    let (todo, tag) = p.typed_for.as_ref().and_then(|key| p.typed.remove(key)).unwrap_or_default();
+    data.set_todo_typed(todo);
+    data.set_tag_typed(tag);
 }
 
 /// A save's record has been read: shown if it's still the picked song's.
@@ -2262,11 +2395,6 @@ fn fill_panel(app: &AppWindow) {
         data.set_song(panel_song(r));
         fill_tags(&data, &p.filters, r);
         fill_todos(&data, r, p.now);
-        data.set_song_sounds(model(r.bounces.iter().map(|b| BounceLine {
-            path: b.path.as_str().into(),
-            name: b.name.as_str().into(),
-            date: added_day(b.mtime, p.now).into(),
-        })));
         data.set_runs(model(r.runs.iter().rev().map(|run| SharedString::from(panel::run_line(run)))));
         data.set_saves_heading(panel::saves_heading(r).into());
         let older = panel::older_saves(r, &p.songs.real);
@@ -2291,7 +2419,26 @@ fn fill_panel(app: &AppWindow) {
             },
         })));
     });
+    fill_sounds(app);
     fill_detail(app);
+}
+
+/// The picked song's bounces on its card: the first few, or every one once asked for.
+fn fill_sounds(app: &AppWindow) {
+    let data = app.global::<SongsData>();
+    with_picked(|p, r| {
+        let shown = if p.all_sounds { r.bounces.len() } else { SOUNDS_SHOWN };
+        data.set_song_sounds(model(r.bounces.iter().take(shown).map(|b| BounceLine {
+            path: b.path.as_str().into(),
+            name: b.name.as_str().into(),
+            date: added_day(b.mtime, p.now).into(),
+        })));
+        data.set_more_sounds(match r.bounces.len() {
+            n if n <= SOUNDS_SHOWN => SharedString::new(),
+            _ if p.all_sounds => format!("Show the first {SOUNDS_SHOWN}").into(),
+            n => format!("Show all {n}").into(),
+        });
+    });
 }
 
 /// The parts of the panel that come from the newest save's record: what the list knows until it has been read.
@@ -2423,7 +2570,9 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
         }
         "projects.reveal" => data.invoke_reveal(),
         "projects.copyPath" => data.invoke_copy_path(),
-        "projects.favourite" => give(app, None, "favourite", ""),
+        "projects.favourite" => {
+            give(app, None, "favourite", "");
+        }
         // The card's tag box takes the keys.
         "projects.tag" => data.set_tag_asked(data.get_tag_asked().wrapping_add(1)),
         _ => return false,
@@ -2474,21 +2623,21 @@ fn save_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
     };
     let mut items = vec![item(format!("Open in {daw}"), "Double-click", "open")];
     if daw == FL {
-        items.push(item("Open in Bitwig".into(), keys.key_of("projects.openInBitwig"), "bitwig"));
+        items.push(item("Open in Bitwig".into(), &keys.shown_key("projects.openInBitwig"), "bitwig"));
     }
     // A copy of the song made for that DAW, in the export folder: the song itself is only read.
     if makes_copy_for(daw, daw_copy::Daw::FlStudio) {
-        items.push(item("Open a copy in FL Studio".into(), keys.key_of("projects.copyFl"), "fl"));
+        items.push(item("Open a copy in FL Studio".into(), &keys.shown_key("projects.copyFl"), "fl"));
     }
     if makes_copy_for(daw, daw_copy::Daw::StudioOne) {
-        items.push(item("Open a copy in Studio One".into(), keys.key_of("projects.copyStudioOne"), "studio-one"));
+        items.push(item("Open a copy in Studio One".into(), &keys.shown_key("projects.copyStudioOne"), "studio-one"));
     }
     if makes_copy_for(daw, daw_copy::Daw::AbletonLive) {
-        items.push(item("Open a copy in Ableton Live".into(), keys.key_of("projects.copyLive"), "live"));
+        items.push(item("Open a copy in Ableton Live".into(), &keys.shown_key("projects.copyLive"), "live"));
     }
     items.push(item(String::new(), "", ""));
-    items.push(item("Show in folder".into(), keys.key_of("projects.reveal"), "reveal"));
-    items.push(item("Copy path".into(), keys.key_of("projects.copyPath"), "copy"));
+    items.push(item("Show in folder".into(), &keys.shown_key("projects.reveal"), "reveal"));
+    items.push(item("Copy path".into(), &keys.shown_key("projects.copyPath"), "copy"));
     items
 }
 
@@ -2553,15 +2702,33 @@ fn show_picked_save(app: &AppWindow, save: Option<(&str, &str)>) {
     data.set_picked_save_name(name.into());
 }
 
+/// The list was made again with the same song on its card: the save picked on its Saves tab (`id`, its place in the
+/// library) is followed to where it is now, as a save moved to another folder keeps its place there. No longer one of
+/// the song's older saves, the buttons act on the newest, and the card stops naming it.
+fn follow_picked_save(app: &AppWindow, id: Option<i64>) {
+    if PICKED_SAVE.with(|s| s.borrow().is_empty()) {
+        return;
+    }
+    let mut path = None;
+    with_picked(|_, r| {
+        path = r.song.saves().find(|s| Some(s.id) == id && s.id != r.song.latest.id).map(|s| s.path.clone());
+    });
+    let name = app.global::<SongsData>().get_picked_save_name();
+    show_picked_save(app, path.as_deref().map(|path| (path, name.as_str())));
+}
+
+/// The save picked on the Saves tab, when it's one of this song's.
+fn picked_older(r: &SongRow) -> Option<&mo_library::Save> {
+    PICKED_SAVE.with(|s| {
+        let path = s.borrow();
+        if path.is_empty() { None } else { r.song.saves().find(|s| s.path == *path) }
+    })
+}
+
 /// The save the song's buttons and keys act on: the one picked on the Saves tab while it's still one of this song's
 /// saves, else the newest.
 fn aimed(r: &SongRow) -> &mo_library::Save {
-    PICKED_SAVE
-        .with(|s| {
-            let path = s.borrow();
-            if path.is_empty() { None } else { r.song.saves().find(|s| s.path == *path) }
-        })
-        .unwrap_or(&r.song.latest)
+    picked_older(r).unwrap_or(&r.song.latest)
 }
 
 fn with_picked(f: impl FnOnce(&Page, &SongRow)) {
@@ -3138,12 +3305,23 @@ mod tests {
         .expect("made");
         c.execute("INSERT INTO settings (key, value) VALUES ('daw_exe:FL Studio', ?1)", [fl]).expect("kept");
         drop(c);
-        let (settings, _) = crate::settings::load(&dir.join("no-settings-folder"), &library);
+        let settings = crate::settings::load(&dir.join("no-settings-folder"), &library).settings;
         let program = |daw: &str| crate::settings::value(&shell::daw_exe_key(daw));
         assert_eq!(settings.get("daw_exe:FL Studio"), Some(fl));
         assert_eq!(program(mo_formats::fl::DAW).as_deref(), Some(fl));
         assert_eq!(program(BITWIG_STUDIO), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_board_column_says_the_rest_isnt_shown() {
+        assert_eq!(
+            board_rest(BOARD_MOST, 1240, BOARD_MOST),
+            "Showing 600 of 1,240. Search or filter to find the rest."
+        );
+        // All of them show, or "Show more" still adds some.
+        assert_eq!(board_rest(BOARD_MOST, BOARD_MOST, BOARD_MOST), "");
+        assert_eq!(board_rest(BOARD_CARDS, 1240, BOARD_CARDS), "");
     }
 
     #[test]

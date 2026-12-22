@@ -273,6 +273,7 @@ pub const MIDI_ACTIONS: &[Action] = &[
     action("midi.showInSongs", "Show the song the picked part is from on the Songs page", "Ctrl+O"),
     action("midi.source", "Show the picked part's file in its folder", "Ctrl+Shift+E"),
     action("midi.copyPath", "Copy where the picked part's file is", "Ctrl+Shift+C"),
+    action("midi.soundfont", "Choose the SoundFont (.sf2) parts play with", ""),
     action("midi.readAgain", "Read MIDI again; again to stop", "F5"),
 ];
 
@@ -330,6 +331,15 @@ pub const SPACE_ACTIONS: &[Action] = &[
 pub const BACKUP_ACTIONS: &[Action] = &[
     action("backup.now", "Back up now: copy what's new or changed to the backup drive", "Ctrl+Enter"),
     action("backup.stop", "Stop the backup: what's copied so far stays on the drive", ""),
+    action("backup.reveal", "Show the backup in its folder", "Ctrl+Shift+E"),
+    action("backup.pickDrive", "Pick the backup drive, or a folder on it", "Ctrl+D"),
+    action("backup.look", "Look at your folders and the backup drive again", "F5"),
+    action("backup.addFolder", "Add a folder to back up", "Ctrl+O"),
+    action("backup.addFound", "Add your DAW and sample folders to the backup", "Ctrl+Shift+O"),
+    action("backup.folders", "See what goes by folder", "Alt+1"),
+    action("backup.songs", "See what goes by song", "Alt+2"),
+    action("backup.getBack", "Get the picked song back from the backup, into a new folder", ""),
+    action("backup.olderReveal", "Show the older versions in their folder on the backup", ""),
 ];
 
 /// Every page's own list. A page's keys only work on that page, so two pages may share a key.
@@ -374,7 +384,8 @@ pub fn list_keys(place: Place) -> &'static [(&'static str, &'static str)] {
         Place::Curves => &[("Up, Down", "The curve above or below in the list"), DOWN],
         Place::Midi => &[("Up, Down", "The part above or below in the list"), DOWN],
         Place::Plugins => &[("Up, Down", "The plugin above or below in the list"), DOWN],
-        Place::Space | Place::Backup | Place::Settings => &[],
+        Place::Backup => &[("Up, Down", "The song above or below in the list (on Songs)"), DOWN],
+        Place::Space | Place::Settings => &[],
     }
 }
 
@@ -939,7 +950,10 @@ mod tests {
         assert_eq!(keys.page_action_for("Ctrl+F", SOUNDS_ACTIONS), Some("sounds.copyPath"));
         assert_eq!(keys.action_for("Ctrl+F"), Some("app.search"));
         let said = keys.set("app.fullScreen", "Ctrl+Shift+E");
-        assert!(said.starts_with("Songs and Sounds and Presets and Curves and MIDI and Space keep"), "{said}");
+        assert!(
+            said.starts_with("Songs and Sounds and Presets and Curves and MIDI and Space and Backup keep"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -959,9 +973,12 @@ mod tests {
         assert_eq!(keys.action_for("Alt+Right"), Some("app.search"));
         // A built one still says so.
         assert!(keys.set("projects.reveal", "F11").contains("everywhere else"));
-        // F5 is Rescan's, which isn't built, and three pages' own: taken from Rescan without a word, what the pages do
+        // F5 is Rescan's, which isn't built, and four pages' own: taken from Rescan without a word, what the pages do
         // with it is still said.
-        assert_eq!(keys.set("app.search", "F5"), "MIDI and Plugins and Space keep F5 for a job of their own.");
+        assert_eq!(
+            keys.set("app.search", "F5"),
+            "MIDI and Plugins and Space and Backup keep F5 for a job of their own."
+        );
         assert_eq!((keys.key_of("app.rescan"), keys.action_for("F5")), ("", Some("app.search")));
         // Search given its own key back: Rescan has lost F5, but it isn't on the list, so Reset all isn't shown for it
         // (it would have no line marked changed). Reset all still gives Rescan F5 back.
@@ -1001,7 +1018,7 @@ mod tests {
         // Held down, an octave key steps once: a held key would fly to the last octave.
         assert!(!repeats("midi.octaveUp") && !repeats("midi.octaveDown") && !repeats("midi.octaveApp"));
         // Each page with a list says what its arrows do on the key sheet; the pages without one say nothing.
-        for place in [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins] {
+        for place in Place::ALL.into_iter().filter(|p| !matches!(p, Place::Space | Place::Settings)) {
             assert!(list_keys(place).iter().any(|(k, _)| k.contains("Up")), "{place:?}");
         }
         assert!(list_keys(Place::Space).is_empty() && list_keys(Place::Settings).is_empty());

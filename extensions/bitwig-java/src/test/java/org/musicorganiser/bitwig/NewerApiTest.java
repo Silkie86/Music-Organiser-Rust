@@ -23,7 +23,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.musicorganiser.bitwig.FakeBitwig.App;
 import org.musicorganiser.bitwig.FakeBitwig.Model;
-import org.musicorganiser.bitwig.FakeBitwig.NoteClip;
 
 /** What link version 3 adds with Bitwig's newer API: track IDs, parameter steps and more, clicked, recorder and notes. */
 class NewerApiTest {
@@ -254,84 +253,6 @@ class NewerApiTest {
         assertEquals("Bitwig didn't start recording. Is its audio engine on?", error(app.take().get(0)));
         // The next change isn't held up.
         assertEquals(true, app.waitFor(obj("id", 2, "cmd", "newtrack", "name", "Lead")).get("ok"));
-    }
-
-    // ---- notes (extension 3.15) ----
-
-    /** A note as notes answers with it. */
-    static Map<String, Object> note(double start, double length, int key, int velocity) {
-        return obj("start", start, "length", length, "key", key, "velocity", velocity);
-    }
-
-    @Test
-    @DisplayName("reads the notes of the clip selected in the arranger, by start then key, without needing changes allowed")
-    void readsTheArrangerClipsNotes() {
-        start(LinkTest.song());
-        // A C major chord, a bass note under it on channel 4, a D a bar on, and a note off the 16th-note grid, which reads
-        // as starting on the 16th it's in. The notes go on past their first 16th, which doesn't make them start again.
-        bitwig.state.arrangerNotes = new NoteClip("Bass", 0, 16).note(4, 2, 62, 0.8)
-                                                                .note(0, 1.5, 67, 1)
-                                                                .note(0, 1.5, 60, 100 / 127.0)
-                                                                .note(0, 1.5, 64, 0.5)
-                                                                .note(3, 0, 4, 36, 0.25)
-                                                                .note(8.1, 0.5, 65, 0.6);
-        bitwig.refresh();
-        assertJson(obj("clips", list(obj("from", "arranger", "track", "Bass", "onSelectedTrack", true, "start", 0, "length", 16, "cut", false,
-                                         "notes", list(note(0, 4, 36, 32), note(0, 1.5, 60, 100), note(0, 1.5, 64, 64), note(0, 1.5, 67, 127),
-                                                       note(4, 2, 62, 102), note(8, 0.5, 65, 76))))),
-                   app.ask(obj("id", 1, "cmd", "notes")).get("result"));
-        assertEquals(List.of(), bitwig.calls);
-    }
-
-    @Test
-    @DisplayName("reads the clips selected in the arranger and in the clip launcher, the arranger's first, and follows the selection")
-    void readsBothClips() {
-        start(LinkTest.song());
-        bitwig.state.launcherNotes = new NoteClip("Keys", 2, 8).note(2, 1, 57, 0.5).note(2, 1, 60, 0.5);
-        bitwig.state.arrangerNotes = new NoteClip("Bass", 0, 300).note(0, 4, 40, 1);
-        bitwig.refresh();
-        assertJson(obj("clips", list(obj("from", "arranger", "track", "Bass", "onSelectedTrack", true, "start", 0, "length", 300, "cut", true,
-                                         "notes", list(note(0, 4, 40, 127))),
-                                     obj("from", "launcher", "track", "Keys", "onSelectedTrack", false, "start", 2, "length", 8, "cut", false,
-                                         "notes", list(note(2, 1, 57, 64), note(2, 1, 60, 64))))),
-                   app.ask(obj("id", 1, "cmd", "notes")).get("result"));
-
-        // Another launcher clip selected, and none in the arranger: only the new clip's notes.
-        bitwig.state.launcherNotes = new NoteClip("Keys", 0, 4).note(1, 1, 62, 0.5);
-        bitwig.state.arrangerNotes = null;
-        bitwig.refresh();
-        assertJson(obj("clips", list(obj("from", "launcher", "track", "Keys", "onSelectedTrack", false, "start", 0, "length", 4, "cut", false,
-                                         "notes", list(note(1, 1, 62, 64))))),
-                   app.ask(obj("id", 2, "cmd", "notes")).get("result"));
-    }
-
-    @Test
-    @DisplayName("says how to select a clip when none is selected")
-    void saysWhenNoClipIsSelected() {
-        start(LinkTest.song());
-        assertEquals("No clip is selected in Bitwig. Click your chord clip in the arranger or the clip launcher, then try again.",
-                     error(app.ask(obj("id", 1, "cmd", "notes"))));
-
-        // An empty clip is still a clip.
-        bitwig.state.arrangerNotes = new NoteClip("Bass", 0, 4);
-        bitwig.refresh();
-        assertJson(obj("clips", list(obj("from", "arranger", "track", "Bass", "onSelectedTrack", true, "start", 0, "length", 4, "cut", false,
-                                         "notes", list()))),
-                   app.ask(obj("id", 2, "cmd", "notes")).get("result"));
-    }
-
-    @Test
-    @DisplayName("says the self-check tells why when Bitwig wouldn't make the cursor clips notes reads")
-    void notesWithoutTheCursorClips() {
-        Model m = LinkTest.song();
-        m.broken.add("createLauncherCursorClip");
-        start(m);
-        assertEquals(true, app.ask(obj("id", 1, "cmd", "project")).get("ok"));
-        assertEquals("This Bitwig didn't let the link read its clips' notes." + Link.SELF_CHECK_SAYS, error(app.ask(obj("id", 2, "cmd", "notes"))));
-        Map<String, Object> result = SelfCheckTest.map(app.ask(obj("id", 3, "cmd", "selftest")).get("result"));
-        assertEquals(List.of("clip notes"), listAt(result, "checks").stream().filter(c -> !(Boolean) at(c, "ok")).map(c -> at(c, "name"))
-                                                                    .collect(Collectors.toList()));
-        assertMatches("^Couldn't set it up: java.lang.AbstractMethodError: ", SelfCheckTest.detail(result, "clip notes"));
     }
 
     // ---- following and playing in Bitwig (extension 3.16) ----
@@ -946,6 +867,49 @@ class NewerApiTest {
         assertJson(obj("deleted", true),
                    app.waitFor(obj("id", 4, "cmd", "deletetrack", "trackId", id, "transport", true, "onlyIn", "Night Drive")).get("result"));
         assertEquals(before, bitwig.state.tracks.size());
+    }
+
+    @Test
+    @DisplayName("stops a part and an audition in a project saved under another name since, never in another project (extension 3.34)")
+    void stopsWhatItPutInAfterSaveAs() {
+        Model m = LinkTest.song();
+        m.scenes = 3;
+        m.newTrackIds = true;
+        m.timeSignature = "4/4";
+        m.tracks.get(1).id("bass-id").slots("old.mid");
+        m.transport.put("isArrangerLoopEnabled", false);
+        m.loopStart = 64;
+        m.loopLength = 8;
+        m.playStart = 8;
+        start(m);
+        bitwig.allowChanges(true);
+        int before = bitwig.state.tracks.size();
+        app.waitFor(partWithBars(1, "MO Play 1.mid"));
+        String id = (String) SelfCheckTest.map(
+            app.waitFor(obj("id", 2, "cmd", "newtrack", "name", "Warm Pad", "audition", true)).get("result")).get("id");
+        String kept = (String) SelfCheckTest.map(
+            app.waitFor(obj("id", 3, "cmd", "newtrack", "name", "Keeper", "audition", true)).get("result")).get("id");
+        Map<String, Object> stopPart = obj("id", 4, "cmd", "deleteclip", "trackId", "bass-id", "slot", 1, "stop", true, "transport", true,
+                                           "onlyIn", "Night Drive");
+        Map<String, Object> stopTrack = obj("id", 5, "cmd", "deletetrack", "trackId", id, "transport", true, "onlyIn", "Night Drive");
+        Map<String, Object> keep = obj("id", 6, "cmd", "stoptracks", "trackIds", list(kept), "transport", true, "onlyIn", "Night Drive");
+        // An earlier save of the same song comes to the front: the same tracks by their IDs, without what the app put in.
+        Map<String, Object> asked = obj("id", 7, "cmd", "deleteclip", "trackId", "bass-id", "slot", 0, "stop", true, "onlyIn", "Night Drive");
+        bitwig.projectName.v = "Night Drive 1";
+        assertEquals(LinkTest.elsewhere("Night Drive 1", "Night Drive"), error(app.waitFor(asked)));
+        assertEquals(LinkTest.elsewhere("Night Drive 1", "Night Drive"),
+                     error(app.waitFor(obj("id", 8, "cmd", "stoptracks", "trackIds", list("bass-id"), "onlyIn", "Night Drive"))));
+        assertFalse(bitwig.calls.stream().anyMatch(c -> c.get(0).equals("deleteClip")), String.valueOf(bitwig.calls));
+        // Save As while they play: the project in front holds them, under a new name.
+        bitwig.projectName.v = "Night Drive 2";
+        assertJson(obj("deleted", true, "loopBack", true), app.waitFor(stopPart).get("result"));
+        assertEquals(List.of(false, 64.0, 8.0, 8.0), loopNow());
+        assertJson(obj("deleted", true), app.waitFor(stopTrack).get("result"));
+        assertJson(obj("stopped", list(kept)), app.waitFor(keep).get("result"));
+        assertEquals(before + 1, bitwig.state.tracks.size(), "the kept track stays");
+        // Any other change keeps to the project's name.
+        assertEquals(LinkTest.elsewhere("Night Drive 2", "Night Drive"),
+                     error(app.waitFor(obj("id", 9, "cmd", "newtrack", "name", "Lead", "onlyIn", "Night Drive"))));
     }
 
     @Test

@@ -30,6 +30,15 @@ type Opener = Rc<dyn Fn(&AppWindow, &Hit, How) -> bool>;
 /// Run each time the finder opens ([`when_opening`]).
 type Opening = Rc<dyn Fn(&AppWindow)>;
 
+/// A key pressed for a search whose lines haven't come yet ([`State::waiting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    /// The arrows, by so many lines.
+    Step(i32),
+    /// Enter, or Ctrl+Enter.
+    Open(How),
+}
+
 #[derive(Default)]
 struct State {
     /// Every page's source, by the name it was added under, so a list read again replaces its old source.
@@ -48,6 +57,25 @@ struct State {
     here: bool,
     /// What the lines on show were found for: what was typed and the kind shown.
     shown_for: Option<(String, Option<Kind>)>,
+    /// The arrows and Enter pressed since the last letter, while this search's own lines are still coming: done once
+    /// they're here ([`found`]). On the lines still on show they'd open what the search before found.
+    waiting: Vec<Waiting>,
+}
+
+impl State {
+    /// What the box asks for now: what's typed and the kind picked.
+    fn now(&self) -> (String, Option<Kind>) {
+        (self.query.clone(), self.only)
+    }
+
+    /// Whether `key` has to wait for this search's lines, and keeps it for then if so.
+    fn waits(&mut self, key: Waiting) -> bool {
+        let waits = self.shown_for.as_ref() != Some(&self.now());
+        if waits {
+            self.waiting.push(key);
+        }
+        waits
+    }
 }
 
 /// A search for the pool: everything it needs, so the box can go on changing meanwhile.
@@ -107,6 +135,7 @@ pub fn connect(app: &AppWindow) {
             let mut s = s.borrow_mut();
             s.query = text.to_string();
             s.moved = false;
+            s.waiting.clear();
         });
         search(&app);
     });
@@ -161,8 +190,15 @@ pub fn toggle(app: &AppWindow) {
         s.only = None;
         s.moved = false;
         s.shown_for = None;
+        s.waiting.clear();
+        // What the last time found goes, so nothing under the empty box is for a search that isn't in it.
+        s.lines.clear();
+        s.selected = None;
     });
     data.set_query(SharedString::new());
+    data.set_lines(ModelRc::default());
+    data.set_note(SharedString::new());
+    data.set_selected(-1);
     data.set_open(true);
     let opening = OPENING.with(|o| o.borrow().clone());
     for f in opening {
@@ -172,6 +208,7 @@ pub fn toggle(app: &AppWindow) {
 }
 
 pub fn close(app: &AppWindow) {
+    STATE.with(|s| s.borrow_mut().waiting.clear());
     app.global::<FinderData>().set_open(false);
 }
 
@@ -185,6 +222,7 @@ fn show_kind(app: &AppWindow, only: Option<Kind>) {
         let mut s = s.borrow_mut();
         s.only = only;
         s.moved = false;
+        s.waiting.clear();
     });
     search(app);
 }
@@ -249,7 +287,7 @@ fn found(app: &AppWindow, id: u64, groups: Vec<Group>) {
         let typed = !s.query.trim().is_empty();
         // A list that arrives while the box is unchanged (a page's read finishing) keeps the line picked with the
         // arrows, when it's still there; a new search starts at the top.
-        let now = (s.query.clone(), s.only);
+        let now = s.now();
         let kept = match (&s.shown_for, s.selected.and_then(|i| s.lines.get(i))) {
             (Some(was), Some(Line::Hit(h))) if *was == now => Some((h.kind, h.id.clone())),
             _ => None,
@@ -264,14 +302,26 @@ fn found(app: &AppWindow, id: u64, groups: Vec<Group>) {
         }
         s.shown_for = Some(now);
         let note = if typed && groups.is_empty() { finder::nothing_found(&s.query, s.only) } else { String::new() };
-        Some(note)
+        Some((note, std::mem::take(&mut s.waiting)))
     });
-    let Some(note) = shown else { return };
+    let Some((note, waiting)) = shown else { return };
     let data = app.global::<FinderData>();
     let lines: Vec<FinderLine> = STATE.with(|s| s.borrow().lines.iter().map(|l| finder_line(app, l)).collect());
     data.set_lines(ModelRc::new(VecModel::from(lines)));
     data.set_note(note.into());
     show_selected(app);
+    // What was pressed while these lines were still coming.
+    for key in waiting {
+        match key {
+            Waiting::Step(by) => step(app, by),
+            Waiting::Open(how) => {
+                let at = STATE.with(|s| s.borrow().selected);
+                choose(app, at, how);
+                // It opened something, or went on to another search: a second Enter has nothing left to open here.
+                return;
+            }
+        }
+    }
 }
 
 fn finder_line(app: &AppWindow, line: &Line) -> FinderLine {
@@ -355,8 +405,11 @@ fn key(app: &AppWindow, text: &str, ctrl: bool, shift: bool) -> bool {
     } else if named(K::PageUp) {
         step(app, -8);
     } else if named(K::Return) {
-        let at = STATE.with(|s| s.borrow().selected);
-        choose(app, at, if ctrl { How::InDaw } else { How::Open });
+        let how = if ctrl { How::InDaw } else { How::Open };
+        if !STATE.with(|s| s.borrow_mut().waits(Waiting::Open(how))) {
+            let at = STATE.with(|s| s.borrow().selected);
+            choose(app, at, how);
+        }
     } else if named(K::Tab) || named(K::Backtab) {
         let back = shift || named(K::Backtab);
         let now = STATE.with(|s| s.borrow().only);
@@ -378,6 +431,9 @@ fn key(app: &AppWindow, text: &str, ctrl: bool, shift: bool) -> bool {
 
 /// Moves the picked line `by` lines among the ones that can be picked, stopping at either end.
 fn step(app: &AppWindow, by: i32) {
+    if STATE.with(|s| s.borrow_mut().waits(Waiting::Step(by))) {
+        return;
+    }
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let pickable: Vec<usize> = s
@@ -423,5 +479,26 @@ fn choose(app: &AppWindow, at: Option<usize>, how: How) {
     STATE.with(|s| s.borrow_mut().recent.add(hit.clone()));
     if !open(app, &hit, how) && how == How::InDaw {
         open(app, &hit, How::Open);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_waits_for_the_lines_of_the_search_in_the_box() {
+        // The lines on show are for what's typed: Enter opens the one picked.
+        let mut s = State { query: "nig".into(), shown_for: Some(("nig".into(), None)), ..State::default() };
+        assert!(!s.waits(Waiting::Open(How::Open)));
+        // One more letter, its answer still coming: on the old lines Enter would open what "nig" found.
+        s.query = "nigh".into();
+        assert!(s.waits(Waiting::Step(1)));
+        assert!(s.waits(Waiting::Open(How::InDaw)));
+        assert_eq!(s.waiting, [Waiting::Step(1), Waiting::Open(How::InDaw)]);
+        // The same for a kind just picked, and for a box just opened.
+        s.shown_for = Some(("nigh".into(), Some(Kind::Song)));
+        assert!(s.waits(Waiting::Open(How::Open)));
+        assert!(State::default().waits(Waiting::Open(How::Open)));
     }
 }

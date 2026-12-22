@@ -370,6 +370,9 @@ pub struct PadsFilled {
     pub skipped: Vec<u8>,
     /// Pads Bitwig didn't fill.
     pub failed: Vec<u8>,
+    /// Pads a sample was put on that the link couldn't look at again, as another device was selected in Bitwig by then
+    /// (extension 3.34): the sounds are most likely on them, with the names Bitwig gave them.
+    pub unsure: Vec<u8>,
     /// What was on each skipped pad (extension 3.2).
     pub taken: Vec<PadContents>,
 }
@@ -851,6 +854,7 @@ impl Link {
             replaced: notes(&answer, "replaced"),
             skipped: notes(&answer, "skipped"),
             failed: notes(&answer, "failed"),
+            unsure: notes(&answer, "unsure"),
             taken,
         })
     }

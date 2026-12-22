@@ -122,7 +122,8 @@ struct Page {
     /// The index has been read once since the app opened (reading again is the Read MIDI again button's).
     read_once: bool,
     /// The Songs page caught up with saves made while the app was closed during a reading that had taken its saves
-    /// before: your MIDI is read once more when that reading ends ([`songs_caught_up`]).
+    /// before, or Settings changed the MIDI folders: your MIDI is read once more when that reading ends
+    /// ([`read_once_more`]).
     read_after: bool,
     library: PathBuf,
     feed: Option<Feed>,
@@ -892,6 +893,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
     let data = app.global::<MidiData>();
     data.set_empty_title("Reading your MIDI…".into());
     data.set_empty_text("".into());
+    data.set_can_add(false);
     if app.get_place() == mo_app::places::Place::Midi.index() as i32 {
         shown(app);
     } else {
@@ -1427,6 +1429,7 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
         Err(e) => {
             log::warning("MIDI", &format!("The MIDI index couldn't be read: {e}"));
             data.set_summary("".into());
+            data.set_can_add(false);
             data.set_empty_title("The MIDI couldn't be read".into());
             data.set_empty_text(format!("The index said: {e}").into());
             // Reading your MIDI makes a new index of its own, so it still starts the first time.
@@ -1494,6 +1497,7 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
     LINES.with(|l| l.notify.reset());
     data.set_shown(0);
     data.set_summary(format!("{summary}{}", loaded.hidden).into());
+    data.set_can_add(empty);
     if empty {
         data.set_empty_title("No MIDI here yet".into());
         data.set_empty_text(
@@ -1532,18 +1536,38 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
 /// of MIDI files are walked again. Nothing when no reading has begun: the first one takes the saves as they are now.
 /// Called once a run, and only when the catch-up found something (never for each save a DAW makes).
 pub fn songs_caught_up(app: &AppWindow) {
+    read_once_more(app, "Songs caught up with saves made while the app was closed");
+}
+
+/// Settings changed the MIDI folders: they're read once more, now or when the reading going on ends, so a folder
+/// added shows without a restart, and the parts of one taken off go (the 19 December 2026 review's ZL-1). Whether
+/// they're read: before the page's first reading they aren't, as that takes the folders as they are then. For
+/// Settings' own thread, which waits for the window's answer; never call it on the window's thread.
+pub fn midi_folders_changed(app: slint::Weak<AppWindow>) -> bool {
+    let (tell, told) = std::sync::mpsc::channel();
+    let asked = slint::invoke_from_event_loop(move || {
+        let _ = tell.send(app.upgrade().is_some_and(|app| read_once_more(&app, "The MIDI folders changed")));
+    });
+    // Not for ever: an app that's closing never answers.
+    asked.is_ok() && told.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+}
+
+/// Reads your MIDI once more, now or when the reading going on ends; `why` is for the log. False when no reading has
+/// begun, so there's nothing to do again.
+fn read_once_more(app: &AppWindow, why: &str) -> bool {
     let read_now = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         if !p.read_once || HERE.with(|h| *h.borrow()) {
-            return false;
+            return None;
         }
         p.read_after = p.reading.is_some();
-        !p.read_after
+        Some(!p.read_after)
     });
-    if read_now {
-        log::info("MIDI", "Songs caught up with saves made while the app was closed: reading your MIDI once more");
+    if read_now == Some(true) {
+        log::info("MIDI", &format!("{why}: reading your MIDI once more"));
         read_midi(app, false);
     }
+    read_now.is_some()
 }
 
 /// Reads your MIDI into the Rust app's own index, `midi-index.db` beside the library: the newest save of each song
@@ -1551,7 +1575,7 @@ pub fn songs_caught_up(app: &AppWindow) {
 /// for now). Only new and changed files are read, newest first; `retry` reads the ones that failed before too. The
 /// files are only read. When it's done the page reads the index again, so every line has the new key finder's key.
 pub fn read_midi(app: &AppWindow, retry: bool) {
-    let Some((library, feed, stop)) = PAGE.with(|p| {
+    let Some((library, feed, stop, bare)) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         if p.reading.is_some() || p.library.as_os_str().is_empty() {
             return None;
@@ -1559,7 +1583,8 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
         let feed = p.feed.clone()?;
         let stop = Arc::new(AtomicBool::new(false));
         p.reading = Some(stop.clone());
-        Some((p.library.clone(), feed, stop))
+        // The page holds no index: the last look at it failed (it was locked for a moment, say).
+        Some((p.library.clone(), feed, stop, p.notes.is_none()))
     }) else {
         return;
     };
@@ -1623,7 +1648,9 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
         let changed = ran.as_ref().map_or(true, |s| s.read > 0 || s.forgotten > 0 || s.rekeyed > 0 || s.shaped > 0);
         // Slots alone change no line of the list, only what "Fits my song" can look at.
         let slots_made = ran.as_ref().is_ok_and(|s| s.slots > 0);
-        let loaded = changed.then(|| guarded_load(&library));
+        // And when the page holds no index, though nothing was new: else it said "couldn't be read" until a file
+        // changed or the app was started again (the 19 December 2026 review's ZL-3).
+        let loaded = (changed || bare).then(|| guarded_load(&library));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
             let read_after = PAGE.with(|p| {
@@ -1634,7 +1661,8 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
             let data = app.global::<MidiData>();
             data.set_reading(false);
             data.set_busy("".into());
-            // This reading took its saves before the Songs page had caught up: once more, for those ([`songs_caught_up`]).
+            // This reading took its saves and folders before the Songs page had caught up, or Settings changed the
+            // folders: once more, for those ([`read_once_more`]).
             if read_after {
                 read_midi(&app, false);
             }
@@ -2929,10 +2957,14 @@ fn actions(
         ("midi.playBitwig", "Play in Bitwig, or stop", true),
         ("midi.playFl", "Play in FL Studio, or stop", true),
     ];
+    // Last, and only here: the SoundFont is chosen once and seldom changed. Without it one chosen stayed for good, as
+    // the card's button for it goes once there is one (the 19 December 2026 review's ZL-0).
+    let sound = [("midi.soundfont", "Choose a SoundFont…", true)];
     let menu = play
         .iter()
         .chain(&octaves)
         .chain(&list)
+        .chain(&sound)
         .map(|&(id, text, enabled)| MenuItem {
             what: text.into(),
             key: shortcuts.shown_key(id).into(),
@@ -2965,6 +2997,11 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
             } else {
                 read_midi(app, true);
             }
+            true
+        }
+        // For every part, so it needs none picked.
+        ("midi.soundfont", _) => {
+            choose_soundfont(app);
             true
         }
         // The list is ranked one way at a time: by a part's likeness, or (with "Fits my song") by how each fits.
@@ -3208,12 +3245,17 @@ fn send_part(
     Some(file)
 }
 
+/// Why a part can't be played or sent when the index has none of its notes any more (its file was read again since):
+/// not that they're muted, which sent you looking for a mute (the 19 December 2026 review's ZL-2).
+const NOTES_GONE: &str = "Its notes aren't in the index any more: press Read MIDI again.";
+
 /// A part as a new MIDI file in `export` (the export folder's "MIDI browser"), under its name, for Bitwig to read:
 /// the file, and how long its clip is in ticks. Err: why not, in words for its card.
 fn part_file(part: &PartOut, export: Result<&Path, &str>) -> Result<(PathBuf, i64), String> {
     let dir = export.map_err(str::to_owned)?;
     let notes = match part.notes(&mut None) {
         Ok(notes) if notes.iter().any(|n| !n.muted) => notes,
+        Ok(notes) if notes.is_empty() => return Err(NOTES_GONE.to_owned()),
         Ok(_) => return Err("It has no notes to send (every note in it is muted).".to_owned()),
         Err(e) => return Err(format!("Its notes couldn't be read: {e}.")),
     };
@@ -3384,12 +3426,25 @@ fn put_part(
             heard
         })
     };
-    let wanted = || !CLOSING.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst);
+    // Counted as on its way while the part's clip may be in the track's launcher with nothing recorded yet: an app
+    // closing just then waits a moment for it to come out again. Let go at the second yes, which is asked once the clip
+    // is in, right before Bitwig records: from there the extension takes the clip out by itself, and closing never
+    // waits for a whole recording (ZR-5 of the 21 Dec review).
+    let start = std::cell::RefCell::new(Some(crate::in_flight::Start::begin()));
+    let clip_in = std::cell::Cell::new(false);
+    let wanted = || {
+        let wanted = !CLOSING.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst);
+        if wanted && clip_in.replace(true) {
+            start.take();
+        }
+        wanted
+    };
     let put = {
         // Also when it ends in a panic, so the clock's thread always ends.
         let _over = Over(&over);
         to.put_in_song(&file, &place.bars, &turn, &wanted)
     };
+    start.take();
     // The next in Bitwig's line needn't wait for the card.
     drop(turn);
     // Bitwig has the notes, or took nothing: the file was new, under a name this gave it, and goes again.
@@ -4068,16 +4123,28 @@ fn play_from(app: &AppWindow, at: usize, resume: bool) {
                     Err(e) => e,
                 };
                 log::warning("MIDI", &format!("A part couldn't be played: {problem}"));
+                // The SoundFont itself can't be read (kept before it was damaged, say): the card offers its button
+                // for choosing one again.
+                let no_font = font_at(&ask.font).is_err();
                 let weak = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade()
                         && PLAY_ASKED.load(std::sync::atomic::Ordering::SeqCst) == id
                     {
+                        // The loop of the part played before goes round until the new one takes its place: with none
+                        // coming it stops here, as the page no longer shows it playing (ZL-2).
+                        if loop_playing() {
+                            crate::sounds::player().stop();
+                        }
                         let data = app.global::<MidiData>();
                         data.set_playing(false);
                         data.set_play_note(problem.into());
                         data.set_loop_note("".into());
                         PAGE.with(|p| p.borrow_mut().looping = None);
+                        if no_font {
+                            SOUNDFONT.with(|s| *s.borrow_mut() = Some(None));
+                            say_soundfont(&app);
+                        }
                     }
                 });
             }) {
@@ -4159,6 +4226,9 @@ fn forget_song_loop() {
 /// bars of 4/4 alone, in the song's bars with the song.
 fn make_loop(ask: &PlayAsk, open: &mut Option<(PathBuf, MidiStore)>) -> Result<Made, String> {
     let notes = ask.part.notes(open)?;
+    if notes.is_empty() {
+        return Err(NOTES_GONE.to_owned());
+    }
     let (heard, length) = page::loop_notes(&notes, ask.part.bars);
     if heard.is_empty() {
         return Err("Every note in it is muted, so there's nothing to hear.".to_owned());
@@ -4852,6 +4922,9 @@ fn start_in_daw(
     wanted: &dyn Fn() -> bool,
 ) -> Result<(InDaw, String), Option<String>> {
     let DawClip { notes, bars, tempo, name } = *clip;
+    if notes.is_empty() {
+        return Err(Some(NOTES_GONE.to_owned()));
+    }
     match daw {
         Daw::Fl => {
             // One start at a time: clicking down the list asks for each part, and the port takes one at a time.
@@ -4901,7 +4974,12 @@ fn bitwig_note(name: &str, playing: &mo_dawlink::bitwig::Playing, song: Option<&
     format!("Playing {name} through \u{201c}{}\u{201d} in Bitwig{with_song}.", playing.track)
 }
 
-/// Opens the system's file picker for a SoundFont, without holding up the window; one that is one is kept.
+/// What the play note says while a SoundFont just chosen is read.
+const READING_FONT_NOTE: &str = "Reading the SoundFont…";
+
+/// Opens the system's file picker for a SoundFont, without holding up the window; one that can be read is kept
+/// ([`soundfont_chosen`]). It's read whole first, off the window's thread: one that only starts like a SoundFont was
+/// once kept, and then no part played.
 fn choose_soundfont(app: &AppWindow) {
     let weak = app.as_weak();
     let asked = slint::spawn_local(async move {
@@ -4915,34 +4993,53 @@ fn choose_soundfont(app: &AppWindow) {
         };
         let path = file.path().to_path_buf();
         let Some(app) = weak.upgrade() else { return };
-        let data = app.global::<MidiData>();
-        if !mo_audio::gm::looks_like_soundfont(&path) {
-            data.set_play_note(format!("{} isn't a SoundFont (.sf2).", path.display()).into());
-            return;
+        app.global::<MidiData>().set_play_note(READING_FONT_NOTE.into());
+        let started = background::spawn("Read the SoundFont", move || {
+            // Guarded, so the note never goes on saying it's being read.
+            let read = background::guarded(|| font_at(&path)).and_then(|read| read.map(drop));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    soundfont_chosen(&app, &path, read);
+                }
+            });
+        });
+        if let Err(e) = started {
+            app.global::<MidiData>().set_play_note(format!("The SoundFont couldn't be read: {e}").into());
         }
-        let kept = crate::settings::remember(page::SOUNDFONT_KEY, &path.to_string_lossy());
-        SOUNDFONT.with(|s| *s.borrow_mut() = Some(Some(path.clone())));
-        data.set_soundfont_missing(false);
-        log::info("MIDI", &format!("Parts play with the SoundFont {}", path.display()));
-        // A loop playing goes on with the new sounds.
-        if data.get_playing()
-            && let Some(at) = PAGE.with(|p| p.borrow().looping)
-        {
-            replay(&app, at);
-        }
-        // After the replay, which clears the note under Play: so a setting that couldn't be kept is said.
-        data.set_play_note(
-            if kept {
-                ""
-            } else {
-                "Playing with it now; your settings file couldn't be read, so it's only kept until the app closes."
-            }
-            .into(),
-        );
     });
     if let Err(e) = asked {
         log::error("MIDI", &format!("Couldn't open the file picker: {e}"));
     }
+}
+
+/// The SoundFont chosen has been read: it's kept, and a loop playing goes on with it. One that couldn't be read
+/// isn't kept: the note under Play says why, and parts play with the one they had.
+fn soundfont_chosen(app: &AppWindow, path: &Path, read: Result<(), String>) {
+    let data = app.global::<MidiData>();
+    if let Err(why) = read {
+        log::warning("MIDI", &format!("The SoundFont chosen can't be used: {why}"));
+        data.set_play_note(format!("{why}.").into());
+        return;
+    }
+    let kept = crate::settings::remember(page::SOUNDFONT_KEY, &path.to_string_lossy());
+    SOUNDFONT.with(|s| *s.borrow_mut() = Some(Some(path.to_owned())));
+    data.set_soundfont_missing(false);
+    log::info("MIDI", &format!("Parts play with the SoundFont {}", path.display()));
+    // A loop playing goes on with the new sounds.
+    if data.get_playing()
+        && let Some(at) = PAGE.with(|p| p.borrow().looping)
+    {
+        replay(app, at);
+    }
+    // After the replay, which clears the note under Play: so a setting that couldn't be kept is said.
+    data.set_play_note(
+        if kept {
+            ""
+        } else {
+            "Playing with it now; your settings file couldn't be read, so it's only kept until the app closes."
+        }
+        .into(),
+    );
 }
 
 // ---- Dragging a part out into a DAW (`crate::drag` runs the drag) ------------------------------------------------
@@ -4970,7 +5067,7 @@ fn carry(app: &AppWindow, at: usize, spot: Spot) {
     let under_way = crate::drag::start(
         app,
         crate::drag::Drag {
-            make: Box::new(move || {
+            make: Box::new(move |_| {
                 let notes = part.notes(&mut None).map_err(|e| {
                     log::warning("MIDI", &format!("A dragged part's notes couldn't be read: {e}"));
                     format!("Its notes couldn't be read: {e}.")
@@ -5521,6 +5618,11 @@ mod tests {
         let (card, _, menu) = actions(e, &keys, None, None);
         assert!(!ids(&card).contains(&"midi.putInSong".to_owned()));
         assert!(menu.iter().all(|m| m.id != "midi.putInSong"));
+        // Every part's menu ends with choosing the SoundFont, which the card's own button is only there for while
+        // there's none (the 19 December 2026 review's ZL-0).
+        assert!(menu.last().is_some_and(|m| m.id == "midi.soundfont" && m.enabled));
+        assert!(!ids(&card).contains(&"midi.soundfont".to_owned()));
+        assert!(what_of("midi.soundfont").contains("SoundFont"));
     }
 
     /// A song's bars as the stand-in Bitwig has them: bars 9 to 12 of "Night Drive", which it has open.

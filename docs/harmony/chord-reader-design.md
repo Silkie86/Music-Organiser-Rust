@@ -136,7 +136,7 @@ Each note of a broken part then counts as sounding to the end of the felt beat i
 **Overhang.** The part of a note that rings on past a Bar or HalfBar boundary is "overhang" when:
 
 - the note sounded at least F before the boundary; and
-- it ends within F after it.
+- it ends within F after it. In a bar of two F (2/4, 6/8 and 6/4) it ends at least a unit before the next boundary, which is F away there: a chord held for the bar isn't ringing on past the HalfBar, nor is one let go a little before the bar line, as people play (22 Dec 2026, measured on charts played as music and on piano songs counted in 2/4).
 
 Overhang is legato and pedal blur. It is left out of every mass except T4, and the explanation calls it HeldOver.
 

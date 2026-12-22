@@ -751,13 +751,15 @@ const READINGS: &[(u32, u64)] = &[
     (3, 0x0b75_cf69_1fba_b90d),
     (4, 0xcb78_8296_e472_6c11),
     (5, 0x9fdb_0822_fc5b_5762),
+    (6, 0xfd67_2c3c_b3d9_21fc),
 ];
 
 /// The music whose readings the hash covers, with its pins: every hand case, the music the rules are checked on, and
 /// music made here so every kind of answer is read (one line, one note, all twelve, a rest, chords given), what is one
 /// line and what isn't (a triad in a tune part, short stabs, a double stop in a long tune), and a player's timing (a
 /// bass let go a little late into the next note, a bass plucked short, a tune played a little early, a 9 held into the
-/// next bar that steps down to its root).
+/// next bar that steps down to its root); and, since version 6, chords in 2/4, 6/8 and 6/4, held for the bar and let go a
+/// 32nd before its end.
 fn hashed_music() -> Vec<(Music, Vec<Pin>)> {
     let mut music = the_music_in_ticks();
     let given = |start: i64, end: i64, name: &str| Pin { start, end, chord: Some(chord(name)) };
@@ -808,7 +810,28 @@ fn hashed_music() -> Vec<(Music, Vec<Pin>)> {
             Vec::new(),
         ),
     ]);
+    music.extend([0, 60].into_iter().flat_map(two_felt_beats).map(|music| (music, Vec::new())));
     music
+}
+
+/// Four chords, a bar each (let go `early` ticks before the next), with nothing under them, in 2/4, 6/8 and 6/4: the
+/// metres of two felt beats a bar.
+fn two_felt_beats(early: i64) -> [Music; 3] {
+    [(480, 2), (240, 6), (480, 6)].map(|(ticks_per_beat, beats_per_bar)| {
+        let bar = i64::from(ticks_per_beat * beats_per_bar);
+        let chords = ["C4 Eb4 G4 Bb4", "Bb3 D4 F4 Ab4 C5", "G3 Bb3 D4", "Eb4 G4 Bb4 D5 F5"];
+        let held = chords.iter().zip(0..).flat_map(|(names, i)| notes(names, i * bar, bar - early)).collect();
+        Music::new().grid(beats_per_bar, ticks_per_beat).keys(held)
+    })
+}
+
+#[test]
+fn chords_a_bar_each_are_read_in_the_metres_of_two_felt_beats() {
+    // Held to the bar line, and let go a 32nd and a 16th before it.
+    for (early, music) in [0, 60, 120].into_iter().flat_map(|early| two_felt_beats(early).map(|music| (early, music))) {
+        let r = read(&music, &[], 1).unwrap();
+        assert_eq!(shown(&r), ["Cm7", "Bb9", "Gm", "Ebmaj9"], "{early} early, {:?}: {}", music.grid, render(&r));
+    }
 }
 
 /// A hash of what the music the version covers reads ([`hashed_music`]), with every reading kept: each span's place,

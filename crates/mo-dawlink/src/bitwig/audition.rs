@@ -8,7 +8,8 @@
 //!
 //! The clip is the app's only while it keeps the name it came in with: [`Bitwig::stop_playing`] takes it out then,
 //! and never a clip you made or renamed (the extension checks, not the app). If Bitwig wasn't playing before, it
-//! stops Bitwig too, so the song doesn't play on.
+//! stops Bitwig too, so the song doesn't play on. A project saved under another name since (Save As) is still the one
+//! it plays in: from 3.34 the extension goes by what the app put in there, not by the project's name alone.
 //!
 //! With the song ([`Bitwig::play_with_song`], extension 3.22): the same, with the bars of the song the part was found
 //! for going round in Bitwig's arranger, and the part starting with the first of them. Stopping it stops Bitwig and
@@ -82,7 +83,7 @@ pub struct Playing {
     slot: usize,
     /// Whether the part started Bitwig playing: stopping it stops Bitwig then.
     started_bitwig: bool,
-    /// The project it's in, so stopping never touches another one that came to the front.
+    /// The project it's in, by its name as it started, so stopping never touches another one that came to the front.
     project: Option<String>,
 }
 

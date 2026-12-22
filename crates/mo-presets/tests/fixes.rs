@@ -42,6 +42,56 @@ fn fixes_are_kept_changed_and_taken_away() {
     assert_eq!(fixes.get(&wobble).unwrap(), None);
 }
 
+/// The 22 Dec review's LISTS#3: a part set by hand for a sound on one of two Bitwig tracks of the same name was lost
+/// when each track's notes became its own.
+#[test]
+fn a_part_you_set_goes_on_to_a_sounds_new_fingerprint_once() {
+    let path = folder("go-on").join("presets.db");
+    // Made by the app as it was: without the table that says which have had theirs.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE your_preset_roles (hash TEXT PRIMARY KEY NOT NULL, role TEXT NOT NULL)").unwrap();
+    conn.execute("INSERT INTO your_preset_roles VALUES ('old', 'lead')", []).unwrap();
+    drop(conn);
+    let sound = |was: Option<&str>, hash: &str| {
+        let blob = mo_formats::presets::PresetBlob::new("Serum - A", "Serum", ".fxb", vec![1]);
+        let mut sounds = mo_presets::list::from_bitwig_parts(vec![(None, blob)], &[], &Default::default());
+        let mut sound = sounds.remove(0);
+        (sound.was, sound.hash) = (was.map(str::to_owned), hash.to_owned());
+        sound
+    };
+    let go_on = |sounds: &[mo_presets::list::SongPreset]| {
+        let mut took = mo_presets::fixes::go_on(&path, sounds).unwrap();
+        took.sort_by(|a, b| a.0.cmp(&b.0));
+        took
+    };
+    // The one you've set since keeps yours; one whose old fingerprint had no part gets none.
+    RoleFixes::open(&path).unwrap().set("low", Role::Bass).unwrap();
+    let sounds = [
+        sound(Some("old"), "high"),
+        sound(Some("old"), "low"),
+        sound(Some("old"), "mid"),
+        sound(Some("never set"), "pad"),
+        sound(None, "keys"),
+    ];
+    assert_eq!(go_on(&sounds), [("high".to_owned(), Role::Lead), ("mid".to_owned(), Role::Lead)]);
+    let fixes = RoleFixes::open(&path).unwrap();
+    let get = |hash: &str| fixes.get(hash).unwrap();
+    assert_eq!(
+        ["old", "high", "low", "mid", "pad"].map(get),
+        [Some(Role::Lead), Some(Role::Lead), Some(Role::Bass), Some(Role::Lead), None]
+    );
+    // Taken away or changed since: that stands, however often the save is read again.
+    fixes.clear("high").unwrap();
+    fixes.clear("low").unwrap();
+    fixes.set("mid", Role::Pad).unwrap();
+    assert_eq!(go_on(&sounds), []);
+    assert_eq!(["high", "low", "mid"].map(get), [None, None, Some(Role::Pad)]);
+    // Nothing to give: no database is even made.
+    let none = folder("go-on-none").join("presets.db");
+    assert_eq!(mo_presets::fixes::go_on(&none, &sounds[4..]).unwrap(), []);
+    assert!(!none.exists());
+}
+
 #[test]
 fn a_part_a_newer_app_wrote_is_left_alone() {
     let path = folder("newer").join("presets.db");

@@ -131,7 +131,7 @@ fn carry_preset(app: &AppWindow, at: usize, spot: Spot) {
     let under_way = drag::start(
         app,
         Drag {
-            make: Box::new(move || {
+            make: Box::new(move |_| {
                 let carried = carry_of(&item, templates, &bitwig_folders)?;
                 if let Some(why) = &carried.why_not {
                     let text = format!(
@@ -260,7 +260,7 @@ fn carry_curve(app: &AppWindow, curve: Curve, spot: Spot) {
     let under_way = drag::start(
         app,
         Drag {
-            make: Box::new(move || Ok(drag_out::curve(curves::file(&curve, &folder)?, drag_out::curve_card(&curve)))),
+            make: Box::new(move |_| Ok(drag_out::curve(curves::file(&curve, &folder)?, drag_out::curve_card(&curve)))),
             done: Box::new(move |app, outcome| {
                 lift(app, spot, false);
                 if outcome == Outcome::Landed {

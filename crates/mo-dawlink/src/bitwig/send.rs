@@ -648,11 +648,17 @@ pub const KIT_FAILED: &str = "Couldn't send the kit";
 
 /// What the link says, in the extension's and the script's words, when the selected device can't take a kit, before
 /// it puts anything on it.
-const NOT_ON_THE_SELECTED: [&str; 3] = [
+const NOT_ON_THE_SELECTED: [&str; 4] = [
     "No device is selected in Bitwig. Select a Drum Machine and send the kit again.",
     "The selected device isn't a Drum Machine. Select one and send the kit again.",
     "Bitwig didn't show the Drum Machine's pads from the lowest note.",
+    OTHER_DEVICE,
 ];
+
+/// What the extension says from 3.34 (`Link.OTHER_DEVICE`) when something else was clicked in Bitwig before a kit's
+/// samples were on their way, and it couldn't go back to the Drum Machine: nothing went on any pad.
+pub(super) const OTHER_DEVICE: &str = "Another device was selected in Bitwig before the samples were on their way, so \
+                                       nothing was put on any pad. Select the Drum Machine and send the kit again.";
 
 /// Puts a kit's pads on a Drum Machine in the project open in Bitwig, through `link` (see [`Bitwig::send_kit`]).
 fn kit(link: &mut Link, name: &str, pads: &[Pad], target: KitTarget) -> Result<SentKit, Error> {
@@ -730,10 +736,26 @@ fn kit(link: &mut Link, name: &str, pads: &[Pad], target: KitTarget) -> Result<S
             sent.filled = of(&filled.filled);
             sent.skipped = of(&filled.skipped);
             sent.failed = of(&filled.failed);
+            // Not "failed": the sounds were on their way, the link just couldn't look at the pads any more.
+            if !filled.unsure.is_empty() {
+                sent.problem = Some(
+                    "Another device was selected in Bitwig while the sounds loaded, so their pads couldn't be checked or \
+                     named. The sounds should be on them"
+                        .into(),
+                );
+            }
         }
         // Nothing went on the selected device: Bitwig's words say why (it isn't a Drum Machine, say).
         Err(Error::Bitwig(words)) if on.is_none() && NOT_ON_THE_SELECTED.contains(&words.as_str()) => {
             return Err(Error::Bitwig(words));
+        }
+        Err(Error::Bitwig(words)) if words == OTHER_DEVICE => {
+            sent.problem = Some(
+                "Another device was selected in Bitwig before the sounds were on their way, so none went on the new Drum \
+                 Machine"
+                    .into(),
+            );
+            sent.failed = pads;
         }
         // The link waited for the new device's pads and they didn't show, so it put nothing on them. For a device
         // Bitwig named Drum Machine, Bitwig was slow; for one it hadn't named, the ID may have given something else.

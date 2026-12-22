@@ -976,6 +976,43 @@ pub fn filtered(items: &[Item], f: &Filters) -> Filtered {
 /// Ctrl+K), and changing one line would mean copying them all.
 pub type Fixes = HashMap<String, Option<Role>>;
 
+/// Part fixes on their way to presets.db, by the sound's fingerprint: which was the newest asked for, and the part
+/// that's in the file while they're on their way. So one that couldn't be kept puts back what the file has, and only
+/// while no newer one was made since.
+#[derive(Clone, Debug, Default)]
+pub struct FixesOnTheirWay {
+    asked: u64,
+    waiting: HashMap<String, (u64, Option<Role>)>,
+}
+
+impl FixesOnTheirWay {
+    /// A fix is asked for, over `before` as it's shown now. Its number, to say how it went.
+    pub fn ask(&mut self, hash: &str, before: Option<Role>) -> u64 {
+        self.asked += 1;
+        // Another is on its way already: what's shown is that one, not what the file has.
+        self.waiting.entry(hash.to_owned()).or_insert((0, before)).0 = self.asked;
+        self.asked
+    }
+
+    /// Fix `number` is in the file, as `role`.
+    pub fn kept(&mut self, hash: &str, number: u64, role: Option<Role>) {
+        match self.waiting.get_mut(hash) {
+            Some((newest, _)) if *newest <= number => drop(self.waiting.remove(hash)),
+            Some((_, in_file)) => *in_file = role,
+            None => {}
+        }
+    }
+
+    /// Fix `number` couldn't be kept: the part to show again, or None when a newer one was asked for since.
+    pub fn failed(&mut self, hash: &str, number: u64) -> Option<Option<Role>> {
+        let (newest, in_file) = *self.waiting.get(hash)?;
+        (newest <= number).then(|| {
+            self.waiting.remove(hash);
+            in_file
+        })
+    }
+}
+
 /// [`filtered`] with `fixes` laid over the lines.
 pub fn filtered_with(items: &[Item], f: &Filters, fixes: &Fixes) -> Filtered {
     let words = f.words();
@@ -1250,8 +1287,9 @@ pub fn empty_words(
         } else {
             (
                 "No sounds yet".into(),
-                "Only FL Studio and Bitwig songs keep their plugins' settings where they can be read. Add your project \
-                 folders on the Songs page, and preset files in your VST3 and Bitwig folders show here too."
+                "Only FL Studio and Bitwig songs keep their plugins' settings where they can be read. Add the folders \
+                 your projects are in on Settings › Folders. Preset files in your VST3 and Bitwig folders show here \
+                 too."
                     .into(),
             )
         };
@@ -1710,7 +1748,9 @@ pub fn serum2_room(free: Option<u64>, folder: &str, done: usize) -> Result<(), S
 
 /// The card's line about an export: what was written, how many also as Bitwig presets, what failed, and which
 /// plugins could get a Bitwig preset after one save in Bitwig (the C# `ExportSummary`). `without` is those plugins.
-pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[String]) -> String {
+/// `picked` is how many sounds the saves it read were asked for: as in [`serum2_summary`], one line of trouble can
+/// stand for many sounds (a whole save on a drive that's unplugged).
+pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[String], picked: usize) -> String {
     let files: Vec<&String> = done.iter().flat_map(|e| &e.files).collect();
     // A .bwpreset made beside a sound's own file (same name, another ending) is the extra; a Bitwig device's sound is
     // a .bwpreset on its own, and counts as a preset.
@@ -1727,12 +1767,18 @@ pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[Str
         .filter(|k| own.contains(k))
         .count();
     let plain = files.len() - bitwig;
+    let beside = beside(done);
+    // Every one of them in a numbered folder: said in the same breath.
+    let into = match beside.as_slice() {
+        [(folder, _)] if done.len() == 1 => format!(" into \"{folder}\""),
+        _ => String::new(),
+    };
     let mut text = if files.is_empty() {
         "Nothing was exported.".to_owned()
     } else if files.len() == 1 {
-        format!("Exported {}.", files[0])
+        format!("Exported {}{into}.", files[0])
     } else {
-        format!("Exported {} preset{}", thousands(plain), if plain == 1 { "" } else { "s" })
+        format!("Exported {} preset{}{into}", thousands(plain), if plain == 1 { "" } else { "s" })
     };
     if bitwig > 0 {
         let how_many = if bitwig == plain { "all".to_owned() } else { thousands(bitwig) };
@@ -1740,11 +1786,22 @@ pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[Str
     } else if !text.ends_with('.') {
         text.push('.');
     }
+    if done.len() > 1 {
+        match beside.as_slice() {
+            [] => {}
+            [(folder, _)] => text += &format!(" One song's are in \"{folder}\"."),
+            [(folder, _), ..] => {
+                text += &format!(" {} songs' are in numbered folders, like \"{folder}\".", thousands(beside.len()))
+            }
+        }
+    }
     let failed: Vec<&String> = done.iter().flat_map(|e| &e.failed).chain(failed_saves).collect();
     if !failed.is_empty() {
+        // Every line of trouble is at least one sound (or its Bitwig preset).
+        let missing = picked.saturating_sub(plain).max(failed.len());
         text += &format!(
             " {} couldn't be: {}{}",
-            thousands(failed.len()),
+            thousands(missing),
             failed.iter().take(2).map(|s| s.as_str()).collect::<Vec<_>>().join("; "),
             if failed.len() > 2 { format!(" and {} more.", failed.len() - 2) } else { ".".into() }
         );
@@ -1761,6 +1818,27 @@ pub fn export_summary(done: &[Exported], without: &[String], failed_saves: &[Str
         );
     }
     text
+}
+
+/// The saves whose presets went to a numbered folder: its name ("Demo (2)"), and the name without the number.
+fn beside(done: &[Exported]) -> Vec<(String, &str)> {
+    let went = done.iter().filter(|e| !e.files.is_empty());
+    went.filter_map(|e| Some((e.song_folder(), e.beside.as_deref()?))).collect()
+}
+
+/// Why an export's presets went to a numbered folder ([`export_summary`] says which), for the "i" beside that line; ""
+/// when none did.
+pub fn export_why(done: &[Exported]) -> String {
+    match beside(done).as_slice() {
+        [] => String::new(),
+        [(_, first)] => format!(
+            "\"{first}\" had another song's presets or an older export in it, so it was left as it is. Exports of this \
+             song go to its own folder from now on."
+        ),
+        _ => "The folders with just the songs' names had other songs' presets or older exports in them, so they were \
+              left as they are. Exports of these songs go to their own folders from now on."
+            .to_owned(),
+    }
 }
 
 /// The card's line once a preset is in Bitwig.
@@ -2091,7 +2169,8 @@ fn group_chips<T: Copy + PartialEq>(all: &[T], counts: &[usize], picked: &[T], l
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CurveLine {
     pub name: String,
-    /// What it moved: "Serum · Cutoff", or where it came from for a library curve.
+    /// What it moved: "Serum · Cutoff", or where it came from for a library curve; the speed first when it's shown at
+    /// another than its own, "Half speed · Serum · Cutoff".
     pub under: String,
     /// "In 3 songs", "In Bitwig's library".
     pub found: String,
@@ -2152,16 +2231,16 @@ pub fn curve_line(c: &Curve) -> CurveLine {
     curve_line_at(c, 1.0)
 }
 
-/// [`curve_line`] for a curve shown at `speed` ([`ShownCurves::speeds`]): its length as it's sent, and the speed,
-/// "2 beats · half speed".
+/// [`curve_line`] for a curve shown at `speed` ([`ShownCurves::speeds`]): its length as it's sent, and the speed at
+/// the start of its second row (beside the length there was no room for it).
 pub fn curve_line_at(c: &Curve, speed: f64) -> CurveLine {
-    let length = match curve_groups::speed_words(speed) {
-        "" => beats_words(c.length_beats),
-        words => format!("{} · {words}", beats_words(c.length_beats / speed)),
+    let (length, under) = match curve_groups::speed_words(speed) {
+        "" => (beats_words(c.length_beats), under_words(c)),
+        words => (beats_words(c.length_beats / speed), format!("{} · {}", said(words), under_words(c))),
     };
     CurveLine {
         name: c.name.clone(),
-        under: under_words(c),
+        under,
         found: found_words(c),
         length,
         hidden: c.hidden,
@@ -2355,11 +2434,14 @@ pub fn curves_empty(
     failed: Option<&str>,
     filtered: bool,
 ) -> (String, String) {
-    if let Some(why) = failed {
-        return ("Couldn't read the curves".into(), why.to_owned());
-    }
     if shown > 0 {
         return (String::new(), String::new());
+    }
+    // Only in place of an empty list: what's kept still shows when the look for new ones fails.
+    if total == 0
+        && let Some(why) = failed
+    {
+        return ("Couldn't read the curves".into(), why.to_owned());
     }
     if total == 0 {
         return if reading {
@@ -2820,6 +2902,7 @@ mod tests {
             files: files.iter().map(|f| f.to_string()).collect(),
             failed: failed.iter().map(|f| f.to_string()).collect(),
             warning: None,
+            beside: None,
         };
         assert_eq!(
             serum2_summary(&[e(&["Sub.fxp"], &[])], &[], 1),
@@ -2857,24 +2940,66 @@ mod tests {
             files: files.iter().map(|f| f.to_string()).collect(),
             failed: Vec::new(),
             warning: None,
+            beside: None,
         };
-        assert_eq!(export_summary(&[e(&["Sub.fxp"])], &[], &[]), "Exported Sub.fxp.");
+        assert_eq!(export_summary(&[e(&["Sub.fxp"])], &[], &[], 1), "Exported Sub.fxp.");
         assert_eq!(
-            export_summary(&[e(&["Sub.fxp", "Sub.bwpreset"])], &[], &[]),
+            export_summary(&[e(&["Sub.fxp", "Sub.bwpreset"])], &[], &[], 1),
             "Exported 1 preset, all also as Bitwig presets (.bwpreset) that load in Bitwig with their settings."
         );
         // A Bitwig device's own sound is a .bwpreset, not an extra.
-        assert_eq!(export_summary(&[e(&["Polysynth.bwpreset"])], &[], &[]), "Exported Polysynth.bwpreset.");
+        assert_eq!(export_summary(&[e(&["Polysynth.bwpreset"])], &[], &[], 1), "Exported Polysynth.bwpreset.");
         assert_eq!(
-            export_summary(&[e(&["Polysynth.bwpreset", "Sub.fxp", "Sub.bwpreset"])], &[], &[]),
+            export_summary(&[e(&["Polysynth.bwpreset", "Sub.fxp", "Sub.bwpreset"])], &[], &[], 2),
             "Exported 2 presets, 1 also as Bitwig presets (.bwpreset) that load in Bitwig with their settings."
         );
-        let s = export_summary(&[e(&["A.fxp", "B.fxp"])], &["Serum".into()], &[]);
+        let s = export_summary(&[e(&["A.fxp", "B.fxp"])], &["Serum".into()], &[], 2);
         assert_eq!(
             s,
             "Exported 2 presets. For a Bitwig preset of Serum, save a preset of any plugin of the same kind (VST2 or \
              VST3) once in Bitwig, then export again."
         );
+        // The 21 Dec review's ZN#7: a save of 12 sounds that couldn't be read is 12 sounds missing, not 1. Their Bitwig
+        // presets aren't counted as sounds that came out.
+        let away = ["Demo: the drive isn't there".to_owned()];
+        let s = export_summary(&[e(&["Sub.fxp", "Sub.bwpreset"])], &[], &away, 13);
+        assert!(s.ends_with(" 12 couldn't be: Demo: the drive isn't there."), "{s}");
+        // One whose Bitwig preset alone couldn't be made is still one line.
+        let trouble = Exported { failed: vec!["Sub.bwpreset: no".into()], ..e(&["Sub.fxp"]) };
+        assert_eq!(export_summary(&[trouble], &[], &[], 1), "Exported Sub.fxp. 1 couldn't be: Sub.bwpreset: no.");
+    }
+
+    /// The 22 Dec review's LISTS#1: nothing said that a song's presets went to another folder than last time.
+    #[test]
+    fn an_export_says_which_numbered_folder_it_went_to_and_why() {
+        let e = |song: &str, beside: Option<&str>, files: &[&str]| Exported {
+            folder: Path::new("/x").join(song).join("Presets"),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            failed: Vec::new(),
+            warning: None,
+            beside: beside.map(str::to_owned),
+        };
+        let demo = || e("Demo (2)", Some("Demo"), &["Sub.fxp", "Sub.bwpreset", "Pad.fxp"]);
+        let usual = || e("Night (2)", None, &["Hook.fxp"]);
+        let said = |done: &[Exported]| (export_summary(done, &[], &[], 0), export_why(done));
+        // A song really called "Night (2)" is in the folder of its name: nothing to say.
+        assert_eq!(said(&[usual()]), ("Exported Hook.fxp.".to_owned(), String::new()));
+        let (text, why) = said(&[demo()]);
+        assert_eq!(
+            text,
+            "Exported 2 presets into \"Demo (2)\", 1 also as Bitwig presets (.bwpreset) that load in Bitwig with their \
+             settings."
+        );
+        assert!(why.starts_with("\"Demo\" had another song's presets or an older export in it"), "{why}");
+        let one = e("Demo (3)", Some("Demo"), &["Sub.fxp"]);
+        assert_eq!(said(std::slice::from_ref(&one)).0, "Exported Sub.fxp into \"Demo (3)\".");
+        // Among many songs, how many.
+        assert_eq!(said(&[usual(), one.clone()]).0, "Exported 2 presets. One song's are in \"Demo (3)\".");
+        let (text, why) = said(&[usual(), one.clone(), e("Rain (2)", Some("Rain"), &["Keys.fxp"])]);
+        assert_eq!(text, "Exported 3 presets. 2 songs' are in numbered folders, like \"Demo (3)\".");
+        assert!(why.starts_with("The folders with just the songs' names"), "{why}");
+        // Nothing went into it.
+        assert_eq!(said(&[Exported { files: Vec::new(), ..one }]).1, "");
     }
 
     #[test]
@@ -3082,8 +3207,12 @@ mod tests {
         assert_eq!(shown.speeds, [0.5, 1.0, 2.0], "1/16 at half speed and 1/4 at double are 1/8s");
         let count = |label: &str| shown.rhythm.chips.iter().find(|c| c.text == label).map(|c| c.count.clone());
         assert_eq!(count("1/8").as_deref(), Some("3"));
-        assert_eq!(curve_line_at(&list[0], 0.5).length, "1 bar · half speed");
-        assert_eq!(curve_line_at(&list[2], 2.0).length, "1 beat · double speed");
+        // The length fits its narrow place; the speed leads the second row, where it's never what's cut off.
+        let half = curve_line_at(&list[0], 0.5);
+        assert_eq!((half.length.as_str(), half.under.as_str()), ("1 bar", "Half speed · Serum · Cutoff"));
+        let double = curve_line_at(&list[2], 2.0);
+        assert_eq!((double.length.as_str(), double.under.as_str()), ("1 beat", "Double speed · Serum · Cutoff"));
+        assert_eq!(curve_line_at(&list[1], 1.0).under, "Serum · Cutoff");
         assert_eq!(Rhythm::EighthTriplet.at_speed(0.5), Some(Rhythm::QuarterTriplet), "triplets stay triplets");
         assert_eq!(Rhythm::DottedEighth.at_speed(0.5), None);
     }
@@ -3127,6 +3256,38 @@ mod tests {
         assert!(lines[0].text.starts_with("Song 24 · "), "{}", lines[0].text);
         assert_eq!(lines[PLACES_UP_TO], FoundLine { text: "And 5 more places".into(), save: None });
         assert_eq!(curve_facts_line(&many).0, "1 point");
+    }
+
+    /// The 21 Dec review's ZO#7: a good list of curves was hidden behind "Couldn't read the curves".
+    #[test]
+    fn a_failed_look_for_new_curves_leaves_the_ones_there_on_show() {
+        let why = Some("Couldn't open your library");
+        assert_eq!(curves_empty(12, 12, false, why, false), (String::new(), String::new()));
+        assert_eq!(curves_empty(12, 0, false, why, true).0, "No curves match");
+        assert_eq!(curves_empty(0, 0, false, why, false).0, "Couldn't read the curves");
+        assert_eq!(curves_empty(0, 0, false, None, false).0, "No curves yet");
+    }
+
+    /// The 21 Dec review's ZN#6: Alt+1 then Alt+2, and the first one's write fails after the second was asked for.
+    #[test]
+    fn a_part_fix_that_couldnt_be_kept_puts_back_what_the_file_has() {
+        let (bass, lead) = (Some(Role::Bass), Some(Role::Lead));
+        let mut way = FixesOnTheirWay::default();
+        let first = way.ask("a", None);
+        let second = way.ask("a", bass);
+        assert_eq!(way.failed("a", first), None, "a newer one is on its way: it stays on show");
+        assert_eq!(way.failed("a", second), Some(None), "neither was kept: back to before both");
+        assert_eq!(way.failed("a", second), None, "once");
+        // The first was kept: a second that fails goes back to the first.
+        let (first, second) = (way.ask("a", None), way.ask("a", bass));
+        way.kept("a", first, bass);
+        assert_eq!(way.failed("a", second), Some(bass));
+        // Both kept, then a third that fails, and another sound's meanwhile.
+        let (first, second, other) = (way.ask("a", None), way.ask("a", bass), way.ask("b", lead));
+        way.kept("a", first, bass);
+        way.kept("a", second, lead);
+        let third = way.ask("a", lead);
+        assert_eq!((way.failed("a", third), way.failed("b", other)), (Some(lead), Some(lead)));
     }
 
     #[test]

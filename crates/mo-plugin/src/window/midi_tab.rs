@@ -267,12 +267,13 @@ impl MidiTab {
         panel.set_midi_roll_points(0.0);
     }
 
-    /// The play head over the piano roll: `playing` is the part playing now (its place in the catalogue) and how far
-    /// through its loop it is (0 to 1); it shows only while that's the part the roll shows.
-    pub(super) fn show_head(&self, panel: &Panel, playing: Option<(usize, f32)>) {
-        let rolled = lock(&self.slots.rolled).as_ref().map(|r| r.1);
+    /// The play head over the piano roll: `playing` is the part playing now (the catalogue it's from and its place in
+    /// it) and how far through its loop it is (0 to 1); it shows only while that's the part the roll shows.
+    pub(super) fn show_head(&self, panel: &Panel, playing: Option<(&Arc<Parts>, usize, f32)>) {
+        let rolled = lock(&self.slots.rolled);
+        let is_shown = |parts, at| rolled.as_ref().is_some_and(|(p, a, _)| Arc::ptr_eq(p, parts) && *a == at);
         let head = match playing {
-            Some((at, place)) if rolled == Some(at) => place,
+            Some((parts, at, place)) if is_shown(parts, at) => place,
             _ => -1.0,
         };
         if (head - self.head.replace(head)).abs() > f32::EPSILON {
@@ -387,7 +388,8 @@ fn draw_roll(panel: &Panel, slots: &Arc<PartSlots>, parts: Arc<Parts>, at: usize
             crate::log::line("MIDI", &format!("A part's piano roll couldn't be drawn: {why}"));
         }
         crate::log::took_if_slow("MIDI", "Drew a piano roll", started);
-        *lock(&slots.roll) = Some((number, drawn.ok()));
+        // An older part's roll, slower to draw, never takes the newest's place.
+        crate::threads::newer(&slots.roll, number, drawn.ok());
     });
 }
 

@@ -17,6 +17,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if mo_space::admin::run_step(&args) {
         return Ok(());
     }
+    // Started by a copy that has closed, or waits for its graphics card, to show a box: that and nothing else.
+    if let Some((error, words)) = mo_ui::startup::box_asked(&args) {
+        log_crashes();
+        std::process::exit(i32::from(!mo_ui::startup::show_box(error, words)));
+    }
     // Started as administrator to put the CLAP plugin into Common Files\CLAP (mo_ui::daw_links): do it and stop.
     if args.first().is_some_and(|a| a == mo_ui::daw_links::PUT_CLAP_PLUGIN) {
         log_crashes();
@@ -51,6 +56,8 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     mo_ui::startup::begin();
+    // Started by the app itself, because the graphics card was lost.
+    let opened_again = args.iter().any(|a| a == mo_ui::startup::OPENED_AGAIN);
     // Before the log starts, so a crash while it starts still gets its crash file.
     log_crashes();
     // One copy at a time (DF-1): a copy of this build that's open already is asked to show its window, and this one
@@ -61,7 +68,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     mo_ui::startup::step("one copy");
     // The graphics card takes a while to wake up: it's looked for while the log and the settings start.
-    mo_ui::gpu::look_ahead();
+    mo_ui::gpu::look_ahead(opened_again);
     // The data folder was moved to a drive that isn't there now: ask what to do before anything opens the old copy
     // (F-2), rather than quietly opening on it.
     while let Some(problem) = mo_app::paths::missing_now() {
@@ -140,7 +147,11 @@ fn main() -> Result<(), slint::PlatformError> {
         // read out of library.db itself; songs.db needs no copy).
         mo_library::list_copy::keep(&library, &data.join(mo_library::list_copy::FILE_NAME));
     }
-    let (settings, writable) = mo_ui::settings::load(&data, &library);
+    let mo_app::app_settings::Loaded { settings, writable, notice, .. } = mo_ui::settings::load(&data, &library);
+    // The app would look like a new one, and might keep nothing you set again, without a word otherwise.
+    if let Some(notice) = notice {
+        feed.notice(mo_app::app_settings::UNREAD_TITLE, &notice);
+    }
     let shortcuts = Shortcuts::from_setting(settings.get(mo_app::shortcuts::SETTING_KEY));
     // Settings' pace: how many low-priority threads background work gets, from now until the app closes.
     let pace = Pace::from_setting(settings.get(mo_app::app_settings::PACE_KEY));
@@ -154,8 +165,11 @@ fn main() -> Result<(), slint::PlatformError> {
         &format!("Pace {}: {} background threads", pace.name(), pace.threads(mo_app::background::cores())),
     );
     // The graphics card draws the window and the galaxy; without one, the processor does.
-    mo_ui::gpu::choose();
+    let with_card = mo_ui::gpu::choose();
     mo_ui::startup::step("graphics card");
+    if opened_again {
+        mo_ui::startup::say_opened_again(&feed, with_card);
+    }
     let look = mo_ui::settings::look_of(&settings);
     let start = mo_app::app_settings::start_place(&settings);
     let full_screen = mo_app::app_settings::opens_full_screen(&settings);
@@ -165,6 +179,11 @@ fn main() -> Result<(), slint::PlatformError> {
             // Rule 17: the reason the window couldn't open reaches the log too.
             log::error("App", &format!("The window couldn't open: {e}"));
             session.close();
+            // Another copy may be tried from now on.
+            if let mo_app::one_copy::Claim::Ours { held, .. } = &one_copy {
+                held.let_go();
+            }
+            mo_ui::startup::after_error(&e.to_string(), opened_again).go();
             return Err(e);
         }
     };
@@ -190,7 +209,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // The Songs page reads the song library (the C# app's library.db, read-only, until songs.db is the app's own), and
     // keeps what it reads of your saves, and the Bitwig copies it converts, only ever in songs.db.
     mo_ui::songs::connect(&app, songs_ahead, feed.clone());
-    mo_ui::song_player::connect(&app);
+    mo_ui::song_player::connect(&app, &feed);
     mo_ui::startup::step("Songs page");
     mo_ui::sounds::keep_likeness_in(mo_app::paths::data_dir());
     mo_ui::sounds::connect(
@@ -306,22 +325,65 @@ fn main() -> Result<(), slint::PlatformError> {
             end_now(0)
         });
     }
-    let ran = app.run();
+    // Caught, as a graphics card lost while a frame is drawn doesn't always give an error: Slint's drawing library
+    // crashes at the first thing it asks of the card then (the review of 22 Dec).
+    let ran = mo_catch::catch_loop(std::panic::AssertUnwindSafe(|| app.run()));
+    if ran.is_err() && mo_ui::gpu::lost().is_none() {
+        end_crashed();
+    }
     // The window's thread answers no more knocks from here: what it does while closing isn't a freeze. (Said already
     // when the window was asked to close; this is for an end that came another way.)
     mo_ui::watchdog::stop();
-    finish(held.as_deref(), session, ran.as_ref().err().map(ToString::to_string));
+    let error = match &ran {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("it crashed as the graphics card was lost".to_owned()),
+    };
+    let after = error.as_deref().map(|e| mo_ui::startup::after_error(e, opened_again));
+    if after.is_some() {
+        // Slint takes the window off the screen only after a close: this one would stand there, dead, until the end.
+        // (Only hidden: taking it apart can wait on the graphics card, see `end_now`.) Caught too: after a crash,
+        // nothing here may stop the app from closing properly.
+        use slint::winit_030::WinitWindowAccessor;
+        let _ = mo_catch::catch(std::panic::AssertUnwindSafe(|| {
+            app.window().with_winit_window(|window| window.set_visible(false));
+        }));
+    }
+    finish(held.as_deref(), session, error.clone());
+    if let Some(after) = after {
+        // Everything is written: if Windows ends the session meanwhile, there's nothing left to do for it.
+        #[cfg(windows)]
+        mo_ui::close_ask::on_session_end(|| {});
+        after.go();
+    }
     // Off Windows the usual way out stays: the window is taken apart first, which an exit on the spot there
     // wouldn't wait for.
     #[cfg(windows)]
     {
-        if let Err(e) = &ran {
+        if let Some(e) = &error {
             eprintln!("Error: {e}");
         }
-        end_now(u32::from(ran.is_err()))
+        end_now(u32::from(error.is_some()))
     }
     #[cfg(not(windows))]
-    ran
+    match ran {
+        Ok(ran) => ran,
+        // Not after a crash, though: see `end_crashed`.
+        Err(_) => std::process::exit(1),
+    }
+}
+
+/// Ends the app after a crash in the window's loop that isn't the graphics card's, with the code std ends a program
+/// with whose `main` crashed. The crash handler has done all there is to do by now ([`log_crashes`]: the crash is in
+/// the log and in a crash log of its own, the note's words are kept, and what plays in a DAW is stopped), as it knew
+/// this crash ends the app. On the spot: leaving `main` would take the window apart first, and what drew it stopped
+/// part way, so that could crash again or hang.
+fn end_crashed() -> ! {
+    const CRASHED: u8 = 101;
+    #[cfg(windows)]
+    end_now(CRASHED.into());
+    #[cfg(not(windows))]
+    std::process::exit(CRASHED.into())
 }
 
 /// The close: everything still waiting is written, what plays in a DAW is stopped, and the log is closed. Run once
@@ -409,7 +471,8 @@ fn end_now(code: u32) -> ! {
 /// (`mo_catch::catch`: a damaged file tripped a reader) isn't a crash: it's one warning line ([`caught`]). Nothing in
 /// here may crash itself: std would end the app on the spot.
 fn log_crashes() {
-    set_crash_hook(mo_app::paths::logs_dir, mo_ui::note::after_crash, flush_the_log, |fatal| {
+    let card_lost = || mo_ui::gpu::lost().is_some();
+    set_crash_hook(mo_app::paths::logs_dir, card_lost, mo_ui::note::after_crash, flush_the_log, |fatal| {
         // A crash that ends the app lets go of FL's notes and takes out what plays in Bitwig, as closing does (the 6
         // Nov review's D-10): the threads that would do it go with the app.
         if fatal {
@@ -423,9 +486,11 @@ fn log_crashes() {
 /// is a crash: what the app does with it ([`on_crash`], into the logs folder `logs` gives, with `keep_note` and
 /// `flush`), then `after`, told whether it ends the app (the app stops what plays in a DAW then; a test counts the
 /// crashes), then std's own report of it, on the console
-/// when there is one. Std's report comes last: it can wait for ever on a console nobody reads.
+/// when there is one. Std's report comes last: it can wait for ever on a console nobody reads. `card_lost` says whether
+/// the graphics card was lost, which the app closes properly after ([`what_it_is`]).
 fn set_crash_hook(
     logs: impl Fn() -> PathBuf + Send + Sync + 'static,
+    card_lost: impl Fn() -> bool + Send + Sync + 'static,
     keep_note: impl Fn(bool) + Send + Sync + 'static,
     flush: impl Fn() + Send + Sync + 'static,
     after: impl Fn(bool) + Send + Sync + 'static,
@@ -433,8 +498,9 @@ fn set_crash_hook(
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let current = std::thread::current();
+        let cannot_unwind = log::cannot_unwind(info);
         let (catcher, fatal) =
-            what_it_is(log::cannot_unwind(info), info.payload_as_str(), current.name(), mo_catch::panic_starting);
+            what_it_is(cannot_unwind, info.payload_as_str(), current.name(), mo_catch::panic_starting, &card_lost);
         if catcher == Catcher::Catch {
             caught(info, current.name());
             return;
@@ -447,18 +513,27 @@ fn set_crash_hook(
 
 /// What a panic that's starting is: what catches it, and whether it ends the app. `cannot_unwind` and `message` are
 /// the panic's ([`log::cannot_unwind`], what it says), `thread` the name of the thread it's on, and `catcher` asks what
-/// was to catch it (`mo_catch::panic_starting`, asked only when something can).
+/// was to catch it (`mo_catch::panic_starting`, asked only when something can). `card_lost`: whether the graphics card
+/// was lost, asked only for a crash in the window's loop.
 fn what_it_is(
     cannot_unwind: bool,
     message: Option<&str>,
     thread: Option<&str>,
     catcher: impl FnOnce() -> Catcher,
+    card_lost: impl FnOnce() -> bool,
 ) -> (Catcher, bool) {
     // Std ends the app straight after a panic that can't unwind, and after its own words, whatever was to catch it.
     let std_ends_it = cannot_unwind || log::std_ends_the_app(message);
     let catcher = if std_ends_it { Catcher::Nothing } else { catcher() };
-    // One on the window's thread ends the app too, unless a catch there lets the window go on.
-    (catcher, std_ends_it || catcher == Catcher::Nothing && log::crash_ends_the_app(thread, message))
+    let ends_it = match catcher {
+        Catcher::Catch | Catcher::CatchCrash => false,
+        // The window's loop: `main` ends the app after it (`end_crashed`), and closes it properly first, writing what
+        // waits and stopping what plays itself, when the graphics card was lost.
+        Catcher::CatchLoop => !card_lost(),
+        // One on the window's thread ends the app too, unless a catch there lets the window go on.
+        Catcher::Nothing => log::crash_ends_the_app(thread, message),
+    };
+    (catcher, std_ends_it || ends_it)
 }
 
 /// How much of what a caught panic said goes in its line, in characters.
@@ -627,6 +702,7 @@ mod tests {
         };
         set_crash_hook(
             move || logs.clone(),
+            || false,
             keep_note,
             flush,
             |_| {
@@ -720,8 +796,9 @@ mod tests {
                 c
             }
         };
-        let is =
-            |cant: bool, said: &str, thread: &str, c: Catcher| what_it_is(cant, Some(said), Some(thread), catcher(c));
+        let is = |cant: bool, said: &str, thread: &str, c: Catcher| {
+            what_it_is(cant, Some(said), Some(thread), catcher(c), || panic!("only asked about the window's loop"))
+        };
         assert_eq!(is(false, "index out of bounds", "Scan 1", Catcher::Catch), (Catcher::Catch, false));
         assert_eq!(is(false, "index out of bounds", "main", Catcher::Catch), (Catcher::Catch, false));
         assert_eq!(is(false, "index out of bounds", "Scan 1", Catcher::CatchCrash), (Catcher::CatchCrash, false));
@@ -739,7 +816,15 @@ mod tests {
             (Catcher::Nothing, true)
         );
         assert_eq!(asked.get(), 6, "not asked");
-        assert_eq!(what_it_is(false, None, None, catcher(Catcher::Catch)), (Catcher::Catch, false), "said nothing");
+        let said_nothing = what_it_is(false, None, None, catcher(Catcher::Catch), || false);
+        assert_eq!(said_nothing, (Catcher::Catch, false), "said nothing");
+        // Nothing in the window's loop catches it: the end, unless the graphics card was lost. Std ends the app even so.
+        let in_loop = |cant: bool, lost: bool| {
+            what_it_is(cant, Some("index out of bounds"), Some("main"), catcher(Catcher::CatchLoop), || lost)
+        };
+        assert_eq!(in_loop(false, false), (Catcher::CatchLoop, true));
+        assert_eq!(in_loop(false, true), (Catcher::CatchLoop, false));
+        assert_eq!(in_loop(true, true), (Catcher::Nothing, true));
     }
 
     /// Set for the copy of this test program that panics in each way the app catches a panic (see the test below): the
@@ -757,12 +842,14 @@ mod tests {
     /// copy over.
     #[test]
     fn panics_caught_in_a_copy() {
-        use mo_catch::{catch, catch_crash};
+        use mo_catch::{catch, catch_crash, catch_loop};
+        static CARD_LOST: AtomicBool = AtomicBool::new(false);
         let Some(dir) = std::env::var_os(CATCHING_IN_THE_COPY).map(PathBuf::from) else { return };
         let _log = log::start(&dir, "A copy of the test program, to catch panics in");
         let (logs, kept, flushed) = (dir.clone(), dir.clone(), dir.clone());
         set_crash_hook(
             move || logs.clone(),
+            || CARD_LOST.load(Ordering::SeqCst),
             move |fatal| did(&kept, &format!("{} kept the note, ends the app: {fatal}", this_thread())),
             move || {
                 flush_the_log();
@@ -810,6 +897,17 @@ mod tests {
             });
             assert!(first.is_err());
         });
+        // The window's loop: what's read in it is caught there as ever, and a crash in it is the app's end, unless its
+        // graphics card was lost.
+        on("main", || {
+            let ran = catch_loop(|| {
+                assert!(catch(|| panic!("damaged file read in the window's loop")).is_err());
+                panic!("a bug in the window's loop");
+            });
+            assert!(ran.is_err());
+        });
+        CARD_LOST.store(true, Ordering::SeqCst);
+        on("main", || assert!(catch_loop(|| panic!("a frame on a card that's gone")).is_err()));
         struct PanicsAsItGoes;
         impl Drop for PanicsAsItGoes {
             fn drop(&mut self) {
@@ -890,6 +988,7 @@ mod tests {
         assert!(caught("damaged file inside a catch for crashes"), "{all}");
         assert!(caught("damaged file, and a drop catches its own") && caught("damaged file read in a drop"), "{all}");
         assert!(caught("damaged file, then a bug in a drop"), "{all}");
+        assert!(caught("damaged file read in the window's loop"), "{all}");
         assert!(
             !crashes.contains("damaged file") && !console.contains("damaged file"),
             "no crash log, no report: {all}"
@@ -910,19 +1009,24 @@ mod tests {
             ("Inner crash", "a bug inside a catch"),
             ("Uncaught", "a bug nothing catches"),
             ("Std", "std::process::exit called re-entrantly"),
+            ("main", "a bug in the window's loop"),
+            ("main", "a frame on a card that's gone"),
             ("Cleanup", "a bug in a drop as a caught panic goes out"),
         ] {
             assert!(crashed(thread, said), "{thread}: {all}");
             assert!(console.contains(said), "std's report of it: {all}");
         }
         // Each written out, its note kept, and told whether it ends the app: a bug a catch lets the window go on
-        // after doesn't; std's own words do.
+        // after doesn't; std's own words do, and so does a bug in the window's loop, but not one the graphics card's
+        // loss made there.
         for (n, thread, ends, went_on) in [
             (3, "Worker", false, true),
             (4, "main", false, true),
             (6, "Inner crash", false, true),
             (7, "Uncaught", false, false),
             (8, "Std", true, true),
+            (11, "main", true, true),
+            (12, "main", false, true),
         ] {
             let flushed = format!("{thread} flushed");
             let kept = format!("{thread} kept the note, ends the app: {ends}");
@@ -936,7 +1040,7 @@ mod tests {
         if !cfg!(target_env = "msvc") {
             cleanup.extend(["Cleanup flushed", "Cleanup kept the note, ends the app: true", "Cleanup flushed"]);
         }
-        assert_eq!(thread_did(11), cleanup, "{all}");
-        assert_eq!(on_each.len(), 12, "the copy went no further: {all}");
+        assert_eq!(thread_did(13), cleanup, "{all}");
+        assert_eq!(on_each.len(), 14, "the copy went no further: {all}");
     }
 }

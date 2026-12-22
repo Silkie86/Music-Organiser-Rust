@@ -13,10 +13,12 @@
 mod curve_bench;
 mod curves_tab;
 mod edit_strip;
+mod hearing;
 mod midi_tab;
 mod presets_tab;
 
 pub(crate) use edit_strip::Sends;
+use hearing::{Hearing, Settled, tempo_moved};
 
 use crate::audition::{Own, Played};
 use crate::galaxy::{self, Sky};
@@ -36,6 +38,7 @@ use baseview::{
     WindowHandler, WindowSettings, WindowSize,
 };
 use keyboard_types::{Code, Key, KeyState, KeyboardEvent, Modifiers, NamedKey};
+use mo_app::background::on_pool;
 use mo_app::backup::thousands;
 use mo_app::edit_strip::Picked;
 use mo_app::filters::{Filter, Shown as Choice};
@@ -192,7 +195,12 @@ struct Slots {
     /// The sound types the track's name names ("Kick" on a Kick track), worked out with the library: the list's
     /// first filter.
     track_types: Mutex<Vec<String>>,
-    played: Mutex<Option<Played>>,
+    /// How the sound clicked went, with its click's number ([`Slots::clicked`]).
+    played: Mutex<Option<(u64, Played)>>,
+    /// Counts the clicks that play a sound: an older one's answer isn't about what was clicked since.
+    clicks: AtomicU64,
+    /// How making the MIDI part again at the DAW's new tempo went ([`Shown::follow_tempo`]).
+    remade: Mutex<Option<Played>>,
     /// How putting a sound in Bitwig's Sampler went, in words.
     sampler: Mutex<Option<String>>,
     /// The sound card inputs Record can open, by name, once the system has said.
@@ -227,6 +235,18 @@ struct Slots {
 type DragReady = (Carried, Result<std::path::PathBuf, String>);
 
 impl Slots {
+    /// A sound was clicked to be heard: what's told how that went, for the window's next tick ([`Slots::answer`]).
+    fn clicked(self: &Arc<Self>) -> impl FnOnce(Played) + Send + 'static {
+        let (slots, click) = (Arc::clone(self), self.clicks.fetch_add(1, Ordering::AcqRel) + 1);
+        move |played| crate::threads::newer(&slots.played, click, played)
+    }
+
+    /// How a sound clicked went, once, and whether nothing was clicked since.
+    fn answer(&self) -> Option<(Played, bool)> {
+        let (click, played) = take(&self.played)?;
+        Some((played, click == self.clicks.load(Ordering::Acquire)))
+    }
+
     /// A line was dragged out: the number of this asking. An answer to an older one is dropped.
     fn ask_drag(&self) -> u64 {
         self.drag_asked.fetch_add(1, Ordering::AcqRel) + 1
@@ -656,8 +676,9 @@ impl Window {
         }
     }
 
-    /// Makes the panel again, drawn on the card, once the card is found. What was picked in the panel's first
-    /// moments starts again; the sound library is read once all the same (`library::read`).
+    /// Makes the panel again, drawn on the card, once the card is found. What the Sounds tab was asked in the panel's
+    /// first moments (a search, a filter, a sound picked, the Galaxy) goes with it ([`SoFar`]; the other tabs start
+    /// again); the sound library is read once all the same (`library::read`).
     fn move_to_the_card(&self) {
         if !self.shown.borrow().as_ref().is_some_and(|shown| shown.draws.card_came()) {
             return;
@@ -665,10 +686,16 @@ impl Window {
         // Not while the panel is in the middle of something (a drag out holds this thread, and the timer still runs).
         let Ok(mut shown) = self.shown.try_borrow_mut() else { return };
         crate::log::line("Graphics", "The graphics card is ready: the panel moves to it");
+        let asked = shown.as_ref().map(Shown::asked_so_far);
         // The old panel and its hold on the window go first.
         drop(shown.take());
         match Shown::new(self.context.clone(), Arc::clone(&self.instance)) {
-            Ok(new) => *shown = Some(new),
+            Ok(new) => {
+                if let Some(asked) = asked {
+                    new.go_on_with(asked);
+                }
+                *shown = Some(new);
+            }
             Err(why) => crate::log::line("Window", &format!("The panel couldn't be made again: {why}")),
         }
     }
@@ -771,10 +798,17 @@ struct Shown {
     keys_told: Cell<[bool; 3]>,
     /// What was last clicked to be heard, and whether it has started playing: a click on it again stops it.
     heard: Rc<Cell<Option<(Heard, bool)>>>,
+    /// `heard`, `playing` and the "Playing" line, kept in step with the player.
+    hearing: Hearing,
     /// The MIDI part last asked to play, and the DAW's tempo it was made at: made again when the DAW's tempo moves.
     part: Rc<RefCell<Option<PartPlayed>>>,
-    /// The DAW's tempo as last seen, and since when: a part is made again once a new tempo has stayed a moment.
-    tempo_seen: Cell<Option<(f64, Instant)>>,
+    /// The DAW's tempo: a part is made again once a new one has stayed a moment.
+    tempo: Settled,
+    /// The filters are the last panel's, which had the library's list already ([`SoFar`]): what a list opens on (the
+    /// track's kind of sound, the app's Hide silent sounds) isn't put on them again.
+    filters_kept: Cell<bool>,
+    /// The sound picked in the last panel, to pick again in the first list.
+    pick_again: Cell<Option<i64>>,
     /// The Galaxy: its map, its view and which picture is on show.
     sky: Rc<RefCell<Sky>>,
     /// The names last put over the Galaxy's map.
@@ -809,7 +843,12 @@ impl Shown {
         let slots = Arc::new(Slots::default());
         // What the last window left playing: a click on it still stops it, and a part still follows the tempo.
         let left = lock(&instance.left_playing).take().unwrap_or_default();
-        let (heard, playing) = (Rc::new(Cell::new(left.heard)), Rc::new(Cell::new(left.playing)));
+        // How a part still being made then went was told to that window: here it counts as started, so it follows too.
+        let left_heard = left.heard.map(|(what, started)| (what, started || matches!(what, Heard::Part(_))));
+        let (heard, playing) = (Rc::new(Cell::new(left_heard)), Rc::new(Cell::new(left.playing)));
+        let hearing =
+            Hearing::new(Arc::clone(&instance.player), Rc::clone(&heard), Rc::clone(&playing), left.line, left.waits);
+        hearing.show(&panel);
         // The Edit strip as the last window left it: each sound's edits are where they were. And the plugin's sends
         // of slices: one the last window started is heard here.
         let strip = lock(&instance.edit_strip).take().unwrap_or_default();
@@ -852,14 +891,17 @@ impl Shown {
             takes_shown: Rc::default(),
             take_rows: RefCell::default(),
             playing,
-            played: Rc::new(RefCell::new(None)),
+            played: Rc::new(RefCell::new(left.played)),
             wave_width: Cell::new(waves::WIDTH as f32),
             dragging: Cell::new(false),
             right_now: Rc::default(),
             keys_told: Cell::new([false; 3]),
             heard,
+            hearing,
             part: Rc::new(RefCell::new(left.part)),
-            tempo_seen: Cell::new(None),
+            tempo: Settled::default(),
+            filters_kept: Cell::new(false),
+            pick_again: Cell::new(None),
             sky: Rc::default(),
             sky_names: RefCell::default(),
             sky_trail: RefCell::default(),
@@ -871,21 +913,36 @@ impl Shown {
         };
         shown.fill_in();
         // What the list knobs were turned to while no panel was open isn't acted on now (a sound would play as it
-        // opens); the DAW's knobs are moved to what the panel shows instead. Sounds like plays nothing: turned while
-        // the panel was shut, or kept with the project, the panel takes it up.
+        // opens); the DAW's knobs are moved to what the panel shows instead.
         let (knobs, player) = (&shown.instance.knobs, &shown.instance.player);
-        if knobs.turned().contains(&Knob::Like) {
-            let like = knobs.get(Knob::Like) as f32;
-            shown.panel.set_like_favourites(like);
-            shown.panel.invoke_like_favourites_set(like);
-        } else {
-            knobs.tell(Knob::Like, f64::from(shown.panel.get_like_favourites()));
-        }
+        let _ = knobs.turned();
+        take_up_like(&shown.panel, knobs);
         knobs.tell(Knob::Loop, f64::from(u8::from(player.looping())));
         knobs.tell(Knob::Match, f64::from(u8::from(player.matching())));
         knobs.tell(Knob::InTime, f64::from(u8::from(player.in_time())));
         shown.resize_to(shown.context.size());
         Ok(shown)
+    }
+
+    /// What this panel's Sounds tab has been asked so far, for the panel made in its place.
+    fn asked_so_far(&self) -> SoFar {
+        SoFar {
+            asked: self.asked.borrow().clone(),
+            listed: self.lines.library.borrow().is_some(),
+            search: self.panel.get_search_text(),
+            galaxy: self.panel.get_galaxy(),
+            picked: usize::try_from(self.panel.get_picked()).ok().and_then(|row| self.lines.sound(row)),
+        }
+    }
+
+    /// Goes on with what the panel before this one was asked, before the library is there: its first list is of it.
+    fn go_on_with(&self, was: SoFar) {
+        self.filters_kept.set(was.listed);
+        self.pick_again.set(was.picked);
+        self.panel.set_search_text(was.search);
+        self.panel.set_galaxy(was.galaxy);
+        *self.asked.borrow_mut() = was.asked;
+        self.column.show(&self.panel, None, &self.asked.borrow());
     }
 
     /// The panel's words and lists, and what its buttons do; then the sound library is read in the background.
@@ -932,8 +989,7 @@ impl Shown {
             instance.knobs.tell_line(Knob::Sound, row, lines.row_count());
             *last_played.borrow_mut() = Some((row, sound, path.clone().into()));
             heard.set(Some((Heard::Line(sound), false)));
-            let slots = Arc::clone(&slots);
-            player.play(path.into(), from, lines.tempo(row), move |played| *lock(&slots.played) = Some(played));
+            player.play(path.into(), from, lines.tempo(row), slots.clicked());
         });
         let stop_it = Rc::clone(&stop);
         panel.on_stop(move || stop_it());
@@ -1168,12 +1224,11 @@ impl Shown {
         });
     }
 
-    /// A click on a MIDI part plays it as a loop with the app's SoundFont, at the DAW's tempo, through the track; a
-    /// click on the one playing stops it (the same rule as a sound's line, which has no waveform here).
     /// The DAW's knobs turned ([`crate::knobs`]): a list's line picked (and played) as a click on it would, the Sounds
-    /// like slider moved, a switch shown as it now is.
-    fn knobs(&self) {
-        let (knobs, panel) = (&self.instance.knobs, &self.panel);
+    /// like slider moved, a switch shown as it now is. While the DAW is exporting a line is picked and not played: the
+    /// song's own automation turns the knobs too, and a play here counts as a click by hand
+    /// ([`crate::audition::Player::set_exporting`]).
+    fn knobs(knobs: &crate::knobs::Knobs, panel: &Panel, player: &crate::audition::Player) {
         let lines = [
             (Knob::Sound, panel.get_sounds().row_count()),
             (Knob::Part, panel.get_parts().row_count()),
@@ -1183,7 +1238,7 @@ impl Shown {
             knobs.set_lines(knob, count);
         }
         let count = |knob| lines.iter().find(|(k, _)| *k == knob).map_or(0, |(_, n)| *n);
-        let player = &self.instance.player;
+        let plays = !player.exporting();
         for knob in knobs.turned() {
             let value = knobs.get(knob);
             let line = crate::knobs::line_at(value, count(knob)).and_then(|at| i32::try_from(at).ok());
@@ -1194,13 +1249,17 @@ impl Shown {
                     panel.set_picked(at);
                     panel.set_sounds_show_top(top(at));
                     panel.set_sounds_show_ask(panel.get_sounds_show_ask().wrapping_add(1));
-                    panel.invoke_play(at, 0.0);
+                    if plays {
+                        panel.invoke_play(at, 0.0);
+                    }
                 }
                 (Knob::Part, Some(at)) if at != panel.get_midi_picked() => {
                     panel.set_midi_picked(at);
                     panel.set_parts_show_top(top(at));
                     panel.set_parts_show_ask(panel.get_parts_show_ask().wrapping_add(1));
-                    panel.invoke_midi_play(at);
+                    if plays {
+                        panel.invoke_midi_play(at);
+                    }
                 }
                 (Knob::Preset, Some(at)) if at != panel.get_preset_picked() => {
                     panel.set_preset_picked(at);
@@ -1343,15 +1402,16 @@ impl Shown {
         panel.set_chord_strip(ModelRc::new(VecModel::from(strip)));
     }
 
-    /// How loud the inputs are: every input while the Record from menu is open, and what's picked while the Sounds
-    /// tab shows (the overall input level beside Record). Inputs are opened to be measured only then.
+    /// How loud the inputs are: every input while the Record from menu is open, and what's picked while the recording
+    /// part of the Sounds tab shows (the overall input level beside Record). Inputs are opened to be measured only
+    /// then: one held open shows as in use, and turns a Bluetooth headset down to call quality.
     fn record_levels(&self) {
         let menu = &self.record_menu;
         let open = menu.alive.get().is_some_and(|at| at.elapsed() < MENU_GONE);
         let picked = self.panel.get_record_from().to_string();
         let asked = if open {
             menu.inputs.borrow().clone()
-        } else if !picked.is_empty() && self.panel.get_view() == 0 {
+        } else if !picked.is_empty() && self.panel.get_view() == 0 && self.panel.get_record_open() {
             vec![picked.clone()]
         } else {
             Vec::new()
@@ -1508,8 +1568,7 @@ impl Shown {
             let Some(path) = recorded.borrow().clone() else { return };
             heard.set(None);
             *last_played.borrow_mut() = None;
-            let slots = Arc::clone(&slots);
-            player.play(path, 0.0, Own::NotALoop, move |played| *lock(&slots.played) = Some(played));
+            player.play(path, 0.0, Own::NotALoop, slots.clicked());
         });
         let (recorded, slots) = (Rc::clone(&self.recorded), Arc::clone(&self.slots));
         panel.on_recorded_drag_out(move || {
@@ -1592,6 +1651,8 @@ impl Shown {
         }
     }
 
+    /// A click on a MIDI part plays it as a loop with the app's SoundFont, at the DAW's tempo, through the track; a
+    /// click on the one playing stops it (the same rule as a sound's line, which has no waveform here).
     fn fill_in_midi_play(&self) {
         let player = Arc::clone(&self.instance.player);
         let slots = Arc::clone(&self.slots);
@@ -1609,7 +1670,9 @@ impl Shown {
             }
             // Its piano roll, whether it plays or stops.
             roll(Arc::clone(&parts), at, scale.get());
-            let playing = heard.get().is_some_and(|(what, _)| what == Heard::Part(at));
+            // The same part of the same index: read again, another part may have its place.
+            let playing = heard.get().is_some_and(|(what, _)| what == Heard::Part(at))
+                && part.borrow().as_ref().is_some_and(|p| p.at == at && Arc::ptr_eq(&p.parts, &parts));
             match line_click(playing, right_now.get(), -1.0) {
                 Click::Play(_) => {}
                 Click::Stop => return stop_it(),
@@ -1622,8 +1685,7 @@ impl Shown {
             let tempo = player.tempo();
             let make = make_part(Arc::clone(&parts), at, tempo, player.midi_out());
             *part.borrow_mut() = Some(PartPlayed { parts, at, name: name.clone(), made_at: tempo });
-            let slots = Arc::clone(&slots);
-            player.play_made(name, make, move |played| *lock(&slots.played) = Some(played));
+            player.play_made(name, make, slots.clicked());
         });
     }
 
@@ -1659,12 +1721,11 @@ impl Shown {
             let slots = Arc::clone(&self.slots);
             let (last_played, heard) = (Rc::clone(&self.played), Rc::clone(&self.heard));
             Rc::new(move |at: usize| {
-                let Some(path) = lines.path_at(at) else { return };
-                heard.set(Some((Heard::Star(at), false)));
+                let (Some(path), Some(sound)) = (lines.path_at(at), lines.id_at(at)) else { return };
+                heard.set(Some((Heard::Star(sound), false)));
                 // No line of the list was clicked: a waveform heard next isn't any line's.
                 *last_played.borrow_mut() = None;
-                let slots = Arc::clone(&slots);
-                player.play(path.into(), 0.0, lines.tempo_at(at), move |played| *lock(&slots.played) = Some(played));
+                player.play(path.into(), 0.0, lines.tempo_at(at), slots.clicked());
             })
         };
         let (sky, weak) = (Rc::clone(&self.sky), panel.as_weak());
@@ -1721,13 +1782,19 @@ impl Shown {
         let player = Arc::clone(&self.instance.player);
         let (heard, stop) = (Rc::clone(&self.heard), self.stopper());
         // An arrow key, the Swept card and a click play a star and pick it; a sweep picks the last it played.
+        let pick = {
+            let (weak, lines, instance) = (panel.as_weak(), Rc::clone(&self.lines), Arc::clone(&self.instance));
+            Rc::new(move |at: usize| {
+                if let Some(panel) = weak.upgrade() {
+                    pick_star(&panel, &lines, &instance.knobs, at);
+                }
+            })
+        };
         let arrow_play = {
-            let (weak, lines) = (panel.as_weak(), Rc::clone(&self.lines));
+            let pick = Rc::clone(&pick);
             Rc::new(move |at: usize| {
                 play(at);
-                if let Some(panel) = weak.upgrade() {
-                    pick_star(&panel, &lines, at);
-                }
+                pick(at);
             })
         };
         panel.on_sky_up(move |side| {
@@ -1752,22 +1819,20 @@ impl Shown {
             if was_swept {
                 player.stop();
                 heard.set(None);
-                if let (Some(at), Some(panel)) = (sky.picked, weak.upgrade()) {
-                    pick_star(&panel, &lines, at);
+                if let Some(at) = sky.picked {
+                    pick(at);
                 }
             }
             if let Some(at) = click.and_then(|(x, y)| sky.star_at(x, y)) {
                 // A click on the star that's playing stops it (it stays ringed).
-                if heard.get().is_some_and(|(what, _)| what == Heard::Star(at)) {
+                if lines.id_at(at).is_some_and(|sound| matches!(heard.get(), Some((Heard::Star(s), _)) if s == sound)) {
                     stop();
                 } else {
                     click_play(at);
                 }
                 sky.picked = Some(at);
                 sky.on_trail(at, false);
-                if let Some(panel) = weak.upgrade() {
-                    pick_star(&panel, &lines, at);
-                }
+                pick(at);
             }
         });
         // Light by: what makes a star bigger and brighter, as the app's chip on the map.
@@ -1997,7 +2062,7 @@ impl Shown {
             background("mo-plugin-galaxy-mini", move || {
                 let (set, started) = (picture.id, Instant::now());
                 // A fault in the drawing is noted: the mini-map keeps the picture it had.
-                let drawn = mo_catch::catch_crash(AssertUnwindSafe(|| sky_pixels(&picture.draw())));
+                let drawn = on_pool(|| mo_catch::catch_crash(AssertUnwindSafe(|| sky_pixels(&picture.draw()))));
                 crate::log::took_if_slow("Galaxy", "Drew the mini-map", started);
                 if let Some(pixels) = drawn.ok().flatten() {
                     crate::threads::newer(&slots.mini, set, pixels);
@@ -2030,7 +2095,7 @@ impl Shown {
             background("mo-plugin-galaxy-stars", move || {
                 let started = Instant::now();
                 let asked = pack.asked;
-                let packed = pack.pack();
+                let packed = on_pool(|| pack.pack());
                 crate::log::took_if_slow("Galaxy", "Made the stars ready and lit", started);
                 crate::threads::newer(&slots.packed, asked, packed);
             });
@@ -2106,10 +2171,12 @@ impl Shown {
             background("mo-plugin-galaxy-picture", move || {
                 let (id, started) = (picture.id, Instant::now());
                 // A fault in the drawing is noted, and the next picture can still be asked for.
-                let drawn = mo_catch::catch_crash(AssertUnwindSafe(|| {
-                    let drawn = picture.draw();
-                    Some((drawn.id, drawn.view, sky_pixels(&drawn)?))
-                }));
+                let drawn = on_pool(|| {
+                    mo_catch::catch_crash(AssertUnwindSafe(|| {
+                        let drawn = picture.draw();
+                        Some((drawn.id, drawn.view, sky_pixels(&drawn)?))
+                    }))
+                });
                 crate::log::took_if_slow("Galaxy", "Drew the stars", started);
                 *lock(&slots.sky) = Some(drawn.ok().flatten().ok_or(id));
             });
@@ -2123,18 +2190,22 @@ impl Shown {
         self.panel.set_tree_narrow(size.width < TREE_NARROW);
         crate::widths::tick(&self.panel, &self.widths_seen);
         self.follow_tempo();
-        self.knobs();
+        Shown::knobs(&self.instance.knobs, &self.panel, &self.instance.player);
         if let Some(read) = take(&self.slots.library) {
             match read {
                 Read::Ready(library) => {
                     // The list comes with its first view, so it never shows in an order nobody asked for.
                     self.lines.show(Some(Arc::clone(&library)), Arc::default());
                     self.panel.set_status("Getting the list ready".into());
-                    self.asked.borrow_mut().filters.show_silent = self.slots.shows_silent.load(Ordering::Acquire);
-                    self.asked.borrow_mut().filters.hide_copies = self.slots.hides_copies.load(Ordering::Acquire);
-                    // On a track named for a kind of sound, the list opens on it ("Kick": kicks).
-                    for t in std::mem::take(&mut *lock(&self.slots.track_types)) {
-                        self.asked.borrow_mut().filters.toggle_type(&t);
+                    let track_types = std::mem::take(&mut *lock(&self.slots.track_types));
+                    if !self.filters_kept.get() {
+                        let mut asked = self.asked.borrow_mut();
+                        asked.filters.show_silent = self.slots.shows_silent.load(Ordering::Acquire);
+                        asked.filters.hide_copies = self.slots.hides_copies.load(Ordering::Acquire);
+                        // On a track named for a kind of sound, the list opens on it ("Kick": kicks).
+                        for t in track_types {
+                            asked.filters.toggle_type(&t);
+                        }
                     }
                     self.column.show(&self.panel, Some(&library), &self.asked.borrow());
                     like_wanted(&library, &self.asked.borrow(), &self.slots);
@@ -2190,6 +2261,8 @@ impl Shown {
                 Again::No => None,
             }
             .or_else(|| self.edit.on());
+            // The first list of a panel made in another's place: the sound picked there, brought into sight.
+            let pick_again = self.pick_again.take().filter(|_| picked.is_none());
             // A library read again comes on show with its first list: the Galaxy's stars are read again for it.
             let before = self.lines.library.borrow().clone();
             if before.is_some_and(|b| !Arc::ptr_eq(&b, &library)) {
@@ -2216,47 +2289,32 @@ impl Shown {
             let found = Arc::new(found);
             self.sky.borrow_mut().set_shown(Arc::clone(&found));
             self.lines.show(library, found);
-            let row = picked.and_then(|(sound, at)| self.lines.row_of(sound, at));
+            let row =
+                picked.or(pick_again.map(|sound| (sound, None))).and_then(|(sound, at)| self.lines.row_of(sound, at));
             self.panel.set_picked(row.and_then(|row| i32::try_from(row).ok()).unwrap_or(-1));
-        }
-        if let Some(played) = take(&self.slots.played) {
-            // The Edit strip's play is handed over at once, with no read to wait for: how an older pick went can
-            // come here after it has started. That play is what's heard then, and stays so.
-            let strip_plays = matches!(self.heard.get(), Some((Heard::Edit(_), _)));
-            let line = match played {
-                Played::Playing(_, n) if self.playing.get().is_some_and(|newest| newest > n) => None,
-                Played::Not(_) if strip_plays => None,
-                Played::Playing(name, n) => {
-                    self.playing.set(Some(n));
-                    // What was clicked is what's heard now.
-                    self.heard.set(self.heard.get().map(|(what, _)| (what, true)));
-                    Some(format!("Playing {name}"))
-                }
-                Played::Not(why) => {
-                    self.playing.set(None);
-                    self.heard.set(None);
-                    Some(why)
-                }
-            };
-            if let Some(line) = line {
-                self.panel.set_playing(line.into());
+            if let (Some(row), Some(_)) = (row, pick_again) {
+                bring_into_sight(&self.panel, row);
             }
+            // The line clicked to play is where its sound is in this list: the line on its waveform goes there.
+            if let Some((row, sound, _)) = self.played.borrow_mut().as_mut()
+                && self.lines.sound(*row) != Some(*sound)
+                && let Some(now) = self.lines.row_of(*sound, None)
+            {
+                *row = now;
+            }
+        }
+        if let Some((played, newest)) = self.slots.answer() {
+            self.hearing.answered(&self.panel, played, newest);
+        }
+        if let Some(played) = take(&self.slots.remade) {
+            self.hearing.remade(&self.panel, played);
         }
         if let Some(said) = take(&self.slots.sampler) {
             self.panel.set_playing(said.into());
         }
         self.record_said();
         self.chords_said();
-        if let Some(n) = self.playing.get()
-            && !self.instance.player.still_playing(n)
-        {
-            self.playing.set(None);
-            // It ended: a click on it plays it again. (Not while a newer pick is still being read.)
-            if self.heard.get().is_some_and(|(_, started)| started) {
-                self.heard.set(None);
-            }
-            self.panel.set_playing(SharedString::new());
-        }
+        self.hearing.tick(&self.panel);
         // The Edit strip: what its threads found, the line picked for it, and its play as it goes.
         self.edit.tick(&self.panel);
         // The line on the waveform of the line clicked, while that sound plays and the line still shows it. What the
@@ -2280,11 +2338,14 @@ impl Shown {
             None => self.panel.set_playing_row(-1),
         }
         // The play head over the MIDI tab's piano roll, while the part it shows plays.
-        let part = match (self.heard.get(), self.playing.get()) {
+        let place = match (self.heard.get(), self.playing.get()) {
             (Some((Heard::Part(at), _)), Some(n)) => self.instance.player.place(n).map(|place| (at, place)),
             _ => None,
         };
-        self.midi.show_head(&self.panel, part);
+        let part = self.part.borrow();
+        let playing = place.and_then(|(at, place)| Some((&part.as_ref().filter(|p| p.at == at)?.parts, at, place)));
+        self.midi.show_head(&self.panel, playing);
+        drop(part);
         self.instance.player.tidy();
         // The window is taller or shorter: the column shows as many types as it now has room for.
         if usize::try_from(self.panel.get_type_lines()).is_ok_and(|lines| lines != self.column.type_lines.get()) {
@@ -2328,7 +2389,6 @@ impl Shown {
                     Carried::Sound(row) => {
                         self.panel.set_carried(i32::try_from(row).unwrap_or(-1));
                         if let Some(said) = take(&self.slots.untrimmed) {
-                            self.playing.set(None);
                             self.panel.set_playing(said.into());
                         }
                     }
@@ -2397,11 +2457,9 @@ impl Shown {
             Some(Carried::Preset(_)) => return self.panel.set_preset_said(why.into()),
             Some(Carried::Curve(_)) => return self.panel.set_curve_said(why.into()),
             Some(Carried::Recording) => return self.panel.set_record_said(why.into()),
-            // The Edit strip's: said where the panel says what plays, and what plays is left as it is.
-            Some(Carried::Edit) => return self.panel.set_playing(why.into()),
-            _ => {}
+            Some(Carried::Sound(_) | Carried::Edit) | None => {}
         }
-        self.playing.set(None);
+        // The Sounds list's and the Edit strip's: said where the panel says what plays, and what plays is left as it is.
         self.panel.set_playing(why.into());
     }
 
@@ -2489,19 +2547,10 @@ impl Shown {
     /// the next window opened takes it ([`LeftPlaying`]) and makes it again at the DAW's tempo then.
     fn follow_tempo(&self) {
         let player = &self.instance.player;
-        let Some(now) = player.tempo() else { return };
-        match self.tempo_seen.get() {
-            Some((seen, since)) if seen == now => {
-                if since.elapsed() < TEMPO_SETTLES {
-                    return;
-                }
-            }
-            _ => {
-                self.tempo_seen.set(Some((now, Instant::now())));
-                return;
-            }
-        }
-        let Some((Heard::Part(at), _)) = self.heard.get() else { return };
+        let Some(now) = self.tempo.tempo(player.tempo()) else { return };
+        // One the DAW stopped is made again too: it plays again with the DAW's next play, at the tempo then. One still
+        // being made for its click isn't yet ([`Hearing::part`]): it is once it plays.
+        let Some(at) = self.hearing.part() else { return };
         let mut part = self.part.borrow_mut();
         let Some(p) = part.as_mut().filter(|p| p.at == at) else { return };
         if !tempo_moved(p.made_at, now) {
@@ -2510,7 +2559,7 @@ impl Shown {
         p.made_at = Some(now);
         let make = make_part(Arc::clone(&p.parts), at, Some(now), player.midi_out());
         let slots = Arc::clone(&self.slots);
-        player.swap_made(p.name.clone(), make, move |played| *lock(&slots.played) = Some(played));
+        player.swap_made(p.name.clone(), make, move |played| *lock(&slots.remade) = Some(played));
     }
 
     /// Stops what's playing, from wherever in the panel it's asked.
@@ -2565,15 +2614,30 @@ impl Shown {
 
 /// A star picked in the Galaxy (`at`, its place in the whole list) is the list's line picked too, as on the app's
 /// Sounds page, which has one sound picked: the Edit strip follows it, Edit and "In Bitwig's Sampler" take it, and the
-/// list shows it picked, in sight, when it's back (Solomon, 29 Nov: the Edit strip didn't follow the Galaxy).
-fn pick_star(panel: &Panel, lines: &Lines, at: usize) {
-    let Some(row) = lines.row_at(at).and_then(|row| i32::try_from(row).ok()) else { return };
-    if row != panel.get_picked() {
-        panel.set_picked(row);
-        // A line is 48 points tall; the list turns only when it's out of sight.
-        panel.set_sounds_show_top(row as f32 * 48.0);
-        panel.set_sounds_show_ask(panel.get_sounds_show_ask().wrapping_add(1));
+/// list shows it picked, in sight, when it's back (Solomon, 29 Nov: the Edit strip didn't follow the Galaxy). The DAW's
+/// Sound knob moves to it, as for a click on the line, so its next notch goes on from there.
+fn pick_star(panel: &Panel, lines: &Lines, knobs: &crate::knobs::Knobs, at: usize) {
+    let Some(row) = lines.row_at(at) else { return };
+    knobs.tell_line(Knob::Sound, row, lines.row_count());
+    if i32::try_from(row).is_ok_and(|row| row != panel.get_picked()) {
+        panel.set_picked(i32::try_from(row).unwrap_or(-1));
+        bring_into_sight(panel, row);
     }
+}
+
+/// Turns the Sounds list to `row`, if it's out of sight (a line is 48 points tall).
+fn bring_into_sight(panel: &Panel, row: usize) {
+    panel.set_sounds_show_top(row as f32 * 48.0);
+    panel.set_sounds_show_ask(panel.get_sounds_show_ask().wrapping_add(1));
+}
+
+/// Sounds like as the DAW's knob has it, on a panel just made: turned while the panel was shut, kept with the project,
+/// or set in the window before. It plays nothing, so the panel always takes it up; a new panel's own 0 would be told to
+/// the DAW, and be what the project keeps.
+fn take_up_like(panel: &Panel, knobs: &crate::knobs::Knobs) {
+    let like = knobs.get(Knob::Like) as f32;
+    panel.set_like_favourites(like);
+    panel.invoke_like_favourites_set(like);
 }
 
 /// The mouse is going down `y` points down the panel: on the Edit strip, the keys go to the lists, as a click on a line
@@ -2599,8 +2663,12 @@ impl Drop for Shown {
     /// on, and the next window hears how their send ended ([`Sends`]).
     fn drop(&mut self) {
         let part = self.part.try_borrow_mut().ok().and_then(|mut part| part.take());
-        let left = LeftPlaying { heard: self.heard.get(), playing: self.playing.get(), part };
+        let played = self.played.try_borrow_mut().ok().and_then(|mut played| played.take());
+        let (line, waits) = self.hearing.left();
+        let left = LeftPlaying { heard: self.heard.get(), playing: self.playing.get(), part, played, line, waits };
         *lock(&self.instance.left_playing) = Some(left);
+        // Hear's tone ends with its editor, as Back ends it: it would go round for good with nothing to stop it.
+        self.curves.stop_hearing(&self.panel);
         if let Some(strip) = self.edit.put_away() {
             *lock(&self.instance.edit_strip) = Some(strip);
         }
@@ -2609,12 +2677,30 @@ impl Drop for Shown {
 
 /// What a window left playing as it closed (a sound or a MIDI part plays on): the next window opened takes it, so a
 /// click on the line playing still stops it, and a MIDI part still follows the DAW's tempo once it's open (the 26 Nov
-/// review's CP-5: a new window didn't know what was playing).
+/// review's CP-5: a new window didn't know what was playing). It says what plays, too, and shows it on its line.
 #[derive(Default)]
 pub(crate) struct LeftPlaying {
     heard: Option<(Heard, bool)>,
     playing: Option<u64>,
     part: Option<PartPlayed>,
+    /// The line last clicked to play ([`Shown`]'s `played`).
+    played: Option<(usize, i64, PathBuf)>,
+    /// The "Playing" line, and a loop kept for the DAW's next play ([`Hearing::left`]).
+    line: String,
+    waits: Option<hearing::Waits>,
+}
+
+/// What a panel's Sounds tab was asked before the panel was made again on the graphics card
+/// ([`Window::move_to_the_card`]): the new one goes on with it.
+struct SoFar {
+    asked: Asked,
+    /// Its list had come, with what a list opens on in its filters.
+    listed: bool,
+    /// What's typed in the search box, as typed.
+    search: SharedString,
+    galaxy: bool,
+    /// The sound picked, by its id.
+    picked: Option<i64>,
 }
 
 impl WindowHandler for Shown {
@@ -2938,9 +3024,6 @@ fn seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// How long the DAW's tempo stays at a new value before a playing MIDI part is made again at it.
-const TEMPO_SETTLES: Duration = Duration::from_millis(250);
-
 /// A MIDI part asked to play: where it is, its name, and the DAW's tempo it was made at (none when the DAW hadn't
 /// said one: it was made at its file's).
 struct PartPlayed {
@@ -2948,12 +3031,6 @@ struct PartPlayed {
     at: usize,
     name: String,
     made_at: Option<f64>,
-}
-
-/// Whether a part made at `made_at` is to be made again at the DAW's tempo `now`: it moved by more than the drift
-/// the player puts right on its own (0.2%), or the part wasn't made at the DAW's tempo at all.
-fn tempo_moved(made_at: Option<f64>, now: f64) -> bool {
-    made_at.is_none_or(|m| (now / m - 1.0).abs() > 0.002)
 }
 
 /// What makes the MIDI part at `at` to play at `tempo`: its notes sent out (Send MIDI on) or its sound.
@@ -3134,12 +3211,13 @@ fn on_card<'a>(inputs: &'a [String], card: &'a str) -> impl Iterator<Item = &'a 
     inputs.iter().filter(move |n| crate::record::card_and_input(n).0 == card)
 }
 
-/// What's being heard: a list line's sound (by its id) or a star (by its sound's place in the list).
+/// What's being heard: a list line's sound or a star's, by the sound's id (its place in the list is another sound's
+/// once the library is read again).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
     Line(i64),
-    Star(usize),
-    /// A MIDI part, by its place in the MIDI tab's catalogue.
+    Star(i64),
+    /// A MIDI part, by its place in the catalogue it was picked from ([`PartPlayed`]).
     Part(usize),
     /// The Edit strip's play of a sound (its edit, or the original it's of), by the sound's id.
     Edit(i64),
@@ -3796,19 +3874,76 @@ mod tests {
         lines.show(Some(Arc::clone(&library)), Arc::new(vec![at(12), at(10)]));
         assert_eq!((lines.row_at(at(10)), lines.id_at(at(10))), (Some(1), Some(10)));
         let (panel, _window) = test_panel();
+        let knobs = crate::knobs::Knobs::default();
+        let knob = || crate::knobs::line_at(knobs.get(Knob::Sound), lines.row_count());
         assert_eq!(panel.get_picked(), -1);
-        // The kick's star: its line is picked, and the list asked to bring it into sight (48 points a line).
-        pick_star(&panel, &lines, at(10));
+        // The kick's star: its line is picked, and the list asked to bring it into sight (48 points a line). The DAW's
+        // Sound knob points at it.
+        pick_star(&panel, &lines, &knobs, at(10));
         assert_eq!((panel.get_picked(), panel.get_sounds_show_top(), panel.get_sounds_show_ask()), (1, 48.0, 1));
+        assert_eq!(knob(), Some(1));
         // The same star again asks nothing more of the list.
-        pick_star(&panel, &lines, at(10));
+        pick_star(&panel, &lines, &knobs, at(10));
         assert_eq!((panel.get_picked(), panel.get_sounds_show_ask()), (1, 1));
         // The break's star.
-        pick_star(&panel, &lines, at(12));
+        pick_star(&panel, &lines, &knobs, at(12));
         assert_eq!((panel.get_picked(), panel.get_sounds_show_top(), panel.get_sounds_show_ask()), (0, 0.0, 2));
+        assert_eq!(knob(), Some(0));
         // A place the list doesn't show (never a star on show) leaves the line picked as it is.
-        pick_star(&panel, &lines, at(11));
+        pick_star(&panel, &lines, &knobs, at(11));
         assert_eq!((panel.get_picked(), panel.get_sounds_show_ask()), (0, 2));
         assert_eq!(lines.row_at(at(11)), None);
+    }
+
+    #[test]
+    fn a_knob_turned_in_an_export_picks_its_line_and_plays_nothing() {
+        use clack_plugin::events::event_types::ParamValueEvent;
+        use clack_plugin::events::{Pckn, io::EventBuffer};
+        let (panel, _window) = test_panel();
+        panel.set_sounds(ModelRc::new(VecModel::from(vec![SoundLine::default(); 3])));
+        panel.set_parts(ModelRc::new(VecModel::from(vec![crate::PartLine::default(); 3])));
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let told = Rc::clone(&played);
+        panel.on_play(move |row, _| told.borrow_mut().push((Knob::Sound, row)));
+        let told = Rc::clone(&played);
+        panel.on_midi_play(move |row| told.borrow_mut().push((Knob::Part, row)));
+        let (knobs, player) = (crate::knobs::Knobs::default(), crate::audition::Player::default());
+        // The DAW turns both, and the panel's timer runs.
+        let turned = |value: f64| {
+            let mut turns = EventBuffer::new();
+            for knob in [Knob::Sound, Knob::Part] {
+                let id = clack_plugin::utils::ClapId::new(knob as u32);
+                turns.push(&ParamValueEvent::new(0, id, Pckn::match_all(), value));
+            }
+            knobs.exchange(&turns.as_input(), &mut EventBuffer::new().as_output(), &player, None);
+            Shown::knobs(&knobs, &panel, &player);
+            (panel.get_picked(), panel.get_midi_picked(), played.take())
+        };
+        assert_eq!(turned(0.5), (1, 1, vec![(Knob::Sound, 1), (Knob::Part, 1)]));
+        // An export: the song's automation turns them. The lines follow, and nothing plays into the file.
+        player.set_exporting(true);
+        assert_eq!(turned(1.0), (2, 2, Vec::new()));
+        player.set_exporting(false);
+        assert_eq!(turned(0.0), (0, 0, vec![(Knob::Sound, 0), (Knob::Part, 0)]));
+    }
+
+    #[test]
+    fn every_window_opened_takes_up_sounds_like_as_the_project_kept_it() {
+        // EP-2: the second window's own 0 was written over the knob, and the project saved that.
+        let knobs = Arc::new(crate::knobs::Knobs::default());
+        knobs.restore(Knob::Like, 0.5, &crate::audition::Player::default());
+        for window in 1..=3 {
+            let (panel, _window) = test_panel();
+            let set = Rc::new(Cell::new(-1.0));
+            let (told, knobs_) = (Rc::clone(&set), Arc::clone(&knobs));
+            panel.on_like_favourites_set(move |share| {
+                told.set(share);
+                knobs_.tell(Knob::Like, f64::from(share));
+            });
+            let _ = knobs.turned();
+            take_up_like(&panel, &knobs);
+            assert_eq!((set.get(), panel.get_like_favourites()), (0.5, 0.5), "window {window}");
+            assert_eq!(knobs.get(Knob::Like), 0.5, "window {window}");
+        }
     }
 }

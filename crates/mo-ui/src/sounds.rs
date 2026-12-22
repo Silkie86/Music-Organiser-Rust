@@ -721,7 +721,7 @@ pub fn graphics_ready(app: &AppWindow) {
     edit_strip::graphics_ready(app);
 }
 
-/// The graphics card went (the window closed, or the card was reset): the galaxy's, the tiles' and the Edit strip's
+/// The graphics card went (the window closed): the galaxy's, the tiles' and the Edit strip's
 /// painters go too, at once, even as the window itself goes.
 pub fn card_gone() {
     galaxy::painter_gone();
@@ -863,7 +863,8 @@ pub fn came_on_show(app: &AppWindow) {
 /// What every view says in the list's place when the sound library has no sounds in it (made, but nothing scanned
 /// into it yet): the words Rediscover has for it (`rediscover::why_nothing`). The page scans the sample folders at
 /// each start, and again when one is added in Settings ([`scans`]).
-const NO_SOUNDS: (&str, &str) = ("No sounds yet", "Add your sample folders in Settings and let the scan finish.");
+const NO_SOUNDS: (&str, &str) =
+    ("No sounds yet", "Add your sample folders in Settings \u{203a} Folders and let the scan finish.");
 
 /// What stands in the list's place while the first scan goes ([`Step::Listening`]: `done` of `of` files listened to)
 /// and no sound is in yet: a tester who has just added a folder was told to add one, for minutes.
@@ -891,6 +892,7 @@ pub fn reading(app: &AppWindow) {
     let data = app.global::<SoundsData>();
     data.set_empty_title(READING.into());
     data.set_empty_text("".into());
+    data.set_can_add(false);
 }
 
 /// What every view says in the list's place while the sounds are read ([`reading`]).
@@ -2764,6 +2766,7 @@ fn none_to_show(app: &AppWindow, title: &str, text: String) {
     crate::space::sounds_changed(app);
     data.set_empty_title(title.into());
     data.set_empty_text(text.into());
+    data.set_can_add(false);
 }
 
 fn loaded(app: &AppWindow, read: Result<Box<Read>, String>) {
@@ -2919,6 +2922,12 @@ pub fn show_keys(app: &AppWindow, shortcuts: &Shortcuts) {
 /// A key let go while the page is shown: letting go of O ends hearing the original on the Edit strip.
 pub fn key_up(app: &AppWindow, text: &str) {
     edit_strip::key_up(app, text);
+}
+
+/// The keys went elsewhere (another app's window, another page, the F12 note), so a key held down here is never seen let
+/// go: O counts as let go now. It went on playing the original in the edit's place, and the next O did nothing.
+pub fn keys_gone(app: &AppWindow) {
+    edit_strip::keys_gone(app);
 }
 
 /// The card's buttons and the right-click menu, with each one's key and tooltip from the shortcut list (rule 15).
@@ -4002,6 +4011,7 @@ fn show_empty(app: &AppWindow) {
     });
     if let Some((title, text)) = words {
         let data = app.global::<SoundsData>();
+        data.set_can_add(title == NO_SOUNDS.0);
         data.set_empty_title(title.into());
         data.set_empty_text(text.into());
     }
@@ -6823,10 +6833,10 @@ mod tests {
         // Here only the C# app's choices, from the song library: the folder for the app's own settings file isn't there.
         let kept = [(VIEW_KEY, "List"), (AUTOPLAY_KEY, "1"), (COUNT_KEY, "50")];
         let library = song_library("kept-choices.db", &kept);
-        let (settings, writable) = crate::settings::load(&library.with_file_name("no-settings-folder"), &library);
-        assert!(writable);
+        let loaded = crate::settings::load(&library.with_file_name("no-settings-folder"), &library);
+        assert!(loaded.writable);
         for (key, value) in kept {
-            assert_eq!(settings.get(key), Some(value), "{key}");
+            assert_eq!(loaded.settings.get(key), Some(value), "{key}");
             assert_eq!(crate::settings::value(key).as_deref(), Some(value), "{key}");
         }
     }

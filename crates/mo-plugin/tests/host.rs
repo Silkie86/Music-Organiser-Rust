@@ -8,6 +8,7 @@ use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, PluginGui};
 use clack_extensions::note_ports::{NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_extensions::remote_controls::{PluginRemoteControls, RemoteControlsPageBuffer};
+use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::factory::plugin::PluginFactory;
@@ -74,6 +75,18 @@ fn a_stereo_output_and_input_a_note_input_and_output_and_a_window() {
     assert_eq!(gui.adjust_size(&handle, bigger), Some(bigger));
     gui.set_size(&handle, bigger).unwrap();
     assert_eq!(gui.get_size(&handle), Some(bigger));
+}
+
+/// The DAW can say it's exporting (nothing starts by itself in the file: `audition.rs` tests that), and that it's done.
+#[test]
+fn takes_the_daws_word_that_its_exporting() {
+    let entry = entry();
+    let mut plugin = instance(&entry);
+    let handle = plugin.plugin_handle();
+    let render = handle.get_extension::<PluginRender>().unwrap();
+    assert!(!render.has_realtime_requirement(&handle), "a DAW may export faster than it plays");
+    render.set(&handle, RenderMode::Offline).unwrap();
+    render.set(&handle, RenderMode::Realtime).unwrap();
 }
 
 /// The DAW saves the plugin's state with its project and hands it back: the window's size comes back with it, and

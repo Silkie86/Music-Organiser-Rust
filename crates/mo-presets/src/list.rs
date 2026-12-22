@@ -4,9 +4,9 @@
 //! The page lists many songs, so an entry's settings can be let go once it's listed ([`SongPreset::forget_data`]);
 //! exporting reads the save again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mo_formats::bitwig::Project;
+use mo_formats::bitwig::{OnTrack, Project};
 use mo_formats::fl::events;
 use mo_formats::fl::presets::extract_presets;
 use mo_formats::fl::song::{FlSong, read_song};
@@ -29,8 +29,12 @@ pub struct SongPreset {
     pub plays_nothing: bool,
     pub guess: Guess,
     /// The fingerprint a fix to its part is kept by ([`crate::fixes::fix_key`]: the plugin, its settings and the notes
-    /// it plays), kept when the bytes are let go.     /// fix to its part is kept by it, so it holds for every copy of the sound in every save.
+    /// it plays), kept when the bytes are let go, so a fix holds for every copy of the sound in every save.
     pub hash: String,
+    /// The fingerprint it had while Bitwig tracks that share a name were taken as one (until 22 Dec 2026), when that's
+    /// another one: a part you set then goes on to [`SongPreset::hash`] ([`crate::fixes::go_on`]). Only from a save
+    /// just read, never kept.
+    pub was: Option<String>,
     /// The part you set, which wins over [`SongPreset::guess`]; the guess stays, so taking the fix away shows it again.
     pub fixed: Option<Role>,
 }
@@ -38,7 +42,7 @@ pub struct SongPreset {
 impl SongPreset {
     fn new(blob: PresetBlob, track: String, plays_nothing: bool, guess: Guess, parts: &[&[NoteEvent]]) -> SongPreset {
         let hash = crate::fixes::fix_key(&blob.plugin, &blob.data, parts);
-        SongPreset { size: blob.data.len(), blob, track, plays_nothing, guess, hash, fixed: None }
+        SongPreset { size: blob.data.len(), blob, track, plays_nothing, guess, hash, was: None, fixed: None }
     }
 
     /// The part shown: yours when you set one, else the guess.
@@ -200,11 +204,11 @@ fn track_guess(feeding: &[&(Guess, usize, &str)], place: &str) -> Guess {
     Guess { role: Some(*role), basis: Basis::Track, reason, octave_checked, weak }
 }
 
-/// Bitwig: every preset on a track (instrument or effect) gets that track's guess. The reader names a preset
-/// "Track - Preset" and its clips by track, so they're matched by the track's name. Note Transpose devices aren't read
-/// yet, so the guess says the transpose wasn't checked.
+/// Bitwig: every preset on a track (instrument or effect) gets that track's guess. Presets and clips are matched by
+/// the track's number, never by its name: Bitwig names a track after its first device, so two Serum tracks share one.
+/// Note Transpose devices aren't read yet, so the guess says the transpose wasn't checked.
 pub fn from_bitwig(project: &Project, limits: &Thresholds) -> Vec<SongPreset> {
-    from_bitwig_parts(project.presets(), &project.midi(), limits)
+    from_bitwig_parts(project.presets_on_tracks(), &project.midi_on_tracks(), limits)
 }
 
 /// Said about a Bitwig project whose body didn't decode, so its notes couldn't be read.
@@ -222,84 +226,50 @@ pub fn notes_unread(mut sounds: Vec<SongPreset>) -> Vec<SongPreset> {
     sounds
 }
 
-/// [`from_bitwig`], from what the reader took out.
-pub fn from_bitwig_parts(presets: Vec<PresetBlob>, clips: &[MidiClip], limits: &Thresholds) -> Vec<SongPreset> {
-    // Each track's notes, its clips laid one after another so they don't overlap, and where the last one ends.
-    let mut tracks: Vec<(String, Vec<NoteEvent>, u16)> = Vec::new();
-    let mut ends: Vec<i64> = Vec::new();
-    for clip in clips {
-        for (name, notes) in &clip.tracks {
-            let at = match tracks.iter().position(|(n, _, _)| n == name) {
-                Some(at) => at,
-                None => {
-                    tracks.push((name.clone(), Vec::new(), clip.ppq));
-                    ends.push(0);
-                    tracks.len() - 1
-                }
-            };
-            let (Some((_, all, ppq)), Some(end)) = (tracks.get_mut(at), ends.get_mut(at)) else { continue };
-            // In 128 bits, then held within 64: a damaged project's note can last i64::MAX ticks, and later ticks
-            // must still come out later.
-            let scale = |t: i64| {
-                if clip.ppq == *ppq || clip.ppq == 0 {
-                    t
-                } else {
-                    let scaled = i128::from(t) * i128::from(*ppq) / i128::from(clip.ppq);
-                    i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
-                }
-            };
-            let offset = *end;
-            all.extend(notes.iter().map(|n| NoteEvent {
-                start: offset.saturating_add(scale(n.start)),
-                length: scale(n.length),
-                ..*n
-            }));
-            *end = notes
-                .iter()
-                .map(|n| offset.saturating_add(scale(n.start)).saturating_add(scale(n.length).max(0)))
-                .fold(*end, i64::max);
+/// [`from_bitwig`], from what the reader took out: each preset and clip with the track it's on.
+pub fn from_bitwig_parts(
+    presets: Vec<(Option<OnTrack>, PresetBlob)>,
+    clips: &[(Option<OnTrack>, MidiClip)],
+    limits: &Thresholds,
+) -> Vec<SongPreset> {
+    // Each track's notes by its number, its clips laid one after another so they don't overlap.
+    let mut tracks: BTreeMap<usize, Laid> = BTreeMap::new();
+    for (on, clip) in clips {
+        let Some(on) = on else { continue };
+        let track = tracks.entry(on.number).or_insert_with(|| Laid { notes: Vec::new(), ppq: clip.ppq, end: 0 });
+        for (_, notes) in &clip.tracks {
+            track.lay(notes, clip.ppq);
         }
     }
-    // Longest names first, so "Bass 2" isn't taken for "Bass".
-    let mut by_length: Vec<usize> = (0..tracks.len()).collect();
-    by_length.sort_by_key(|&i| std::cmp::Reverse(tracks.get(i).map_or(0, |t| t.0.len())));
-
-    // Each preset's track, by name, found once.
-    let track_of: Vec<Option<&(String, Vec<NoteEvent>, u16)>> = presets
-        .iter()
-        .map(|blob| {
-            by_length
-                .iter()
-                .filter_map(|&i| tracks.get(i))
-                .find(|(name, _, _)| blob.name.strip_prefix(name.as_str()).is_some_and(|r| r.starts_with(" - ")))
-        })
-        .collect();
+    let together = laid_by_name(clips);
     // How far each track's instrument moves its notes, where a plugin's settings on it say (see `crate::octave`).
-    let mut plugin_shift: BTreeMap<&str, f64> = BTreeMap::new();
-    for (blob, track) in presets.iter().zip(&track_of) {
-        if let Some((name, _, _)) = track
+    let mut plugin_shift: BTreeMap<usize, f64> = BTreeMap::new();
+    for (on, blob) in &presets {
+        if let Some(on) = on
+            && tracks.contains_key(&on.number)
             && let Some(semitones) = crate::octave::plugin_shift(&blob.plugin, &blob.data)
         {
-            plugin_shift.entry(name.as_str()).or_insert(semitones);
+            plugin_shift.entry(on.number).or_insert(semitones);
         }
     }
 
-    let mut guesses: BTreeMap<String, Guess> = BTreeMap::new();
+    let mut guesses: BTreeMap<(Option<usize>, String), Guess> = BTreeMap::new();
     presets
         .into_iter()
-        .zip(track_of)
-        .map(|(blob, track)| {
-            let (track_name, notes, ppq) = match track {
-                Some((name, notes, ppq)) => (name.clone(), notes.as_slice(), *ppq),
-                None => (blob.name.split(" - ").next().unwrap_or_default().to_owned(), &[][..], 960),
-            };
+        .map(|(on, blob)| {
+            let number = on.as_ref().map(|t| t.number);
+            // A sound on no track is shown as on what its name starts with.
+            let track_name =
+                on.map(|t| t.name).unwrap_or_else(|| blob.name.split(" - ").next().unwrap_or_default().to_owned());
+            let (notes, ppq) =
+                number.and_then(|n| tracks.get(&n)).map_or((&[][..], 960), |t| (t.notes.as_slice(), t.ppq));
             let shift = Shift {
                 semitones: 0.0,
-                plugin: plugin_shift.get(track_name.as_str()).copied(),
+                plugin: number.and_then(|n| plugin_shift.get(&n)).copied(),
                 transpose_checked: false,
             };
             let g = guesses
-                .entry(track_name.clone())
+                .entry((number, track_name.clone()))
                 .or_insert_with(|| {
                     let names = [track_name.as_str(), blob.name.as_str(), blob.plugin.as_str()];
                     guess(&Part { notes, ppq, shift, names: &names }, limits)
@@ -307,10 +277,75 @@ pub fn from_bitwig_parts(presets: Vec<PresetBlob>, clips: &[MidiClip], limits: &
                 .clone();
             // Only an instrument can be unused, as its device says (the Bitwig reader's `device_kind`): an effect on an
             // audio track, or a plugin the song doesn't say is a synth, isn't taken for an unused synth.
-            let plays_nothing = blob.kind == mo_formats::PluginKind::Instrument && notes.iter().all(|n| n.muted);
-            SongPreset::new(blob, track_name, plays_nothing, g, &[notes])
+            let silent = notes.iter().all(|n| n.muted);
+            let plays_nothing = blob.kind == mo_formats::PluginKind::Instrument && silent;
+            // One with no notes of its own has no part to go on to.
+            let was = together
+                .get(track_name.as_str())
+                .filter(|_| number.is_some() && !silent)
+                .map(|all| crate::fixes::fix_key(&blob.plugin, &blob.data, &[&all.notes]));
+            let mut sound = SongPreset::new(blob, track_name, plays_nothing, g, &[notes]);
+            sound.was = was.filter(|was| *was != sound.hash);
+            sound
         })
         .collect()
+}
+
+/// The notes of the tracks that share a name, all of each name's clips laid one after another in the project's order,
+/// as they were taken before each track had its own ([`SongPreset::was`]). A name only one track with notes has isn't
+/// here: its notes are that track's.
+fn laid_by_name(clips: &[(Option<OnTrack>, MidiClip)]) -> BTreeMap<&str, Laid> {
+    let mut first_of: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut shared: BTreeSet<&str> = BTreeSet::new();
+    for on in clips.iter().filter_map(|(on, _)| on.as_ref()) {
+        if *first_of.entry(&on.name).or_insert(on.number) != on.number {
+            shared.insert(&on.name);
+        }
+    }
+    let mut together: BTreeMap<&str, Laid> = BTreeMap::new();
+    for (on, clip) in clips {
+        let Some(name) = on.as_ref().map(|t| t.name.as_str()).filter(|n| shared.contains(n)) else { continue };
+        let all = together.entry(name).or_insert_with(|| Laid { notes: Vec::new(), ppq: clip.ppq, end: 0 });
+        for (_, notes) in &clip.tracks {
+            all.lay(notes, clip.ppq);
+        }
+    }
+    together
+}
+
+/// A track's clips laid one after another.
+struct Laid {
+    notes: Vec<NoteEvent>,
+    /// Ticks to a beat, the first clip's.
+    ppq: u16,
+    /// Where the last clip ends.
+    end: i64,
+}
+
+impl Laid {
+    /// Lays a clip's notes, `ppq` ticks to a beat, after the ones already here.
+    fn lay(&mut self, notes: &[NoteEvent], ppq: u16) {
+        // In 128 bits, then held within 64: a damaged project's note can last i64::MAX ticks, and later ticks must
+        // still come out later.
+        let scale = |t: i64| {
+            if ppq == self.ppq || ppq == 0 {
+                t
+            } else {
+                let scaled = i128::from(t) * i128::from(self.ppq) / i128::from(ppq);
+                i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
+            }
+        };
+        let offset = self.end;
+        self.end = notes
+            .iter()
+            .map(|n| offset.saturating_add(scale(n.start)).saturating_add(scale(n.length).max(0)))
+            .fold(offset, i64::max);
+        self.notes.extend(notes.iter().map(|n| NoteEvent {
+            start: offset.saturating_add(scale(n.start)),
+            length: scale(n.length),
+            ..*n
+        }));
+    }
 }
 
 /// Your fixes win over every guess: `fixes` maps a [`SongPreset::hash`] to the part you set (see

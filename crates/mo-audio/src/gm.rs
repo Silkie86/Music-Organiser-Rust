@@ -191,16 +191,17 @@ pub fn render_together(font: &Font, parts: &[Part]) -> Result<AudioData, String>
     })
 }
 
-/// A whole song's parts played by one synth as a band plays them ([`render_together`]'s channels and sounds), once
+/// A whole song's parts played as a band plays them, each sound on a channel of its own and drums on theirs, once
 /// through from any place in it and made as it plays ([`crate::play::Maker`]): a song of any length starts at once
-/// and never sits in memory whole. Each part's notes are placed by its own tempo and ticks to a beat; its `length` is
-/// left alone (nothing goes round).
+/// and never sits in memory whole. One synth plays it, and another for each fifteen sounds more ([`seats_of`]), so every
+/// instrument of a big template has its own sound (the 19 December 2026 review's GM-4). Each part's notes are placed
+/// by its own tempo and ticks to a beat; its `length` is left alone (nothing goes round).
 pub struct SongSound {
     font: Font,
-    /// Every note: where it starts and ends (frames at [`RATE`]), its channel, key and velocity, by where it starts.
-    notes: Vec<(usize, usize, i32, u8, u8)>,
-    /// The sound each channel is set to.
-    sounds: Vec<(i32, u8)>,
+    /// Every note: where it starts and ends (frames at [`RATE`]), its seat, key and velocity, by where it starts.
+    notes: Vec<(usize, usize, Seat, u8, u8)>,
+    /// The sound each seat is set to (drums have none to set).
+    sounds: Vec<(Seat, u8)>,
     /// Where the last note ends, in frames.
     end: usize,
 }
@@ -220,18 +221,18 @@ impl SongSound {
     pub fn new(font: &Font, parts: &[Part]) -> SongSound {
         let at =
             |part: &Part, ticks: i64| (ticks.max(0) as f64 * frames_per_tick(part.tempo, part.ppq)).round() as usize;
-        let channels = channels_of(parts);
+        let (seats, sounds) = seats_of(parts);
         let mut notes = Vec::with_capacity(parts.iter().map(|part| part.notes.len()).sum());
-        for (part, &channel) in parts.iter().zip(&channels) {
+        for (part, &seat) in parts.iter().zip(&seats) {
             for n in part.notes {
                 let on = at(part, n.start);
                 let off = at(part, n.start.saturating_add(n.length.max(1))).max(on.saturating_add(1));
-                notes.push((on, off, channel, n.key.min(127), n.velocity.clamp(1, 127)));
+                notes.push((on, off, seat, n.key.min(127), n.velocity.clamp(1, 127)));
             }
         }
         notes.sort_unstable();
         let end = notes.iter().map(|n| n.1).max().unwrap_or(0);
-        SongSound { font: Arc::clone(font), notes, sounds: sounds_of(parts, &channels), end }
+        SongSound { font: Arc::clone(font), notes, sounds, end }
     }
 
     /// How long it plays, in seconds: to its last note's end.
@@ -250,23 +251,26 @@ impl SongSound {
         let mut settings = SynthesizerSettings::new(RATE as i32);
         settings.maximum_polyphony = VOICES_TOGETHER;
         settings.enable_reverb_and_chorus = true;
-        let mut synth =
-            Synthesizer::new(&self.font, &settings).map_err(|e| format!("The synth wouldn't start: {e:?}"))?;
-        for &(channel, program) in &self.sounds {
-            synth.process_midi_message(channel, 0xC0, i32::from(program), 0);
+        // Drums and up to fifteen sounds need one synth, and most songs have no more.
+        let count = self.sounds.iter().map(|((synth, _), _)| synth + 1).max().unwrap_or(1);
+        let mut band = Band::new(&self.font, &settings, count)?;
+        for &((synth, channel), program) in &self.sounds {
+            if let Some(synth) = band.synths.get_mut(synth) {
+                synth.process_midi_message(channel, 0xC0, i32::from(program), 0);
+            }
         }
         let warm = from.saturating_sub(WARM_FRAMES);
-        // Every note on and off from `warm` on: (frame, off before on at the same frame, channel, key, velocity). A
+        // Every note on and off from `warm` on: (frame, off before on at the same frame, seat, key, velocity). A
         // note held over `warm` starts there.
-        let mut events: Vec<(usize, bool, i32, u8, u8)> = Vec::new();
-        for &(on, off, channel, key, velocity) in &self.notes {
+        let mut events: Vec<(usize, bool, Seat, u8, u8)> = Vec::new();
+        for &(on, off, seat, key, velocity) in &self.notes {
             if off <= warm {
                 continue;
             }
-            events.push((on.max(warm), false, channel, key, velocity));
-            events.push((off, true, channel, key, 0));
+            events.push((on.max(warm), false, seat, key, velocity));
+            events.push((off, true, seat, key, 0));
         }
-        events.sort_unstable_by_key(|&(frame, off, channel, key, _)| (frame, !off, channel, key));
+        events.sort_unstable_by_key(|&(frame, off, seat, key, _)| (frame, !off, seat, key));
 
         let mut part = (vec![0.0f32; SONG_PART_FRAMES], vec![0.0f32; SONG_PART_FRAMES]);
         let mut filled = 0;
@@ -274,17 +278,17 @@ impl SongSound {
         let mut done = warm;
         // Makes the sound up to `to`: unheard before `from`, then into parts handed on as each fills. False once
         // they're no longer wanted.
-        let mut render_to = |synth: &mut Synthesizer, done: &mut usize, to: usize| -> bool {
+        let mut render_to = |band: &mut Band, done: &mut usize, to: usize| -> bool {
             let to = to.min(total);
             while *done < to {
                 if *done < from {
                     let n = (to.min(from) - *done).min(scratch.0.len());
-                    synth.render(&mut scratch.0[..n], &mut scratch.1[..n]);
+                    band.render(&mut scratch.0[..n], &mut scratch.1[..n]);
                     *done += n;
                     continue;
                 }
                 let n = (to - *done).min(SONG_PART_FRAMES - filled);
-                synth.render(&mut part.0[filled..filled + n], &mut part.1[filled..filled + n]);
+                band.render(&mut part.0[filled..filled + n], &mut part.1[filled..filled + n]);
                 filled += n;
                 *done += n;
                 if filled == SONG_PART_FRAMES {
@@ -299,14 +303,14 @@ impl SongSound {
             true
         };
         // How many notes hold each key of each channel down, as in `render_together`.
-        let mut held = [[0u32; 128]; CHANNELS];
-        for (frame, off, channel, key, velocity) in events {
-            if frame > done && !render_to(&mut synth, &mut done, frame) {
+        let mut held = vec![[[0u32; 128]; CHANNELS]; count];
+        for (frame, off, (synth, channel), key, velocity) in events {
+            if frame > done && !render_to(&mut band, &mut done, frame) {
                 return Ok(());
             }
-            let Some(holding) = held.get_mut(channel as usize).and_then(|keys| keys.get_mut(usize::from(key))) else {
-                continue;
-            };
+            let keys = held.get_mut(synth).and_then(|channels| channels.get_mut(channel as usize));
+            let Some(holding) = keys.and_then(|keys| keys.get_mut(usize::from(key))) else { continue };
+            let Some(synth) = band.synths.get_mut(synth) else { continue };
             if off {
                 *holding = holding.saturating_sub(1);
                 if *holding == 0 {
@@ -317,7 +321,7 @@ impl SongSound {
                 synth.note_on(channel, i32::from(key), i32::from(velocity));
             }
         }
-        if !render_to(&mut synth, &mut done, total) {
+        if !render_to(&mut band, &mut done, total) {
             return Ok(());
         }
         if filled > 0 {
@@ -326,6 +330,61 @@ impl SongSound {
             put(vec![part.0, part.1]);
         }
         Ok(())
+    }
+}
+
+/// Where a part of a song plays: which synth, and its channel there.
+type Seat = (usize, i32);
+
+/// Where each part of a song plays, and the sound each seat is set to: drums on the first synth's own channel for
+/// them, every other sound on a channel of its own, in the order the sounds come, on the next synth once one's
+/// fifteen are taken. Parts with the same sound share a seat.
+fn seats_of(parts: &[Part]) -> (Vec<Seat>, Vec<(Seat, u8)>) {
+    let mut sounds: Vec<(Seat, u8)> = Vec::new();
+    let seats = parts
+        .iter()
+        .map(|part| {
+            if part.drums {
+                return (0, DRUM_CHANNEL);
+            }
+            let program = part.program & 0x7f;
+            if let Some(&(seat, _)) = sounds.iter().find(|(_, has)| *has == program) {
+                return seat;
+            }
+            let (synth, place) = (sounds.len() / (CHANNELS - 1), (sounds.len() % (CHANNELS - 1)) as i32);
+            let seat = (synth, if place < DRUM_CHANNEL { place } else { place + 1 });
+            sounds.push((seat, program));
+            seat
+        })
+        .collect();
+    (seats, sounds)
+}
+
+/// The synths a song plays on, heard together.
+struct Band {
+    synths: Vec<Synthesizer>,
+    /// What each synth after the first makes, before it's added in.
+    more: (Vec<f32>, Vec<f32>),
+}
+
+impl Band {
+    fn new(font: &Font, settings: &SynthesizerSettings, count: usize) -> Result<Band, String> {
+        let synth = |_| Synthesizer::new(font, settings).map_err(|e| format!("The synth wouldn't start: {e:?}"));
+        Ok(Band { synths: (0..count).map(synth).collect::<Result<_, _>>()?, more: Default::default() })
+    }
+
+    /// Makes the next frames of every synth into `left` and `right`, which are as long as each other.
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let Some((first, rest)) = self.synths.split_first_mut() else { return };
+        first.render(left, right);
+        for synth in rest {
+            self.more.0.resize(left.len(), 0.0);
+            self.more.1.resize(right.len(), 0.0);
+            synth.render(&mut self.more.0, &mut self.more.1);
+            for (whole, more) in [(&mut *left, &self.more.0), (&mut *right, &self.more.1)] {
+                whole.iter_mut().zip(more).for_each(|(whole, more)| *whole += more);
+            }
+        }
     }
 }
 
@@ -636,6 +695,24 @@ mod tests {
         assert_eq!(sounds_of(&parts, &channels_of(&parts)), [(0, 4), (1, 38), (2, 80)]);
     }
 
+    /// The 19 December 2026 review's GM-4: a song's sounds past the fifteenth all played as the fifteenth.
+    #[test]
+    fn every_sound_of_a_big_song_has_a_seat_of_its_own() {
+        let part = |program: u8, drums: bool| Part { notes: &[], ppq: 96, length: 0, tempo: 120.0, program, drums };
+        let (seats, sounds) = seats_of(&[part(4, false), part(0, true), part(4, false), part(80, false)]);
+        assert_eq!(seats, [(0, 0), (0, 9), (0, 0), (0, 1)]);
+        assert_eq!(sounds, [((0, 0), 4), ((0, 1), 80)]);
+        let many: Vec<Part> = (0..40).map(|program| part(program, false)).collect();
+        let (seats, sounds) = seats_of(&many);
+        assert_eq!((seats[8], seats[9], seats[14]), ((0, 8), (0, 10), (0, 15)));
+        assert_eq!((seats[15], seats[24], seats[30], seats[39]), ((1, 0), (1, 10), (2, 0), (2, 10)));
+        assert!(seats.iter().all(|(_, channel)| *channel != DRUM_CHANNEL && *channel < CHANNELS as i32));
+        let kinds: std::collections::HashSet<Seat> = seats.iter().copied().collect();
+        assert_eq!((kinds.len(), sounds.len()), (40, 40));
+        assert!(seats.iter().zip(&sounds).enumerate().all(|(i, (seat, set))| *set == (*seat, i as u8)));
+        assert_eq!(seats_of(&[]), (Vec::new(), Vec::new()));
+    }
+
     #[test]
     fn how_loud_a_loop_is_leaves_its_rests_out() {
         // A steady tone for a quarter of the loop is as loud as the same tone all through.
@@ -767,5 +844,40 @@ mod tests {
         assert!(start > 0.001, "{start}");
         // Past its tail: nothing.
         song.make_from(7 * RATE as usize, &mut |_| panic!("nothing to make")).unwrap();
+    }
+
+    /// With a real SoundFont (MO_SOUNDFONT=path): the twentieth sound of a song sounds as it does alone, not as the
+    /// fifteenth (the 19 December 2026 review's GM-4), and with others playing they add up.
+    #[test]
+    #[ignore = "needs a SoundFont: MO_SOUNDFONT=path cargo test -p mo-audio --features gm -- --ignored"]
+    fn the_twentieth_sound_of_a_song_is_its_own_with_a_real_soundfont() {
+        let Some(path) = std::env::var_os("MO_SOUNDFONT") else { return };
+        let font = open(Path::new(&path)).unwrap();
+        let note = [Note { start: 0, length: 2 * 96, key: 60, velocity: 100 }];
+        let part = |notes, program| Part { notes, ppq: 96, length: 0, tempo: 120.0, program, drums: false };
+        let made = |parts: &[Part]| {
+            let mut left: Vec<f32> = Vec::new();
+            let song = SongSound::new(&font, parts);
+            song.make_from(0, &mut |part| {
+                left.extend_from_slice(&part[0]);
+                true
+            })
+            .unwrap();
+            left
+        };
+        let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
+        // Twenty sounds, only some of them with a note to play.
+        let song = |playing: &[u8]| -> Vec<f32> {
+            let parts: Vec<Part> =
+                (0..20).map(|p| part(if playing.contains(&p) { &note[..] } else { &[] }, p)).collect();
+            made(&parts)
+        };
+        let (first, fifteenth, twentieth) =
+            (made(&[part(&note, 0)]), made(&[part(&note, 14)]), made(&[part(&note, 19)]));
+        assert!(twentieth.iter().any(|s| s.abs() > 0.01));
+        assert!(apart(&song(&[19]), &twentieth) < 1e-4);
+        assert!(apart(&song(&[19]), &fifteenth) > 0.01);
+        let both: Vec<f32> = first.iter().zip(&twentieth).map(|(a, b)| a + b).collect();
+        assert!(apart(&song(&[0, 19]), &both) < 1e-3);
     }
 }

@@ -84,14 +84,16 @@ pub fn for_place(place: Place) -> PageHelp {
             what: "Copies your songs and the sounds they use to a spare drive.",
             tips: &[
                 "Pick a drive, add your folders, then Back up now.",
-                "Older saves, and files you deleted, are kept on the backup.",
+                "Green is on the backup and amber is new. Untick a folder or a song and it stays out.",
+                "On Songs, click a song to see its saves on the backup and get one back, into a new folder.",
+                "Songs you deleted, or whose drive isn't there, are on that list too: only on the backup.",
             ],
         },
         Place::Settings => PageHelp {
             what: "Where the app looks, its links to your DAWs, your keys and its look.",
             tips: &[
                 "Folders: add where your songs, samples and MIDI are; each page fills from them.",
-                "DAWs: put in or take out the Bitwig extension and the FL Studio script.",
+                "DAWs: the Bitwig extension, the FL Studio script and the DAWmate plugin, in or out.",
                 "Changes are kept as you make them.",
             ],
         },
