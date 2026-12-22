@@ -649,6 +649,10 @@ fn start_run(weak: &Weak<AppWindow>) {
         // A run that breaks part way still ends here, so the page lets go of it and says so, instead of staying busy
         // with Run and Stop doing nothing (the panic hook has logged what broke).
         let ran = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| {
+            // Asked before the long look through your folders (ZA#9).
+            if let Some(why) = backup::not_there(&settings) {
+                return backup::Ran::not_looked(Local::now().naive_local(), &why);
+            }
             let prints = prints();
             // On the copying pool, as the copying is: the shared one can be busy for minutes with a scan, and a
             // backup you asked for would sit there looking (ZA#8).
@@ -703,7 +707,7 @@ fn start_run(weak: &Weak<AppWindow>) {
 /// A run has ended: its line and the songs that went are kept (written on the writer's thread). Whether the older
 /// versions should be read again.
 fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
-    let last = ran.last;
+    let last = &ran.last;
     if !last.ok && !again {
         log::warning("Backup", &last.line);
     }
@@ -725,8 +729,8 @@ fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
             _ => None,
         };
         // A run stopped only to start again with a change isn't the last backup: the one it starts is.
-        if !again {
-            s.settings.last_run = Some(last);
+        if let Some(d) = drive.as_deref().filter(|_| ran.finished || !again) {
+            s.settings.note_run(d, &ran);
         }
         ((s.settings_file.clone(), s.settings.to_text()), songs, reread)
     });

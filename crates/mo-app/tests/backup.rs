@@ -6,11 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use mo_app::backup::{Choices, Format, Prepared, Settings, prepare, run};
+use mo_app::backup::{Choices, Format, Prepared, Settings, prepare_on, run, run_on};
 use mo_backup::folders::{Folder, Mode};
 use mo_backup::pack::SONGS;
 use mo_backup::plan::{LeftOut, Level};
 use mo_library::Library;
+use mo_space::folder_move::Drives;
 use mo_space::prints::Prints;
 use rusqlite::Connection;
 
@@ -28,6 +29,25 @@ fn fixtures(name: &str) -> PathBuf {
 fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
+}
+
+/// The backup on another drive than everything else, with this much room left (`None`: can't be told). The test folders
+/// are all on one.
+struct Elsewhere {
+    free: Option<u64>,
+}
+
+impl Drives for Elsewhere {
+    fn same(&self, _: &Path, _: &Path) -> bool {
+        false
+    }
+    fn free(&self, _: &Path) -> Option<u64> {
+        self.free
+    }
+}
+
+fn prepare(lib: &Library, settings: &Settings, prints: Option<&Prints>, stop: &AtomicBool) -> Result<Prepared, String> {
+    prepare_on(lib, settings, prints, &Elsewhere { free: None }, stop)
 }
 
 /// Where the first song's newest save is.
@@ -121,6 +141,10 @@ fn a_song_goes_with_the_sample_it_uses_from_outside_the_folders() {
     // The preset is no song's, and the sample is a sound (stored once, shared by every song that uses it): both still
     // go as plain files (up to date from the first run); the song's saves are zipped.
     assert!(last.line.starts_with("3 checked · 1 new or changed"), "{}", last.line);
+    // Their plain copies from the format before went to Older versions, now that they're safe in the zip (BK-7).
+    assert!(last.line.contains("the copies in the format before are in Older versions"), "{}", last.line);
+    assert_eq!(ran.kept_older, 2);
+    assert!(!mo_backup::plan::place_on_backup(&backup, &save2).unwrap().exists());
     assert!(in_zip(&prepared).iter().all(|f| !f.ends_with("Kick.wav")), "the sample isn't in the song's zip");
     let zips: Vec<_> = fs::read_dir(backup.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(zips.len(), 1);
@@ -130,8 +154,11 @@ fn a_song_goes_with_the_sample_it_uses_from_outside_the_folders() {
     write(&preset, b"preset, changed");
     settings.format = Format::Folders;
     let ran = run(&prepared, &settings, &stop, &|_| {});
-    assert!(ran.last.line.starts_with("4 checked · 1 new or changed"), "{}", ran.last.line);
-    assert_eq!(ran.kept_older, 1);
+    assert!(ran.last.line.starts_with("4 checked · 3 new or changed"), "{}", ran.last.line);
+    // The preset it replaced, and the song's zip: its saves are plain files again.
+    assert_eq!(ran.kept_older, 2);
+    assert!(!backup.join(SONGS).exists());
+    assert_eq!(fs::read(mo_backup::plan::place_on_backup(&backup, &save2).unwrap()).unwrap(), b"save2");
 }
 
 #[test]
@@ -632,9 +659,15 @@ fn the_songs_go_before_the_samples_on_a_drive_that_fills_up() {
         ..Settings::default()
     };
     let prepared = prepare(&lib, &settings, None, &stop).unwrap();
-    let ran = run(&prepared, &settings, &stop, &|_| {});
+    // Its room is told before anything is copied, and nothing is.
+    let short = run(&prepared, &settings, &stop, &|_| {});
+    assert!(short.last.line.starts_with("Not enough room on drive · "), "{}", short.last.line);
+    assert!(short.short.is_some() && !short.finished && short.went.is_empty());
+    assert!(!drive.at.join(SONGS).exists());
+    // One whose room can't be told (or that something else fills meanwhile).
+    let ran = run_on(&prepared, &settings, &Elsewhere { free: None }, &stop, &|_| {});
     assert_eq!(ran.last.line, "The backup drive is full · 1 of 1 song went");
-    assert!(!ran.last.ok);
+    assert!(!ran.last.ok && !ran.finished);
     assert_eq!(ran.went.len(), 1, "the song counts as backed up");
     assert!(drive.at.join(SONGS).join("Song.zip").is_file());
     // Nothing half-done is left of the sample.
@@ -767,4 +800,210 @@ fn a_folder_inside_the_backup_and_a_link_are_said() {
     assert_eq!(place_for(&backup), backup);
     let top = Path::new(if cfg!(windows) { r"Q:\" } else { "/" });
     assert_eq!(place_for(top), top.join(format!("{} backup", mo_app::product::NAME)));
+}
+
+/// BK-5: a folder outside the list that songs use samples from is a line of its own, with its own tick, and nothing
+/// goes from one that's off, whichever song uses it.
+#[test]
+fn a_folder_outside_the_list_has_its_own_tick() {
+    use mo_app::backup::prepare as prepare_here;
+    let root = fixtures("backup-screen-outside");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    let mut settings = Settings {
+        drive: Some(backup.clone()),
+        folders: vec![Folder { path: music, mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let [line] = prepared.outside.as_slice() else { panic!("{:?}", prepared.outside) };
+    assert_eq!(
+        (line.path.as_path(), line.files, line.bytes, line.on_backup_drive),
+        (kick.parent().unwrap(), 1, 4, false)
+    );
+    assert!(going(&prepared, &settings).contains(&kick.as_path()));
+    settings.set_outside(&line.path, false);
+    assert!(!going(&prepared, &settings).contains(&kick.as_path()), "off: at once, on the same plan");
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    assert!(ran.finished && !on_backup(&backup, "Kick.wav"));
+    // Kept, and read back; a file from before it had such lines has everything on.
+    let file = root.join("backup.txt");
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file).outside, settings.outside);
+    settings.set_outside(&line.path, true);
+    assert!(going(&prepared, &settings).contains(&kick.as_path()));
+
+    // On the backup's own drive (really so here), it starts off, until it's ticked.
+    settings.outside.clear();
+    let prepared = prepare_here(&lib, &settings, None, &stop).unwrap();
+    assert!(prepared.outside[0].on_backup_drive);
+    assert!(!going(&prepared, &settings).contains(&kick.as_path()));
+    settings.set_outside(&prepared.outside[0].path, true);
+    assert!(going(&prepared, &settings).contains(&kick.as_path()));
+}
+
+/// BK-10: what a run would copy is known before it runs, in all, by line and by song, and it's what the run copies.
+#[test]
+fn whats_new_is_counted_before_a_run() {
+    use mo_app::backup::{News, SongState, look};
+    use mo_backup::gone::Holdings;
+    let root = fixtures("backup-screen-news");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    let preset = music.join("Presets/Lead.fxp");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, b"kick");
+    write(&preset, b"preset");
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    for format in [Format::Folders, Format::Zips] {
+        let mut settings = Settings {
+            drive: Some(backup.clone()),
+            format,
+            folders: vec![
+                Folder { path: music.clone(), mode: Mode::Slimmed },
+                Folder { path: music.join("Presets"), mode: Mode::Whole },
+            ],
+            ..Settings::default()
+        };
+        let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+        let mut holdings = Holdings::default();
+        let mut news = |settings: &Settings| -> News {
+            look(&prepared, settings, &mut holdings, &Elsewhere { free: None }, &stop).unwrap()
+        };
+        let count = |news: &News, settings: &Settings| {
+            let c = news.count(&prepared, &Choices::of(&prepared, settings));
+            let rows: Vec<(usize, u64)> = c.rows.iter().map(|n| (n.new_files, n.new_bytes)).collect();
+            (c.total.new_files, c.total.new_bytes, rows)
+        };
+        let before = news(&settings);
+        if format == Format::Folders {
+            // The folder with everything in it, the one in it, and the one outside the list.
+            assert_eq!(count(&before, &settings), (4, 20, vec![(3, 16), (1, 6), (1, 4)]));
+        } else {
+            assert_eq!(count(&before, &settings), (2, 10, vec![(2, 10), (0, 0), (0, 0)]), "only the saves: into a zip");
+        }
+        assert_eq!(before.song(&prepared.picks[0], &settings), SongState::NewSave);
+        assert!(before.room_needed(&prepared, &Choices::of(&prepared, &settings), &settings).unwrap() > 64 << 20);
+        settings.set_songs([1], false);
+        assert_eq!(before.song(&prepared.picks[0], &settings), SongState::Off);
+        settings.set_songs([1], true);
+        run(&prepared, &settings, &stop, &|_| {});
+        let after = news(&settings);
+        assert_eq!(count(&after, &settings).0, 0);
+        assert_eq!(after.song(&prepared.picks[0], &settings), SongState::BackedUp);
+        assert_eq!(after.room_needed(&prepared, &Choices::of(&prepared, &settings), &settings), Some(0));
+        assert!(after.holds >= 10, "{}", after.holds);
+        assert_eq!((after.kept[1], after.kept[2]), (6, 4), "what the backup keeps of each line");
+        assert_eq!(after.kept[0], 16);
+    }
+}
+
+/// BK-9: a run says how far it is, never backwards, and ends with everything done.
+#[test]
+fn a_run_says_how_far_it_is_live() {
+    use mo_app::backup::{Live, Progress, RowState};
+    let root = fixtures("backup-screen-live");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    write(&save1, b"save1");
+    write(&save2, b"save2");
+    write(&kick, &vec![1u8; 5 << 20]);
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    let settings = Settings {
+        drive: Some(backup),
+        format: Format::Zips,
+        folders: vec![Folder { path: music, mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let told = std::sync::Mutex::new(Vec::new());
+    run(&prepared, &settings, &stop, &|p| told.lock().unwrap().push(p));
+    let told = told.into_inner().unwrap();
+    assert_eq!(told[0], Progress::Looking);
+    let live: Vec<&Live> = told
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Going(live) => Some(live),
+            Progress::Looking => None,
+        })
+        .collect();
+    assert_eq!((live[0].files_done, live[0].files_of, live[0].bytes_of), (0, 3, (5 << 20) + 10));
+    assert!(live.iter().map(|l| l.bytes_done).is_sorted());
+    let last = live.last().unwrap();
+    assert_eq!((last.files_done, last.bytes_done), (3, last.bytes_of));
+    assert!(last.rows.iter().all(|r| r.state() == RowState::Done), "{:?}", last.rows);
+    assert_eq!(told.last().unwrap().line(), "Backing up, 100% · 3 of 3 new files · 5 of 5 MB");
+    // Nothing new: the lines have nothing to show.
+    let told = std::sync::Mutex::new(Vec::new());
+    run(&prepared, &settings, &stop, &|p| told.lock().unwrap().push(p));
+    let Some(Progress::Going(live)) = told.into_inner().unwrap().pop() else { panic!() };
+    assert!(live.files_of == 0 && live.rows.iter().all(|r| r.state() == RowState::Nothing));
+}
+
+/// BK-16: a run that didn't get to its end is kept apart from the last one that did; and what's kept is about the
+/// backup it was on, not one picked since.
+#[test]
+fn a_try_that_failed_never_hides_the_last_good_backup() {
+    use mo_app::backup::Ran;
+    let when = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap().and_hms_opt(17, 53, 0).unwrap();
+    let here = PathBuf::from("/mnt/backup");
+    let mut s = Settings { drive: Some(here.clone()), ..Settings::default() };
+    let good = Ran { finished: true, holds: Some(700), ..Ran::not_looked(when(20), "3 checked · 1 new or changed") };
+    s.note_run(&here, &good);
+    s.note_run(&here, &Ran::not_looked(when(21), "Stopped"));
+    assert_eq!(s.last_here().unwrap().when, when(20));
+    assert_eq!(s.tried_here().unwrap().when, when(21));
+    let again = {
+        let root = fixtures("backup-screen-tries");
+        s.save(&root.join("backup.txt")).unwrap();
+        Settings::load(&root.join("backup.txt"))
+    };
+    assert_eq!((again.last_here(), again.tried_here(), again.held_here()), (s.last_here(), s.tried_here(), Some(700)));
+    // Another drive: nothing of it is about that one.
+    s.drive = Some(PathBuf::from("/mnt/other"));
+    assert_eq!((s.last_here(), s.tried_here(), s.held_here()), (None, None, None));
+    s.note_run(Path::new("/mnt/other"), &good);
+    assert!(s.last_here().is_some() && s.tried_here().is_none());
+    // A file from before they were apart: its last run was one that stopped.
+    let root = fixtures("backup-screen-old-try");
+    let file = root.join("backup.txt");
+    fs::write(&file, "drive\t/mnt/backup\nlast\t2026-12-18 10:00:00\t0\tStopped \u{b7} 12 files checked\n").unwrap();
+    let old = Settings::load(&file);
+    assert!(old.last_here().is_none() && old.tried_here().is_some());
+}
+
+/// ZA#2: a settings file that's there but can't be read isn't written over with the defaults: it's set aside first.
+#[test]
+fn a_settings_file_that_cant_be_read_is_never_lost() {
+    let root = fixtures("backup-screen-unread");
+    let file = root.join("backup.txt");
+    // A letter spoilt in it: only its own line suffers.
+    fs::write(&file, b"drive\t/mnt/backup\nfolder\twhole\t/mu\xffsic\nskip\t7\n").unwrap();
+    let s = Settings::load(&file);
+    assert!(s.skip_songs.contains(&7) && s.drive.is_some());
+    // Something that can't be read at all (a folder in its place, here).
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("mine.txt"), b"mine").unwrap();
+    assert_eq!(Settings::load(&file), Settings::default());
+    s.save(&file).unwrap();
+    assert_eq!(Settings::load(&file).skip_songs, s.skip_songs);
+    assert_eq!(fs::read(root.join("backup.txt.unread/mine.txt")).unwrap(), b"mine");
 }

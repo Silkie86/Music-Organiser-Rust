@@ -23,6 +23,17 @@ impl Choices {
                 out[i] = Some(LeftOut::SongOff);
             }
         }
+        // A folder outside the list that's off: nothing from it goes, whichever song uses it (as with a folder on the
+        // list, #823).
+        let first = prepared.above.len();
+        let off: Vec<bool> = prepared.outside.iter().map(|f| !settings.outside_on(f)).collect();
+        if off.contains(&true) {
+            for (out, &row) in out.iter_mut().zip(&prepared.row) {
+                if usize::from(row).checked_sub(first).is_some_and(|n| off.get(n) == Some(&true)) {
+                    *out = Some(LeftOut::FolderOff);
+                }
+            }
+        }
         Choices { out }
     }
 
@@ -52,9 +63,12 @@ fn all_unticked(group: &Owned, skip: &BTreeSet<u64>) -> bool {
     !skip.is_empty() && group.songs.iter().all(|id| skip.contains(id))
 }
 
-/// What your choices say of any path: the nearest folder on the list decides.
-pub fn listed(settings: &Settings, _prepared: Option<&Prepared>) -> Listed {
-    Listed::new(&settings.folders)
+/// What your choices say of any path: the nearest folder on the list decides, then the folders outside it.
+pub fn listed(settings: &Settings, prepared: &Prepared) -> Listed {
+    // Those you chose about that nothing's used from now, too: what the backup keeps of them isn't gone.
+    let chosen = settings.outside.iter().map(|(p, on)| (p.as_path(), *on));
+    let met = prepared.outside.iter().map(|f| (f.path.as_path(), settings.outside_on(f)));
+    Listed::new(&settings.folders).with_outside(chosen.chain(met))
 }
 
 /// Whether a song goes to the backup, whatever says so: its tick, or its newest save lying in a Whole folder, all of

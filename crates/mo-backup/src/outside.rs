@@ -72,6 +72,25 @@ fn group_with(files: &[&Path], known: &[PathBuf], home: Option<&Path>) -> Vec<Gr
     groups
 }
 
+/// Which of some folders each path is in: the nearest, by its place in the list given (of one given twice, the first).
+#[derive(Clone, Debug, Default)]
+pub struct Nearest(HashMap<String, usize>);
+
+impl Nearest {
+    pub fn new<'a>(folders: impl IntoIterator<Item = &'a Path>) -> Nearest {
+        let mut map = HashMap::new();
+        for (i, f) in folders.into_iter().enumerate() {
+            map.entry(key(&f.to_string_lossy())).or_insert(i);
+        }
+        Nearest(map)
+    }
+
+    /// The nearest of the folders that `path` is in (not `path` itself).
+    pub fn of(&self, path: &Path) -> Option<usize> {
+        folders_above(&key(&path.to_string_lossy())).find_map(|f| self.0.get(f)).copied()
+    }
+}
+
 /// The deepest folder that has both, spelled as the first is.
 fn common(a: &Path, b: &Path) -> PathBuf {
     let same = |a: &Component<'_>, b: &Component<'_>| {

@@ -20,7 +20,9 @@
 //! - [`pack`]: the other format, one zip per song.
 //! - [`folders`]: backing up a list of folders in one go, each whole or slimmed.
 //! - [`index`]: finding a file in a long list without keeping every path twice.
+//! - [`news`]: what a run would really copy, told from the backup's own lists without reading a file.
 //! - [`outside`]: the folders outside the list your songs use samples from, each a row of its own.
+//! - [`switch`]: after a change of format, the other format's copies go to Older versions.
 
 mod broken;
 pub mod copy;
@@ -28,12 +30,14 @@ pub mod folders;
 pub mod from_drive;
 pub mod gone;
 pub mod index;
+pub mod news;
 pub mod older;
 pub mod outside;
 pub mod pack;
 pub(crate) mod parts;
 pub mod plan;
 pub mod record;
+pub mod switch;
 
 /// The error a job gives back when you stop it.
 pub(crate) fn stopped() -> std::io::Error {

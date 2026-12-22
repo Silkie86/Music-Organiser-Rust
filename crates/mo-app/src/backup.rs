@@ -12,20 +12,24 @@
 //! Your music folders are only ever read; the backup drive is only written to by `mo-backup`, with its checks.
 
 mod choices;
+mod live;
+mod news;
 mod run;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use chrono::{Local, NaiveDateTime};
+use chrono::{Datelike, Local, NaiveDateTime};
 use mo_backup::folders::{self, Folder, Mode};
+use mo_backup::outside::Nearest;
 use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, Skipped, SongInfo, Used};
 use mo_formats::case;
 use mo_library::Library;
 use mo_library::songs::{Song, file_id, group_songs, marked};
+use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::prints::Prints;
 use mo_space::size::{FileEntry, is_online_only, size_text};
 use mo_space::song::{CompactSettings, Compare, DEFAULT_KEEP_BACKUPS, SongSave, SongSpaceReport};
@@ -33,7 +37,9 @@ use rayon::prelude::*;
 
 use crate::song_room::{Others, keep_prints, song_saves};
 pub use choices::{Choices, listed, song_goes};
-pub use run::{Progress, Ran, run};
+pub use live::{Live, RowDone, RowState, Telling};
+pub use news::{Count, News, Numbers, SongState, look};
+pub use run::{Problem, Progress, Ran, not_there, run, run_on};
 
 /// The settings file's name, in the app's folder.
 pub const SETTINGS_FILE: &str = "backup.txt";
@@ -101,13 +107,83 @@ pub struct Settings {
     /// (Solomon, 8 Dec 2026: pick which songs are backed up). One that isn't in the folders now stays on it, so it's
     /// still unticked when its folder is on again.
     pub skip_songs: BTreeSet<u64>,
+    /// The folders outside the list your songs use samples from that you ticked or unticked. One you haven't goes,
+    /// unless it's on the backup's own drive ([`Settings::outside_on`]).
+    pub outside: BTreeMap<PathBuf, bool>,
+    /// The last run that didn't get to its end (stopped, a full drive, one pulled out), when it's later than
+    /// [`Settings::last_run`]: said apart, so a try that failed never hides when your music was last backed up (BK-16).
+    pub last_try: Option<LastRun>,
+    /// The backup [`Settings::last_run`], [`Settings::last_try`] and [`Settings::on_backup`] are about. `None` (from
+    /// before this was kept): the one picked.
+    pub last_on: Option<PathBuf>,
+    /// How much was on that backup when it was last looked at, for when it isn't plugged in.
+    pub on_backup: Option<u64>,
+}
+
+/// How long a file kept in the app's folder is tried again for when a program (a virus checker, a sync tool) holds it.
+const READ_TRIES: u32 = 5;
+
+/// Reads one of the backup's own small files. None there: `None`. One that's there but can't be read, after a few
+/// tries: `None` too, but it's set aside before anything is written in its place ([`set_unread_aside`]), so your
+/// choices in it aren't lost to the defaults (ZA#2).
+fn read_own(path: &Path) -> Option<String> {
+    let mut why = None;
+    for n in 0..READ_TRIES {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match fs::read(path) {
+            // A name that isn't proper text (or a damaged letter) spoils its own line only.
+            Ok(bytes) => return Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => why = Some(e),
+        }
+    }
+    let why = why.map(|e| e.to_string()).unwrap_or_default();
+    crate::log::warning("Backup", &format!("{} couldn't be read: {why}", path.display()));
+    let mut unread = UNREAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !unread.iter().any(|p| p == path) {
+        unread.push(path.to_path_buf());
+    }
+    None
+}
+
+/// The files [`read_own`] couldn't read since the app started.
+static UNREAD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a file that couldn't be read under another name (one, so they never pile up) before it's written anew. While
+/// it can't be set aside, it isn't written over: that's an error.
+fn set_unread_aside(path: &Path) -> io::Result<()> {
+    let mut unread = UNREAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(at) = unread.iter().position(|p| p == path) else { return Ok(()) };
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(UNREAD_ENDING);
+    let aside = path.with_file_name(name);
+    match fs::rename(path, &aside) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    unread.remove(at);
+    crate::log::warning(
+        "Backup",
+        &format!("{} couldn't be read, so it's kept as {} and starts afresh", path.display(), aside.display()),
+    );
+    Ok(())
+}
+
+/// The ending of a settings file that couldn't be read and was set aside.
+pub const UNREAD_ENDING: &str = ".unread";
+
+/// Whether a run's line is of one that didn't get to its end, for a `backup.txt` from before those were kept apart.
+fn was_cut_off(line: &str) -> bool {
+    ["Stopped", "The backup drive", "The backup stopped", "No backup drive"].iter().any(|s| line.starts_with(s))
 }
 
 impl Settings {
-    /// Reads `backup.txt`; none yet (or one that can't be read) gives the defaults. A line that doesn't make sense
-    /// is skipped.
+    /// Reads `backup.txt`; none yet (or one that can't be read, which is set aside) gives the defaults. A line that
+    /// doesn't make sense is skipped.
     pub fn load(path: &Path) -> Settings {
-        let Ok(text) = fs::read_to_string(path) else { return Settings::default() };
+        let Some(text) = read_own(path) else { return Settings::default() };
         let mut s = Settings::default();
         let mut folder_lines = String::new();
         for line in text.lines() {
@@ -132,12 +208,26 @@ impl Settings {
                         s.skip_songs.insert(id);
                     }
                 }
-                "last" => {
+                "last" | "tried" => {
                     let mut p = value.splitn(3, '\t');
                     if let (Some(when), Some(ok), Some(line)) = (p.next(), p.next(), p.next())
                         && let Ok(when) = NaiveDateTime::parse_from_str(when, "%Y-%m-%d %H:%M:%S")
                     {
-                        s.last_run = Some(LastRun { when, ok: ok == "1", line: line.to_owned() });
+                        let run = LastRun { when, ok: ok == "1", line: line.to_owned() };
+                        if key == "tried" || (!run.ok && was_cut_off(line)) {
+                            s.last_try = Some(run);
+                        } else {
+                            s.last_run = Some(run);
+                        }
+                    }
+                }
+                "last-on" if !value.is_empty() => s.last_on = Some(PathBuf::from(value)),
+                "holds" => s.on_backup = value.trim().parse().ok(),
+                "outside" => {
+                    if let Some((on, folder)) = value.split_once('\t')
+                        && !folder.is_empty()
+                    {
+                        s.outside.insert(PathBuf::from(folder), on != "off");
                     }
                 }
                 _ => {}
@@ -165,11 +255,88 @@ impl Settings {
         for id in &self.skip_songs {
             out.push_str(&format!("skip\t{id}\n"));
         }
-        if let Some(r) = &self.last_run {
+        for (folder, on) in &self.outside {
+            let folder = folder.to_string_lossy();
+            // A name with a line break in it can't be kept on a line: it stays as it is when nothing's chosen.
+            if !folder.contains(['\n', '\r']) {
+                out.push_str(&format!("outside\t{}\t{folder}\n", if *on { "on" } else { "off" }));
+            }
+        }
+        for (key, run) in [("last", &self.last_run), ("tried", &self.last_try)] {
+            let Some(r) = run else { continue };
             let line = r.line.replace(['\t', '\n', '\r'], " ");
-            out.push_str(&format!("last\t{}\t{}\t{line}\n", r.when.format("%Y-%m-%d %H:%M:%S"), u8::from(r.ok)));
+            out.push_str(&format!("{key}\t{}\t{}\t{line}\n", r.when.format("%Y-%m-%d %H:%M:%S"), u8::from(r.ok)));
+        }
+        if let Some(d) = &self.last_on {
+            out.push_str(&format!("last-on\t{}\n", d.display()));
+        }
+        if let Some(bytes) = self.on_backup {
+            out.push_str(&format!("holds\t{bytes}\n"));
         }
         out
+    }
+
+    /// Notes how a run on the backup picked now ended: one that got to its end takes the place of any try before it,
+    /// one that didn't is kept apart. `holds` is how much is on the backup now, when it was looked at.
+    pub fn note_run(&mut self, drive: &Path, ran: &Ran) {
+        if !self.last_is_here(Some(drive)) {
+            self.last_run = None;
+            self.last_try = None;
+            self.on_backup = None;
+        }
+        self.last_on = Some(drive.to_path_buf());
+        if ran.finished {
+            self.last_run = Some(ran.last.clone());
+            self.last_try = None;
+        } else {
+            self.last_try = Some(ran.last.clone());
+        }
+        if ran.holds.is_some() {
+            self.on_backup = ran.holds;
+        }
+    }
+
+    /// Whether what's kept of the last run is about this backup, not one picked before.
+    fn last_is_here(&self, drive: Option<&Path>) -> bool {
+        let k = |p: &Path| case::key(&p.to_string_lossy());
+        match (&self.last_on, drive) {
+            (Some(on), Some(drive)) => k(on) == k(drive),
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// The last run that got to its end on the backup picked now.
+    pub fn last_here(&self) -> Option<&LastRun> {
+        self.last_run.as_ref().filter(|_| self.last_is_here(self.drive.as_deref()))
+    }
+
+    /// The last run on it that didn't, when it's later than that.
+    pub fn tried_here(&self) -> Option<&LastRun> {
+        self.last_try.as_ref().filter(|_| self.last_is_here(self.drive.as_deref()))
+    }
+
+    /// How much was on it when it was last looked at.
+    pub fn held_here(&self) -> Option<u64> {
+        self.on_backup.filter(|_| self.last_is_here(self.drive.as_deref()))
+    }
+
+    /// Whether what your songs use from this folder outside the list goes: as you ticked it, or when you haven't,
+    /// unless it's on the backup's own drive (a copy there wouldn't protect it).
+    pub fn outside_on(&self, folder: &OutsideFolder) -> bool {
+        self.outside_choice(&folder.path).unwrap_or(!folder.on_backup_drive)
+    }
+
+    fn outside_choice(&self, folder: &Path) -> Option<bool> {
+        let k = case::key(&folder.to_string_lossy());
+        self.outside.iter().find(|(p, _)| case::key(&p.to_string_lossy()) == k).map(|(_, on)| *on)
+    }
+
+    /// Ticks or unticks a folder outside the list.
+    pub fn set_outside(&mut self, folder: &Path, on: bool) {
+        let k = case::key(&folder.to_string_lossy());
+        self.outside.retain(|p, _| case::key(&p.to_string_lossy()) != k);
+        self.outside.insert(folder.to_path_buf(), on);
     }
 
     /// Writes `backup.txt` the safe way ([`write_whole`]), so a crash or power cut part way leaves the old one whole.
@@ -255,6 +422,7 @@ pub fn write_whole(path: &Path, text: &str) -> io::Result<()> {
     static SAVES: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     clear_left_parts(path, &name);
+    set_unread_aside(path)?;
     let mut tries = 0;
     let (mut f, part) = loop {
         tries += 1;
@@ -336,10 +504,10 @@ pub struct BackedUp {
 const TIME: &str = "%Y-%m-%d %H:%M:%S%.f";
 
 impl BackedUp {
-    /// Reads `backup-songs.txt`; none yet (or one that can't be read) is empty. A line that doesn't make sense is
-    /// skipped.
+    /// Reads `backup-songs.txt`; none yet (or one that can't be read, which is set aside) is empty. A line that doesn't
+    /// make sense is skipped.
     pub fn load(path: &Path) -> BackedUp {
-        let Ok(text) = fs::read_to_string(path) else { return BackedUp::default() };
+        let Some(text) = read_own(path) else { return BackedUp::default() };
         let mut b = BackedUp::default();
         for line in text.lines() {
             let mut parts = line.splitn(3, '\t');
@@ -454,6 +622,39 @@ pub struct Prepared {
     /// folders that only songs use), by the songs that have them. A file goes out only when every song that has it
     /// is unticked ([`Choices`]), so a sample two songs use stays while either is ticked.
     pub owned: Vec<Owned>,
+    /// The folders outside the list your songs use samples from, in order. All of what's used from them is in the plan,
+    /// whatever your ticks ([`Choices`] has those).
+    pub outside: Vec<OutsideFolder>,
+    /// The line each file of the plan is on, by its place in [`Plan::copy`]: a folder on the list by its place there,
+    /// or (from the list's length on) one of `outside`. [`NO_ROW`]: neither.
+    pub row: Vec<u16>,
+    /// Of each folder on the list, the nearest other one it's in: what's in it counts for that one too.
+    pub above: Vec<Option<u16>>,
+}
+
+/// Said of a file that's on no line ([`Prepared::row`]).
+pub const NO_ROW: u16 = u16::MAX;
+
+impl Prepared {
+    /// The lines the file at this place in the plan counts for: its folder's, and those it's in.
+    pub fn rows_of(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        let first = self.row.get(i).copied().filter(|&r| r != NO_ROW).map(usize::from);
+        // No further than there are folders, should two ever name each other.
+        std::iter::successors(first, |&r| self.above.get(r).copied().flatten().map(usize::from))
+            .take(self.above.len() + 1)
+    }
+}
+
+/// A folder outside the list that your songs use samples from: a sample folder of yours, or the nearest folder that has
+/// them all ([`mo_backup::outside`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideFolder {
+    pub path: PathBuf,
+    /// How many samples of it your songs use, and how big they are.
+    pub files: usize,
+    pub bytes: u64,
+    /// It's on the backup's own drive, where a copy wouldn't protect it: it starts off.
+    pub on_backup_drive: bool,
 }
 
 /// A song on the Backup page's song list.
@@ -541,6 +742,17 @@ pub fn prepare(
     prints: Option<&Prints>,
     stop: &AtomicBool,
 ) -> Result<Prepared, String> {
+    prepare_on(library, settings, prints, &SystemDrives, stop)
+}
+
+/// [`prepare`], asking `drives` which folders share a drive with the backup (tests stand in a second drive).
+pub fn prepare_on(
+    library: &Library,
+    settings: &Settings,
+    prints: Option<&Prints>,
+    drives: &dyn Drives,
+    stop: &AtomicBool,
+) -> Result<Prepared, String> {
     let when = Local::now().naive_local();
     let backup = settings.drive.clone().ok_or("Pick a backup drive first")?;
     let gathered = folders::gather(&settings.folders, &backup, stop).map_err(|_| "Stopped".to_owned())?;
@@ -550,16 +762,21 @@ pub fn prepare(
     let roots = library.roots().map_err(|e| e.to_string())?;
     let sample_folders = library.list_setting("sample_folders").map_err(|e| e.to_string())?;
 
-    // Each folder's size, in one pass over the files, matching folders as the walk did.
+    // Each folder's size, in one pass over the files, matching folders as the walk did: a file counts for the nearest
+    // folder it's in, and that one's for those it's in.
+    let nearest = Nearest::new(settings.folders.iter().map(|f| f.path.as_path()));
+    let above: Vec<Option<u16>> =
+        settings.folders.iter().map(|f| nearest.of(&f.path).and_then(|r| u16::try_from(r).ok())).collect();
     let mut folder_bytes: Vec<Option<u64>> =
         settings.folders.iter().map(|f| (!gathered.missing.contains(&f.path)).then_some(0)).collect();
     for e in &gathered.files {
-        for (f, bytes) in settings.folders.iter().zip(folder_bytes.iter_mut()) {
-            if let Some(b) = bytes
-                && folders::within(&e.path, &f.path)
-            {
+        let mut row = nearest.of(&e.path);
+        for _ in 0..=above.len() {
+            let Some(r) = row else { break };
+            if let Some(b) = &mut folder_bytes[r] {
                 *b = b.saturating_add(e.size);
             }
+            row = above[r].map(usize::from);
         }
     }
     let have: HashSet<String> = gathered.files.iter().map(|f| case::key(&f.path.to_string_lossy())).collect();
@@ -570,6 +787,9 @@ pub fn prepare(
     };
     // Each song's newest save by the same real dates the songs are measured and planned with.
     let all_songs = group_songs(&saves, &choices, &compact.dates);
+    // Each a line of its own when it's outside the list, and so is each folder you've made a choice about.
+    let known: Vec<PathBuf> =
+        sample_folders.iter().map(PathBuf::from).chain(settings.outside.keys().cloned()).collect();
     let others = Others::new(&all_songs, &samples, sample_folders);
     let compare = compare_for(settings.level, prints);
     // Only songs with a save in the folders are this backup's (a song there only as a copy, too).
@@ -914,8 +1134,33 @@ pub fn prepare(
         })
         .filter(|s| !s.files.is_empty())
         .collect();
+    let mut row: Vec<u16> =
+        plan.copy.iter().map(|f| nearest.of(&f.path).and_then(|r| u16::try_from(r).ok()).unwrap_or(NO_ROW)).collect();
+    // The samples from outside the list, by folder. One in a folder on the list that the walk didn't meet (just made)
+    // is that folder's.
+    let elsewhere: Vec<usize> = (0..plan.copy.len())
+        .filter(|&i| {
+            let path = &plan.copy[i].path;
+            !listed.has(path) && !have.contains(&case::key(&path.to_string_lossy()))
+        })
+        .collect();
+    let paths: Vec<&Path> = elsewhere.iter().map(|&i| plan.copy[i].path.as_path()).collect();
+    let mut outside: Vec<OutsideFolder> = Vec::new();
+    for g in mo_backup::outside::group(&paths, &known) {
+        let Ok(line) = u16::try_from(settings.folders.len() + outside.len()) else { break };
+        let mut bytes = 0u64;
+        for &n in &g.files {
+            row[elsewhere[n]] = line;
+            bytes = bytes.saturating_add(plan.copy[elsewhere[n]].size);
+        }
+        let on_backup_drive = same_drive(drives, &g.folder, &backup);
+        outside.push(OutsideFolder { path: g.folder, files: g.files.len(), bytes, on_backup_drive });
+    }
     Ok(Prepared {
         plan,
+        outside,
+        row,
+        above,
         songs: song_files,
         missing: gathered.missing,
         off: gathered.off,
@@ -928,6 +1173,19 @@ pub fn prepare(
         picks,
         owned,
     })
+}
+
+/// Whether a folder is on the backup's drive. While that isn't plugged in the system can't say, so by the letter (off
+/// Windows, there's nothing to go by).
+fn same_drive(drives: &dyn Drives, folder: &Path, backup: &Path) -> bool {
+    if backup.is_dir() && folder.is_dir() {
+        return drives.same(folder, backup);
+    }
+    cfg!(windows)
+        && match (folder.components().next(), backup.components().next()) {
+            (Some(a), Some(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+            _ => false,
+        }
 }
 
 /// The most of a walk's findings, or a run's problems, the log names one by one.
@@ -1120,7 +1378,7 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         drive_fill,
         drive_state,
         drive_line,
-        last_line: last_run_line(settings.last_run.as_ref(), now),
+        last_line: last_run_line(settings.tried_here().or(settings.last_here()), now),
         level: match settings.level {
             Level::Full => 0,
             Level::Slim => 1,
@@ -1234,7 +1492,6 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
         picks.reverse();
     }
     let date = |d: NaiveDateTime| {
-        use chrono::Datelike;
         if d.year() == now.year() { d.format("%-d %b").to_string() } else { d.format("%-d %b %Y").to_string() }
     };
     let rows: Vec<SongRow> = picks
@@ -1330,6 +1587,24 @@ pub fn drive_line(free: u64, total: u64) -> String {
     format!("{} used of {}", size_text(total.saturating_sub(free)), size_text(total))
 }
 
+/// "1.4 of 2.2 GB", or "820 MB of 2.2 GB" when the two aren't in the same unit.
+pub fn bytes_of(done: u64, of: u64) -> String {
+    let (done, of) = (size_text(done), size_text(of));
+    match (done.split_once(' '), of.split_once(' ')) {
+        (Some((n, unit)), Some((_, same))) if unit == same => format!("{n} of {of}"),
+        _ => format!("{done} of {of}"),
+    }
+}
+
+/// A backup's drive as its problems name it: "J:" for a drive with a letter, else the folder's own name.
+pub fn drive_label(backup: &Path) -> String {
+    let text = backup.display().to_string();
+    match text.get(..2) {
+        Some(letter) if letter.ends_with(':') => letter.to_owned(),
+        _ => backup.file_name().map_or(text.clone(), |n| n.to_string_lossy().into_owned()),
+    }
+}
+
 /// The drive card's last line.
 pub fn last_run_line(last: Option<&LastRun>, now: NaiveDateTime) -> String {
     match last {
@@ -1338,7 +1613,7 @@ pub fn last_run_line(last: Option<&LastRun>, now: NaiveDateTime) -> String {
     }
 }
 
-/// "today 23:40", "yesterday 09:05", "Saturday 23:40", "12 Oct 23:40".
+/// "today 23:40", "yesterday 09:05", "Saturday 23:40", "12 Oct 23:40", and "12 Oct 2019" for another year.
 pub fn when_text(when: NaiveDateTime, now: NaiveDateTime) -> String {
     let days = (now.date() - when.date()).num_days();
     let time = when.format("%H:%M");
@@ -1346,6 +1621,7 @@ pub fn when_text(when: NaiveDateTime, now: NaiveDateTime) -> String {
         0 => format!("today {time}"),
         1 => format!("yesterday {time}"),
         2..=6 => format!("{} {time}", when.format("%A")),
+        _ if when.year() != now.year() => when.format("%-d %b %Y").to_string(),
         _ => format!("{} {time}", when.format("%-d %b")),
     }
 }
@@ -1417,6 +1693,7 @@ mod tests {
                 line: "3,881 checked\t· 12 new".to_owned(),
             }),
             skip_songs: [7, 42].into_iter().collect(),
+            ..Settings::default()
         };
         let dir = std::env::temp_dir().join(format!("mo-backup-settings-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

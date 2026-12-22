@@ -881,6 +881,13 @@ impl ZipList {
     }
 }
 
+/// One song zip's list, wherever it is (one in Older versions); `None` for one that can't be read or isn't the app's.
+pub(crate) fn list_of(zip: &Path) -> Option<ZipList> {
+    let (song, text) = open_list(zip).ok()?;
+    let files = text.lines().skip(1).filter_map(parse_line).collect();
+    Some(ZipList { zip: zip.to_path_buf(), song: Some(song), files, stamp: None })
+}
+
 /// The lists of every song zip on the backup, in order of the zips, several read at a time on the current rayon pool.
 /// A zip that can't be read now is left out; no Songs folder, none. Stopped, an `Interrupted` error.
 pub fn lists(backup: &Path, stop: &AtomicBool) -> io::Result<Vec<ZipList>> {

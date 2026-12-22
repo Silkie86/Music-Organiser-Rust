@@ -373,6 +373,11 @@ impl Listed {
         folders_above(k).find_map(|f| self.folders.get(f)).copied()
     }
 
+    /// Whether a folder on the list has this path in it, whatever its choice.
+    pub fn has(&self, path: &Path) -> bool {
+        self.mode_of(&key(&path.to_string_lossy())).is_some()
+    }
+
     /// Whether everything at this path goes: the nearest listed folder it's in is Whole.
     pub fn whole(&self, path: &Path) -> bool {
         self.whole_key(&key(&path.to_string_lossy()))
