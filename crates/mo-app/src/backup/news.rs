@@ -90,12 +90,20 @@ pub fn look(
     let backup = backup.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The backup drive isn't there"))?;
     holdings.refresh(backup, stop)?;
     let files = &prepared.plan.copy;
-    // With a zip per song: the song each file is zipped with (the first ticked one that has it).
+    // With a zip per song: the song each file is zipped with (the first one that goes that has it). A song that stays
+    // out gets no zip: what still goes of it (a preset in its folder) goes as a plain file, and counted as its zip's it
+    // was new for ever. The rest is looked up in its zip, for when it's ticked again.
     let mut zip_of: HashMap<usize, u64> = HashMap::new();
     if settings.format == Format::Zips {
-        let (on, off): (Vec<_>, Vec<_>) = prepared.songs.iter().partition(|s| settings.song_on(s.id));
-        for song in on.into_iter().chain(off) {
+        let choices = Choices::of(prepared, settings);
+        let (on, off): (Vec<_>, Vec<_>) = prepared.songs.iter().partition(|s| choices.song_goes(s.id));
+        for song in on {
             for &i in &song.files {
+                zip_of.entry(i).or_insert(song.id);
+            }
+        }
+        for song in off {
+            for &i in song.files.iter().filter(|&&i| !choices.goes(i)) {
                 zip_of.entry(i).or_insert(song.id);
             }
         }
@@ -181,7 +189,7 @@ impl News {
         let mut zipped: HashSet<usize> = HashSet::new();
         let (mut grows, mut biggest) = (0u64, 0u64);
         if settings.format == Format::Zips {
-            for song in prepared.songs.iter().filter(|s| settings.song_on(s.id)) {
+            for song in prepared.songs.iter().filter(|s| choices.song_goes(s.id)) {
                 let files: Vec<usize> = song.files.iter().copied().filter(|&i| choices.goes(i)).collect();
                 zipped.extend(&files);
                 if files.iter().any(|&i| self.is_new(i)) {

@@ -27,7 +27,7 @@ export struct SongLine {
     todos: int,
     // How long FL Studio has had it open ("41 h"); empty when not known.
     time: string,
-    // Its newest bounce, which the line's speaker button plays; empty when it has none.
+    // Its bounce, which the line's speaker button plays: the first on its card. Empty when it has none.
     bounce: string,
 }
 
@@ -200,7 +200,7 @@ export global SongsData {
     // Only songs with a bounce, or only those with none yet.
     in property <bool> has-sound;
     in property <bool> no-sound;
-    // The picked song's bounces, newest first.
+    // The picked song's bounces, newest first; the mix before them all when its tracks were exported one by one.
     in property <[BounceLine]> song-sounds;
     // More bounces than the card shows at first (a song exported track by track has dozens): "Show all 41", or back to
     // the first few. "" while they all show.
@@ -320,8 +320,8 @@ export global SongsData {
     callback not-now(int);
     // Play one of the picked song's bounces on the player bar.
     callback play-sound(string);
-    // The speaker on the song at `row` of the page's rows: plays its newest bounce on the player bar, or pauses it when
-    // that's what plays. The line isn't picked for it.
+    // The speaker on the song at `row` of the page's rows: plays its bounce (the first on its card) on the player bar,
+    // or pauses it when that's what plays. The line isn't picked for it.
     callback play-row(int);
     in property <string> todos-left;
     // Next up instead of the list: every to-do left on the songs the filters show, under each song's name.
@@ -382,8 +382,8 @@ component TabRoom inherits VerticalLayout {
     changed preferred-height => { self.wants = self.preferred-height; }
 }
 
-// The picked song's bounces (the sound files exported of it, found beside its saves), newest first, each with a play
-// button: it plays on the player bar along the bottom of the window.
+// The picked song's bounces (the sound files exported of it, found beside its saves), as `song-sounds` orders them,
+// each with a play button: it plays on the player bar along the bottom of the window.
 component SoundCard inherits Rectangle {
     border-radius: Theme.radius;
     border-width: 1px;
@@ -2040,10 +2040,10 @@ export component SongsPage inherits Rectangle {
                                                                 font-weight: 500;
                                                             }
                                                             if line.favourite: Heart { y: (parent.height - self.height) / 2; }
-                                                            // A bounce to play: a click plays its newest on the player
-                                                            // bar (or pauses it), without picking the line. Lit in the
-                                                            // accent while it's what plays. It hangs in a box as wide
-                                                            // as its sign and with no height of its own, so the line
+                                                            // A bounce to play: a click plays the first on its card on
+                                                            // the player bar (or pauses it), the line not picked. Lit
+                                                            // in the accent while it's what plays. It hangs in a box as
+                                                            // wide as its sign and with no height of its own, so the line
                                                             // keeps the room and height it had with the plain sign
                                                             // (nothing moves, the name isn't cut any shorter); its
                                                             // click area reaches a little past the box.
@@ -2057,7 +2057,7 @@ export component SongsPage inherits Rectangle {
                                                                     // As big as the to-do sign beside it.
                                                                     sign-size: 13px;
                                                                     tint: on ? Theme.accent : Theme.muted;
-                                                                    tip: on ? "Pause this song's bounce" : "Play this song's newest bounce on the player bar";
+                                                                    tip: on ? "Pause this song's bounce" : "Play this song's bounce on the player bar";
                                                                     clicked => { SongsData.play-row(line.row); }
                                                                 }
                                                             }

@@ -175,11 +175,13 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
             true
         });
     }
-    // A key Ctrl+K doesn't use itself must not work on the page behind it, out of sight: only its own key and full
-    // screen go on, and Esc closes it.
+    // A key Ctrl+K doesn't use itself must not work on the page behind it, out of sight: only its own key, full screen
+    // and the keys that go to a page (its own lines show them; going there closes it) go on, and Esc closes it.
     if finder_open {
         return match shortcuts.action_for(key) {
-            Some(id @ ("app.jump" | "app.fullScreen")) => repeat || run(id, weak, feed, false),
+            Some(id) if matches!(id, "app.jump" | "app.fullScreen") || goes_to_a_page(id) => {
+                repeat || run(id, weak, feed, false)
+            }
             Some("app.escape") => weak.upgrade().is_some_and(|app| {
                 finder::close(&app);
                 true
@@ -243,6 +245,11 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
         return is_built(id);
     }
     run(id, weak, feed, repeat)
+}
+
+/// Whether the action `id` only goes to a page of the rail: by name, or the one above or below.
+fn goes_to_a_page(id: &str) -> bool {
+    matches!(id, "app.prevPage" | "app.nextPage") || Place::ALL.iter().any(|p| p.shortcut_id() == id)
 }
 
 /// Ctrl+K: the pages, Settings tabs and actions to jump to, and how to open them. Songs, sounds, presets, MIDI parts
@@ -629,7 +636,7 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         // Where everything the app removes goes first, from any page.
         "app.recycleBin" => files::open_recycle_bin(feed),
         // Space plays the picked sound on the Sounds page, loops the picked part on the MIDI page, auditions the
-        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's newest bounce on Songs (review SZ-3),
+        // picked sound in Bitwig on Presets (X3-13) and plays the picked song's bounce on Songs (review SZ-3),
         // or its MIDI from the arrangement when it has no bounce (and stops the arrangement while that plays);
         // elsewhere it's left for the page (a button, a text box).
         "app.play" => {

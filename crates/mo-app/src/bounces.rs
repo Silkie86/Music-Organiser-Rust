@@ -1,6 +1,7 @@
 //! A song's bounces: the sound files you exported of it (a mixdown, a render, an MP3 to send round), found beside its
 //! saves. Solomon's 1.1 plan (24 Nov 2026), brought into v1 as an Experimental part (25 Nov): the Songs list marks a
-//! song that has one, its card lists them, newest first, and the player bar plays them.
+//! song that has one, its card lists them, newest first (the mix before the tracks of a song exported track by track),
+//! and the player bar plays them.
 //!
 //! A bounce is a sound file whose name starts with the song's name, or one of its saves' names ("Night Drive
 //! (final).wav", "Night Drive_9.mp3"), in a folder one of its saves is in, or in a folder there named for exports
@@ -107,11 +108,15 @@ impl Folders {
 }
 
 /// Puts the newest mix (`true` beside it) first when the newest files are the song's tracks, exported one by one: two or
-/// more in one export, and the newest of them no mix. Else the song's speaker played one track ("Night Drive_Insert
-/// 40"), as the last one written.
+/// more names in one export, and the newest of them no mix. Else the song's speaker played one track ("Night
+/// Drive_Insert 40"), as the last one written. One name in two kinds of file ("Night Drive VIP.wav" and ".mp3", as FL
+/// Studio writes them in one go) is one mix, not two tracks.
 fn mix_first(found: &mut [(Bounce, bool)]) {
     let one_export = found.windows(2).take_while(|w| w[0].0.mtime - w[1].0.mtime <= ONE_EXPORT).count() + 1;
-    if one_export > 1
+    let name = |b: &Bounce| Path::new(&b.name).file_stem().map(|s| s.to_string_lossy().to_lowercase());
+    let mut names = found.iter().take(one_export).map(|(b, _)| name(b));
+    let first = names.next();
+    if names.any(|n| Some(n) != first)
         && let Some(mix) = found.iter().position(|(_, mix)| *mix)
     {
         found[..=mix].rotate_right(1);
@@ -381,7 +386,8 @@ mod tests {
             let mut found: Vec<(Bounce, bool)> = found
                 .iter()
                 .map(|(name, mtime)| {
-                    let rest = after_name(name, "nightdrive").unwrap();
+                    let stem = Path::new(name).file_stem().unwrap().to_string_lossy();
+                    let rest = after_name(&stem, "nightdrive").unwrap();
                     (Bounce { name: (*name).to_owned(), mtime: *mtime, ..Bounce::default() }, names_a_mix(rest))
                 })
                 .collect();
@@ -399,6 +405,17 @@ mod tests {
         assert_eq!(names(&one)[0], "Night Drive club remix");
         assert_eq!(names(&[("Night Drive_Kick", 9000), ("Night Drive_Snare", 9000)])[0], "Night Drive_Kick");
         assert!(names(&[]).is_empty());
+        // One mix written as a WAV and an MP3 in one go is one name, so no track: it stays before an older mix.
+        let both = [("Night Drive VIP.wav", 9000), ("Night Drive VIP.MP3", 8998), ("Night Drive.wav", 100)];
+        assert_eq!(names(&both), ["Night Drive VIP.wav", "Night Drive VIP.MP3", "Night Drive.wav"]);
+        // Tracks written in both kinds are still tracks.
+        let both = [
+            ("Night Drive_Kick.wav", 9000),
+            ("Night Drive_Kick.mp3", 8999),
+            ("Night Drive_Snare.wav", 8990),
+            ("Night Drive.wav", 100),
+        ];
+        assert_eq!(names(&both)[0], "Night Drive.wav");
     }
 
     #[test]

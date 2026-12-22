@@ -896,7 +896,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bar.set_place(0.32);
     bar.set_time("1:12 / 3:42".into());
     shots.push(("songs-sound.png".into(), capture(&window)));
-    // Copper Lines' newest bounce playing, started from its line's speaker (the review of 26 Nov, SZ-3): that speaker
+    // Copper Lines' bounce playing, started from its line's speaker (the review of 26 Nov, SZ-3): that speaker
     // is lit (and its line on the card), Slow Orbit's is not. Shown as playing only: nothing is played here.
     bar.set_playing(true);
     shots.push(("songs-row-playing.png".into(), capture(&window)));
@@ -2296,8 +2296,8 @@ fn rail_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
 /// Keys pressed on the window as on a keyboard, and what they did (the 6 Nov review's X3-12 and X3-22, and the code
 /// review on them): the keys still work after Ctrl+F and a page change, Esc closes the key sheet before the page under
 /// it sees the key (and Ctrl+K over the sheet first), Esc stops what plays on another page, a held Esc takes one step,
-/// and Ctrl+F leaves Ctrl+K open. Each check starts on Songs with the keys on the window, so one going wrong doesn't
-/// hide another.
+/// Ctrl+F leaves Ctrl+K open, and a page's key goes there from it. Each check starts on Songs with the keys on the
+/// window, so one going wrong doesn't hide another.
 fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     use slint::platform::Key;
     let songs = app.global::<mo_ui::SongsData>();
@@ -2367,6 +2367,44 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     press(app, Key::Escape, false);
     if finder.get_open() {
         return Err("keys: Esc didn't close Ctrl+K".into());
+    }
+    // A page's key works with Ctrl+K open, as its lines show it, and closes it: Ctrl+2, the page below on the rail
+    // (which the box would take to move its cursor), and the page already on show.
+    let went: [(&str, slint::SharedString, Place); 3] = [
+        ("Ctrl+2", "2".into(), Place::Sounds),
+        ("Ctrl+PageDown", Key::PageDown.into(), Place::Sounds),
+        ("Ctrl+1", "1".into(), Place::Songs),
+    ];
+    for (name, key, place) in went {
+        start_on_songs(app);
+        press(app, "k", true);
+        if !finder.get_open() {
+            return Err(format!("keys: Ctrl+K didn't open before {name}"));
+        }
+        press(app, key, true);
+        if finder.get_open() || app.get_place() != place.index() as i32 {
+            let (open, at) = (finder.get_open(), app.get_place());
+            return Err(format!("keys: {name} with Ctrl+K open went to place {at} (Ctrl+K open: {open})"));
+        }
+    }
+    // A key of the page beneath does nothing: Ctrl+T doesn't go to the picked song's tag box.
+    start_on_songs(app);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    let asked = songs.get_tag_asked();
+    press(app, "t", true);
+    if songs.get_tag_asked() == asked {
+        return Err("keys: Ctrl+T on a picked song didn't go to its tag box".into());
+    }
+    let asked = songs.get_tag_asked();
+    press(app, "k", true);
+    press(app, "t", true);
+    if !finder.get_open() || songs.get_tag_asked() != asked {
+        return Err("keys: Ctrl+T with Ctrl+K open worked on the song beneath".into());
+    }
+    press(app, Key::Escape, false);
+    press(app, Key::Escape, false);
+    if finder.get_open() || mo_ui::songs::has_pick() {
+        return Err("keys: Esc twice didn't close Ctrl+K and then the song's panel".into());
     }
     // Ctrl+K over the key sheet closes first, then the sheet.
     start_on_songs(app);

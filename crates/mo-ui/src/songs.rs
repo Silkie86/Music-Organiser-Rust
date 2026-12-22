@@ -1946,13 +1946,13 @@ fn look_in_folders(look: BounceLook) {
     });
 }
 
-/// Space on the Songs page ("Play or stop what's picked", your F1 Q2 C of 24 Nov): plays the picked song's newest
-/// bounce on the player bar, or pauses it when that's what plays. A song with none pauses what the bar plays. False
-/// when there's nothing to play or pause, so the key goes on to the page.
+/// Space on the Songs page ("Play or stop what's picked", your F1 Q2 C of 24 Nov): plays the picked song's bounce, the
+/// first on its card, on the player bar, or pauses it when that's what plays. A song with none pauses what the bar
+/// plays. False when there's nothing to play or pause, so the key goes on to the page.
 pub fn toggle_play(app: &AppWindow) -> bool {
-    let mut newest = None;
-    with_picked(|_, r| newest = newest_bounce(r));
-    match newest {
+    let mut bounce = None;
+    with_picked(|_, r| bounce = bounce_to_play(r));
+    match bounce {
         Some((path, title)) => {
             crate::song_player::play_or_pause(app, &path, &title);
             true
@@ -1962,18 +1962,19 @@ pub fn toggle_play(app: &AppWindow) -> bool {
     }
 }
 
-/// The speaker on a line of the list (the review of 26 Nov, SZ-3): plays the newest bounce of the song at `row` of the
+/// The speaker on a line of the list (the review of 26 Nov, SZ-3): plays the bounce of the song at `row` of the
 /// page's rows on the player bar, or pauses it when that's what plays, as Space does for the picked song. The line
 /// isn't picked for it, so a few songs can be heard one after another without their cards opening.
 fn play_row(app: &AppWindow, row: usize) {
-    let newest = PAGE.with(|p| p.borrow().songs.rows.get(row).and_then(newest_bounce));
-    if let Some((path, title)) = newest {
+    let bounce = PAGE.with(|p| p.borrow().songs.rows.get(row).and_then(bounce_to_play));
+    if let Some((path, title)) = bounce {
         crate::song_player::play_or_pause(app, &path, &title);
     }
 }
 
-/// A song's newest bounce (its path) and the song's name, to play on the bar; `None` when it has none.
-fn newest_bounce(r: &SongRow) -> Option<(String, String)> {
+/// The bounce of a song to play on the bar, the first on its card (its path), and the song's name; `None` when it has
+/// none. The newest, or the mix before the tracks exported with it (`mo_app::bounces`).
+fn bounce_to_play(r: &SongRow) -> Option<(String, String)> {
     r.bounces.first().map(|b| (b.path.clone(), r.song.name.clone()))
 }
 

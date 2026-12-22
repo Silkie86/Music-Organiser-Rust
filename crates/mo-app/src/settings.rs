@@ -423,7 +423,7 @@ pub fn folder_change_note(
                 format!("Added {folder}. Sounds is looking through it for new sounds: its row says how far it is.")
             }
             (true, false) if list == FolderList::Midi && scanning => {
-                format!("Added {folder}. MIDI is reading it: its row says how far it is.")
+                format!("Added {folder}. MIDI is reading it: the rail on the left says how far it is.")
             }
             // Its page hasn't been opened yet, and reads every folder then.
             (true, false) if list == FolderList::Midi => {
@@ -1521,7 +1521,7 @@ mod tests {
         // A MIDI folder says when it's read: now, or as the page is first opened (the 19 December 2026 review's ZL-1).
         assert_eq!(
             folder_change_note(midi, true, r"E:\Packs", Ok(true), true).as_deref(),
-            Some(r"Added E:\Packs. MIDI is reading it: its row says how far it is.")
+            Some(r"Added E:\Packs. MIDI is reading it: the rail on the left says how far it is.")
         );
         assert_eq!(
             folder_change_note(midi, true, r"E:\Packs", Ok(true), false).as_deref(),

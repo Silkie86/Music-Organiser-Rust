@@ -436,7 +436,8 @@ fn two_songs(dir: &Path, song: [&Path; 2], other: &Path, kick: &Path, only: &Pat
 
 #[test]
 fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
-    use mo_app::backup::{PlanState, SongView, song_list};
+    use mo_app::backup::{PlanState, SongView, look, new_files, song_list};
+    use mo_backup::gone::Holdings;
     let root = fixtures("backup-screen-songs-picked");
     let music = root.join("music");
     let save1 = music.join("Song").join("Song.flp");
@@ -512,6 +513,10 @@ fn an_unticked_song_leaves_out_only_what_no_ticked_song_has() {
     assert_eq!(ran.went.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3]);
     let zips: Vec<_> = fs::read_dir(backup.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(zips.len(), 1, "{zips:?}");
+    // The preset in "Song"'s folder went too, as a plain file (the song has no zip): it isn't called new again.
+    let news = look(&prepared, &settings, &mut Holdings::default(), &Elsewhere { free: None }, &stop).unwrap();
+    assert!(on_backup(&backup, "Lead.fxp"));
+    assert_eq!(new_files(&prepared, &settings, &news, 10).0, []);
 
     // Both unticked: the sample they share stays out too; the one in the folders still goes.
     settings.set_songs([3], false);
@@ -877,6 +882,82 @@ fn a_song_in_a_whole_folder_always_goes_whatever_its_tick() {
     let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
     assert_eq!(list.ticks(), [Some(1)]);
     assert_eq!(going(&prepared, &settings), [kick.as_path()]);
+}
+
+/// LAST#0: a song in a Whole folder is shown as going whatever its tick says, so what it uses from elsewhere goes as
+/// well, and is said when it can't be had. Unticked before its folder was Whole, its samples stayed out without a word.
+#[test]
+fn a_song_that_always_goes_takes_what_it_uses_from_elsewhere_whatever_its_tick() {
+    use mo_app::backup::{Facts, PlanState, State, StaysOut, look, overview};
+    use mo_backup::gone::Holdings;
+    let root = fixtures("backup-screen-always-elsewhere");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let kick = root.join("elsewhere/Kick.wav");
+    // In a folder of the song's own with a choice of its own: with a zip per song, they go in the song's.
+    let extras = music.join("Song/Extras");
+    let (lead, bass) = (extras.join("Lead.fxp"), extras.join("Bass.fst"));
+    for p in [&save1, &save2, &kick, &lead, &bass] {
+        write(p, p.to_string_lossy().as_bytes());
+    }
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let lib = library(&root, &save1, &save2, &kick);
+    let stop = AtomicBool::new(false);
+    let mut settings = Settings {
+        drive: Some(backup.clone()),
+        format: Format::Zips,
+        folders: vec![Folder { path: music, mode: Mode::Whole }, Folder { path: extras, mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    settings.set_songs([1], false);
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    assert!(prepared.picks[0].always);
+    assert_eq!(in_zip(&prepared).len(), 2, "{:?}", in_zip(&prepared));
+    let choices = Choices::of(&prepared, &settings);
+    assert!(choices.song_goes(1));
+    assert_eq!(choices.left_out().count(), 0);
+
+    // The run does as it's shown, and nothing is new after it.
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    assert!(ran.last.ok && on_backup(&backup, "Kick.wav"), "{}", ran.last.line);
+    assert_eq!(fs::read_dir(backup.join(SONGS)).unwrap().count(), 1, "the song's zip");
+    assert!(!on_backup(&backup, "Lead.fxp") && !on_backup(&backup, "Bass.fst"), "in the zip, not beside it");
+    settings.note_run(&backup, &ran);
+    let page = |settings: &Settings| {
+        let news = look(&prepared, settings, &mut Holdings::default(), &Elsewhere { free: None }, &stop).unwrap();
+        assert_eq!(news.room_needed(&prepared, &Choices::of(&prepared, settings), settings), Some(0));
+        let facts = Facts {
+            settings,
+            there: Some(There::Here),
+            room: None,
+            plan: PlanState::Ready(&prepared),
+            news: Some(&news),
+            look_failed: None,
+            running: None,
+            now: ran.last.when,
+        };
+        overview(&facts)
+    };
+    let shown = page(&settings);
+    assert_eq!(shown.status.state, State::AllBackedUp);
+    assert!(shown.left_out.iter().all(|l| l.why != LeftOut::SongOff), "{:?}", shown.left_out);
+    // A folder that's off stays off, for this song too, and that's said.
+    settings.set_outside(kick.parent().unwrap(), false);
+    assert!(!going(&prepared, &settings).contains(&kick.as_path()));
+    let shown = page(&settings);
+    let out = format!("1 sample in {} stays out (folder off)", kick.parent().unwrap().display());
+    assert_eq!((shown.status.state, shown.status.stays_out), (State::NotAll, out));
+
+    // On a drive that isn't plugged in, the sample is missed by a song that goes.
+    let splice = Path::new(if cfg!(windows) { r"Q:\No Such Drive\Splice" } else { "/mnt/mo-no-such-drive/Splice" });
+    let away = root.join("away");
+    fs::create_dir_all(&away).unwrap();
+    let lib = library(&away, &save1, &save2, &splice.join("Kick.wav"));
+    settings.outside_seen.insert(splice.to_path_buf());
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    let stays = StaysOut::of(&prepared, &Choices::of(&prepared, &settings));
+    assert_eq!(stays.words(), [format!("1 sample in {} not plugged in", splice.display())]);
 }
 
 /// BK-17 and ZA#1: what isn't backed up is never missing without a word: a listed folder inside the backup's own place,

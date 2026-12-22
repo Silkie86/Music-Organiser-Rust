@@ -62,11 +62,13 @@ impl Hearing {
         *self.line.borrow_mut() = line;
     }
 
-    /// The MIDI part to keep at the DAW's tempo: the one last clicked, or the one kept for the DAW's next play (by its
-    /// place in the MIDI tab's catalogue).
+    /// The MIDI part to keep at the DAW's tempo: the one last clicked, once it plays, or the one kept for the DAW's
+    /// next play (by its place in the MIDI tab's catalogue). Not one still being made for its click: made again, it
+    /// would take the click's place, and one made again never starts by itself ([`Player::swap_made`]), so the click
+    /// would play nothing.
     pub(super) fn part(&self) -> Option<usize> {
         let heard = match self.heard.get() {
-            Some((heard, _)) => Some(heard),
+            Some((heard, started)) => started.then_some(heard),
             None => self.waits.borrow().as_ref().and_then(|waits| waits.heard),
         };
         match heard {
@@ -75,18 +77,22 @@ impl Hearing {
         }
     }
 
-    /// How a click's sound went: it plays, or why not.
-    pub(super) fn answered(&self, panel: &Panel, played: Played) {
+    /// How a click's sound went: it plays, or why not. `newest`: nothing was clicked since. Once something was, that's
+    /// what a click stops, and it stays so whatever became of the one before: that only plays till the newer one is
+    /// ready.
+    pub(super) fn answered(&self, panel: &Panel, played: Played, newest: bool) {
         // The Edit strip's play is handed over at once, with no read to wait for: how an older pick went can come
         // here after it has started. That play is what's heard then, and stays so.
         let strip_plays = matches!(self.heard.get(), Some((Heard::Edit(_), _)));
         match played {
-            Played::Playing(_, n) if self.playing.get().is_some_and(|newest| newest > n) => {}
-            Played::Not(_) if strip_plays => {}
+            Played::Playing(_, n) if self.playing.get().is_some_and(|since| since > n) => {}
+            Played::Not(_) if strip_plays || !newest => {}
             Played::Playing(name, n) => {
                 self.playing.set(Some(n));
                 // What was clicked is what's heard now.
-                self.heard.set(self.heard.get().map(|(what, _)| (what, true)));
+                if newest {
+                    self.heard.set(self.heard.get().map(|(what, _)| (what, true)));
+                }
                 self.say(panel, format!("{PLAYING}{name}"));
             }
             // The player stopped what played before it.
@@ -250,7 +256,7 @@ mod tests {
         /// A click on the part at place `at`, and the DAW's song playing it.
         fn plays(&mut self, at: usize, name: &str) {
             self.heard.set(Some((Heard::Part(at), false)));
-            self.hearing.answered(&self.panel, self.made(name, false));
+            self.hearing.answered(&self.panel, self.made(name, false), true);
             self.block(true);
         }
 
@@ -315,11 +321,69 @@ mod tests {
         b.block(true);
         assert_eq!((b.heard.get(), b.playing.get()), (Some((Heard::Part(8), false)), None));
         let played = b.made("Chords", false);
-        b.hearing.answered(&b.panel, played);
+        b.hearing.answered(&b.panel, played, true);
         b.block(true);
         assert_eq!((b.says().as_str(), b.heard.get()), ("Playing Chords", Some((Heard::Part(8), true))));
         b.block(true);
         assert_eq!(b.says(), "Playing Chords");
+    }
+
+    #[test]
+    fn a_part_still_being_made_for_its_click_isnt_made_again_till_it_plays() {
+        // LAST#1: made again at the DAW's new tempo while it was still being made, it took the click's place and never
+        // started.
+        let mut b = Bench::new();
+        b.heard.set(Some((Heard::Part(3), false)));
+        assert_eq!(b.hearing.part(), None);
+        let played = b.made("Bassline", false);
+        b.hearing.answered(&b.panel, played, true);
+        assert_eq!(b.hearing.part(), Some(3), "the tempo is followed from here");
+        let played = b.made("Bassline", true);
+        b.hearing.remade(&b.panel, played);
+        b.block(true);
+        let n = b.playing.get().unwrap();
+        assert!(b.player.place(n).is_some(), "it's heard");
+        assert_eq!((b.says().as_str(), b.heard.get()), ("Playing Bassline", Some((Heard::Part(3), true))));
+    }
+
+    #[test]
+    fn an_older_clicks_answer_leaves_what_was_clicked_since_alone() {
+        // LAST#2: the older one's failure forgot the newer click, so a click on what played started it again.
+        let mut b = Bench::new();
+        let slots = Arc::new(super::super::Slots::default());
+        let (older, newer) = (slots.clicked(), slots.clicked());
+        b.heard.set(Some((Heard::Line(8), false)));
+        older(Played::Not("Couldn't read kick.wav".into()));
+        let (played, newest) = slots.answer().unwrap();
+        assert!(!newest && slots.answer().is_none());
+        b.hearing.answered(&b.panel, played, newest);
+        assert_eq!((b.says().as_str(), b.heard.get()), ("", Some((Heard::Line(8), false))));
+        newer(b.made("snare.wav", false));
+        let (played, newest) = slots.answer().unwrap();
+        b.hearing.answered(&b.panel, played, newest);
+        b.block(true);
+        assert_eq!((b.says().as_str(), b.heard.get()), ("Playing snare.wav", Some((Heard::Line(8), true))));
+
+        // An older one that plays, and ends before the newer one is ready.
+        let (older, newer) = (slots.clicked(), slots.clicked());
+        b.heard.set(Some((Heard::Line(9), false)));
+        older(b.made("kick.wav", false));
+        let (played, newest) = slots.answer().unwrap();
+        b.hearing.answered(&b.panel, played, newest);
+        b.block(true);
+        assert_eq!((b.says().as_str(), b.heard.get()), ("Playing kick.wav", Some((Heard::Line(9), false))));
+        b.player.stop();
+        b.block(true);
+        assert_eq!((b.says().as_str(), b.heard.get(), b.playing.get()), ("", Some((Heard::Line(9), false)), None));
+        newer(b.made("hat.wav", false));
+        let (played, newest) = slots.answer().unwrap();
+        b.hearing.answered(&b.panel, played, newest);
+        assert_eq!((b.says().as_str(), b.heard.get()), ("Playing hat.wav", Some((Heard::Line(9), true))));
+        // Told after the newer one's answer, an older one's is dropped.
+        let (older, newer) = (slots.clicked(), slots.clicked());
+        newer(Played::Not("newer".into()));
+        older(Played::Not("older".into()));
+        assert_eq!(slots.answer(), Some((Played::Not("newer".into()), true)));
     }
 
     #[test]

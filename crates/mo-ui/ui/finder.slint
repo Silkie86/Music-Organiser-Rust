@@ -1,6 +1,6 @@
 // Ctrl+K: one box, from anywhere, that jumps to a song, a sound, a page or an action. What it finds and every word on
 // it come from mo-app's `finder`; this only shows them and passes keys and clicks back.
-import { Theme, Type, Space, Caps, Groove, ListLine, CutText, Segmented, StudioButton, LineInput, Icons } from "studio.slint";
+import { AppKeys, Theme, Type, Space, Caps, Groove, ListLine, CutText, Segmented, StudioButton, LineInput, Icons } from "studio.slint";
 
 // One line of the list: a group's heading, a thing found, a "12 more songs" line or a quiet note.
 export struct FinderLine {
@@ -120,6 +120,15 @@ export component Finder inherits Rectangle {
                             if (event.text == Key.Escape) {
                                 FinderData.close();
                                 return accept;
+                            }
+                            // The app's keys first when Ctrl, Alt or Meta is held: Ctrl+PageUp and Ctrl+PageDown go to
+                            // the page above or below, and the list or the box would take them to move in. It runs only
+                            // what works with this open (`key_pressed`). Enter stays the list's (Ctrl+Enter).
+                            if ((event.modifiers.control || event.modifiers.alt || event.modifiers.meta)
+                                && event.text != Key.Return) {
+                                if (AppKeys.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta, event.repeat)) {
+                                    return accept;
+                                }
                             }
                             if (FinderData.key(event.text, event.modifiers.control, event.modifiers.shift)) {
                                 return accept;
