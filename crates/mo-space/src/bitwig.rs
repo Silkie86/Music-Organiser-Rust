@@ -649,7 +649,6 @@ pub fn fixed_from(stem: &str) -> Option<&str> {
     (tail.is_empty() || numbered).then(|| &stem[..at])
 }
 
-/// Whether a folder is in (or is) a folder a move left behind as "… (old copy)".
 /// Whether a file is somewhere that isn't kept: a Temp folder (Windows or the system may clear it, and a zip opened
 /// in Explorer is unpacked there), the Recycle Bin, a network drive or a drive that can be taken out. Never an
 /// original a project's own copy may go to the Recycle Bin for: the fixed song would lose its only sound (the
@@ -677,6 +676,7 @@ fn in_passing_place(path: &Path) -> bool {
     crate::clean::on_network(&text(path)) || crate::clean::on_network(&real) || crate::clean::on_removable(&real)
 }
 
+/// Whether a folder is in (or is) a folder a move left behind as "… (old copy)".
 fn in_old_copy(folder: &Path) -> bool {
     folder.components().any(|c| c.as_os_str().to_string_lossy().ends_with(crate::folder_move::OLD_SUFFIX))
 }
@@ -802,6 +802,13 @@ fn may_go(path: &Path, as_fix_left: AsFixLeft<'_>) -> Result<u64, String> {
     let meta = written_by_fix(path)?;
     as_fix_left(path, &meta)?;
     Ok(meta.len())
+}
+
+/// Whether the file at `path` is a "(fixed)" project nothing has come of yet: one [`remove_fixed_projects`] would send
+/// to the Recycle Bin now. The Songs list leaves it out till then, so the song opens the save you know. Reads the disk:
+/// call it off the window's thread.
+pub fn still_as_fixed(path: &Path, as_fix_left: AsFixLeft<'_>) -> bool {
+    may_go(path, as_fix_left).is_ok()
 }
 
 /// Sends "(fixed)" projects Fix wrote to the Recycle Bin, so their saves can be fixed again: each one still as Fix left

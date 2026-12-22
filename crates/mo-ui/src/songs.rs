@@ -286,6 +286,7 @@ fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> 
         .and_then(|lib| Live::load(&lib, DEFAULT_RUN_GAP_MONTHS, details))
         // Missing samples are looked for in the Sounds library beside it last (rule 13).
         .map(|live| live.with_sounds(sound_library::database_beside(path)))
+        .map(|live| live.with_fix_note(mo_app::space_fix_note::file()))
         // What's read is kept in the app's own songs.db, as the app found at its start: asked again here, a songs.db
         // held by another write just then left the whole run unable to keep anything (review SG-2). library.db is
         // never written.

@@ -570,8 +570,9 @@ impl Library {
         Ok(st.query_map([], |r| Ok(text(r, "path")))?.collect::<Result<_, _>>()?)
     }
 
-    /// Fix's copies still waiting for Keep or Delete. Until Keep, a song opens its original, so the Songs list leaves
-    /// these out.
+    /// The copies the old C# app's Fix made and still asked about (its Keep or Delete) when the app took its library
+    /// over: until Keep, a song opened its original, so the Songs list leaves these out. Nothing here adds to them:
+    /// Space's own "(fixed)" projects are kept on a note of their own (`mo_app::space_fix_note`).
     pub fn pending_fixes(&self) -> Result<PathSet, LibraryError> {
         if !self.has("settings") {
             return Ok(PathSet::default());

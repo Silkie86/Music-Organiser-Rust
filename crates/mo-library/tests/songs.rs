@@ -522,6 +522,41 @@ fn files_that_cant_be_told_apart_never_join() {
     assert_eq!(group(&saves).len(), 10);
 }
 
+/// The whole-app review of 19 Dec, ZD-1: the app doesn't count notes, so a save it read first went by nothing, and a
+/// copied project folder listed every song twice.
+#[test]
+fn a_save_whose_notes_werent_counted_goes_by_when_the_file_was_changed() {
+    let read = |id: i64, name: &str, folder: &str, mtime: i64| Save {
+        id,
+        mtime,
+        note_count: -1,
+        length_bars: -1,
+        ..sized(name, folder, 300, day(2026, 12, 1))
+    };
+    // A copied folder keeps its files' times.
+    let copied = [read(1, "Night_3", r"C:\dub", 500), read(2, "Night_3", r"D:\Copy\dub", 500)];
+    let groups = group(&copied);
+    assert_eq!((groups.len(), groups[0].latest.id, groups[0].copies.len()), (1, 1, 1));
+    // Changed since: not the same file.
+    assert_eq!(group(&[read(1, "Night_3", r"C:\dub", 500), read(2, "Night_3", r"D:\Copy\dub", 501)]).len(), 2);
+
+    // The old C# app counted the first, and this app read its copies: the same file, whichever comes first. A copy
+    // it counted too whose time was reset is still one of them.
+    let counted = Save { mtime: 500, ..sized("Night_3", r"C:\dub", 300, day(2026, 12, 1)) };
+    let reset = Save { mtime: 900, ..sized("Night_3", r"E:\Old\dub", 300, day(2026, 12, 1)) };
+    let all = [read(2, "Night_3", r"D:\Copy\dub", 500), counted.clone(), reset, read(4, "Night_3", r"F:\dub", 500)];
+    let groups = group(&all);
+    assert_eq!((groups.len(), groups[0].save_count(), groups[0].copies.len()), (1, 1, 3));
+    // Two files that alike with other notes in them: nothing says which of the two the copy is of.
+    let other = Save {
+        note_count: 51,
+        folder: r"E:\Other\dub".into(),
+        path: r"E:\Other\dub\Night_3.flp".into(),
+        ..counted.clone()
+    };
+    assert_eq!(group(&[read(2, "Night_3", r"D:\Copy\dub", 500), counted, other]).len(), 3);
+}
+
 #[test]
 fn your_choices_win_over_copies() {
     let saves = [
