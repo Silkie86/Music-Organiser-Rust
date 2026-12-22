@@ -412,6 +412,9 @@ pub(super) fn start(app: &AppWindow) {
         // A long walk of the disk: on the bulk pool, so the pages' quick jobs don't wait behind it.
         let found = mo_app::background::guarded(|| {
             mo_app::background::on_bulk_pool(|| -> Result<(Inputs, Vec<CleanLine>), String> {
+                // Not before the library has every save there is, as for Free the space: a song made while the app was
+                // closed may use the plugin. Asked before the library is opened, as it may get there meanwhile.
+                mo_app::live::caught_up()?;
                 let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
                 let inputs = ask.read(&lib, kept).map_err(|e| e.to_string())?;
                 drop(lib);
@@ -576,6 +579,8 @@ pub(super) fn confirm(app: &AppWindow) {
     let sent = Sent::start(PLUGIN_CLEAN, &row_key, &stop);
     let spawned = mo_app::background::spawn("Plugins clean-up", move || {
         let inputs = mo_app::background::guarded(|| {
+            // As for the check: a save may have come since that the library couldn't take.
+            mo_app::live::caught_up()?;
             Library::open_read_only(&library).and_then(|lib| ask.read(&lib, kept)).map_err(|e| e.to_string())
         })
         .and_then(|r| r);
