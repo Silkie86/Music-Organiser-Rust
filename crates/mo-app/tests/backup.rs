@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use mo_app::backup::{Choices, Format, Prepared, Settings, prepare_on, run, run_on};
+use mo_app::backup::{Choices, Format, Prepared, Settings, There, prepare_on, run, run_on};
 use mo_backup::folders::{Folder, Mode};
 use mo_backup::pack::SONGS;
 use mo_backup::plan::{LeftOut, Level};
@@ -760,7 +760,7 @@ fn a_drive_thats_too_small_gets_the_songs_first_and_says_what_didnt_fit() {
         let news = look(&prepared, &settings, &mut Holdings::default(), &SystemDrives, &stop).unwrap();
         let before = overview(&Facts {
             settings: &settings,
-            there: Some(true),
+            there: Some(There::Here),
             room: Some(DriveRoom { free: free(), total: 14 << 20 }),
             plan: PlanState::Ready(&prepared),
             news: Some(&news),
@@ -913,7 +913,7 @@ fn a_folder_inside_the_backup_and_a_link_are_said() {
     let now = chrono::Local::now().naive_local();
     let shown = overview(&Facts {
         settings: &settings,
-        there: Some(true),
+        there: Some(There::Here),
         room: None,
         plan: PlanState::Ready(&prepared),
         news: None,
@@ -989,7 +989,7 @@ fn a_folder_outside_the_list_has_its_own_tick() {
         let news = look(&prepared, settings, &mut Holdings::default(), &Elsewhere { free: None }, &stop).unwrap();
         let facts = Facts {
             settings,
-            there: Some(true),
+            there: Some(There::Here),
             room: None,
             plan: PlanState::Ready(&prepared),
             news: Some(&news),
@@ -1260,10 +1260,11 @@ fn a_song_comes_back_from_the_backup() {
         fs::remove_dir_all(to.join("Song (from backup) (3)")).unwrap();
         assert!(!save1.exists() && !save2.exists() && !kick.exists(), "never put back in place by itself");
         assert_eq!(fs::read_dir(&data).unwrap().count(), 0, "its notes are gone");
-        // With the drive away it says so.
+        // With its folder gone it says so, and not that the drive isn't plugged in.
         let away = root.join(format!("away-{n}"));
         fs::rename(&backup, &away).unwrap();
-        assert_eq!(back(0).unwrap_err(), format!("backup-{n} isn't plugged in"));
+        let why = back(0).unwrap_err();
+        assert!(why.ends_with(&format!("backup-{n} isn't there any more")), "{why}");
     }
 }
 
@@ -1271,7 +1272,7 @@ fn a_song_comes_back_from_the_backup() {
 /// new (BK-11, BK-13, BK-16).
 #[test]
 fn the_page_says_where_the_backup_stands() {
-    use mo_app::backup::{DriveRoom, Facts, PlanState, Progress, Ran, RowMark, State, Tone, look, overview};
+    use mo_app::backup::{Bar, DriveRoom, Facts, PlanState, Progress, Ran, RowMark, State, Tone, look, overview};
     use mo_backup::gone::Holdings;
     use std::sync::Mutex;
     let root = fixtures("backup-screen-status");
@@ -1312,17 +1313,27 @@ fn the_page_says_where_the_backup_stands() {
     );
     settings.drive = Some(backup.clone());
     assert_eq!(
-        facts(&settings, Some(true)),
+        facts(&settings, Some(There::Here)),
         said(State::NoFolders, "Not backed up yet", "Add a folder to back up", "Add a folder first")
     );
     settings.folders = [&music, &packs, &away]
         .map(|p| Folder { path: p.clone(), mode: if *p == music { Mode::Slimmed } else { Mode::Whole } })
         .to_vec();
-    assert_eq!(facts(&settings, Some(true)), said(State::Looking, "Not backed up yet", "Looking for what's new…", ""));
     assert_eq!(
-        facts(&settings, Some(false)),
+        facts(&settings, Some(There::Here)),
+        said(State::Looking, "Not backed up yet", "Looking for what's new…", "")
+    );
+    assert_eq!(
+        facts(&settings, Some(There::NoDrive)),
         said(State::NotThere, "backup isn't plugged in", "Plug it in, or pick another drive", "Plug backup in first"),
         "the page looks for it every few seconds, and the button comes on once it's there"
+    );
+    // The drive is there, the folder isn't: plugging something in wouldn't help (BACKUP2#4).
+    let gone = facts(&settings, Some(There::NoFolder));
+    assert!(gone.1.ends_with("backup isn't there any more"), "{}", gone.1);
+    assert_eq!(
+        gone,
+        said(State::FolderGone, &gone.1, "Make it again, or pick another folder", "Pick a backup folder first")
     );
 
     // Never backed up: everything is new. A drive too small says so, before anything is copied.
@@ -1331,7 +1342,7 @@ fn the_page_says_where_the_backup_stands() {
     let mut news = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
     let room = |free| Some(DriveRoom { free, total: 1 << 40 });
     let over = |s: &Settings, p: &Prepared, news: Option<&mo_app::backup::News>, free, running: Option<&Progress>| {
-        let there = Some(true);
+        let there = Some(There::Here);
         let (room, plan) = (room(free), PlanState::Ready(p));
         overview(&Facts { settings: s, there, room, plan, news, look_failed: None, running, now })
     };
@@ -1346,7 +1357,7 @@ fn the_page_says_where_the_backup_stands() {
     // What's on the backup can't be read: said, not looked for for ever, and a run may still go.
     let cant = overview(&Facts {
         settings: &settings,
-        there: Some(true),
+        there: Some(There::Here),
         room: None,
         plan: PlanState::Ready(&prepared),
         news: None,
@@ -1373,7 +1384,7 @@ fn the_page_says_where_the_backup_stands() {
     // Between, only where the run is changes, without counting what goes again: just as it'd be worked out whole.
     let mut following = first.clone();
     for p in told.iter().filter(|p| matches!(p, Progress::Going(_))) {
-        let (there, plan) = (Some(true), PlanState::Ready(&prepared));
+        let (there, plan) = (Some(There::Here), PlanState::Ready(&prepared));
         let facts = Facts {
             settings: &settings,
             there,
@@ -1401,7 +1412,7 @@ fn the_page_says_where_the_backup_stands() {
     write(&save2, b"save2 again");
     let old = overview(&Facts {
         settings: &settings,
-        there: Some(true),
+        there: Some(There::Here),
         room: None,
         plan: PlanState::Old(&prepared),
         news: Some(&news),
@@ -1414,6 +1425,9 @@ fn the_page_says_where_the_backup_stands() {
         "the plan from before is still shown: {:?}",
         old.folders
     );
+    // It has nothing new, but it's from before the change: that says nothing of what's new now.
+    assert_eq!((old.status.state, old.status.line.as_str()), (State::Looking, "Looking for what's new…"));
+    assert_eq!((old.status.lamp.tone, old.status.bar), (Tone::Quiet, Bar::default()));
     prepared = prepare(&lib, &settings, None, &stop).unwrap();
     news = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
     let view = over(&settings, &prepared, Some(&news), 1 << 30, None);
@@ -1444,7 +1458,7 @@ fn the_page_says_where_the_backup_stands() {
     settings.note_held(&backup, 5 << 30);
     let unplugged = Facts {
         settings: &settings,
-        there: Some(false),
+        there: Some(There::NoDrive),
         room: None,
         plan: PlanState::Ready(&prepared),
         news: None,
@@ -1454,6 +1468,111 @@ fn the_page_says_where_the_backup_stands() {
     };
     let left = overview(&unplugged).status.left;
     assert_eq!((left.number.as_str(), left.words.as_str()), ("5 GB", "on the backup, today 12:00"));
+    let gone = overview(&Facts { there: Some(There::NoFolder), ..unplugged }).status;
+    assert_eq!((gone.state, gone.left.number.as_str()), (State::FolderGone, ""), "it isn't there to hold anything");
+}
+
+/// BACKUP2#3: samples your songs use on a drive that isn't plugged in have their line, and the page and a run say they
+/// weren't looked at, instead of that everything is on the backup.
+#[test]
+fn samples_on_a_drive_thats_not_plugged_in_are_said() {
+    use mo_app::backup::{Facts, PlanState, RowMark, State, look, overview};
+    use mo_backup::gone::Holdings;
+    let root = fixtures("backup-screen-away-samples");
+    let music = root.join("music");
+    let (save1, save2) = (music.join("Song/Song.flp"), music.join("Song/Song_2.flp"));
+    let (other, snare) = (music.join("Other/Other.flp"), music.join("Samples/Snare.wav"));
+    for (p, b) in [(&save1, &b"save1"[..]), (&save2, b"save2"), (&other, b"other"), (&snare, b"snare")] {
+        write(p, b);
+    }
+    let splice = Path::new(if cfg!(windows) { r"Q:\No Such Drive\Splice" } else { "/mnt/mo-no-such-drive/Splice" });
+    let backup = root.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    // "Song" and "Other" use the kick, "Song" the other one too.
+    let lib = two_songs(&root, [&save1, &save2], &other, &splice.join("Kick.wav"), &splice.join("Only.wav"), &snare);
+    let stop = AtomicBool::new(false);
+    let mut settings = Settings {
+        drive: Some(backup.clone()),
+        folders: vec![Folder { path: music.clone(), mode: Mode::Slimmed }],
+        ..Settings::default()
+    };
+    // Never heard of that folder: they could have been gone for years, as old projects' samples are.
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    assert!(prepared.outside.is_empty() && prepared.outside_seen.is_empty(), "{:?}", prepared.outside);
+
+    // A plan from when it was plugged in met it. That's kept with your choices, and stays known until it's looked in.
+    let unused = root.join("unused");
+    fs::create_dir_all(&unused).unwrap();
+    settings.outside_seen.extend([splice.to_path_buf(), unused]);
+    let file = root.join("backup.txt");
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file).outside_seen, settings.outside_seen);
+    let prepared = prepare(&lib, &settings, None, &stop).unwrap();
+    assert_eq!(prepared.outside_seen.iter().collect::<Vec<_>>(), [splice], "the other is there, and nothing uses it");
+    let [line] = prepared.outside.as_slice() else { panic!("{:?}", prepared.outside) };
+    assert_eq!((line.path.as_path(), line.files, line.bytes), (splice, 2, 0));
+    assert_eq!(line.away, [vec![1], vec![1, 3]]);
+
+    let ran = run(&prepared, &settings, &stop, &|_| {});
+    let out = format!("2 samples in {} not plugged in", splice.display());
+    assert!(ran.finished && !ran.last.ok && ran.last.line.ends_with(&format!(" · {out}")), "{}", ran.last.line);
+    settings.note_run(&backup, &ran);
+    let page = |settings: &Settings, prepared: &Prepared| {
+        let news = look(prepared, settings, &mut Holdings::default(), &Elsewhere { free: None }, &stop).unwrap();
+        let facts = Facts {
+            settings,
+            there: Some(There::Here),
+            room: None,
+            plan: PlanState::Ready(prepared),
+            news: Some(&news),
+            look_failed: None,
+            running: None,
+            now: ran.last.when,
+        };
+        overview(&facts)
+    };
+    let view = page(&settings, &prepared);
+    assert_eq!((view.status.state, &view.status.stays_out), (State::NotAll, &out));
+    assert_eq!(view.status.line, "Nothing new in the folders that could be read");
+    let row = &view.outside[0];
+    assert_eq!((row.mark, row.note.as_str(), row.all_there), (RowMark::Unplugged, "2 samples", false));
+    assert_eq!(row.tip, "Not plugged in. What the backup has of it stays");
+    // Only what the songs that go use.
+    settings.set_songs([1], false);
+    let one = page(&settings, &prepared).status.stays_out;
+    assert_eq!(one, format!("1 sample in {} not plugged in", splice.display()));
+    settings.set_songs([1], true);
+    // Off, they'd stay out plugged in too.
+    settings.set_outside(splice, false);
+    let off = page(&settings, &prepared);
+    assert_eq!(off.status.stays_out, format!("2 samples in {} stay out (folder off)", splice.display()));
+    assert_eq!((off.outside[0].on, off.outside[0].note.as_str()), (false, "Off · 2 samples"));
+    settings.outside.clear();
+
+    // On the folder list: the folder itself is said to be away, or its samples to be in one that's off.
+    // The whole drive, that is.
+    let drive = Path::new(if cfg!(windows) { r"Q:\" } else { "/mnt/mo-no-such-drive" });
+    settings.folders.push(Folder { path: drive.to_path_buf(), mode: Mode::Slimmed });
+    let listed = prepare(&lib, &settings, None, &stop).unwrap();
+    assert!(listed.outside.is_empty() && listed.missing == [drive]);
+    assert_eq!(listed.outside_seen.len(), 2, "with a folder not read, nothing's forgotten");
+    settings.folders[1].mode = Mode::Off;
+    let listed = prepare(&lib, &settings, None, &stop).unwrap();
+    assert_eq!(listed.plan.left_out.iter().filter(|s| s.why == LeftOut::FolderOff).count(), 2);
+    assert_eq!(page(&settings, &listed).status.stays_out, "2 samples your songs use stay out (folders off)");
+
+    // One of your sample folders is known without a plan before it.
+    settings.folders.pop();
+    settings.outside_seen.clear();
+    drop(lib);
+    let db = root.join("library.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+    let folders = serde_json::to_string(&[splice]).unwrap();
+    c.execute("INSERT INTO settings VALUES ('sample_folders', ?1)", [folders]).unwrap();
+    drop(c);
+    let known = prepare(&Library::open_read_only(&db).unwrap(), &settings, None, &stop).unwrap();
+    assert_eq!(known.outside, prepared.outside);
 }
 
 /// The song list says which songs have a save that isn't on the backup, and the files behind a count can be listed

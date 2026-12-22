@@ -21,7 +21,7 @@ use mo_space::folder_move::Drives;
 use mo_space::size::size_text;
 use mo_space::song::CompactSettings;
 
-use super::{drive_label, sample_file, song_id, when_text};
+use super::{There, drive_label, sample_file, song_id, when_text};
 use crate::song_panel::count_of;
 
 /// A song, and its saves on the backup.
@@ -166,12 +166,12 @@ pub fn saves_on_backup(
 ) -> Result<OnBackup, String> {
     let known = Known::read(library, song)?;
     let gone = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::NotFound => not_plugged_in(backup),
+        std::io::ErrorKind::NotFound => There::why_not(backup),
         std::io::ErrorKind::Interrupted => "Stopped".to_owned(),
         _ => format!("Couldn't read the backup: {e}"),
     };
-    if !backup.is_dir() {
-        return Err(not_plugged_in(backup));
+    if let Some(why) = There::of(backup).line(backup) {
+        return Err(why);
     }
     holdings.refresh(backup, stop).map_err(gone)?;
     let read;
@@ -189,11 +189,6 @@ pub fn saves_on_backup(
     let line =
         if samples == 0 { latest.daw.clone() } else { format!("{} · {}", latest.daw, count_of(samples, "sample")) };
     Ok(OnBackup { song, title: known.song.name.clone(), line, saves })
-}
-
-/// "J: isn't plugged in".
-pub(super) fn not_plugged_in(backup: &Path) -> String {
-    format!("{} isn't plugged in", drive_label(backup))
 }
 
 /// The new folder a song got back into `to` would be given now ("Night Drive (from backup)", numbered when that's
@@ -251,8 +246,8 @@ pub fn get_back(
 ) -> Result<Returned, String> {
     let known = Known::read(library, song.song)?;
     let uses = known.uses(library, save)?;
-    if !backup.is_dir() {
-        return Err(not_plugged_in(backup));
+    if let Some(why) = There::of(backup).line(backup) {
+        return Err(why);
     }
     holdings.refresh(backup, stop).map_err(|e| cant_line(&CantGetBack::from(e), backup, to))?;
     let at = engine::find_files(backup, song.song, &uses, holdings);
@@ -284,7 +279,7 @@ pub fn get_back(
     }
 }
 
-/// Why nothing came back, in a line.
+/// Why nothing came back, in a line. Can ask the drive.
 fn cant_line(why: &CantGetBack, backup: &Path, to: &Path) -> String {
     match why {
         CantGetBack::NoFolder => "That folder isn't there".to_owned(),
@@ -292,7 +287,7 @@ fn cant_line(why: &CantGetBack, backup: &Path, to: &Path) -> String {
         CantGetBack::NoRoom { short } => {
             format!("Not enough room on {} · {} short", drive_label(to), size_text(*short))
         }
-        CantGetBack::BackupGone => not_plugged_in(backup),
+        CantGetBack::BackupGone => There::why_not(backup),
         CantGetBack::SaveDamaged => "That save is damaged on the backup. Try another".to_owned(),
         CantGetBack::Stopped => "Stopped".to_owned(),
         CantGetBack::Failed(e) => format!("Couldn't get it back: {e}"),

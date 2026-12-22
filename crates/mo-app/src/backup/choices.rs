@@ -6,19 +6,22 @@ use std::path::Path;
 
 use mo_backup::plan::{LeftOut, Listed};
 
-use super::{Owned, Prepared, Settings};
+use super::{Prepared, Settings};
 
 /// Which of a plan's files your ticks leave out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Choices {
     /// By place in the plan's `copy`: why it stays out, or `None` when it goes.
     out: Vec<Option<LeftOut>>,
+    /// By place in [`Prepared::outside`]: how many samples the songs that go use from it that aren't plugged in, and
+    /// whether the folder is off, so they'd stay out plugged in too.
+    away: Vec<(usize, bool)>,
 }
 
 impl Choices {
     pub fn of(prepared: &Prepared, settings: &Settings) -> Choices {
         let mut out = vec![None; prepared.plan.copy.len()];
-        for group in prepared.owned.iter().filter(|g| all_unticked(g, &settings.skip_songs)) {
+        for group in prepared.owned.iter().filter(|g| unticked(&g.songs, &settings.skip_songs)) {
             for &i in &group.files {
                 out[i] = Some(LeftOut::SongOff);
             }
@@ -27,6 +30,9 @@ impl Choices {
         // list, #823). What only songs you unticked use stays out because of that, so what's left here is what the songs
         // that go miss.
         let off: Vec<bool> = prepared.outside.iter().map(|f| !settings.outside_on(f)).collect();
+        let used = |songs: &&Vec<u64>| !unticked(songs, &settings.skip_songs);
+        let away = prepared.outside.iter().zip(&off).map(|(f, off)| (f.away.iter().filter(used).count(), *off));
+        let away = away.collect();
         if off.contains(&true) {
             for (i, out) in out.iter_mut().enumerate().filter(|(_, out)| out.is_none()) {
                 if prepared.outside_of(i).is_some_and(|n| off[n]) {
@@ -34,7 +40,7 @@ impl Choices {
                 }
             }
         }
-        Choices { out }
+        Choices { out, away }
     }
 
     /// Whether the file at this place in the plan goes.
@@ -56,11 +62,17 @@ impl Choices {
     pub fn left_out(&self) -> impl Iterator<Item = (usize, LeftOut)> + '_ {
         self.out.iter().enumerate().filter_map(|(i, why)| Some((i, (*why)?)))
     }
+
+    /// Of a folder outside the list ([`Prepared::outside`]): how many samples the songs that go use from it that aren't
+    /// plugged in, and whether it's off.
+    pub(super) fn away(&self, n: usize) -> (usize, bool) {
+        self.away.get(n).copied().unwrap_or_default()
+    }
 }
 
-/// Whether these files stay out: every song that has them is unticked.
-fn all_unticked(group: &Owned, skip: &BTreeSet<u64>) -> bool {
-    !skip.is_empty() && group.songs.iter().all(|id| skip.contains(id))
+/// Whether what these songs have stays out: every one of them is unticked.
+fn unticked(songs: &[u64], skip: &BTreeSet<u64>) -> bool {
+    !skip.is_empty() && songs.iter().all(|id| skip.contains(id))
 }
 
 /// What your choices say of any path: the nearest folder on the list decides, then the folders outside it.

@@ -23,6 +23,7 @@ mod news;
 mod run;
 mod status;
 mod stays_out;
+mod there;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chrono::{Datelike, Local, NaiveDateTime};
 use mo_backup::folders::{self, Folder, Mode};
-use mo_backup::outside::Nearest;
+use mo_backup::outside::{Known, Nearest};
 use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, Skipped, SongInfo, Used};
 use mo_formats::case;
 use mo_library::Library;
@@ -44,6 +45,7 @@ use mo_space::size::{FileEntry, is_online_only, size_text};
 use mo_space::song::{CompactSettings, Compare, DEFAULT_KEEP_BACKUPS, SongSave, SongSpaceReport};
 use rayon::prelude::*;
 
+use crate::plugins::folder_fixes::drive_there;
 use crate::song_room::{Others, keep_prints, song_saves};
 pub use add::{ToAdd, to_add};
 pub use choices::{Choices, listed, song_goes};
@@ -57,6 +59,7 @@ pub use status::{
     new_files, overview,
 };
 pub use stays_out::StaysOut;
+pub use there::There;
 pub use turn::turn_to_work_out;
 
 /// The settings file's name, in the app's folder.
@@ -128,6 +131,9 @@ pub struct Settings {
     /// The folders outside the list your songs use samples from that you ticked or unticked. One you haven't goes,
     /// unless it's on the backup's own drive ([`Settings::outside_on`]).
     pub outside: BTreeMap<PathBuf, bool>,
+    /// The folders outside the list the last plan met ([`Prepared::outside_seen`]): with the drive of one unplugged,
+    /// its samples are still known to be yours, not lost for good.
+    pub outside_seen: BTreeSet<PathBuf>,
     /// The folders on the list that are off and were Whole before: Whole again when they're ticked
     /// ([`Settings::set_on`]).
     pub whole_when_on: BTreeSet<PathBuf>,
@@ -254,6 +260,9 @@ impl Settings {
                         s.outside.insert(PathBuf::from(folder), on != "off");
                     }
                 }
+                "outside-seen" if !value.is_empty() => {
+                    s.outside_seen.insert(PathBuf::from(value));
+                }
                 _ => {}
             }
         }
@@ -291,10 +300,12 @@ impl Settings {
                 out.push_str(&format!("outside\t{}\t{folder}\n", if *on { "on" } else { "off" }));
             }
         }
-        for folder in &self.whole_when_on {
-            let folder = folder.to_string_lossy();
-            if !folder.contains(['\n', '\r']) {
-                out.push_str(&format!("whole-when-on\t{folder}\n"));
+        for (key, folders) in [("outside-seen", &self.outside_seen), ("whole-when-on", &self.whole_when_on)] {
+            for folder in folders {
+                let folder = folder.to_string_lossy();
+                if !folder.contains(['\n', '\r']) {
+                    out.push_str(&format!("{key}\t{folder}\n"));
+                }
             }
         }
         for (key, run) in [("last", &self.last_run), ("tried", &self.last_try)] {
@@ -686,8 +697,10 @@ pub struct Prepared {
     /// is unticked ([`Choices`]), so a sample two songs use stays while either is ticked.
     pub owned: Vec<Owned>,
     /// The folders outside the list your songs use samples from, in order. All of what's used from them is in the plan,
-    /// whatever your ticks ([`Choices`] has those).
+    /// whatever your ticks ([`Choices`] has those), but for one that isn't plugged in ([`OutsideFolder::away`]).
     pub outside: Vec<OutsideFolder>,
+    /// Those folders, and the ones met before that can't be looked in now: [`Settings::outside_seen`] from now on.
+    pub outside_seen: BTreeSet<PathBuf>,
     /// The line each file of the plan is on, by its place in [`Plan::copy`]: a folder on the list by its place there,
     /// or (from the list's length on) one of `outside`. [`NO_ROW`]: neither.
     pub row: Vec<u16>,
@@ -730,11 +743,62 @@ impl Prepared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutsideFolder {
     pub path: PathBuf,
-    /// How many samples of it your songs use, and how big they are.
+    /// How many samples of it your songs use, and how big they are (0 for one that isn't plugged in: not known).
     pub files: usize,
     pub bytes: u64,
+    /// Of a folder on a drive that isn't plugged in: the songs ([`song_id`]) each of those samples is used by. None of
+    /// them is in the plan. Empty for a folder that's there.
+    pub away: Vec<Vec<u64>>,
     /// It's on the backup's own drive, where a copy wouldn't protect it: it starts off.
     pub on_backup_drive: bool,
+}
+
+/// The samples your songs use that are on a drive that isn't plugged in: a backup can't take them, and that has to be
+/// said. Only those in a folder known to be yours: old projects name many samples that are gone for good, often on
+/// drives long gone.
+struct Away<'a> {
+    known: Known<'a>,
+    /// Whether each of those folders is away, asked once.
+    asked: HashMap<&'a Path, bool>,
+    /// By the sample's key: its folder, and the songs that use it.
+    samples: HashMap<String, (&'a Path, Vec<u64>)>,
+}
+
+impl<'a> Away<'a> {
+    fn new(folders: impl IntoIterator<Item = &'a Path>) -> Away<'a> {
+        Away { known: Known::new(folders), asked: HashMap::new(), samples: HashMap::new() }
+    }
+
+    /// The folder of yours a sample that isn't there is in (`listed`: the nearest one on the list), when that's on a
+    /// drive that isn't plugged in.
+    fn folder(&mut self, file: &Path, listed: Option<&'a Path>) -> Option<&'a Path> {
+        let folder = listed.or_else(|| self.known.of(file))?;
+        let away = self.asked.entry(folder).or_insert_with(|| !folder.is_dir() && !drive_there(folder));
+        away.then_some(folder)
+    }
+
+    fn add(&mut self, key: String, folder: &'a Path, song: u64) {
+        self.samples.entry(key).or_insert((folder, Vec::new())).1.push(song);
+    }
+
+    /// Another song uses it too.
+    fn also(&mut self, key: &str, song: u64) {
+        if let Some((_, songs)) = self.samples.get_mut(key) {
+            songs.push(song);
+        }
+    }
+
+    /// Each folder, with the songs of each of its samples.
+    fn folders(self) -> BTreeMap<&'a Path, Vec<Vec<u64>>> {
+        let mut out: BTreeMap<&Path, Vec<Vec<u64>>> = BTreeMap::new();
+        for (folder, mut songs) in self.samples.into_values() {
+            songs.sort_unstable();
+            out.entry(folder).or_default().push(songs);
+        }
+        // The same each time, whatever order the map had them in.
+        out.values_mut().for_each(|samples| samples.sort());
+        out
+    }
 }
 
 /// A song on the Backup page's song list.
@@ -988,6 +1052,7 @@ pub fn prepare_on(
             || real.and_then(as_listed).is_some_and(|l| listed.off(Path::new(&l)))
     };
     let mut off_samples: HashSet<String> = HashSet::new();
+    let mut away = Away::new(known.iter().chain(&settings.outside_seen).map(PathBuf::as_path));
     // What isn't in the plan but has to be seen as left out: samples in folders that are off or only online, and what
     // the walk couldn't open or follow.
     let mut also_out: Vec<Skipped> = Vec::new();
@@ -1016,10 +1081,26 @@ pub fn prepare_on(
                 continue;
             }
             if not_there.contains(&k) || off_samples.contains(&k) || online.contains(&k) {
+                away.also(&k, m.id);
                 continue;
             }
             let Some(meta) = fs::metadata(&*p).ok().filter(fs::Metadata::is_file) else {
-                not_there.insert(k);
+                let on_list = nearest.of(p).map(|r| settings.folders[r].path.as_path());
+                match away.folder(p, on_list) {
+                    // Off, wherever it is: it stays out by your choice.
+                    Some(_) if is_off(&k, None) => {
+                        also_out.push(nothing_of(p.clone(), LeftOut::FolderOff));
+                        off_samples.insert(k);
+                    }
+                    // One in a folder on the list is said by that folder itself ([`Prepared::missing`]).
+                    Some(folder) if on_list.is_none() => {
+                        away.add(k.clone(), folder, m.id);
+                        not_there.insert(k);
+                    }
+                    _ => {
+                        not_there.insert(k);
+                    }
+                }
                 continue;
             };
             let entry = |path: &Path| FileEntry {
@@ -1258,20 +1339,30 @@ pub fn prepare_on(
         })
         .collect();
     let paths: Vec<&Path> = elsewhere.iter().map(|&i| plan.copy[i].path.as_path()).collect();
+    // Those that are there, and those that aren't plugged in, in order of the folders.
+    let there = mo_backup::outside::group(&paths, &known).into_iter().map(|g| (g.folder, g.files, Vec::new()));
+    let gone = away.folders().into_iter().map(|(folder, songs)| (folder.to_path_buf(), Vec::new(), songs));
+    let mut met: Vec<(PathBuf, Vec<usize>, Vec<Vec<u64>>)> = there.chain(gone).collect();
+    met.sort_by_cached_key(|(folder, ..)| mo_space::key(&folder.to_string_lossy()));
     let mut outside: Vec<OutsideFolder> = Vec::new();
-    for g in mo_backup::outside::group(&paths, &known) {
+    for (path, files, away) in met {
         let Ok(line) = u16::try_from(settings.folders.len() + outside.len()) else { break };
         let mut bytes = 0u64;
-        for &n in &g.files {
+        for &n in &files {
             row[elsewhere[n]] = line;
             bytes = bytes.saturating_add(plan.copy[elsewhere[n]].size);
         }
-        let on_backup_drive = same_drive(drives, &g.folder, &backup);
-        outside.push(OutsideFolder { path: g.folder, files: g.files.len(), bytes, on_backup_drive });
+        let on_backup_drive = same_drive(drives, &path, &backup);
+        outside.push(OutsideFolder { path, files: files.len() + away.len(), bytes, away, on_backup_drive });
     }
+    // One met before that nothing is used from now is forgotten, unless that can't be told.
+    let all_read = gathered.missing.is_empty() && gathered.unread.is_empty();
+    let mut outside_seen: BTreeSet<PathBuf> = outside.iter().map(|f| f.path.clone()).collect();
+    outside_seen.extend(settings.outside_seen.iter().filter(|f| !(all_read && f.is_dir())).cloned());
     Ok(Prepared {
         plan,
         outside,
+        outside_seen,
         row,
         above,
         songs: song_files,

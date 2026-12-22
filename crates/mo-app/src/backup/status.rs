@@ -10,11 +10,10 @@ use mo_backup::plan::LeftOut;
 use mo_formats::case;
 use mo_space::size::{FileEntry, size_text};
 
-use super::get_back::not_plugged_in;
 use super::{
     Choices, Count, DriveRoom, IN_BACKUP, LeftOutLine, Live, News, Numbers, OutsideFolder, PlanState, Prepared,
-    Progress, RowState, Settings, StaysOut, bytes_of, drive_label, left_out_count, left_out_lines, left_out_title,
-    thousands, when_text,
+    Progress, RowState, Settings, StaysOut, There, bytes_of, drive_label, left_out_count, left_out_lines,
+    left_out_title, thousands, when_text,
 };
 use crate::songs::plural;
 
@@ -22,8 +21,8 @@ use crate::songs::plural;
 #[derive(Clone, Copy, Debug)]
 pub struct Facts<'a> {
     pub settings: &'a Settings,
-    /// Whether the backup's folder was there when it was last asked; `None` before that.
-    pub there: Option<bool>,
+    /// Whether the backup was there when it was last asked; `None` before that.
+    pub there: Option<There>,
     pub room: Option<DriveRoom>,
     pub plan: PlanState<'a>,
     /// What's new of that plan ([`super::look`]), when it has been looked at.
@@ -42,9 +41,11 @@ pub enum State {
     NoDrive,
     /// It isn't plugged in.
     NotThere,
+    /// The drive is there, but the backup's folder isn't: deleted, renamed, or the drive is another one.
+    FolderGone,
     /// Nothing on the folder list, or everything on it off.
     NoFolders,
-    /// Working out what goes, for the first time.
+    /// Working out what goes, or what's new, and until then nothing can be said of it.
     Looking,
     /// That couldn't be worked out, or what's on the backup couldn't be read.
     CantLook,
@@ -54,8 +55,8 @@ pub enum State {
     NoRoom,
     /// Something's new since the last backup (or nothing was ever backed up).
     New,
-    /// Nothing's new, but not everything is on the backup: a folder on the list couldn't be read, or samples your songs
-    /// use stay out ([`StaysOut`]).
+    /// Nothing's new, but not everything is on the backup: a folder couldn't be read, or samples your songs use stay out
+    /// ([`StaysOut`]).
     NotAll,
     /// Everything is on the backup.
     AllBackedUp,
@@ -237,7 +238,7 @@ impl Overview {
                 rows.going(row, live, at);
             }
         }
-        for (n, row) in self.outside.iter_mut().enumerate().filter(|(_, r)| r.on) {
+        for (n, row) in self.outside.iter_mut().enumerate().filter(|(_, r)| r.on && r.mark != RowMark::Unplugged) {
             if let Some(at) = Some(on_list + n).filter(|&at| at < live.rows.len()) {
                 rows.going(row, live, at);
             }
@@ -253,7 +254,8 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
     let state = match (&s.drive, facts.running) {
         (_, Some(_)) => State::Running,
         (None, _) => State::NoDrive,
-        _ if facts.there == Some(false) => State::NotThere,
+        _ if facts.there == Some(There::NoDrive) => State::NotThere,
+        _ if facts.there == Some(There::NoFolder) => State::FolderGone,
         _ if !s.any_on() => State::NoFolders,
         _ => match facts.plan {
             PlanState::Failed(_) => State::CantLook,
@@ -261,8 +263,10 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
             _ if !known => State::Looking,
             _ if short.is_some() => State::NoRoom,
             _ if new.new_files > 0 => State::New,
-            // Nothing new in what could be read says nothing of what couldn't.
-            _ if stays_out.folders() > 0 => State::NotAll,
+            // Nothing new in the plan from before a change (a folder added, new saves) says nothing of what changed.
+            PlanState::Old(_) => State::Looking,
+            // Nor does nothing new in what could be read say anything of what couldn't.
+            _ if stays_out.any_away() => State::NotAll,
             _ if s.last_here().is_none() => State::New,
             _ if !stays_out.is_empty() => State::NotAll,
             _ => State::AllBackedUp,
@@ -275,11 +279,11 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         Some(l) => format!("Backed up {}", when_text(l.when, facts.now)),
         None => "Not backed up yet".to_owned(),
     };
+    let away = |there: There| drive.and_then(|d| there.line(d)).unwrap_or_default();
     let (head, line) = match state {
         State::NoDrive => ("No backup drive yet".to_owned(), "Pick a drive for the copy of your music".to_owned()),
-        State::NotThere => {
-            (drive.map(not_plugged_in).unwrap_or_default(), "Plug it in, or pick another drive".to_owned())
-        }
+        State::NotThere => (away(There::NoDrive), "Plug it in, or pick another drive".to_owned()),
+        State::FolderGone => (away(There::NoFolder), "Make it again, or pick another folder".to_owned()),
         State::NoFolders if s.folders.is_empty() => (backed_up(), "Add a folder to back up".to_owned()),
         State::NoFolders => (backed_up(), "Every folder is off".to_owned()),
         State::Looking => (backed_up(), "Looking for what's new…".to_owned()),
@@ -304,7 +308,7 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         State::New if last.is_none() => (backed_up(), format!("{} to back up", plural(new.new_files, "file"))),
         State::New => (backed_up(), format!("{} since then", plural(new.new_files, "new file"))),
         State::NotAll => {
-            let what = if stays_out.folders() > 0 {
+            let what = if stays_out.any_away() {
                 "Nothing new in the folders that could be read"
             } else {
                 "Everything that goes is on the backup"
@@ -313,14 +317,17 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         }
         State::AllBackedUp => (backed_up(), "Everything is on the backup".to_owned()),
     };
+    // Nothing's known of what a backup whose folder is gone still holds.
+    let out_of_reach = matches!(state, State::NotThere | State::FolderGone);
     let held = facts.news.filter(|n| n.known()).map(|n| n.holds).or(s.held_here());
+    let held = held.filter(|_| state != State::FolderGone);
     let on_backup = |held: u64| {
         let when = last.map(|l| when_text(l.when, facts.now)).filter(|_| state == State::NotThere);
         let words = when.map_or_else(|| "on the backup".to_owned(), |w| format!("on the backup, {w}"));
         Figure { number: size_text(held), words }
     };
     let mut left = held.map(on_backup).unwrap_or_default();
-    let mut right = match known && new.new_files > 0 && state != State::NotThere {
+    let mut right = match known && new.new_files > 0 && !out_of_reach {
         true => Figure { number: size_text(new.new_bytes), words: "new".to_owned() },
         false => Figure::default(),
     };
@@ -331,7 +338,7 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         right = Figure { number: String::new(), words: live.left.clone() };
     } else if state == State::Running {
         right = Figure::default();
-    } else if known && state != State::NotThere {
+    } else if known && !out_of_reach && state != State::Looking {
         let held = held.unwrap_or(0);
         let all = held.saturating_add(new.new_bytes).max(1) as f64;
         let over = short.unwrap_or(0).min(new.new_bytes);
@@ -352,18 +359,20 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         _ => String::new(),
     };
     // Not for a drive with too little room: a run asks that afresh, as you may have made some. One that isn't plugged in
-    // is looked for every few seconds while the page is on show, so the button comes on by itself once it is.
+    // is looked for every few seconds while the page is on show, so the button comes on by itself once it is; a folder
+    // that's gone is looked for again when the page is opened.
     let why_not = match state {
         State::NoDrive => "Pick a backup drive first".to_owned(),
         State::NoFolders if s.folders.is_empty() => "Add a folder first".to_owned(),
         State::NoFolders => "Turn a folder on first".to_owned(),
         State::Running => "A backup is running".to_owned(),
         State::NotThere => format!("Plug {label} in first"),
+        State::FolderGone => "Pick a backup folder first".to_owned(),
         State::Looking | State::CantLook | State::NoRoom | State::New | State::NotAll | State::AllBackedUp => {
             String::new()
         }
     };
-    let free = facts.room.filter(|_| !matches!(state, State::NoDrive | State::NotThere));
+    let free = facts.room.filter(|_| state != State::NoDrive && !out_of_reach);
     let stays_out = if state == State::NotAll { stays_out.words().join(" · ") } else { String::new() };
     Status {
         state,
@@ -389,7 +398,7 @@ fn lamp(state: State, backed_up: bool, trouble: bool, any_folders: bool) -> Lamp
         State::NoDrive => ("drive", Tone::Quiet),
         State::NotThere => ("away", Tone::Care),
         State::NoRoom => ("warn", Tone::Wrong),
-        State::CantLook | State::NotAll => ("warn", Tone::Care),
+        State::CantLook | State::NotAll | State::FolderGone => ("warn", Tone::Care),
         State::NoFolders if any_folders => ("backup", Tone::Care),
         State::NoFolders => ("backup", Tone::Quiet),
         State::Looking if backed_up && !trouble => ("tick", Tone::Quiet),
@@ -428,7 +437,14 @@ impl Rows<'_> {
 
     /// What the backup keeps of the folders that are on but not plugged in, each file once.
     fn kept_away(&self) -> u64 {
-        let folders = &self.facts.settings.folders;
+        let settings = self.facts.settings;
+        let on_list = self.plan.map_or(0, |p| p.above.len());
+        let outside = self.plan.into_iter().flat_map(|p| p.outside.iter().enumerate());
+        let outside = outside
+            .filter(|(_, f)| !f.away.is_empty() && settings.outside_on(f))
+            .map(|(n, _)| self.kept(on_list + n))
+            .fold(0, u64::saturating_add);
+        let folders = &settings.folders;
         let away: Vec<usize> =
             (0..folders.len()).filter(|&i| folders[i].mode != Mode::Off && self.missing(i)).collect();
         let inside = |i: usize| away.iter().any(|&o| o != i && folders[i].path.starts_with(&folders[o].path));
@@ -436,7 +452,14 @@ impl Rows<'_> {
             .filter(|&&i| !inside(i))
             .filter_map(|&i| self.at(i))
             .map(|at| self.kept(at))
-            .fold(0, u64::saturating_add)
+            .fold(outside, u64::saturating_add)
+    }
+
+    /// The marks of a line whose folder is on but not plugged in.
+    fn unplugged(row: &mut Row, kept: u64) {
+        row.mark = RowMark::Unplugged;
+        row.tip = "Not plugged in. What the backup has of it stays".to_owned();
+        row.size = if kept > 0 { size_text(kept) } else { String::new() };
     }
 
     fn folder(&self, i: usize) -> Row {
@@ -457,9 +480,7 @@ impl Rows<'_> {
             row.mark = RowMark::InBackup;
             row.tip = IN_BACKUP.to_owned();
         } else if self.missing(i) {
-            row.mark = RowMark::Unplugged;
-            row.tip = "Not plugged in. What the backup has of it stays".to_owned();
-            row.size = if kept > 0 { size_text(kept) } else { String::new() };
+            Rows::unplugged(&mut row, kept);
         } else if let Some(at) = at {
             self.numbers(&mut row, at);
             // Its files count for that one's line too, and its own choice is the one that counts for them.
@@ -486,7 +507,9 @@ impl Rows<'_> {
             row.mark = RowMark::SameDrive;
             row.tip = "On the same drive as the backup, so a copy there wouldn't protect it".to_owned();
         }
-        if on {
+        if on && !f.away.is_empty() {
+            Rows::unplugged(&mut row, self.kept(at));
+        } else if on {
             self.numbers(&mut row, at);
         } else if row.tip.is_empty() {
             row.tip = still_there(self.kept(at));

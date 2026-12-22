@@ -31,8 +31,8 @@ use mo_space::size::{FileEntry, size_text};
 
 use super::live::Meter;
 use super::{
-    Choices, Format, LastRun, Live, News, Prepared, Settings, SongFiles, StaysOut, Telling, bytes_of, listed, log_some,
-    thousands,
+    Choices, Format, LastRun, Live, News, Prepared, Settings, SongFiles, StaysOut, Telling, There, bytes_of, listed,
+    log_some, thousands,
 };
 use crate::songs::plural;
 
@@ -133,12 +133,11 @@ impl Ran {
 }
 
 /// Why a run can't start with these settings, asked before the long look through your folders (ZA#9): no backup picked,
-/// or its drive isn't there. Asks the drive: never on the window's thread.
+/// its drive isn't there, or its folder isn't. Asks the drive: never on the window's thread.
 pub fn not_there(settings: &Settings) -> Option<String> {
     match settings.drive.as_deref() {
         None => Some("No backup drive picked".to_owned()),
-        Some(backup) if !backup.is_dir() => Some(End::NotThere.line()),
-        Some(_) => None,
+        Some(backup) => There::of(backup).line(backup),
     }
 }
 
@@ -728,7 +727,8 @@ impl<'a> Going<'a> {
             }
         }
         // Not while some of what they use stays out: that's not all of their samples.
-        let whole = whole == of && self.stays_out.samples == 0 && self.stays_out.online == 0;
+        let whole =
+            whole == of && self.stays_out.samples == 0 && self.stays_out.online == 0 && self.stays_out.away.is_empty();
         match of {
             0 => String::new(),
             1 if on == 1 && whole => "the 1 song is on it, with its samples".to_owned(),
@@ -812,7 +812,7 @@ impl<'a> Going<'a> {
             && self.damaged == 0
             && self.plain_songs == 0
             && self.doubtful.is_empty()
-            && self.stays_out.folders() == 0;
+            && !self.stays_out.any_away();
         LastRun { when, ok, line }
     }
 

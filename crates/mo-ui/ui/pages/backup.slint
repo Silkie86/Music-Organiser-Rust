@@ -36,6 +36,8 @@ export struct BackupTop {
     place: string,
     short-place: string,
     away: bool,
+    // The drive is there, but the backup's folder on it isn't.
+    lost: bool,
     running: bool,
     no-room: bool,
     // Whether Back up now does anything, and when it doesn't, why.
@@ -184,6 +186,8 @@ export global BackupData {
     callback song-picked(int);
     callback step(int);
 
+    // Too narrow for two cards side by side: the picked song or a list of files is over what goes then.
+    in-out property <bool> narrow;
     // The card on the right: the choices (0), the picked song (1) or a list of files (2). `closed` puts the last two
     // away.
     in property <int> side;
@@ -325,7 +329,7 @@ component DriveButtons inherits HorizontalLayout {
     if root.top.place != "": MenuButton {
         text: root.top.short-place;
         sign: root.top.away ? Icons.away : Icons.drive;
-        warning: root.top.away;
+        warning: root.top.away || root.top.lost;
         tip: root.top.place;
         enabled: !root.top.running;
         items: BackupData.drive-menu;
@@ -344,7 +348,7 @@ component DriveButtons inherits HorizontalLayout {
         icon: Icons.folder;
         tip: BackupData.reveal-key.what;
         key: BackupData.reveal-key.key;
-        enabled: root.top.place != "" && !root.top.away;
+        enabled: root.top.place != "" && !root.top.away && !root.top.lost;
         clicked => { BackupData.reveal(); }
     }
     Rectangle { width: Space.xs; }
@@ -369,7 +373,8 @@ component DriveButtons inherits HorizontalLayout {
     }
 }
 
-// A line under the top card's words; a click on one that lists files opens the list.
+// A line under the top card's words, cut short when it's too long for the room beside the buttons, all of it on the
+// mouse; a click on one that lists files opens the list.
 component TopLine inherits Rectangle {
     in property <string> text;
     in property <color> tint: Theme.muted;
@@ -388,6 +393,7 @@ component TopLine inherits Rectangle {
     }
     if root.lists: LinkText {
         x: 0;
+        most: root.width;
         text: root.text;
         tint: root.tint;
         clicked => { root.clicked(); }
@@ -650,7 +656,8 @@ component FolderLine inherits ListLine {
                 alignment: center;
                 Sign {
                     sign: Icons.tick;
-                    tint: Theme.ok;
+                    // From before your last change: not said for sure.
+                    tint: BackupData.updating ? Theme.faint : Theme.ok;
                 }
             }
         }
@@ -930,7 +937,7 @@ component SongList inherits ListBox {
                             alignment: center;
                             Sign {
                                 sign: Icons.tick;
-                                tint: Theme.ok;
+                                tint: BackupData.updating ? Theme.faint : Theme.ok;
                             }
                         }
                     }
@@ -1169,6 +1176,15 @@ component LeftOut inherits VerticalLayout {
 
 // The older versions the backup keeps, and the way to let some go.
 component OlderVersions inherits VerticalLayout {
+    // A question is asked here, now between these (as the window has them): it has to be in sight.
+    callback asked(length, length);
+    // Once more when the room it takes is known.
+    property <string> asking: BackupData.older-ask == "" ? "" : BackupData.older-ask + self.height / 1px;
+    changed asking => {
+        if self.asking != "" {
+            root.asked(self.absolute-position.y, self.absolute-position.y + self.height);
+        }
+    }
     vertical-stretch: 0;
     spacing: Space.sm;
     alignment: start;
@@ -1290,7 +1306,9 @@ component Choices inherits SidePanel {
         Groove { }
         LeftOut { }
         Groove { }
-        OlderVersions { }
+        OlderVersions {
+            asked(top, bottom) => { root.reveal(top, bottom); }
+        }
     }
     // A wide window: one beside the other, so nothing stands far from its words.
     if self.width >= Wide.from: HorizontalLayout {
@@ -1309,7 +1327,9 @@ component Choices inherits SidePanel {
         VerticalLayout {
             max-width: Wide.column;
             horizontal-stretch: 1;
-            OlderVersions { }
+            OlderVersions {
+                asked(top, bottom) => { root.reveal(top, bottom); }
+            }
         }
         Rectangle { horizontal-stretch: 0.001; }
     }
@@ -1611,10 +1631,20 @@ export component BackupPage inherits Rectangle {
     property <length> room: root.width - 2 * Space.xl;
     property <bool> wide: self.room >= 944px;
     property <bool> covered: !self.wide && BackupData.side != 0;
+    init => { BackupData.narrow = !root.wide; }
+    changed wide => { BackupData.narrow = !root.wide; }
+    // Remove older versions is on the top card too, and asks on the choices' card: the last on the page in a narrow
+    // window, out of sight below the list.
+    property <string> asking: BackupData.older-ask;
+    changed asking => {
+        if self.asking != "" && !root.wide {
+            turn.content-y = min(0px, turn.height - turn.content-height);
+        }
+    }
     property <length> choices-height: 560px;
     property <length> list-height: self.covered || BackupData.view == 1 ? max(480px, root.height - 330px)
         : clamp(BackupData.rows.length * 44px + 64px, 280px, max(480px, root.height - 330px));
-    Flickable {
+    turn := Flickable {
         width: root.width;
         height: root.height;
         content-width: self.width;

@@ -38,8 +38,8 @@ pub(super) fn put<T: Clone + PartialEq + 'static>(shown: &ModelRc<T>, now: Vec<T
 /// The lines of what goes by folder, each with what it's about: the folders on the list, then the ones outside it under
 /// their heading.
 pub(super) fn row_list(overview: &Overview) -> Vec<(RowOf, BackupRow)> {
-    // What's new, and what's all there, isn't known of a drive that's not plugged in.
-    let away = overview.status.state == State::NotThere;
+    // What's new, and what's all there, isn't known of a drive that's not plugged in, or a folder that's gone.
+    let away = matches!(overview.status.state, State::NotThere | State::FolderGone);
     let line = |kind: i32, r: &Row| BackupRow {
         kind,
         path: r.path.as_str().into(),
@@ -115,6 +115,7 @@ pub fn show_overview(
         place: place.map(|p| p.display().to_string()).unwrap_or_default().into(),
         short_place: place.map(short_place).unwrap_or_default().into(),
         away,
+        lost: s.state == State::FolderGone,
         running,
         no_room: s.state == State::NoRoom,
         can_run: s.can_run && busy.is_none(),
@@ -340,8 +341,10 @@ mod tests {
         assert_eq!(lines[0].1.fresh, "+0.6 GB");
         assert_eq!((lines[5].0.clone(), lines[5].1.kind), (RowOf::Heading, 1));
         assert!(matches!(&lines[6].0, RowOf::Outside(p) if p == Path::new(r"I:\Splice\Samples")));
-        overview.status.state = State::NotThere;
-        assert!(row_list(&overview).iter().all(|(_, r)| r.fresh.is_empty() && !r.there && r.state == 0));
+        for state in [State::NotThere, State::FolderGone] {
+            overview.status.state = state;
+            assert!(row_list(&overview).iter().all(|(_, r)| r.fresh.is_empty() && !r.there && r.state == 0));
+        }
     }
 
     #[test]

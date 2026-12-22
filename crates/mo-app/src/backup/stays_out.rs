@@ -1,6 +1,6 @@
 //! What stays out of a backup that you'd think is on it: folders on the list that couldn't be read, and samples your
-//! songs use from folders that are off (those on the backup's own drive start so) or that are only online. With any of
-//! it, neither the page nor a run's line says everything is on the backup.
+//! songs use from folders that aren't plugged in, that are off (those on the backup's own drive start so) or that are
+//! only online. With any of it, neither the page nor a run's line says everything is on the backup.
 
 use std::path::PathBuf;
 
@@ -16,6 +16,8 @@ pub struct StaysOut {
     pub missing: usize,
     pub unread: usize,
     pub in_backup: usize,
+    /// The folders outside the list that aren't plugged in, and how many samples your songs use from each.
+    pub away: Vec<(PathBuf, usize)>,
     /// Samples your songs use from folders that are off.
     pub samples: usize,
     /// The folder outside the list all of those are in, when it's one.
@@ -43,6 +45,14 @@ impl StaysOut {
                 from[n] += 1;
             }
         }
+        for (n, folder) in prepared.outside.iter().enumerate() {
+            match choices.away(n) {
+                (0, _) => {}
+                // Plugged in, they'd stay out as well.
+                (samples, true) => from[n] += samples,
+                (samples, false) => out.away.push((folder.path.clone(), samples)),
+            }
+        }
         let mut listed = 0;
         for s in &prepared.plan.left_out {
             match s.why {
@@ -66,9 +76,14 @@ impl StaysOut {
         self.missing + self.unread + self.in_backup
     }
 
+    /// Something couldn't be read, so whether anything's new in it can't be told.
+    pub fn any_away(&self) -> bool {
+        self.folders() > 0 || !self.away.is_empty()
+    }
+
     /// Nothing does.
     pub fn is_empty(&self) -> bool {
-        self.folders() == 0 && self.samples == 0 && self.online == 0
+        !self.any_away() && self.samples == 0 && self.online == 0
     }
 
     /// "1 folder not plugged in", "1,240 samples in J:\samples stay out (same drive)": each in words, to go after what
@@ -77,6 +92,14 @@ impl StaysOut {
         let mut words = Vec::new();
         if self.missing > 0 {
             words.push(format!("{} not plugged in", plural(self.missing, "folder")));
+        }
+        if !self.away.is_empty() {
+            let samples = plural(self.away.iter().map(|(_, n)| n).sum(), "sample");
+            let place = match self.away.as_slice() {
+                [(folder, _)] => folder.display().to_string(),
+                many => format!("{} folders", many.len()),
+            };
+            words.push(format!("{samples} in {place} not plugged in"));
         }
         if self.unread > 0 {
             words.push(format!("{} couldn't be opened", plural(self.unread, "folder")));

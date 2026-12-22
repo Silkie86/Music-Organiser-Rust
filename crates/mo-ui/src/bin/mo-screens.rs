@@ -1908,6 +1908,7 @@ fn backup_shots(
     out: &std::path::Path,
     scale: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use mo_app::backup::There;
     use mo_ui::backup::{self as page, Sample};
     let data = app.global::<mo_ui::BackupData>();
     let sized = |(across, down): (u32, u32)| {
@@ -1935,7 +1936,8 @@ fn backup_shots(
         page::show_older(
             app,
             match of {
-                Sample::Away => page::sample_no_older(Some(r"J:\Backup")),
+                Sample::Away => page::sample_no_older(Some((r"J:\Backup", There::NoDrive))),
+                Sample::FolderGone => page::sample_no_older(Some((r"J:\Backup", There::NoFolder))),
                 Sample::First => page::sample_no_older(None),
                 Sample::Running => page::OlderCard { ready: false, ..page::sample_older(false) },
                 _ => page::sample_older(false),
@@ -1953,7 +1955,8 @@ fn backup_shots(
     // not plugged in; then no room on it.
     state(Sample::AtRest);
     save("backup.png", USUAL)?;
-    (data.set_view(1), data.set_side(1));
+    data.set_view(1);
+    data.set_side(1);
     save("backup-songs.png", USUAL)?;
     // The song being got back, and back.
     let getting = Some((0.38, "18.3 of 48.2 MB".to_owned()));
@@ -1962,7 +1965,8 @@ fn backup_shots(
     page::show_song_card(app, &page::sample_song(true));
     save("backup-song-got-back.png", USUAL)?;
     page::show_song_card(app, &page::sample_song(false));
-    (data.set_view(0), data.set_side(0));
+    data.set_view(0);
+    data.set_side(0);
     state(Sample::Running);
     // Its line in the rail, as the run itself gives it.
     let rail =
@@ -1982,6 +1986,25 @@ fn backup_shots(
     save("backup-not-everything.png", USUAL)?;
     state(Sample::First);
     save("backup-first-time.png", USUAL)?;
+    // Being looked at again; its folder gone from a drive that's there; samples on a drive that isn't; and a long line
+    // about the last backup, cut short before the buttons.
+    state(Sample::Looking);
+    save("backup-looking.png", USUAL)?;
+    state(Sample::FolderGone);
+    save("backup-folder-gone.png", USUAL)?;
+    state(Sample::SamplesAway);
+    save("backup-samples-away.png", USUAL)?;
+    let (settings, overview) = page::sample(Sample::Trouble);
+    page::show_overview(app, &overview, &settings, None, true);
+    let cut = save("backup-long-line.png", USUAL)?;
+    // All of it on the mouse, which underlines it as it opens a list.
+    let (x, y) = LONG_LINE;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-long-line-tip.png", USUAL)? == cut {
+        return Err(format!("backup-long-line-tip.png: nothing at {x}, {y} shows the whole line").into());
+    }
+    hover(window, -1.0, -1.0);
 
     // The files behind a count, and the files gone from your folders.
     state(Sample::AtRest);
@@ -2022,14 +2045,32 @@ fn backup_shots(
     let narrow = (NARROW, HEIGHT);
     sized(narrow);
     save("backup-narrow.png", narrow)?;
-    (data.set_view(1), data.set_side(0));
+    data.set_view(1);
+    data.set_side(0);
     save("backup-narrow-songs.png", narrow)?;
     data.set_side(1);
     save("backup-narrow-song.png", narrow)?;
+    if !data.get_narrow() {
+        return Err("The Backup page doesn't say the window is narrow: Ctrl+F would leave a card over the songs".into());
+    }
+    // Remove older versions on the top card: its question is on the last card, which comes into sight.
+    data.set_view(0);
+    data.set_side(0);
+    state(Sample::NoRoom);
+    let before = shot(narrow);
+    page::show_older(app, page::sample_older(true));
+    if save("backup-narrow-remove-older.png", narrow)? == before {
+        return Err("backup-narrow-remove-older.png: the question asked is out of sight".into());
+    }
+    page::show_older(app, page::sample_older(false));
+    state(Sample::AtRest);
+    data.set_view(1);
+    data.set_side(1);
     // And Solomon's own.
     sized(WIDE);
     save("wide-backup-songs.png", WIDE)?;
-    (data.set_view(0), data.set_side(0));
+    data.set_view(0);
+    data.set_side(0);
     save("wide-backup.png", WIDE)?;
     window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
     window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
@@ -2044,6 +2085,8 @@ fn sample_song_view() -> mo_app::backup::SongView {
 /// On the Backup page: its Older versions' Remove, and the folder on the backup's own drive.
 const OLDER_REMOVE: (f32, f32) = (1353.0, 661.0);
 const SAME_DRIVE_LINE: (f32, f32) = (330.0, 627.0);
+/// And the line about a last backup that couldn't take everything.
+const LONG_LINE: (f32, f32) = (500.0, 164.0);
 
 /// Every place once more in a window as wide as Solomon's screen (3440 x 1369, the size of his F12 notes' pictures),
 /// saved as wide-<place>.png: a page that only looks right at 1440 across stretches its lines' columns a screen

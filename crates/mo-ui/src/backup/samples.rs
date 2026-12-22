@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::Local;
 use mo_app::backup::{
     Bar, Figure, FileRow, FilesCard, Format, Lamp, LastRun, LeftOutWords, Overview, Row, RowMark, RowState, SaveLine,
-    Settings, SongList, SongRow, SongState, State, Status, Tone,
+    Settings, SongList, SongRow, SongState, State, Status, There, Tone,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -26,8 +26,16 @@ pub enum Sample {
     /// Nothing new, but not everything goes.
     NotAll,
     Running,
+    /// What's new is being looked for, after new saves say: what's shown is from before them.
+    Looking,
     /// The backup drive isn't plugged in.
     Away,
+    /// It is, but the backup's folder on it is gone.
+    FolderGone,
+    /// Nothing new, but samples your songs use are on a drive that isn't plugged in.
+    SamplesAway,
+    /// The last backup couldn't take everything, in a long line.
+    Trouble,
     /// What's new doesn't fit.
     NoRoom,
     /// The first time: no drive picked, no folders.
@@ -62,7 +70,7 @@ pub fn sample(of: Sample) -> (Settings, Overview) {
         last_run: Some(LastRun { when: Local::now().naive_local(), ok: true, line: String::new() }),
         ..Settings::default()
     };
-    let new = matches!(of, Sample::AtRest | Sample::NoRoom);
+    let new = matches!(of, Sample::AtRest | Sample::NoRoom | Sample::Trouble);
     // A folder that goes: its size, and what's new in it (while a run goes: done, or how far it is).
     let goes = |path: &str, mode, size: &str, fresh: &str| Row {
         path: path.to_owned(),
@@ -89,7 +97,7 @@ pub fn sample(of: Sample) -> (Settings, Overview) {
         },
         Row { path: r"G:\Sample packs".to_owned(), mode: 2, note: "Off".to_owned(), ..Row::default() },
     ];
-    if matches!(of, Sample::AllBackedUp | Sample::NotAll) {
+    if matches!(of, Sample::AllBackedUp | Sample::NotAll | Sample::Looking) {
         // Nothing new could be said of a folder that isn't there.
         folders[3] = goes(r"F:\Old Projects 2019", 1, "6.3 GB", "");
     }
@@ -123,6 +131,12 @@ pub fn sample(of: Sample) -> (Settings, Overview) {
         // Samples that stay out make it "not everything".
         outside.truncate(1);
     }
+    if of == Sample::SamplesAway {
+        let away = &mut outside[0];
+        (away.path, away.size, away.all_there) = (r"N:\Splice".to_owned(), String::new(), false);
+        (away.mark, away.tip) = (RowMark::Unplugged, folders[3].tip.clone());
+        outside.rotate_left(1);
+    }
     let left = |why: LeftOut, title: &str, files: &str, size: &str| LeftOutWords {
         why,
         title: title.to_owned(),
@@ -140,7 +154,8 @@ pub fn sample(of: Sample) -> (Settings, Overview) {
     if of == Sample::AllBackedUp {
         left_out.remove(0);
     }
-    (settings, Overview { status, folders, outside, total: "71.6 GB".to_owned(), left_out, updating: false })
+    let updating = of == Sample::Looking;
+    (settings, Overview { status, folders, outside, total: "71.6 GB".to_owned(), left_out, updating })
 }
 
 fn status(of: Sample) -> Status {
@@ -209,6 +224,49 @@ fn status(of: Sample) -> Status {
             free: String::new(),
             can_run: false,
             why_not: "Plug J: in first".to_owned(),
+            ..rest
+        },
+        Sample::Looking => Status {
+            state: State::Looking,
+            lamp: lamp("tick", Tone::Quiet),
+            head: "Backed up today 14:02".to_owned(),
+            line: "Looking for what's new…".to_owned(),
+            bar: Bar::default(),
+            left: figure("71.6 GB", "on the backup"),
+            right: Figure::default(),
+            free: "271 GB free".to_owned(),
+            ..rest
+        },
+        Sample::FolderGone => Status {
+            state: State::FolderGone,
+            lamp: lamp("warn", Tone::Care),
+            head: r"J:\Backup isn't there any more".to_owned(),
+            line: "Make it again, or pick another folder".to_owned(),
+            bar: Bar::default(),
+            left: Figure::default(),
+            right: Figure::default(),
+            free: String::new(),
+            can_run: false,
+            why_not: "Pick a backup folder first".to_owned(),
+            ..rest
+        },
+        Sample::SamplesAway => Status {
+            state: State::NotAll,
+            lamp: lamp("warn", Tone::Care),
+            head: "Backed up today 14:02".to_owned(),
+            line: "Nothing new in the folders that could be read".to_owned(),
+            stays_out: r"1 folder not plugged in · 310 samples in N:\Splice not plugged in · 1,240 samples in J:\samples stay out (same drive)".to_owned(),
+            bar: whole,
+            left: figure("71.6 GB", "on the backup"),
+            right: Figure::default(),
+            free: "271 GB free".to_owned(),
+            ..rest
+        },
+        Sample::Trouble => Status {
+            lamp: lamp("warn", Tone::Care),
+            trouble: "3,881 checked · 12 new or changed · 3 couldn't go · 2 saves look broken (the log says which): the \
+                      copies are in Older versions"
+                .to_owned(),
             ..rest
         },
         Sample::NoRoom => Status {
@@ -353,10 +411,10 @@ pub fn sample_older(asking: bool) -> OlderCard {
     }
 }
 
-/// The Older versions card while the drive isn't there, and before one is picked.
-pub fn sample_no_older(drive: Option<&str>) -> OlderCard {
+/// The Older versions card while the backup isn't `there`, and before one is picked.
+pub fn sample_no_older(drive: Option<(&str, There)>) -> OlderCard {
     let now = Local::now().naive_local();
-    let why = drive.map(|d| backup_older::away(std::path::Path::new(d))).unwrap_or_default();
+    let why = drive.map(|(d, there)| backup_older::away(std::path::Path::new(d), there)).unwrap_or_default();
     OlderCard {
         lines: backup_older::lines(drive.is_some(), KeptState::Failed(&why), now),
         ask: String::new(),

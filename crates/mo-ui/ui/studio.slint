@@ -3222,15 +3222,24 @@ export component TabBar inherits Rectangle {
     }
 }
 
-// Words that do something when clicked, like "9 plugins" opening the Plugins tab: underlined under the mouse.
+// Words that do something when clicked, like "9 plugins" opening the Plugins tab: underlined under the mouse. Where they
+// can be longer than the room for them, `most` is that room: they're cut short there, and show whole on the mouse.
 export component LinkText inherits Rectangle {
     in property <string> text;
     in property <color> tint: Theme.text;
     in property <length> font-size: Type.body;
+    in property <length> most: 100000px;
     callback clicked;
-    width: label.preferred-width;
+    width: min(label.preferred-width, root.most);
     height: label.preferred-height;
-    label := Text {
+    label := CutText {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        over: touch.has-hover && !touch.pressed;
+        anywhere: true;
+        live: true;
         text: root.text;
         color: root.tint;
         font-size: root.font-size;

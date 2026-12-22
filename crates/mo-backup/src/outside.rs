@@ -29,7 +29,39 @@ fn home() -> Option<PathBuf> {
 
 /// Whether a choice about this folder is only about the files straight in it: the top of a drive, and your home folder.
 pub fn only_straight_in(folder: &Path) -> bool {
-    is_drive_top(folder) || home().is_some_and(|h| key(&h.to_string_lossy()) == key(&folder.to_string_lossy()))
+    is_drive_top(folder) || home().is_some_and(|h| same_folder(&h, folder))
+}
+
+/// Folders samples are known to be in, for finding the one a sample goes with. The top of a drive and your home folder
+/// only speak for what's straight in them.
+pub struct Known<'a>(HashMap<String, (&'a Path, bool)>);
+
+impl<'a> Known<'a> {
+    pub fn new(folders: impl IntoIterator<Item = &'a Path>) -> Known<'a> {
+        Known::with_home(folders, home().as_deref())
+    }
+
+    fn with_home(folders: impl IntoIterator<Item = &'a Path>, home: Option<&Path>) -> Known<'a> {
+        let straight = |p: &Path| is_drive_top(p) || home.is_some_and(|h| same_folder(h, p));
+        Known(folders.into_iter().map(|p| (key(&p.to_string_lossy()), (p, straight(p)))).collect())
+    }
+
+    /// The nearest of them the file is in, with its key.
+    fn near(&self, file: &Path) -> Option<(&str, &'a Path)> {
+        folders_above(&key(&file.to_string_lossy()))
+            .enumerate()
+            .find_map(|(up, f)| self.0.get_key_value(f).filter(|(_, (_, straight))| up == 0 || !straight))
+            .map(|(k, &(folder, _))| (k.as_str(), folder))
+    }
+
+    /// The nearest of them the file is in.
+    pub fn of(&self, file: &Path) -> Option<&'a Path> {
+        self.near(file).map(|(_, folder)| folder)
+    }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    key(&a.to_string_lossy()) == key(&b.to_string_lossy())
 }
 
 /// Groups the samples at `files` (whole paths, none in a folder on the list) by folder: `known` is your sample folders
@@ -39,27 +71,19 @@ pub fn group(files: &[&Path], known: &[PathBuf]) -> Vec<Group> {
 }
 
 fn group_with(files: &[&Path], known: &[PathBuf], home: Option<&Path>) -> Vec<Group> {
-    let same = |a: &Path, b: &Path| key(&a.to_string_lossy()) == key(&b.to_string_lossy());
-    let known: HashMap<String, (&PathBuf, bool)> = known
-        .iter()
-        .map(|p| (key(&p.to_string_lossy()), (p, is_drive_top(p) || home.is_some_and(|h| same(h, p)))))
-        .collect();
+    let known = Known::with_home(known.iter().map(PathBuf::as_path), home);
     // The groups by the key of what makes them one: a known folder, or the folder at the top.
     let mut groups: HashMap<String, Group> = HashMap::new();
     for (i, file) in files.iter().enumerate() {
         let Some(folder) = file.parent() else { continue };
-        let k = key(&file.to_string_lossy());
-        let near = folders_above(&k)
-            .enumerate()
-            .find_map(|(up, f)| known.get_key_value(f).filter(|(_, (_, straight))| up == 0 || !straight));
-        if let Some((k, (root, _))) = near {
-            let new = || Group { folder: (*root).clone(), files: Vec::new() };
-            groups.entry(k.clone()).or_insert_with(new).files.push(i);
+        if let Some((k, root)) = known.near(file) {
+            let new = || Group { folder: root.to_path_buf(), files: Vec::new() };
+            groups.entry(k.to_owned()).or_insert_with(new).files.push(i);
             continue;
         }
         // The folder nearest the top of the drive (or of your home folder) that the file is in; a file straight in
         // the top has only that.
-        let is_top = |f: &Path| is_drive_top(f) || home.is_some_and(|h| same(h, f));
+        let is_top = |f: &Path| is_drive_top(f) || home.is_some_and(|h| same_folder(h, f));
         let base = folder.ancestors().take_while(|f| !is_top(f)).last().unwrap_or(folder);
         let g = groups
             .entry(format!("at {}", key(&base.to_string_lossy())))
