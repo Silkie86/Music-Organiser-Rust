@@ -37,7 +37,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params_from_iter};
 use sha2::{Digest, Sha256};
 
-use crate::db::is_damage;
+use crate::db::{is_damage, is_failed_read};
 use crate::list_copy::{stamp_of, with_ending};
 use crate::songs_backup::{self, PutBack, Seen};
 use crate::{Library, LibraryError};
@@ -232,7 +232,8 @@ pub enum State {
     /// damaged, it isn't the app's, or the app may not read it. It's left as it is, and a card says so (review SG-9).
     Unusable { why: String },
     /// `songs.db`, though it couldn't be looked at as the app started (`why`): `library.db` has gone (it's put away
-    /// once `songs.db` has worked for a week), so `songs.db` is all there is, and each page says what it finds.
+    /// once `songs.db` has worked for a week), so `songs.db` is all there is, or the disk couldn't read `songs.db` just
+    /// then and its backup copy says it's the app's own. Each page says what it finds.
     Only { why: String },
     /// `songs.db`, made just now, empty, as there was no library at all: a new PC, or one that never had the C# app
     /// ([`start_new`]). The app's own from the start; `folders` is how many project folders it was given.
@@ -276,7 +277,7 @@ impl AtStart {
                 format!("Reading library.db: songs.db can't be used ({why}), so it's left as it is")
             }
             State::Only { why } => {
-                format!("Reading songs.db, though it couldn't be looked at just now ({why}): there's no library.db")
+                format!("Reading songs.db, though it couldn't be looked at just now ({why})")
             }
             State::New { folders } => format!(
                 "There was no song library yet, so a new, empty songs.db was made, the app's own, with {folders} of \
@@ -340,6 +341,9 @@ const WAIT: Duration = Duration::from_millis(250);
 /// How long the start waits for another program (another copy of the app, the last run still closing) to let go of
 /// `songs.db` before reading `library.db` this time: it holds up the window opening, only while `songs.db` is held.
 const START_WAIT: Duration = Duration::from_secs(1);
+/// How long after a `songs.db` was found damaged as the app started it's looked at once more before anything is done
+/// about it.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// Which library the app opens at this start, in its data folder `dir`: `songs.db` once it's been made and checked
 /// and `library.db` hasn't changed since (it becomes the app's own library then), else `library.db` as before. Looks
@@ -347,6 +351,11 @@ const START_WAIT: Duration = Duration::from_secs(1);
 /// build's version: a `songs.db` that couldn't be made twice from this `library.db` by this build waits a while
 /// ([`note_failed`]).
 pub fn at_start(dir: &Path, app: &str) -> AtStart {
+    start_with(dir, app, &mut |songs| look_closely(songs, START_WAIT))
+}
+
+/// [`at_start`], with `look_at` looking at `songs.db`.
+fn start_with(dir: &Path, app: &str, look_at: &mut dyn FnMut(&Path) -> Result<Found, Unread>) -> AtStart {
     let songs = dir.join(FILE_NAME);
     let old = dir.join(OLD_FILE_NAME);
     let old_one = |state| AtStart { library: old.clone(), state };
@@ -373,12 +382,19 @@ pub fn at_start(dir: &Path, app: &str) -> AtStart {
             ),
         }),
     };
-    let found = look_closely(&songs, START_WAIT);
+    let mut found = look_at(&songs);
+    // Once isn't enough to put an older copy in its place: a drive slow to wake, or a loose cable, reads it a moment
+    // later.
+    if matches!(&found, Err(u) if u.damaged || u.no_answer) {
+        std::thread::sleep(LOOK_AGAIN_AFTER);
+        found = look_at(&songs);
+    }
     // Damaged or gone, with a backup copy: put back from that before anything reads it.
     let seen = match &found {
         Ok(Found::Nothing) => Seen::Nothing,
         Ok(Found::Songs { own: Some(_), .. }) => Seen::Own,
-        Err(Unread { why, damaged: true, .. }) => Seen::Damaged(why),
+        Err(Unread { no_answer: true, .. }) => Seen::NoAnswer,
+        Err(Unread { why, damaged: true, passing: false, .. }) => Seen::Damaged(why),
         _ => Seen::Other,
     };
     if let Some(why) = songs_backup::wanted(&songs, seen) {
@@ -403,7 +419,14 @@ pub fn at_start(dir: &Path, app: &str) -> AtStart {
             why: format!("songs.db was made by a newer version of the app (layout {version}), so it's left as it is"),
         }),
         // library.db put away (or never there): songs.db is all there is to open.
-        Err(Unread { why, .. }) if !old.exists() => AtStart { library: songs, state: State::Only { why } },
+        Err(Unread { why, .. }) if !old.exists() => {
+            AtStart { library: songs, state: State::Only { why: format!("{why}; there's no library.db") } }
+        }
+        // The disk couldn't read it, and it has a backup copy, as only the app's own has: library.db is from before all
+        // you gave your songs since. The Songs page tries it again.
+        Err(Unread { why, no_answer: true, .. }) if songs_backup::backup_of(&songs).is_file() => {
+            AtStart { library: songs, state: State::Only { why } }
+        }
         Err(Unread { why, passing: true, .. }) => old_one(State::Unread { why }),
         Err(Unread { why, passing: false, .. }) => old_one(State::Unusable { why }),
     }
@@ -603,6 +626,9 @@ struct Unread {
     passing: bool,
     /// The file itself is what's wrong: damaged, cut short, or without what the app's own always has.
     damaged: bool,
+    /// The disk couldn't read it ([`is_failed_read`]): the drive may not have answered just then, or the file is on a
+    /// bad part of it. It counts as passing, and not as damaged.
+    no_answer: bool,
 }
 
 pub(crate) fn look(songs: &Path) -> Result<Found, String> {
@@ -643,17 +669,24 @@ fn look_closely(songs: &Path, wait: Duration) -> Result<Found, Unread> {
         Ok(Ok(Found::Songs { made_from, own }))
     })();
     match found {
-        Ok(found) => found.map_err(|why| Unread { damaged: why == NOT_OURS, why, passing: false }),
+        Ok(found) => found.map_err(|why| Unread { damaged: why == NOT_OURS, why, passing: false, no_answer: false }),
         // Busy or locked passes, and so does a file another program holds without sharing it: on Windows that comes
-        // as "unable to open" or an I/O error once SQLite's own tries are up (review SG-9). Anything else is the same
-        // at every start: what the file holds, the app's rights to it, a folder in its place.
-        Err(e) => Err(Unread {
-            passing: matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
-                || held_unshared(songs),
-            // A table it always has that isn't there comes as SQLite's plain error.
-            damaged: is_damage(&e) || e.sqlite_error_code() == Some(ErrorCode::Unknown),
-            why: e.to_string(),
-        }),
+        // as "unable to open" or an I/O error once SQLite's own tries are up (review SG-9). A read the disk couldn't do
+        // may pass too. Anything else is the same at every start: what the file holds, the app's rights to it, a folder
+        // in its place.
+        Err(e) => {
+            let held = matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+                || held_unshared(songs);
+            // A folder in its place reads the same way on Linux, at every start.
+            let failed_read = is_failed_read(&e) && !songs.is_dir();
+            Err(Unread {
+                passing: held || failed_read,
+                // A table it always has that isn't there comes as SQLite's plain error.
+                damaged: !failed_read && (is_damage(&e) || e.sqlite_error_code() == Some(ErrorCode::Unknown)),
+                no_answer: failed_read && !held,
+                why: e.to_string(),
+            })
+        }
     }
 }
 
@@ -1054,6 +1087,46 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// The review of the 22 Dec fixes: one read that failed as the app started put an older copy in a good library's
+    /// place, and what you'd given your songs since was gone from the list.
+    #[test]
+    fn a_read_that_failed_as_the_app_started_never_puts_the_copy_back() {
+        let dir = std::env::temp_dir().join(format!("mo-library-no-answer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let songs = start_new(&dir, &[]).unwrap().library;
+        assert!(matches!(songs_backup::back_up(&songs), Some(songs_backup::BackedUp::Made { .. })));
+        let copy = fs::read(songs_backup::backup_of(&songs)).unwrap();
+        fs::write(dir.join(OLD_FILE_NAME), b"from long before").unwrap();
+        let wrong = |no_answer: bool| {
+            Err(Unread { why: "it didn't read".to_owned(), passing: no_answer, damaged: !no_answer, no_answer })
+        };
+        // The drive answers a moment later; so may one that gave the wrong bytes.
+        for no_answer in [true, false] {
+            let mut looks = 0;
+            let start = start_with(&dir, "test", &mut |songs| {
+                looks += 1;
+                if looks == 1 { wrong(no_answer) } else { look_closely(songs, START_WAIT) }
+            });
+            assert_eq!((start.state, looks), (State::Own, 2));
+        }
+        // It doesn't: the app's own is still the one opened, for the Songs page to try again, and nothing is swapped.
+        let silent = || start_with(&dir, "test", &mut |_| wrong(true));
+        let start = silent();
+        assert!(start.library == songs && matches!(start.state, State::Only { .. }), "{start:?}");
+        // Nor when the page couldn't read it either and asked for it to be mended, while SQLite finds it whole.
+        assert!(songs_backup::ask_to_mend(&songs, "disk I/O error").is_some());
+        assert!(matches!(silent().state, State::Only { .. }));
+        assert!(!dir.join(songs_backup::MEND_NOTE).exists());
+        assert!(songs_backup::damaged_ones(&songs).iter().all(|p| !p.exists()));
+        // With the note, and SQLite finding it damaged as well, it's put back.
+        assert!(songs_backup::ask_to_mend(&songs, "disk I/O error").is_some());
+        fs::write(&songs, vec![b'x'; 9000]).unwrap();
+        assert!(matches!(silent().state, State::PutBack { .. }));
+        assert_eq!(fs::read(songs_backup::backup_of(&songs)).unwrap(), copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// The whole-app review of 19 Dec, BG-5: an empty songs.db left here isn't a song library at the next start.
     #[test]
