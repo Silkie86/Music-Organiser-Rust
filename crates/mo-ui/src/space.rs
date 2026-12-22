@@ -1211,6 +1211,9 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
         let card_ref = &card;
         let ran = catch_crash(AssertUnwindSafe(|| {
             let card = card_ref;
+            // How far the library is with reading the Bitwig saves again, before it's asked who uses a copy: were they
+            // read again between the two, its answer would be from before that and the copies would go on it (ZC#0).
+            let reread = mo_library::song_writes::bitwig_reread(&library);
             // Your say on which saves are one song, and the saves in other folders that use a copy: from the library,
             // here off the window's thread. Unread, nothing goes.
             let lib = open_library(&library);
@@ -1235,7 +1238,6 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                     job.elsewhere = using.as_ref().map(|rows| space_bitwig::rows_for(job, rows)).map_err(Clone::clone);
                 }
             }
-            let reread = mo_library::song_writes::bitwig_reread(&library);
             for job in &mut jobs {
                 job.reread = reread;
                 // The song's older fixed projects still as Fix wrote them: left behind with it (FS-3).

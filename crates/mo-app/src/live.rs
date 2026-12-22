@@ -138,7 +138,7 @@ enum Mend {
     /// The saves still to be read again (by id, unchanged or not); those that couldn't be read this time (in a folder
     /// that couldn't be read, a drive that's away, not on the list or not found by the walk): noted as owed, and only
     /// they are read again at the next start (review finding G-1; for the Bitwig saves, the whole-app review of 19 Nov:
-    /// one not read again can't say which multisample copies it uses); and those read again: one of them the library
+    /// one not read again can't say which projects' samples it uses); and those read again: one of them the library
     /// then won't take is owed too, not every save read again at the next start.
     Reading { ids: HashSet<i64>, owed: HashSet<i64>, read: HashSet<i64> },
     /// Nothing (more) to do this time.
@@ -2754,7 +2754,7 @@ mod tests {
             Live::load(&lib, 6, LiveDetails::default()).unwrap().with_writes(songs.clone())
         };
         // Nothing changed, but the FL Studio save the app kept is read again, and so is every Bitwig save once (to
-        // find the multisamples it uses from outside its folder, review FS-5); that's not on the card.
+        // find the samples it uses from outside its folder, reviews FS-5 and ZC#0); that's not on the card.
         let mut live = open();
         assert_eq!(live.saves.len(), 3);
         let caught = live.catch_up();

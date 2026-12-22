@@ -194,6 +194,85 @@ fn single_sample_copies_are_found_through_the_sounds_library() {
     assert!(found.projects.is_empty());
 }
 
+/// ZC#0 of the whole-app review of Dec 2026: another song that plays this project's copy of a sample keeps it, though it
+/// has a file of its own by the same name; and until every Bitwig save was read again to see which do, single samples
+/// stay as multisamples do.
+#[test]
+fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
+    use mo_app::space_bitwig::{ToFree, free, rows_for};
+    use mo_library::song_writes::BitwigReread;
+    let dir = fixtures("mo-app-space-bitwig-sample-elsewhere");
+    let projects = dir.join("K/Bitwig Studio/Projects");
+    let kick = [5u8; 3000];
+    write(&dir, "F/Samples/Kick-01.wav", &kick);
+    write(&projects, "Song/samples/Kick-01.wav", &kick);
+    write(&projects, "Song/Song.bwproject", b"project");
+    let copy = projects.join("Song/samples/Kick-01.wav");
+    // The other song, with samples/Kick-01.wav of its own, plays Song's by its full path.
+    let mut doc = bitwig::decode(bitwig_fixtures::bitwig_collected_bytes(true)).unwrap();
+    let mut reference = Object::new(0x2a);
+    reference.fields.push(Field { id: 0x3b, value: Value::Str(Text::new(&copy.to_string_lossy())) });
+    let reference = doc.add(reference);
+    let mut sample = Object::new(0x4a6);
+    sample.fields.push(Field { id: 0x512, value: Value::Str(Text::new("Kick-01.wav")) });
+    sample.fields.push(Field { id: 0xd3a, value: Value::Str(Text::new("")) });
+    sample.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
+    let sample = doc.add(sample);
+    let root = doc.root.unwrap();
+    doc.obj_mut(root).fields.push(Field { id: 0x7f11, value: Value::Obj(Slot::Obj(sample)) });
+    let other = projects.join("Other/Other.bwproject");
+    write(&projects, "Other/Other.bwproject", &bitwig::encode(&doc, None).unwrap());
+    let rows: Vec<(String, String)> = bitwig::read(&other)
+        .unwrap()
+        .samples
+        .into_iter()
+        .map(|sample| (sample, other.to_string_lossy().into_owned()))
+        .collect();
+
+    let pack = dir.join("F/Samples/Kick-01.wav");
+    let named = |name: &str| -> Vec<String> {
+        if name.eq_ignore_ascii_case("Kick-01.wav") { vec![pack.to_string_lossy().into_owned()] } else { Vec::new() }
+    };
+    let stop = AtomicBool::new(false);
+    let found =
+        look(std::slice::from_ref(&projects), &[], &[], &mut None, None, Some(&named), &stop, |_, _| {}).unwrap();
+    let song = found.projects.iter().find(|p| p.copies.iter().any(|c| Path::new(&c.in_project) == copy)).unwrap();
+    write(&projects, "Song/Song (fixed).bwproject", b"fixed");
+    let mut job = ToFree {
+        project: song.clone(),
+        checked: vec![(projects.join("Song/Song.bwproject"), projects.join("Song/Song (fixed).bwproject"))],
+        libraries: Vec::new(),
+        choices: mo_library::songs::SongChoices::default(),
+        elsewhere: Ok(Vec::new()),
+        reread: BitwigReread::Done,
+        older_fixed: Vec::new(),
+    };
+    let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
+    // Not all read again yet: nothing goes, and it says why.
+    for (reread, why) in [
+        (BitwigReread::Waiting, "still reading your Bitwig saves again"),
+        (BitwigReread::Owed(1), "1 Bitwig save couldn't be read again"),
+        (BitwigReread::NotOwn, "doesn't keep its own song library yet"),
+        (BitwigReread::Unknown, "couldn't be read just now"),
+    ] {
+        job.reread = reread;
+        let done = free(&job, &bin, &stop);
+        assert!(done.removed.is_empty() && !done.problems.is_empty(), "{reread:?}");
+        assert!(done.problems.iter().all(|p| p.why.contains(why)), "{reread:?}: {:?}", done.problems);
+    }
+    // Read again: the library knows who plays it.
+    job.reread = BitwigReread::Done;
+    job.elsewhere = Ok(rows_for(&job, &rows));
+    let done = free(&job, &bin, &stop);
+    assert!(done.removed.is_empty(), "{:?}", done.problems);
+    assert!(
+        done.problems.iter().any(|p| p.why.contains("Other.bwproject uses Kick-01.wav too")),
+        "{:?}",
+        done.problems
+    );
+    assert_eq!(fs::read(&copy).unwrap(), kick);
+}
+
 #[test]
 fn a_stop_stops_it_and_the_next_look_starts_again() {
     let dir = fixtures("mo-app-space-bitwig-stop");
@@ -427,8 +506,7 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     let behind: Vec<String> = left_behind(&jobs[0]).iter().map(|p| name(p)).collect();
     assert_eq!(behind, ["Song v2.bwproject", "Song v1.bwproject", "Song v2-1.bwproject"]);
     let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
-    // Until the library has read every Bitwig save again for multisamples outside their folders, a multisample copy
-    // stays (FS-5).
+    // Until the library has read every Bitwig save again for the samples outside their folders, a copy stays (FS-5).
     let mut not_read = jobs[0].clone();
     not_read.reread = mo_library::song_writes::BitwigReread::Waiting;
     let done = free(&not_read, &bin, &stop);

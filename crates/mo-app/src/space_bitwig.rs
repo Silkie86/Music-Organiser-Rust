@@ -504,10 +504,12 @@ pub struct ToFree {
     /// (`mo_library::Library::saves_using`): one in another folder keeps the copy. Err (and why) when the library
     /// couldn't be read: every copy stays then. Nothing goes until it's been read.
     pub elsewhere: Result<Vec<(String, String)>, String>,
-    /// How far the library is with reading every Bitwig save again for the multisamples it finds outside its folder by
-    /// their full path (`mo_library::song_writes::bitwig_reread`): until it's done, [`ToFree::elsewhere`] can't name a
-    /// save in another folder that uses a multisample copy, so every multisample copy stays (the whole-app review of
-    /// 19 Nov, FS-5). Read with it, off the window's thread.
+    /// How far the library is with reading every Bitwig save again for the samples and multisamples it finds outside its
+    /// folder by their full path (`mo_library::song_writes::bitwig_reread`): until it's done, [`ToFree::elsewhere`]
+    /// can't name every save in another folder that uses a copy, so every copy stays (the whole-app reviews of 19 Nov,
+    /// FS-5, and Dec 2026, ZC#0: it only kept the multisamples). Read just before it, off the window's thread: read
+    /// after it, the saves could have been read again in between, and what [`ToFree::elsewhere`] says would be from
+    /// before that.
     pub reread: BitwigReread,
     /// Each checked save's older fixed projects beside it that are still as Fix wrote them, with when each last
     /// changed: they're left behind with the song's older saves ([`older_fixed`]). Read with it, off the window's
@@ -694,38 +696,40 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
             return done;
         }
     };
-    // Without the drive letter: the library keeps a save under the letter its drive had when it was read.
-    let folder = without_drive(key(&job.project.folder.to_string_lossy()));
-    let inside = |save: &str| {
-        let k = without_drive(key(save));
-        k.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
-    };
     // The same words for every copy, so the card can give them when nothing went (FS-15).
     let not_yet = match job.reread {
         BitwigReread::Done => None,
         BitwigReread::Waiting => Some(
-            "The app is still reading your Bitwig saves again to see which use a multisample copy from another \
-             folder, so the multisample copies stay. Try again once that's done (the Songs page's look through \
-             your folders)."
+            "The app is still reading your Bitwig saves again to see which use a sample or multisample from another \
+             folder, so the copies stay. Try again once that's done (the Songs page's look through your folders)."
                 .to_owned(),
         ),
         BitwigReread::Owed(n) => Some(format!(
             "{} couldn't be read again (outside your project folders now, or on a drive that's away), so whether \
-             {} a multisample copy from another folder isn't known and the multisample copies stay. {} tried \
-             again at each start.",
+             {} a sample or multisample from another folder isn't known and the copies stay. {} tried again at each \
+             start.",
             plural(n, "Bitwig save"),
             if n == 1 { "it uses" } else { "they use" },
             if n == 1 { "It's" } else { "They're" }
         )),
         BitwigReread::NotOwn => Some(
-            "The app doesn't keep its own song library yet, so which saves in other folders use a multisample copy \
-             can't be told, and the multisample copies stay."
+            "The app doesn't keep its own song library yet, so which saves in other folders use a copy can't be told, \
+             and the copies stay."
                 .to_owned(),
         ),
-        BitwigReread::Unknown => Some(
-            "The song library couldn't be read just now, so the multisample copies stay. Try again in a moment."
-                .to_owned(),
-        ),
+        BitwigReread::Unknown => {
+            Some("The song library couldn't be read just now, so the copies stay. Try again in a moment.".to_owned())
+        }
+    };
+    if let Some(why) = not_yet {
+        done.problems.extend(everyone(&why));
+        return done;
+    }
+    // Without the drive letter: the library keeps a save under the letter its drive had when it was read.
+    let folder = without_drive(key(&job.project.folder.to_string_lossy()));
+    let inside = |save: &str| {
+        let k = without_drive(key(save));
+        k.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
     };
     // Worked out once for the project, not for each copy (FS-10): the copies a save the library knows still uses,
     // with that save. A save in another folder that names a copy by its full path (saved without copying its samples)
@@ -748,13 +752,6 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
     }
     let used_elsewhere = |copy: &Path| -> Option<String> {
         let name = paths::file_name(&copy.to_string_lossy()).to_owned();
-        let multisample = copy
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(relink::COPY_FOLDERS[0]));
-        if multisample && let Some(why) = &not_yet {
-            return Some(why.clone());
-        }
         kept_by.get(&without_drive(key(&copy.to_string_lossy()))).map(|(save, there)| {
             if *there {
                 format!("{save} uses {name} too, so it stays.")
@@ -2081,7 +2078,7 @@ mod tests {
                 .collect(),
             ..Done::default()
         };
-        let one = "The song library couldn't be read just now, so the multisample copies stay. Try again in a moment.";
+        let one = "The song library couldn't be read just now, so the copies stay. Try again in a moment.";
         assert_eq!(freed_words(&stayed(&[one, one, one])), Err(format!("None went (3 stayed): {one}")));
         assert_eq!(freed_words(&stayed(&[one])), Err(format!("None went: {one}")));
         let mixed = freed_words(&stayed(&[one, "K:/Other.bwproject uses 1.multisample too, so it stays."]));

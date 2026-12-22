@@ -7,10 +7,9 @@ use std::collections::HashSet;
 
 use super::format::{Document, ObjId, Slot, Value};
 use super::reader::{
-    CLS_BITWIG_DEVICE, CLS_CLIP, CLS_NOTE, CLS_TEMPO, CLS_VST2_PLUGIN, CLS_VST3_PLUGIN, F_DEVICE_CATEGORY,
-    F_DEVICE_NAME, F_DEVICE_PRESET, F_DURATION, F_FILE_PATH, F_GROUP_EFFECT_TRACKS, F_GROUP_TRACKS, F_MASTER_TRACK,
-    F_NOTES, F_PITCH, F_PROJECT_GROUP, F_START, F_TEMPO, F_VELOCITY, bitwig_kind, field_obj, is_instrument_category,
-    track_names,
+    CLS_BITWIG_DEVICE, CLS_CLIP, CLS_NOTE, CLS_TEMPO, CLS_VST2_PLUGIN, CLS_VST3_PLUGIN, F_DEVICE_NAME, F_DEVICE_PRESET,
+    F_DURATION, F_FILE_PATH, F_GROUP_EFFECT_TRACKS, F_GROUP_TRACKS, F_MASTER_TRACK, F_NOTES, F_PITCH, F_PROJECT_GROUP,
+    F_START, F_TEMPO, F_VELOCITY, field_obj, listed_kind, track_names,
 };
 use crate::PluginKind;
 use crate::arrangement::{
@@ -779,10 +778,10 @@ fn first_device(doc: &Document, track: ObjId) -> String {
             matches!(d.class, CLS_BITWIG_DEVICE | CLS_VST3_PLUGIN | CLS_VST2_PLUGIN) && !d.str(F_DEVICE_NAME).is_empty()
         })
         .collect();
-    let kind = |o: ObjId| bitwig_kind(doc.obj(o).str(F_DEVICE_NAME), doc.obj(o).str(F_DEVICE_CATEGORY));
+    let kind = |o: ObjId| listed_kind(doc.obj(o));
     let device = devices
         .iter()
-        .find(|&&d| kind(d) == PluginKind::Instrument || is_instrument_category(doc.obj(d).str(F_DEVICE_CATEGORY)))
+        .find(|&&d| kind(d) == PluginKind::Instrument)
         .or_else(|| devices.iter().find(|&&d| kind(d) != PluginKind::NoteEffect))
         .or(devices.first());
     let Some(&device) = device else { return String::new() };
