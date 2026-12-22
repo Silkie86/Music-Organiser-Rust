@@ -171,11 +171,27 @@ impl Record {
     }
 }
 
+/// About how long a file's line in the record is, never less: its hash, three numbers and what's between them, and its
+/// place.
+pub(crate) fn line_length(rel: &str) -> u64 {
+    136 + rel.len() as u64
+}
+
+/// The SHA-256 a file had when it was copied, and the time the copy had then: whether what's there now is still that
+/// copy, and whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Checked {
+    pub hash: [u8; 32],
+    pub copy_time: i128,
+}
+
 /// The record as plain facts: each file's size, time and place, and how much room they take, counting files that share
 /// their bytes once.
 #[derive(Default)]
 pub(crate) struct Lines {
     pub lines: Vec<(u64, i128, String)>,
+    /// Of each line, how its copy was when it was made.
+    pub checked: Vec<Checked>,
     /// The room they take when files with the same bytes share them, and when each takes its own.
     pub shared_bytes: u64,
     pub bytes: u64,
@@ -199,6 +215,7 @@ pub(crate) fn lines(backup: &Path) -> io::Result<Lines> {
         raw.clear();
         if reader.read_until(b'\n', &mut raw)? == 0 {
             out.lines.shrink_to_fit();
+            out.checked.shrink_to_fit();
             return Ok(out);
         }
         let line = String::from_utf8_lossy(&raw);
@@ -210,6 +227,7 @@ pub(crate) fn lines(backup: &Path) -> io::Result<Lines> {
             out.shared_bytes = out.shared_bytes.saturating_add(e.size);
         }
         e.path.shrink_to_fit();
+        out.checked.push(Checked { hash: e.hash, copy_time: e.copy_time });
         out.lines.push((e.size, e.time, e.path));
     }
 }

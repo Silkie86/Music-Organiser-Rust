@@ -217,6 +217,11 @@ impl Returned {
         if !self.back.lost.is_empty() {
             line.push_str(&format!(" · {} damaged on the backup", count_of(self.back.lost.len(), "sample")));
         }
+        match self.back.unsure.len() {
+            0 => {}
+            1 => line.push_str(" · 1 file isn't as it was backed up: check it"),
+            n => line.push_str(&format!(" · {} aren't as they were backed up: check them", count_of(n, "file"))),
+        }
         line
     }
 }
@@ -255,6 +260,10 @@ pub fn get_back(
             crate::log::info("Backup", &format!("{} ({})", done.line(), done.back.folder.display()));
             for lost in done.back.lost.iter().take(super::LOGGED) {
                 crate::log::warning("Backup", &format!("Damaged on the backup: {}", lost.display()));
+            }
+            for file in done.back.unsure.iter().take(super::LOGGED) {
+                let line = format!("Got back, but it isn't as the backup's list has it: {}", file.display());
+                crate::log::warning("Backup", &line);
             }
             Ok(done)
         }

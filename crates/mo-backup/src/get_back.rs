@@ -29,13 +29,14 @@ use crate::index::Index;
 use crate::older::Kept;
 use crate::pack::{SONGS, TakeOut, ZipList, extract, list_of};
 use crate::plan::{from_backup, place_on_backup};
-use crate::record::{self, nanos, time_of};
+use crate::record::{self, Checked, nanos, time_of};
 
 /// Where the backup has a file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum At {
-    /// A plain file.
-    Plain(PathBuf),
+    /// A plain file, and how it was when the app copied it there, for telling a damaged one (`None` in Older versions,
+    /// which the backup's record doesn't name).
+    Plain { file: PathBuf, checked: Option<Checked> },
     /// In a song's zip, at this place in it.
     Zip { zip: PathBuf, inside: String },
 }
@@ -44,7 +45,7 @@ impl At {
     /// The file to show in Explorer: the copy, or the zip it's in.
     pub fn file(&self) -> &Path {
         match self {
-            At::Plain(p) | At::Zip { zip: p, .. } => p,
+            At::Plain { file: p, .. } | At::Zip { zip: p, .. } => p,
         }
     }
 }
@@ -79,7 +80,7 @@ pub fn saves_of(
     older: &Kept,
 ) -> Vec<Saved> {
     let mut found: Vec<Saved> = Vec::new();
-    for (size, time, rel) in holdings.plain() {
+    for (n, (size, time, rel)) in holdings.plain().iter().enumerate() {
         // The cheap question first: a backup holds far more samples than saves.
         if !is_save(Path::new(rel)) {
             continue;
@@ -88,7 +89,8 @@ pub fn saves_of(
             && is_its(&was)
             && at.is_file()
         {
-            found.push(Saved { at: At::Plain(at), was, size: *size, time: *time, older: false });
+            let at = At::Plain { file: at, checked: holdings.checked(n) };
+            found.push(Saved { at, was, size: *size, time: *time, older: false });
         }
     }
     let mut from_zip = |list: &ZipList, older: bool| {
@@ -120,7 +122,7 @@ pub fn saves_of(
             // One kept twice in a run has a number after its name there.
             let its = was.into_iter().flat_map(|w| [Some(w.clone()), without_number(&w)]).flatten().find(|w| is_its(w));
             if let (Some(was), Some(time)) = (its, v.modified) {
-                let at = At::Plain(v.path.clone());
+                let at = At::Plain { file: v.path.clone(), checked: None };
                 plain_older.push(Saved { at, was, size: v.size, time: nanos(time), older: true });
             }
         }
@@ -180,8 +182,12 @@ pub fn find_files(backup: &Path, song: u64, files: &[PathBuf], holdings: &Holdin
             }
         }
     };
-    for (size, time, rel) in holdings.plain() {
-        look(rel, &|| record::place(backup, rel).filter(|p| p.is_file()).map(At::Plain), *size, *time);
+    for (n, (size, time, rel)) in holdings.plain().iter().enumerate() {
+        let at = || {
+            let file = record::place(backup, rel).filter(|p| p.is_file())?;
+            Some(At::Plain { file, checked: holdings.checked(n) })
+        };
+        look(rel, &at, *size, *time);
     }
     let own = holdings.zips().iter().filter(|z| z.song == Some(song));
     let others = holdings.zips().iter().filter(|z| z.song.is_some() && z.song != Some(song));
@@ -233,6 +239,9 @@ pub struct GotBack {
     pub bytes: u64,
     /// Files the backup named but couldn't give (where they were): damaged there, or gone from it since.
     pub lost: Vec<PathBuf>,
+    /// Files that came, but aren't as the backup's record has them (where they were): a newer copy that a run cut off
+    /// before its end didn't note, or one changed there by hand.
+    pub unsure: Vec<PathBuf>,
 }
 
 /// Why nothing was got back.
@@ -298,7 +307,7 @@ pub fn get_back(
     let half = HalfDone::start(wanted.to, &name, notes, &places)?;
     let mut meter = Done { done: 0, of: bytes.saturating_mul(2), tell };
     let mut zips: HashMap<PathBuf, ZipArchive<File>> = HashMap::new();
-    let mut got = GotBack { bytes, ..GotBack::default() };
+    let mut got = GotBack::default();
     let first = (&wanted.save.was, &wanted.save.at, wanted.save.size, wanted.save.time);
     let rest = wanted.files.iter().map(|(was, at, size, time)| (was, at, *size, *time));
     for (n, ((was, at, size, time), rel)) in std::iter::once(first).chain(rest).zip(&places).enumerate() {
@@ -311,7 +320,13 @@ pub fn get_back(
         }
         let from = meter.done;
         match copy_one(at, size, time, &to, &mut zips, &mut meter, stop) {
-            Ok(()) => got.samples += usize::from(n > 0),
+            Ok(came) => {
+                got.samples += usize::from(n > 0);
+                got.bytes = got.bytes.saturating_add(came.bytes);
+                if !came.sure {
+                    got.unsure.push(was.clone());
+                }
+            }
             Err(TakeOut::Failed(e)) => return Err(e.into()),
             Err(TakeOut::Damaged) if !drive.still_there() => return Err(CantGetBack::BackupGone),
             Err(TakeOut::Damaged) => {
@@ -320,7 +335,6 @@ pub fn get_back(
                     return Err(CantGetBack::SaveDamaged);
                 }
                 got.lost.push(was.clone());
-                got.bytes = got.bytes.saturating_sub(size);
             }
         }
         meter.reach(from.saturating_add(size.saturating_mul(2)));
@@ -350,7 +364,15 @@ impl Done<'_> {
     }
 }
 
-/// Copies one file from the backup to `to`, a new file, reads it back to check it, and gives it its own time.
+/// A file that came back: how big it is, and whether it's as the backup's record has it.
+struct Came {
+    bytes: u64,
+    sure: bool,
+}
+
+/// Copies one file from the backup to `to`, a new file, reads it back to check it, and gives it its own time. A plain
+/// copy whose bytes aren't those the app put there is damaged (a drive that's failing is just when this is used), as one
+/// in a zip that fails its check is.
 fn copy_one(
     at: &At,
     size: u64,
@@ -359,7 +381,9 @@ fn copy_one(
     zips: &mut HashMap<PathBuf, ZipArchive<File>>,
     meter: &mut Done<'_>,
     stop: &AtomicBool,
-) -> Result<(), TakeOut> {
+) -> Result<Came, TakeOut> {
+    let mut came = Came { bytes: size, sure: true };
+    let mut when = time_of(time);
     match at {
         At::Zip { zip, inside } => {
             if !zips.contains_key(zip) {
@@ -369,9 +393,11 @@ fn copy_one(
             let archive = zips.get_mut(zip).ok_or(TakeOut::Damaged)?;
             extract(archive, inside, size, to, &mut |n| meter.add(n), stop)?;
         }
-        At::Plain(from) => {
+        At::Plain { file, checked } => {
             // Reading it is where the backup lets you down; writing it is where your drive does.
-            let mut src = File::open(from).map_err(|_| TakeOut::Damaged)?;
+            let mut src = File::open(file).map_err(|_| TakeOut::Damaged)?;
+            let own_time = src.metadata().and_then(|m| m.modified()).map_err(|_| TakeOut::Damaged)?;
+            came.bytes = 0;
             let mut out = File::create_new(to)?;
             let mut hash = Sha256::new();
             let mut buf = vec![0u8; buffer_for(size)];
@@ -381,15 +407,25 @@ fn copy_one(
                     Ok(Some(n)) => {
                         hash.update(&buf[..n]);
                         out.write_all(&buf[..n])?;
+                        came.bytes = came.bytes.saturating_add(n as u64);
                         meter.add(n as u64);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e.into()),
                     Err(_) => return Err(TakeOut::Damaged),
                 }
             }
+            let wrote: [u8; 32] = hash.finalize().into();
+            came.sure = came.bytes == size && checked.is_none_or(|c| c.hash == wrote);
+            if !came.sure {
+                // Still the copy the app made, by its time: its bytes went bad, or it was cut short. One written since
+                // is another matter: it's given back as it is, and named.
+                if checked.is_none_or(|c| c.copy_time == nanos(own_time)) {
+                    return Err(TakeOut::Damaged);
+                }
+                when = own_time;
+            }
             out.sync_all()?;
             drop(out);
-            let wrote: [u8; 32] = hash.finalize().into();
             let cell = std::cell::RefCell::new(meter);
             let (there, _) = hash_from_drive(to, &|n| cell.borrow_mut().add(n), stop)?;
             if there != wrote {
@@ -399,8 +435,8 @@ fn copy_one(
         }
     }
     // Only a help: a drive that won't take the time still has the file.
-    let _ = keep_time(to, time_of(time));
-    Ok(())
+    let _ = keep_time(to, when);
+    Ok(came)
 }
 
 /// Where everything goes in the new folder: the save first, then each file, in order. Only plain names, each once

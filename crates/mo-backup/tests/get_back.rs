@@ -329,3 +329,44 @@ fn what_a_cut_off_one_left_is_cleared_at_the_next_start() {
         assert_eq!(is_notes(name), is, "{name}");
     }
 }
+
+/// A plain copy that went bad on the backup (a drive that's failing is just when this is used) isn't given back as good:
+/// the backup's record knows what its bytes were. A newer copy the record doesn't know of is given back, and named.
+#[test]
+fn a_plain_copy_that_went_bad_is_told() {
+    let f = fixture("backup-get-back-rot");
+    let stop = AtomicBool::new(false);
+    let (save, kick, hat) = (f.song.join("Song.flp"), f.song.join("Kick.wav"), f.song.join("Hat.wav"));
+    write(&save, b"FLhd 1", 5000);
+    write(&kick, b"kick kick", 5000);
+    write(&hat, b"hat", 5000);
+    run(&files(&f.root.join("music"), &stop).unwrap(), &f.backup, &Options::new("2026-12-20 10.00"), &stop).unwrap();
+    let place = |p: &Path| mo_backup::plan::place_on_backup(&f.backup, p).unwrap();
+    // Changed as a bad drive does it: the time stays.
+    let spoil = |p: &Path, bytes: &[u8]| {
+        let time = fs::metadata(place(p)).unwrap().modified().unwrap();
+        fs::write(place(p), bytes).unwrap();
+        fs::File::options().write(true).open(place(p)).unwrap().set_modified(time).unwrap();
+    };
+    let found = saves(&f.backup, &f.song);
+    let samples = [kick.clone(), hat.clone()];
+    // One letter of the sample, then only half of it there.
+    for bad in [&b"kick kicK"[..], b"kick"] {
+        spoil(&kick, bad);
+        let got = back(&f.backup, &found[0], &samples, &f.to, &f.notes).unwrap();
+        assert_eq!((got.samples, got.bytes, &got.lost), (1, 9, &vec![kick.clone()]));
+        assert_eq!(tree(&got.folder), ["Hat.wav", "Song.flp"]);
+    }
+    // Written since, by a run that was cut off before it noted it.
+    write(&place(&kick), b"a new kick", 10);
+    let got = back(&f.backup, &found[0], &samples, &f.to, &f.notes).unwrap();
+    assert_eq!((got.samples, got.bytes, got.lost.len(), &got.unsure), (2, 19, 0, &vec![kick]));
+    assert_eq!(fs::read(got.folder.join("Kick.wav")).unwrap(), b"a new kick");
+    let apart = fs::metadata(got.folder.join("Kick.wav")).unwrap().modified().unwrap().elapsed().unwrap();
+    assert!(apart < Duration::from_secs(100), "with its own time");
+    // The save itself: another has to be picked, and nothing's left of this one.
+    let before = fs::read_dir(&f.to).unwrap().count();
+    spoil(&save, b"FLhd 2");
+    assert!(matches!(back(&f.backup, &found[0], &samples, &f.to, &f.notes), Err(CantGetBack::SaveDamaged)));
+    assert_eq!(fs::read_dir(&f.to).unwrap().count(), before);
+}

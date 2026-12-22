@@ -110,6 +110,11 @@ impl Holdings {
         &self.record.1.lines
     }
 
+    /// How the copy of the `n`th of those files was when it was made.
+    pub(crate) fn checked(&self, n: usize) -> Option<record::Checked> {
+        self.record.1.checked.get(n).copied()
+    }
+
     /// Every song zip on the backup.
     pub fn zips(&self) -> &[ZipList] {
         &self.zips
