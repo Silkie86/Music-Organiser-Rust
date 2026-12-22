@@ -176,9 +176,9 @@ fn noted(s: &Sifted) -> Vec<(Option<&str>, i64, usize)> {
     s.notes[0].1.iter().map(|d| (d.drive.as_deref(), d.from, d.gone)).collect()
 }
 
-/// One start of the app: on which day, the drive E:\ is, and the numbers of the sounds on it (new ones are added by the
-/// scan). Then how many sounds it forgets, and how many it leaves for what, and whether that's told.
-type Start<'a> = (i64, Option<&'a str>, &'a [std::ops::RangeInclusive<i64>], usize, &'a [(usize, LeftFor, bool)]);
+/// One start of the app: on which day, the drive E:\ is, and the numbers of the sounds on it, from and to (new ones are
+/// added by the scan). Then how many sounds it forgets, and how many it leaves for what, and whether that's told.
+type Start<'a> = (i64, Option<&'a str>, &'a [(i64, i64)], usize, &'a [(usize, LeftFor, bool)]);
 
 /// What becomes of the sounds of a sample folder over the days ([`sift_gone`]): his hearts, tags, own types and plays
 /// go with a sound that's forgotten.
@@ -189,53 +189,53 @@ fn sounds_are_forgotten_only_when_theyre_really_gone() {
     let table: &[(&str, &[Start<'_>])] = &[
         (
             "a pack really deleted, up to half the folder: at once",
-            &[(0, a, &[1..=1000], 0, &[]), (1, a, &[1..=500], 500, &[]), (2, a, &[1..=500], 0, &[])],
+            &[(0, a, &[(1, 1000)], 0, &[]), (1, a, &[(1, 500)], 500, &[]), (2, a, &[(1, 500)], 0, &[])],
         ),
-        ("a small folder emptied: at once", &[(0, a, &[1..=100], 0, &[]), (1, a, &[], 100, &[])]),
+        ("a small folder emptied: at once", &[(0, a, &[(1, 100)], 0, &[]), (1, a, &[], 100, &[])]),
         (
             "most of it really deleted: after a week, told once",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, a, &[1..=10], 0, &[(990, AWeek, true)]),
-                (7, a, &[1..=10], 0, &[(990, AWeek, false)]),
-                (8, a, &[1..=10], 990, &[]),
-                (9, a, &[1..=5], 5, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, a, &[(1, 10)], 0, &[(990, AWeek, true)]),
+                (7, a, &[(1, 10)], 0, &[(990, AWeek, false)]),
+                (8, a, &[(1, 10)], 990, &[]),
+                (9, a, &[(1, 5)], 5, &[]),
             ],
         ),
         (
             "moved to a folder that isn't on the list, and new sounds copied in the next day",
             &[
-                (0, a, &[1..=1000], 0, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
                 (1, a, &[], 0, &[(1000, AWeek, true)]),
-                (2, a, &[1001..=2500], 0, &[(1000, AWeek, false)]),
-                (7, a, &[1001..=2500], 0, &[(1000, AWeek, false)]),
-                (8, a, &[1001..=2500], 1000, &[]),
+                (2, a, &[(1001, 2500)], 0, &[(1000, AWeek, false)]),
+                (7, a, &[(1001, 2500)], 0, &[(1000, AWeek, false)]),
+                (8, a, &[(1001, 2500)], 1000, &[]),
             ],
         ),
         (
             "moved, and half of it put back",
             &[
-                (0, a, &[1..=1000], 0, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
                 (1, a, &[], 0, &[(1000, AWeek, true)]),
-                (2, a, &[1..=600], 0, &[(400, AWeek, false)]),
-                (3, a, &[1..=600], 0, &[(400, AWeek, false)]),
-                (8, a, &[1..=600], 400, &[]),
+                (2, a, &[(1, 600)], 0, &[(400, AWeek, false)]),
+                (3, a, &[(1, 600)], 0, &[(400, AWeek, false)]),
+                (8, a, &[(1, 600)], 400, &[]),
             ],
         ),
         (
             "moved, and all of it put back: a pack deleted later goes at once",
             &[
-                (0, a, &[1..=1000], 0, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
                 (1, a, &[], 0, &[(1000, AWeek, true)]),
-                (2, a, &[1..=1000], 0, &[]),
-                (30, a, &[1..=800], 200, &[]),
+                (2, a, &[(1, 1000)], 0, &[]),
+                (30, a, &[(1, 800)], 200, &[]),
             ],
         ),
         (
             "more moved six days after the first: those have their week too, and it's told",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, a, &[1..=300], 0, &[(700, AWeek, true)]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, a, &[(1, 300)], 0, &[(700, AWeek, true)]),
                 (7, a, &[], 0, &[(1000, AWeek, true)]),
                 (13, a, &[], 0, &[(1000, AWeek, false)]),
                 (14, a, &[], 1000, &[]),
@@ -244,89 +244,89 @@ fn sounds_are_forgotten_only_when_theyre_really_gone() {
         (
             "a bigger disk copied from the old one, less a few: they go after a week, and what he deletes later at once",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, b, &[4..=1000], 0, &[(3, AWeek, true)]),
-                (5, b, &[4..=1100], 0, &[(3, AWeek, false)]),
-                (8, b, &[4..=1100], 3, &[]),
-                (9, b, &[4..=900, 1001..=1100], 100, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, b, &[(4, 1000)], 0, &[(3, AWeek, true)]),
+                (5, b, &[(4, 1100)], 0, &[(3, AWeek, false)]),
+                (8, b, &[(4, 1100)], 3, &[]),
+                (9, b, &[(4, 900), (1001, 1100)], 100, &[]),
             ],
         ),
         (
             "a bigger disk with all of it",
-            &[(0, a, &[1..=1000], 0, &[]), (1, b, &[1..=1000], 0, &[]), (2, b, &[1..=700], 300, &[])],
+            &[(0, a, &[(1, 1000)], 0, &[]), (1, b, &[(1, 1000)], 0, &[]), (2, b, &[(1, 700)], 300, &[])],
         ),
         (
             "two drives in turn: nothing is forgotten, however long one is away",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, b, &[1001..=3000], 0, &[(1000, OtherDrive, true)]),
-                (40, b, &[1001..=3000], 0, &[(1000, OtherDrive, false)]),
-                (41, a, &[1..=1000], 0, &[(2000, OtherDrive, false)]),
-                (90, a, &[1..=1000, 3001..=3010], 0, &[(2000, OtherDrive, false)]),
-                (91, b, &[1001..=3000], 0, &[(1000, OtherDrive, false), (10, OtherDrive, false)]),
-                (99, a, &[1..=1000, 3001..=3010], 0, &[(2000, OtherDrive, false)]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, true)]),
+                (40, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, false)]),
+                (41, a, &[(1, 1000)], 0, &[(2000, OtherDrive, false)]),
+                (90, a, &[(1, 1000), (3001, 3010)], 0, &[(2000, OtherDrive, false)]),
+                (91, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, false), (10, OtherDrive, false)]),
+                (99, a, &[(1, 1000), (3001, 3010)], 0, &[(2000, OtherDrive, false)]),
             ],
         ),
         (
             "two drives in turn, a pack deleted from one: it goes a week later, whichever was in meanwhile",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, b, &[1001..=3000], 0, &[(1000, OtherDrive, true)]),
-                (2, a, &[1..=950], 0, &[(50, AWeek, true), (2000, OtherDrive, false)]),
-                (3, b, &[1001..=3000], 0, &[(1000, OtherDrive, false)]),
-                (9, a, &[1..=950], 50, &[(2000, OtherDrive, false)]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, true)]),
+                (2, a, &[(1, 950)], 0, &[(50, AWeek, true), (2000, OtherDrive, false)]),
+                (3, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, false)]),
+                (9, a, &[(1, 950)], 50, &[(2000, OtherDrive, false)]),
             ],
         ),
         (
             "two drives in turn, and a sound moved onto the second, which keeps its number",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, b, &[1001..=3000], 0, &[(1000, OtherDrive, true)]),
-                (2, b, &[1001..=3000, 7..=7], 0, &[(999, OtherDrive, false)]),
-                (3, a, &[1..=6, 8..=1000], 0, &[(1, AWeek, true), (2000, OtherDrive, false)]),
-                (4, b, &[1001..=3000, 7..=7], 0, &[(999, OtherDrive, false)]),
-                (10, a, &[1..=6, 8..=1000], 0, &[(1, AWeek, true), (2000, OtherDrive, false)]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, b, &[(1001, 3000)], 0, &[(1000, OtherDrive, true)]),
+                (2, b, &[(1001, 3000), (7, 7)], 0, &[(999, OtherDrive, false)]),
+                (3, a, &[(1, 6), (8, 1000)], 0, &[(1, AWeek, true), (2000, OtherDrive, false)]),
+                (4, b, &[(1001, 3000), (7, 7)], 0, &[(999, OtherDrive, false)]),
+                (10, a, &[(1, 6), (8, 1000)], 0, &[(1, AWeek, true), (2000, OtherDrive, false)]),
             ],
         ),
         (
             "a backup in turn with the drive it was copied from, each with sounds of its own",
             &[
-                (0, a, &[1..=1000], 0, &[]),
-                (1, b, &[1..=1000], 0, &[]),
-                (2, b, &[1..=1050], 0, &[]),
-                (3, a, &[1..=1000], 0, &[(50, OtherDrive, true)]),
-                (60, a, &[1..=1000], 0, &[(50, OtherDrive, false)]),
-                (61, b, &[1..=1050], 0, &[]),
+                (0, a, &[(1, 1000)], 0, &[]),
+                (1, b, &[(1, 1000)], 0, &[]),
+                (2, b, &[(1, 1050)], 0, &[]),
+                (3, a, &[(1, 1000)], 0, &[(50, OtherDrive, true)]),
+                (60, a, &[(1, 1000)], 0, &[(50, OtherDrive, false)]),
+                (61, b, &[(1, 1050)], 0, &[]),
             ],
         ),
         (
             "a drive that can't be named, unplugged from the folder it's mounted in, and plugged back",
             &[
-                (0, None, &[1..=1000], 0, &[]),
+                (0, None, &[(1, 1000)], 0, &[]),
                 (1, None, &[], 0, &[(1000, Unsure, true)]),
                 (50, None, &[], 0, &[(1000, Unsure, false)]),
-                (51, None, &[1001..=1500], 0, &[(1000, Unsure, false)]),
-                (52, None, &[1..=1500], 0, &[]),
-                (53, None, &[1..=1300], 200, &[]),
+                (51, None, &[(1001, 1500)], 0, &[(1000, Unsure, false)]),
+                (52, None, &[(1, 1500)], 0, &[]),
+                (53, None, &[(1, 1300)], 200, &[]),
             ],
         ),
         (
             "one that can't be named, most of it gone for long, half of it back: the rest have a week from then",
             &[
-                (0, None, &[1..=1000], 0, &[]),
+                (0, None, &[(1, 1000)], 0, &[]),
                 (1, None, &[], 0, &[(1000, Unsure, true)]),
-                (50, None, &[1..=600], 0, &[(400, AWeek, true)]),
-                (56, None, &[1..=600], 0, &[(400, AWeek, false)]),
-                (57, None, &[1..=600], 400, &[]),
+                (50, None, &[(1, 600)], 0, &[(400, AWeek, true)]),
+                (56, None, &[(1, 600)], 0, &[(400, AWeek, false)]),
+                (57, None, &[(1, 600)], 400, &[]),
             ],
         ),
         (
             "a small stick replaced by a network folder, and back",
             &[
-                (0, a, &[1..=80], 0, &[]),
-                (1, None, &[81..=120], 0, &[(80, OtherDrive, true)]),
-                (2, a, &[1..=80], 0, &[(40, Unsure, true)]),
-                (30, None, &[81..=120], 0, &[(80, OtherDrive, false)]),
+                (0, a, &[(1, 80)], 0, &[]),
+                (1, None, &[(81, 120)], 0, &[(80, OtherDrive, true)]),
+                (2, a, &[(1, 80)], 0, &[(40, Unsure, true)]),
+                (30, None, &[(81, 120)], 0, &[(80, OtherDrive, false)]),
             ],
         ),
     ];
@@ -334,7 +334,7 @@ fn sounds_are_forgotten_only_when_theyre_really_gone() {
         let mut known: Vec<KnownSound> = Vec::new();
         let mut drives: Vec<OnDrive> = Vec::new();
         for (day, drive, there, forgot, left) in *starts {
-            let there: Vec<i64> = there.iter().cloned().flatten().collect();
+            let there: Vec<i64> = there.iter().flat_map(|&(from, to)| from..=to).collect();
             let s = sifted(&known, &there, *drive, &drives, 1_000 + day * GONE_FOR / 7);
             let got: Vec<_> = s.left.iter().map(|l| (l.sounds, l.why, l.news)).collect();
             assert_eq!((s.forget.len(), got.as_slice()), (*forgot, *left), "{story}, day {day}");

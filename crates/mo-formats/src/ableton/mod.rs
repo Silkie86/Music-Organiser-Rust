@@ -40,7 +40,8 @@ pub mod write;
 
 pub const DAW: &str = "Ableton Live";
 /// Goes up by one whenever the reader finds more (or different) things in the same files (rule 7). 2 leaves out where a
-/// sample first came from (`OriginalFileRef`): only the file that plays is one of the set's samples.
+/// sample first came from (`OriginalFileRef`): only the file that plays is one of the set's samples. The songs library
+/// doesn't go by this number: a set it read before keeps the extra sample until it's saved again.
 pub const VERSION: u32 = 2;
 pub const EXTENSIONS: [&str; 1] = ["als"];
 

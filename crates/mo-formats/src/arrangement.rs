@@ -511,6 +511,9 @@ pub(crate) fn from_song_start<'l>(lane: &'l PreviewLane, spb: f64, before: &mut 
     Cow::Owned(PreviewLane { name: lane.name.clone(), detail: lane.detail.clone(), clips, ..*lane })
 }
 
+/// What's left of a note that ended before the song's start: a tick at 960 a beat.
+const SHORTEST_NOTE: f64 = 1.0 / 960.0;
+
 /// A clip that starts before the song, from the song's start: its notes where they were (one before the start on the
 /// start), its audio cut at the start. Also how many notes were moved to the start. `spb` is the song's seconds a beat,
 /// for audio that doesn't say its own.
@@ -525,7 +528,9 @@ fn clip_from_song_start(clip: &PreviewClip, spb: f64) -> (PreviewClip, usize) {
             if start < 0.0 {
                 early += 1;
             }
-            PreviewNote { start: start.max(0.0), ..*n }
+            // It ends where it did, so it doesn't run into the next note on its key.
+            let length = if start < 0.0 && !n.step { (n.length + start).max(SHORTEST_NOTE) } else { n.length };
+            PreviewNote { start: start.max(0.0), length, ..*n }
         })
         .collect();
     let audio = clip

@@ -429,7 +429,10 @@ impl Keeper {
 
     fn look(&mut self) {
         // Not watched any more, though its drive may never have gone: begun again below, as one that's back.
-        for path in std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner)) {
+        // Taken first: held through the loop, this lock and the watcher's could each wait for the other (a watch begun
+        // again holds the watcher's).
+        let lost = std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner));
+        for path in lost {
             if let Some(k) = self.folders.iter_mut().find(|k| k.path == path) {
                 k.mark = None;
                 self.unwatch(&path);
@@ -706,7 +709,9 @@ impl Gather {
             let _ = watcher.unwatch(Path::new(path));
             // Refused, its drive may have gone again, or only not answered just then, which the keeper can't see (its
             // own hold on the folder lives through that): it's told.
-            if watcher.watch(Path::new(path), RecursiveMode::Recursive).is_err() {
+            let refused = watcher.watch(Path::new(path), RecursiveMode::Recursive).is_err();
+            drop(watcher);
+            if refused {
                 self.lost.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_owned());
             }
         }

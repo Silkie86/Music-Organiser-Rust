@@ -1572,6 +1572,10 @@ impl Live {
     /// The folders to look through just in case ([`Changes::again`]) aren't walked here: the caller looks through them
     /// on another thread ([`Live::look`]) and brings back what was found ([`Live::looked`]).
     pub fn update(&mut self, changes: &Changes) -> Updated {
+        if !(changes.files.is_empty() && changes.went.is_empty() && changes.overflowed.is_empty()) {
+            // Until it's all read, the library may lack what a save uses (a project folder just added takes minutes).
+            set_caught_up(Err(STILL_LOOKING.to_owned()));
+        }
         let done = self.take_in(changes, None);
         self.note_caught_up();
         done
@@ -1611,6 +1615,7 @@ impl Live {
         if looked.folders.len() < asked {
             looked.found.files.retain(|f| looked.folders.iter().any(|folder| scan::is_inside(&f.path, folder)));
         }
+        set_caught_up(Err(STILL_LOOKING.to_owned()));
         let done = self.take_in(&Changes::default(), Some(&looked));
         self.note_caught_up();
         done
@@ -1694,6 +1699,8 @@ impl Live {
         paths.retain(|p| {
             seen.insert(case::key(p)) && scan::is_project_file(p) && followed(p, &self.roots, self.export.as_deref())
         });
+        // Nor is one tried again whose folder was taken off meanwhile: Free the space waits for these.
+        self.retry.retain(|p, _| followed(p, &self.roots, self.export.as_deref()));
         let mut index: HashMap<String, usize> =
             self.saves.iter().enumerate().map(|(i, s)| (case::key(&s.path), i)).collect();
 
@@ -1798,12 +1805,14 @@ impl Live {
             }
             // Left out as when the list is loaded.
             if unchanged || (at.is_none() && self.pending.contains(path)) {
+                self.retry.remove(path.as_str());
                 return false;
             }
             if new_fixed(path, at) {
                 let key = case::key(path);
                 if fix_note.as_ref().is_some_and(|note| Self::still_as_fixed(path, note)) {
                     self.as_fixed.insert(key, path.clone());
+                    self.retry.remove(path.as_str());
                     return false;
                 }
                 self.as_fixed.remove(&key);
@@ -1831,6 +1840,7 @@ impl Live {
         let mut renamed = HashSet::new();
         for (path, at, detail) in read {
             let Some(mut detail) = detail else { continue };
+            let mut unopened = false;
             // Still being written, or locked: tried again in a moment, and a good save read before stays meanwhile.
             if detail.save.error.is_some() {
                 let tries = self.retry.entry(path.clone()).or_insert(TRIES);
@@ -1838,16 +1848,20 @@ impl Live {
                 if *tries > 0 && at.is_none() {
                     continue;
                 }
+                let opened = opens(&path);
+                unopened = opened.is_err();
                 if *tries == 0 {
                     self.retry.remove(&path);
                     let old = at.and_then(|i| self.saves.get(i));
                     // Not opened even now, so what it uses isn't known; one whose reader stopped on what's in it can't
-                    // say more another time.
+                    // say more another time. The library has all of one that's as it was, unless it calls it missing.
                     let same = old.is_some_and(|s| {
-                        s.error.is_none() && (s.mtime, s.size) == (detail.save.mtime, detail.save.size)
+                        s.error.is_none()
+                            && !s.file_missing
+                            && (s.mtime, s.size) == (detail.save.mtime, detail.save.size)
                     });
                     let key = case::key(&path);
-                    match opens(&path) {
+                    match opened {
                         Err(e) if !same => {
                             crate::log::warning("Songs", &format!("Couldn't read {path}: {e}"));
                             self.lacks.insert(key, Lacks::Unread);
@@ -1870,6 +1884,9 @@ impl Live {
                 self.retry.remove(&path);
                 self.lacks.remove(&case::key(&path));
             }
+            // One that couldn't be opened is on the list with its error for this run, and the library keeps what it had
+            // of it (or nothing): put there with this size and time, the next start would take it for read, and Free
+            // the space would never know what it uses.
             let moved = at.is_none().then(|| self.moved_from(&detail.save, &renamed)).flatten();
             match at.or(moved) {
                 Some(i) => {
@@ -1914,7 +1931,9 @@ impl Live {
                     if self.reread.remove(&old.id) {
                         self.reread_put.insert(old.id);
                     }
-                    self.to_put.insert(old.id);
+                    if !unopened {
+                        self.to_put.insert(old.id);
+                    }
                     self.to_mark.remove(&old.id);
                     self.saves[i] = detail.save.clone();
                 }
@@ -1924,7 +1943,9 @@ impl Live {
                     let taken_off = self.inherit(&mut detail.save);
                     add_hardware_tags(&mut detail.save, &taken_off);
                     index.insert(case::key(&detail.save.path), self.saves.len());
-                    self.to_put.insert(detail.save.id);
+                    if !unopened {
+                        self.to_put.insert(detail.save.id);
+                    }
                     self.saves.push(detail.save.clone());
                     if songs::made_for_tests(&detail.save.name) {
                         done.quiet += 1;
@@ -2770,6 +2791,17 @@ mod tests {
             }
         }
         assert!(live.retry.is_empty() && !live.saves[0].file_missing);
+        // Looked at again after one try, and as it was: it isn't waited for any more.
+        live.update(&changes);
+        assert_eq!(live.retry.len(), 1);
+        std::fs::remove_file(&night).unwrap();
+        std::fs::write(&night, tiny_flp()).unwrap();
+        let meta = std::fs::metadata(&night).unwrap();
+        live.saves[0].mtime = scan::mtime(&meta);
+        live.saves[0].size = i64::try_from(meta.len()).unwrap();
+        let again = live.retries().unwrap();
+        live.update(&again);
+        assert!(live.retry.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4129,9 +4161,12 @@ mod tests {
         while let Some(again) = live.retries().filter(|c| !c.files.is_empty()) {
             live.update(&again);
         }
-        live.keep().unwrap().unwrap();
+        let _ = live.keep();
         let why = live.library_has_all().unwrap_err();
         assert!(why.contains("doesn't have Night_1.flp"), "{why}");
+        // On the list with its error, and not in the library, so the next start finds it new and reads it.
+        assert!(live.saves.iter().any(|s| s.name == "Night_1" && s.error.is_some()));
+        assert!(open(&songs).saves.iter().all(|s| s.name != "Night_1"));
         // Let go of, it's read: the library has it.
         std::fs::remove_dir_all(&night).unwrap();
         std::fs::write(&night, tiny_flp()).unwrap();

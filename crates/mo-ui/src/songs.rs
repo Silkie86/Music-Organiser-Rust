@@ -615,7 +615,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 (changes != Changes::default()).then_some(changes)
             }
             Ok(Told::Looked(found)) => {
-                looked = Some(found);
+                looked = Some(*found);
                 None
             }
             Ok(Told::Give(given)) => {
@@ -923,7 +923,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
 enum Told {
     Changed(Changes),
     // What a look through some project folders just in case found ([`LookAgain`]).
-    Looked(Looked),
+    Looked(Box<Looked>),
     Give(Given),
     // "Not now" on the Dust off card, for the song with this key.
     PutOff(String),
@@ -976,7 +976,7 @@ impl LookAgain {
         self.looking_at_back = std::mem::take(&mut self.came_back);
         let tell = tell.clone();
         match background::spawn("Songs: look again", move || {
-            let _ = tell.send(Told::Looked(look.run()));
+            let _ = tell.send(Told::Looked(Box::new(look.run())));
         }) {
             Ok(_) => self.looking = true,
             Err(e) => log::warning("Watch", &format!("Couldn't look through the project folders again: {e}")),
@@ -2883,11 +2883,11 @@ mod tests {
         look.start(&live, &tx);
         assert_eq!((look.looking, look.folders.len()), (true, 1));
         let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
-        assert_eq!(live.looked(looked).read, ["Night Drive"]);
+        assert_eq!(live.looked(*looked).read, ["Night Drive"]);
         assert!(look.ended(), "its folder had come back");
         look.start(&live, &tx);
         let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
-        assert!(live.looked(looked).is_empty() && !look.ended(), "nothing changed since");
+        assert!(live.looked(*looked).is_empty() && !look.ended(), "nothing changed since");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
