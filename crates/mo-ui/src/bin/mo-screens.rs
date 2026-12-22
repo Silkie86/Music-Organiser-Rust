@@ -1964,6 +1964,35 @@ fn backup_shots(
     save("backup-song-getting-back.png", USUAL)?;
     page::show_song_card(app, &page::sample_song(true));
     save("backup-song-got-back.png", USUAL)?;
+    // Songs that are only on the backup among them, one picked; only those, with the mouse resting on one's words; and
+    // a name that isn't in the folders, with the backup not there to look in.
+    let new = mo_app::backup::State::New;
+    page::show_songs(app, &page::sample_songs_held(), &sample_song_view(), new);
+    data.set_songs_picked(3);
+    page::show_song_card(app, &page::sample_song_held());
+    save("backup-songs-gone.png", USUAL)?;
+    let mut gone = page::sample_songs_held();
+    gone.rows.retain(|r| r.held.is_some_and(|why| why != mo_app::backup::NotGoing::FolderOff));
+    let only_gone = mo_app::backup::SongView { only_gone: true, ..sample_song_view() };
+    page::show_songs(app, &gone, &only_gone, new);
+    data.set_songs_picked(-1);
+    data.set_side(0);
+    let before = shot(USUAL);
+    let (x, y) = GONE_SONG;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-songs-only-gone.png", USUAL)? == before {
+        return Err(format!("backup-songs-only-gone.png: nothing at {x}, {y} says why it's there").into());
+    }
+    hover(window, -1.0, -1.0);
+    state(Sample::Away);
+    data.set_songs_search("harbour".into());
+    page::show_songs(app, &page::sample_songs_none(), &sample_song_view(), mo_app::backup::State::NotThere);
+    save("backup-songs-not-found.png", USUAL)?;
+    data.set_songs_search("".into());
+    state(Sample::AtRest);
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), new);
+    data.set_songs_picked(0);
     page::show_song_card(app, &page::sample_song(false));
     data.set_view(0);
     data.set_side(0);
@@ -1992,8 +2021,23 @@ fn backup_shots(
     save("backup-looking.png", USUAL)?;
     state(Sample::FolderGone);
     save("backup-folder-gone.png", USUAL)?;
+    // There again, but not looked in yet; new saves while a folder isn't plugged in; and the other format just picked.
+    state(Sample::FolderAgain);
+    save("backup-folder-again.png", USUAL)?;
+    state(Sample::NewAndAway);
+    save("backup-new-and-away.png", USUAL)?;
+    state(Sample::OtherFormat);
+    save("backup-format-switched.png", USUAL)?;
     state(Sample::SamplesAway);
-    save("backup-samples-away.png", USUAL)?;
+    let before = save("backup-samples-away.png", USUAL)?;
+    // One that's gone for good has an × of its own.
+    let (x, y) = FORGET;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    if save("backup-forget.png", USUAL)? == before {
+        return Err(format!("backup-forget.png: no x at {x}, {y} on the folder that isn't plugged in").into());
+    }
+    hover(window, -1.0, -1.0);
     let (settings, overview) = page::sample(Sample::Trouble);
     page::show_overview(app, &overview, &settings, None, true);
     let cut = save("backup-long-line.png", USUAL)?;
@@ -2048,6 +2092,9 @@ fn backup_shots(
     data.set_view(1);
     data.set_side(0);
     save("backup-narrow-songs.png", narrow)?;
+    page::show_songs(app, &page::sample_songs_held(), &sample_song_view(), mo_app::backup::State::New);
+    save("backup-narrow-songs-gone.png", narrow)?;
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), mo_app::backup::State::New);
     data.set_side(1);
     save("backup-narrow-song.png", narrow)?;
     if !data.get_narrow() {
@@ -2085,6 +2132,9 @@ fn sample_song_view() -> mo_app::backup::SongView {
 /// On the Backup page: its Older versions' Remove, and the folder on the backup's own drive.
 const OLDER_REMOVE: (f32, f32) = (1353.0, 661.0);
 const SAME_DRIVE_LINE: (f32, f32) = (330.0, 627.0);
+/// The × on the folder that isn't plugged in, and the words on the line of a song that's only on the backup.
+const FORGET: (f32, f32) = (1030.0, 648.0);
+const GONE_SONG: (f32, f32) = (950.0, 341.0);
 /// And the line about a last backup that couldn't take everything.
 const LONG_LINE: (f32, f32) = (500.0, 164.0);
 

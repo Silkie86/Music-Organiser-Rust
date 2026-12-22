@@ -165,6 +165,9 @@ light that means something. It should feel like a rack unit on a desk, not a web
 - A small sign on a line says what's odd about it (`Icons.away` not plugged in, `Icons.warn` look at this,
   `Icons.clock` an older version, `Icons.tick` there already), in amber only when you may want to do something, and
   the line's tooltip says why.
+- A line that's in a list only because something else has it (a song that's gone from the folders but on the backup)
+  has no tick, its words are muted, and where the others have a sign it says why in two or three words, with the sign
+  of what a click gives (`Icons.get-back`). A chip to show only those is there only when there are any.
 - A column with no heading can still be dragged: its `Seam` is `quiet`, so its line shows only under the mouse.
 - A side card in a very wide window puts its parts side by side (Backup's choices, the song's saves), each at most
   480 px across, so no number stands far from its words. A number is never spread to a far edge to fill a screen.
