@@ -88,6 +88,8 @@ struct Section {
     /// The backup's folder wasn't there when its drive was asked, and what's in it hasn't been read since: whatever is
     /// known of the last backup may not be about that ([`Facts::was_gone`]).
     was_gone: Option<PathBuf>,
+    /// Sample folders you said are gone while a backup ran ([`forget`]): the plan it hands on was made before that.
+    forgotten_since: Vec<PathBuf>,
     /// Folders that weren't plugged in are being looked for ([`look_for_folders`]).
     looking_for_folders: bool,
     /// Why that drive couldn't be read, when the last look failed.
@@ -640,10 +642,23 @@ fn connect_folders(app: &AppWindow) {
         match row(i) {
             Some((RowOf::Folder(n), _)) => change(&weak, |s| s.remove_folder(n)),
             // Only one that isn't plugged in has the ×: gone for good, it's forgotten.
-            Some((RowOf::Outside(path), _)) => change(&weak, |s| s.forget_outside(&path)),
+            Some((RowOf::Outside(path), _)) => forget(&weak, path),
             _ => {}
         }
     });
+}
+
+/// A sample folder that isn't plugged in is gone for good. A backup that runs goes on (LAST1#3 of the 22 Dec review: it
+/// started again): nothing it copies is in that folder.
+fn forget(weak: &Weak<AppWindow>, folder: PathBuf) {
+    if SECTION.with(|s| s.borrow().running.is_none()) {
+        change(weak, |s| s.forget_outside(&folder));
+        return;
+    }
+    keep(|s| s.forget_outside(&folder));
+    SECTION.with(|s| s.borrow_mut().forgotten_since.push(folder));
+    show(weak);
+    list_again(weak);
 }
 
 /// What goes, by song: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
@@ -1108,6 +1123,10 @@ pub fn came_to_front(app: &AppWindow) {
         reread_older();
     }
     look_for_folders(&weak);
+    // It said there are new saves while nobody looked ([`waits_for_you`]).
+    if SECTION.with(|s| s.borrow().behind()) {
+        show(&weak);
+    }
     catch_up(&weak);
 }
 
@@ -1125,7 +1144,9 @@ fn look_for_folders(weak: &Weak<AppWindow>) {
     };
     let weak = weak.clone();
     let started = background::spawn("Backup folder watch", move || {
-        let there = folders.iter().any(|f| f.is_dir());
+        // As the plan asks (`mo_backup::folders::gather`): one that's there, but whose place the system can't tell, is
+        // missing to it, and would be looked for again each time.
+        let there = folders.iter().any(|f| f.is_dir() && std::fs::canonicalize(f).is_ok());
         let _ = slint::invoke_from_event_loop(move || {
             let again = SECTION.with(|s| {
                 let mut s = s.borrow_mut();
@@ -1162,11 +1183,14 @@ pub fn songs_changed(app: &AppWindow) {
     catch_up(&weak);
 }
 
+fn in_front(app: &AppWindow) -> bool {
+    app.global::<AppKeys>().get_window_active()
+}
+
 /// Works out what goes again when the library has taken in saves since, at most every [`CATCH_UP`]. Only while the page
 /// is on show in a window in front ([`came_to_front`] asks again) and no backup runs.
 fn catch_up(weak: &Weak<AppWindow>) {
-    let in_front = || weak.upgrade().is_some_and(|app| app.global::<AppKeys>().get_window_active());
-    if crate::place() != Some(Place::Backup) || !in_front() {
+    if crate::place() != Some(Place::Backup) || !weak.upgrade().is_some_and(|app| in_front(&app)) {
         return;
     }
     let Some(wait) = SECTION.with(|s| s.borrow_mut().catch_up_in()) else { return };
@@ -1410,10 +1434,14 @@ impl Section {
     fn take_plan(&mut self, plan: Arc<Prepared>, changes: u64) {
         self.drop_plan();
         // The folders outside the list it met are kept, for when the drive of one isn't plugged in; and those you said
-        // are gone for good, without any that's there again.
+        // are gone for good, without any that's there again, but with those since this plan was asked for.
+        let since = std::mem::take(&mut self.forgotten_since);
         if self.settings.outside_seen != plan.outside_seen || self.settings.forgotten != plan.forgotten {
             self.settings.outside_seen.clone_from(&plan.outside_seen);
             self.settings.forgotten.clone_from(&plan.forgotten);
+            for folder in &since {
+                self.settings.forget_outside(folder);
+            }
             write_later(SETTINGS_SLOT, self.settings_file.clone(), self.settings.to_text());
         }
         self.prepared = Some(plan);
@@ -1424,6 +1452,13 @@ impl Section {
     /// The library has taken in saves since what goes was worked out.
     fn behind(&self) -> bool {
         self.changes != self.planned_changes
+    }
+
+    /// Nothing is being looked at: what goes is only out of date for those saves, and is worked out again once the window
+    /// is in front ([`catch_up`]). On a second screen the page said it was looking for as long as you worked in your DAW
+    /// (LAST1#2 of the 22 Dec review).
+    fn waits_for_you(&self) -> bool {
+        self.behind() && !self.old && !self.planning && self.running.is_none()
     }
 
     /// How long till what goes is worked out again for those saves, noting that it will be; `None` when it needn't, or
@@ -1899,7 +1934,10 @@ fn show(weak: &Weak<AppWindow>) {
     let (overview, settings, busy, trouble, older, songs, view) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let facts = s.facts();
-        let overview = backup::overview(&facts);
+        let mut overview = backup::overview(&facts);
+        if overview.status.state == State::Looking && s.waits_for_you() && !in_front(&app) {
+            overview.status.line = "New saves since then".to_owned();
+        }
         let songs = s.songs();
         // And its older versions, not another drive's.
         let kept = match (&s.kept, &s.settings.drive) {
@@ -2079,9 +2117,25 @@ mod tests {
         s.changes += 1;
         s.take_plan(Arc::default(), 4);
         assert!(matches!(s.plan(), PlanState::Old(_)) && s.catch_up_in().is_some());
+        assert!(s.waits_for_you());
         s.catching_up = false;
         s.take_plan(Arc::default(), 5);
-        assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none());
+        assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none() && !s.waits_for_you());
+    }
+
+    /// LAST1#3: the plan a running backup made before your click doesn't bring the folder back.
+    #[test]
+    fn a_folder_forgotten_while_a_backup_runs_stays_forgotten() {
+        let (splice, old) = (PathBuf::from("/mnt/splice/Kicks"), PathBuf::from("/mnt/old/Kicks"));
+        let mut s = Section::default();
+        s.settings_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/mo-ui-backup-forgotten.txt");
+        let plan =
+            Prepared { outside_seen: [splice.clone()].into(), forgotten: [old.clone()].into(), ..Prepared::default() };
+        s.settings.forget_outside(&splice);
+        s.forgotten_since.push(splice.clone());
+        s.take_plan(Arc::new(plan), 0);
+        assert!(s.settings.outside_seen.is_empty() && s.forgotten_since.is_empty());
+        assert_eq!(s.settings.forgotten.iter().collect::<Vec<_>>(), [&old, &splice]);
     }
 
     /// FIXES2#3: what was read of a backup isn't right any more once its folder was gone, also when there's one by that

@@ -1898,6 +1898,15 @@ fn a_song_thats_only_on_the_backup_is_on_the_list_and_comes_back() {
         // Moved, not gone: each of its saves is in your folders still.
         fs::rename(root.join("binned"), music.join("Moved")).unwrap();
         assert_eq!(held(&newer, &settings).1, [], "{format:?}");
+        // And saved over since: the backup's older saves of it are still there to get back, but it isn't gone (LAST1#0).
+        let (now_at, before_that) = (music.join("Moved/Song_2.flp"), root.join("as it was.flp"));
+        fs::rename(&now_at, &before_that).unwrap();
+        write(&now_at, b"worked on in its new folder");
+        let (prepared, songs) = held(&newer, &settings);
+        assert_eq!(what(&songs), [is("Song", NotGoing::Moved)], "{format:?}");
+        let list = song_list(&settings, PlanState::Ready(&prepared), None, Some(&songs), &SongView::default(), now);
+        assert_eq!((list.gone, list.rows.iter().filter(|r| r.held.is_some()).count()), (0, 1));
+        fs::rename(&before_that, &now_at).unwrap();
         fs::rename(music.join("Moved"), music.join("Song")).unwrap();
 
         // Its folder off, or off the list: where it was, but the backup has it all the same.

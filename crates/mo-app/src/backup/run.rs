@@ -24,7 +24,6 @@ use mo_backup::index::Index;
 use mo_backup::pack::{Packed, PackedSong, Packer, Plain, ZipList, lists, settle_names};
 use mo_backup::room::Room;
 use mo_backup::switch;
-use mo_formats::case;
 use mo_library::scan::daw_of;
 use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::size::{FileEntry, size_text};

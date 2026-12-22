@@ -16,7 +16,7 @@ use mo_backup::get_back::{self as engine, At, CantGetBack, GotBack, Saved, Wante
 use mo_backup::gone::Holdings;
 use mo_backup::older::{self, Kept};
 use mo_backup::pack::ZipList;
-use mo_formats::{ableton, bitwig, case, fl, studio_one};
+use mo_formats::{ableton, bitwig, fl, studio_one};
 use mo_library::Library;
 use mo_library::scan::daw_of;
 use mo_library::songs::{Song, group_songs, song_folder};
@@ -25,7 +25,7 @@ use mo_space::size::size_text;
 use mo_space::song::CompactSettings;
 
 use super::{There, Whose, drive_label, sample_file, when_text};
-use crate::plugins::folder_fixes::drive_root;
+use crate::plugins::folder_fixes::{drive_root, drive_there};
 use crate::song_panel::count_of;
 
 /// A song only the backup has, for when the library doesn't have it any more: a library made anew, or a save it was
@@ -98,7 +98,8 @@ impl OnBackup {
     /// one with its letter. None when there's none of those either. Asks the drives.
     pub fn starts_in(&self, save: &Saved) -> Option<PathBuf> {
         let own = self.goes_in(save);
-        let left = own.ancestors().find(|folder| folder.is_dir());
+        // The drive first: with a network place that's off, each folder asked for could take its own while.
+        let left = if drive_there(&own) { own.ancestors().find(|folder| folder.is_dir()) } else { None };
         // Away from Windows, a folder over its drive's (`/mnt`) is there without the drive.
         let some_of_it = |left: &Path| drive_root(&own).is_some_and(|top| left.starts_with(&top) && left != top);
         if let Some(left) = left.filter(|&left| left == own || some_of_it(left)) {
@@ -133,8 +134,12 @@ impl Known {
         // Grouped as the plan groups them, so its ids are the same.
         let songs = group_songs(&saves, &choices, &CompactSettings::default().dates);
         let whose = Whose::new(&songs, choices);
-        // One the library didn't have can have been read again since, under an id of its own.
-        let at = whose.at(id).or_else(|| whose.with_key(&lost?.key));
+        // One the library didn't have can have been read again since, under an id of its own; and a library made anew
+        // since the list was made numbers its songs afresh, so the id alone could be another song's.
+        let at = match lost {
+            Some(l) => whose.with_key(&l.key).or_else(|| whose.at(id).filter(|&n| whose.name(n) == l.title)),
+            None => whose.at(id),
+        };
         let song = at.and_then(|n| Some(Which::Song(n, Box::new(songs.into_iter().nth(n)?))));
         let which = match (song, lost) {
             (Some(song), _) => song,

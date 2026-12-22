@@ -1738,7 +1738,8 @@ pub fn song_list(
         None => HashSet::new(),
     };
     let held_now: Vec<&HeldSong> = held.unwrap_or_default().iter().filter(|h| !in_plan.contains(&h.id)).collect();
-    let is_gone = |h: &HeldSong| h.why != NotGoing::FolderOff;
+    // Not one that's still in your folders, off or by another place.
+    let is_gone = |h: &HeldSong| !matches!(h.why, NotGoing::FolderOff | NotGoing::Moved);
     let words: Vec<String> = view.search.split_whitespace().map(case::key).collect();
     let fits = |title: &str| {
         let title = case::key(title);
@@ -1774,9 +1775,9 @@ pub fn song_list(
                 SongState::Off => 5,
             },
             Line::Held(h) => match h.why {
-                NotGoing::Gone => 1,
+                NotGoing::Gone | NotGoing::Unsure => 1,
                 NotGoing::Away => 2,
-                NotGoing::FolderOff => 6,
+                NotGoing::Moved | NotGoing::FolderOff => 6,
             },
         }),
     }

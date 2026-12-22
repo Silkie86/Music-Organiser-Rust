@@ -129,8 +129,12 @@ pub fn look(
         .collect();
     // A backup whose lists were lost still has its files: what's there of the plan is found by itself, and the places of
     // your folders are asked for.
-    let has_place = |folder: &&Path| place_on_backup(backup, folder).is_some_and(|at| at.exists());
+    let has_place = |folder: &&Path| place_on_backup(backup, folder).is_some_and(|at| at.try_exists().unwrap_or(true));
     let empty = holdings.is_empty() && !(0..files.len()).any(|i| states.has(i)) && !rows.iter().any(has_place);
+    // Pulled out while it was looked at, it reads as an empty one, and the page would forget the last backup.
+    if empty && !backup.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "The backup drive isn't there"));
+    }
     let songs = held_songs(prepared, backup, holdings, stop);
     if stop.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());

@@ -351,10 +351,13 @@ impl YourSounds {
     }
 
     /// Where `song`'s sounds are among those kept: by its key, else by one of its saves (it was moved or renamed since;
-    /// for a song joined of two that each have some, the ones changed last).
+    /// for a song joined of two that each have some, the ones changed last). What was left under its key as the song
+    /// went on under another ([`YourSounds::pick`]) gives way to what goes by its save, should it be back where it was.
     fn place(&self, song: &PickedFor) -> Option<usize> {
         let by_key = self.songs.iter().position(|s| s.key == song.key);
-        by_key.or_else(|| self.songs.iter().rposition(|s| s.save.is_some_and(|save| song.saves.contains(&save))))
+        let by_save = self.songs.iter().rposition(|s| s.save.is_some_and(|save| song.saves.contains(&save)));
+        let let_go = |at: usize| self.songs.get(at).is_some_and(|s| s.save.is_none());
+        by_key.filter(|&at| by_save.is_none() || !let_go(at)).or(by_save)
     }
 
     /// What you picked for `song`'s instruments.
@@ -368,7 +371,8 @@ impl YourSounds {
     /// Sounds found by a save and not the song's key may still be another song's: the one this save was split off (the
     /// 22 Dec 2026 review's LISTS#5). So this song starts from a copy, and that one keeps its own under its key. It's
     /// no longer found by the save, which is this song's now: else a sound put back to the matched one would come back
-    /// from there. (After a rename nothing asks for the old key again, and it goes once enough songs were changed since.)
+    /// from there. After a rename or a move, what's under the old key goes once enough songs were changed since, or as
+    /// the song is back there and gets another pick.
     pub fn pick(&mut self, song: &PickedFor, name: &str, sound: Option<Sound>) {
         let found = self.place(song);
         let mut sounds = match found.and_then(|at| self.songs.get_mut(at)) {
@@ -378,6 +382,7 @@ impl YourSounds {
             }
             _ => found.map(|at| self.songs.remove(at).sounds).unwrap_or_default(),
         };
+        self.songs.retain(|s| s.key != song.key);
         match sound {
             Some(sound) => {
                 sounds.insert(name.to_owned(), sound);
@@ -662,6 +667,13 @@ mod tests {
         // The next pick is kept with those, under the key it has now.
         yours.pick(&renamed, "Kick", Some(Sound::Hit(36)));
         assert_eq!(yours.setting(), r#"[["old",{"Keys":"p0"}],["new",{"Keys":"p0","Kick":"h36"},9]]"#);
+        // Back where it was: with all of them, and none that was put back since.
+        let mut back = yours.clone();
+        assert_eq!(back.of(&song("old", &[9, 7, 6])).get("Kick"), Some(&Sound::Hit(36)));
+        back.pick(&song("old", &[9, 7, 6]), "Keys", None);
+        assert_eq!(back.setting(), r#"[["new",{"Keys":"p0","Kick":"h36"}],["old",{"Kick":"h36"},9]]"#);
+        back.pick(&song("old", &[9, 7, 6]), "Kick", None);
+        assert!(back.of(&song("old", &[9, 7, 6])).is_empty());
         // Joined to a song with sounds of its own: those of the song it's now part of.
         yours.pick(&song("host", &[20]), "Keys", Some(Sound::Program(5)));
         assert_eq!(yours.of(&song("host", &[20, 9, 7])).get("Keys"), Some(&Sound::Program(5)));

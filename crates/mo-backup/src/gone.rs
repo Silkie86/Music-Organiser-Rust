@@ -134,12 +134,15 @@ impl Holdings {
     }
 
     /// The backup holds no file at all: it's empty, its own lists are gone, or what they name was cleared away (its
-    /// folders, with the lists left behind, as they're hidden). Asks the backup drive.
+    /// folders, with the lists left behind, as they're hidden). Asks the backup drive; one that answers with an error
+    /// isn't an empty one.
     pub fn is_empty(&self) -> bool {
         // The folders at its top that the record names files in: one for each drive.
         let tops: HashSet<&str> = self.plain().iter().filter_map(|(_, _, rel)| rel.split('/').next()).collect();
         self.zips.iter().all(|z| z.files.is_empty())
-            && !tops.iter().any(|top| record::place(&self.backup, top).is_some_and(|at| at.exists()))
+            && !tops
+                .iter()
+                .any(|top| record::place(&self.backup, top).is_some_and(|at| at.try_exists().unwrap_or(true)))
     }
 
     /// The room the backup takes, without its older versions: its plain files, those with the same bytes counted once
@@ -375,6 +378,11 @@ impl Places {
 
     /// Whether a drive is there: a real folder, and away from Windows, a drive mounted on it (not just the empty
     /// folder a drive that isn't plugged in can leave).
+    /// Whether the drive a file was on is there.
+    pub fn has_drive(&self, was: &Path) -> bool {
+        drive_root(was).is_some_and(|drive| self.drive_there(&drive))
+    }
+
     fn drive_there(&self, drive: &Path) -> bool {
         if let Some(there) = lock(&self.drives).get(drive) {
             return *there;

@@ -36,6 +36,11 @@ pub enum NotGoing {
     Gone,
     /// They're on a drive (or in a folder on the list) that isn't there now, so it can't be told.
     Away,
+    /// They aren't where they were, as far as can be told: the folder there is a link, or can't be looked in.
+    Unsure,
+    /// They aren't where they were, but a save of the same name, as new or newer, is in another folder of yours: it was
+    /// moved, and saved over since (LAST1#0 of the 22 Dec review: a song you still have was said to be gone, for good).
+    Moved,
     /// They're where they were, in a folder that's off or not on the list.
     FolderOff,
 }
@@ -46,6 +51,8 @@ impl NotGoing {
         match self {
             NotGoing::Gone => "Only on backup",
             NotGoing::Away => "Not plugged in",
+            NotGoing::Unsure => "Not found",
+            NotGoing::Moved => "Moved since",
             NotGoing::FolderOff => "Folder off",
         }
     }
@@ -55,6 +62,12 @@ impl NotGoing {
         match self {
             NotGoing::Gone => "It's gone from your folders, but the backup keeps it. Click to get it back",
             NotGoing::Away => "Its folder isn't plugged in, but the backup keeps it. Click to get it back",
+            NotGoing::Unsure => {
+                "It isn't where it was, or can't be looked at, but the backup keeps it. Click to get it back"
+            }
+            NotGoing::Moved => {
+                "Its name is in another of your folders now. These are the saves from its old folder: click to see them"
+            }
             NotGoing::FolderOff => {
                 "Its folder is off or not on the list, but the backup keeps it. Click to see its saves"
             }
@@ -123,6 +136,11 @@ impl Whose {
         self.ids.get(&id).copied()
     }
 
+    /// The name of the song at this place.
+    pub fn name(&self, n: usize) -> &str {
+        self.songs.get(n).map_or("", |(_, name, _)| name)
+    }
+
     /// The place of the song with this key.
     pub fn with_key(&self, key: &str) -> Option<usize> {
         self.keys.get(key).copied()
@@ -170,7 +188,11 @@ pub(super) fn local(time: i128) -> Option<NaiveDateTime> {
 /// A save's own name and its folder's, by one of which it's known again after a move or a rename.
 fn names_of(save: &Path) -> impl Iterator<Item = String> {
     let folder = save.parent().map(|f| mo_space::key(&f.to_string_lossy()));
-    save.file_name().map(|n| case::key(&n.to_string_lossy())).into_iter().chain(folder)
+    std::iter::once(file_name(save)).chain(folder)
+}
+
+fn file_name(save: &Path) -> String {
+    case::key(&save.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// The id of a song the library doesn't have: from its key, past any number the library gives.
@@ -237,12 +259,17 @@ pub(super) fn held_songs(prepared: &Prepared, backup: &Path, holdings: &Holdings
     let left_out = prepared.plan.left_out.iter().map(|s| &s.file);
     let mut here: HashSet<String> = HashSet::new();
     let mut stamps: HashSet<(u64, i64, String)> = HashSet::new();
+    // And the newest of each file name.
+    let mut names: HashMap<String, i64> = HashMap::new();
     for f in prepared.plan.copy.iter().chain(left_out) {
         let path = f.path.to_string_lossy();
         if daw_of(&path).is_some() {
             here.insert(mo_space::key(&path));
             if let Some(saved) = Local.from_local_datetime(&f.modified).earliest() {
-                stamps.extend(names_of(&f.path).map(|name| (f.size, saved.timestamp(), name)));
+                let saved = saved.timestamp();
+                stamps.extend(names_of(&f.path).map(|name| (f.size, saved, name)));
+                let newest = names.entry(file_name(&f.path)).or_insert(saved);
+                *newest = saved.max(*newest);
             }
         }
     }
@@ -285,9 +312,16 @@ pub(super) fn held_songs(prepared: &Prepared, backup: &Path, holdings: &Holdings
                         why = NotGoing::FolderOff;
                         break;
                     }
-                    Whereabouts::Unsure => why = NotGoing::Away,
-                    Whereabouts::Gone => {}
+                    Whereabouts::Unsure if cant_tell(was) || !places.has_drive(was) => why = NotGoing::Away,
+                    Whereabouts::Unsure if why == NotGoing::Gone => why = NotGoing::Unsure,
+                    Whereabouts::Unsure | Whereabouts::Gone => {}
                 }
+            }
+            let newer = |s: &OneSave| {
+                names.get(&file_name(&s.was)).is_some_and(|&newest| near(s.time).next().is_some_and(|t| newest >= t))
+            };
+            if why != NotGoing::FolderOff && group.saves.iter().any(newer) {
+                why = NotGoing::Moved;
             }
             let named = || split(&newest.was.file_stem().unwrap_or_default().to_string_lossy()).0;
             Some(HeldSong {
