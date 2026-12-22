@@ -556,7 +556,7 @@ pub(super) fn wire(app: &AppWindow) {
 /// The strip's tips, with each tool's key from the shortcut list (rule 15).
 pub(super) fn show_keys(app: &AppWindow, keys: &Shortcuts) {
     let data = app.global::<SoundEdit>();
-    let key = |id: &str| SharedString::from(keys.key_of(id));
+    let key = |id: &str| SharedString::from(keys.shown_key(id));
     data.set_play_key(key("app.play"));
     data.set_edit_key(key(strip::EDIT));
     data.set_undo_key(key(strip::UNDO));

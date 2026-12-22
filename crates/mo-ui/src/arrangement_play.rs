@@ -66,7 +66,7 @@ thread_local! {
 
 /// Play's key, from the one shortcut list (rule 15): again after a key is changed in Settings.
 pub fn show_keys(app: &AppWindow, shortcuts: &mo_app::shortcuts::Shortcuts) {
-    app.global::<ArrangementData>().set_play_key(shortcuts.key_of("app.play").into());
+    app.global::<ArrangementData>().set_play_key(shortcuts.shown_key("app.play").into());
 }
 
 pub fn connect(app: &AppWindow) {

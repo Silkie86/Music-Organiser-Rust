@@ -356,7 +356,7 @@ impl OnPanel {
     /// The strip's tips, with each tool's key from the shortcut list (rule 15); the keys are those from now on.
     fn show_keys(&self, panel: &Panel, keys: Shortcuts) {
         let data = panel.global::<SoundEdit>();
-        let key = |id: &str| SharedString::from(keys.key_of(id));
+        let key = |id: &str| SharedString::from(keys.shown_key(id));
         data.set_play_key(key(PLAY));
         data.set_edit_key(key(strip::EDIT));
         data.set_undo_key(key(strip::UNDO));
