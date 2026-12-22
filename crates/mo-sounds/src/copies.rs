@@ -42,8 +42,12 @@ const APP_ID: i32 = 0x4D4F_5343;
 /// The file's layout, and how a print is made: a change to either starts the file afresh (its prints are only a
 /// cache: they're made again as needed). 2: an MP3 joined end to end is read whole ([`mo_audio::READS`] 4), so two
 /// with the same first part aren't taken for the same sound by the print of that part (ZH-2, the review of 22 Dec
-/// 2026); and an Ogg's or a damaged file's sound as reader 5 gives it.
+/// 2026); and an Ogg's or a damaged file's sound as reader 5 gives it. From 1 to 2 only the prints of
+/// [`READ_ANEW_IN_2`] go, so most of the duplicates he had hidden stay hidden.
 const LAYOUT: i32 = 2;
+
+/// The kinds of file whose prints are made again for [`LAYOUT`] 2.
+const READ_ANEW_IN_2: &str = "path LIKE '%.mp3' OR path LIKE '%.m4a' OR path LIKE '%.aac' OR path LIKE '%.ogg'";
 
 /// How many seconds of a WAV or AIFF are decoded at a time: a long file is gone through a part at a time, so it never
 /// has to be held whole (about 11 MB a part for 48 kHz stereo).
@@ -231,8 +235,8 @@ fn open_error(path: &Path, e: impl std::fmt::Display) -> SoundsError {
 }
 
 impl Kept {
-    /// Opens the file, making it when it isn't there. This app's file of another layout, or one that's damaged (or
-    /// isn't a database at all), is made afresh: it only holds what can be worked out again. Another app's database,
+    /// Opens the file, making it when it isn't there. This app's file of another layout (but 1: [`LAYOUT`]), or one
+    /// that's damaged (or isn't a database at all), is made afresh: it only holds what can be worked out again. Another app's database,
     /// or a file that's only locked or can't be reached for now, is left as it is: the look fails this time.
     fn open(path: &Path) -> Result<Kept, SoundsError> {
         match Self::try_open(path) {
@@ -294,7 +298,7 @@ impl Kept {
             ))?;
         } else if id != APP_ID {
             return Ok(Looked::Foreign);
-        } else if layout != LAYOUT {
+        } else if !(1..=LAYOUT).contains(&layout) {
             return Ok(Looked::Remake);
         }
         // Marked as this app's but without its table (made by a build before the marks and table went in together, and
@@ -308,7 +312,15 @@ impl Kept {
             return Ok(Looked::Remake);
         }
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        Ok(if check == "ok" { Looked::Ours } else { Looked::Remake })
+        if check != "ok" {
+            return Ok(Looked::Remake);
+        }
+        if layout < LAYOUT {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE; DELETE FROM prints WHERE {READ_ANEW_IN_2}; PRAGMA user_version = {LAYOUT}; COMMIT;"
+            ))?;
+        }
+        Ok(Looked::Ours)
     }
 
     fn known(&self) -> Result<HashMap<String, (Stamp, Print)>, SoundsError> {
