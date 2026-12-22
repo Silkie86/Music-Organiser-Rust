@@ -14,6 +14,10 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// Waits until nothing else works out what goes, and keeps it so while what's given back is held. `None` once `stop` is
 /// set: a plain lock would leave Stop doing nothing for as long as the other takes. Hold it only for the work itself,
 /// on the thread that does it: one held while its job waits for a busy pool holds the other up just as long.
+///
+/// Never wait for it on a pool where the one that holds it does its work: a pool's thread that waits for a part of its
+/// own work takes other jobs meanwhile, and one that then waits here waits for the work under it for ever (the review of
+/// 22 Dec, FIXES2#1). So the page's plan is always made on the bulk pool, as a run waits on the copying one.
 pub fn turn_to_work_out(stop: &AtomicBool) -> Option<MutexGuard<'static, ()>> {
     loop {
         if stop.load(Ordering::Relaxed) {

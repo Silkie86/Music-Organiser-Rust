@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -69,16 +69,18 @@ fn key_of(rel: &str) -> String {
     record::fold(rel, IGNORES_CASE)
 }
 
-/// Every save of one song the backup at `backup` holds, newest first, each once: plain files, its zip, and Older
-/// versions. `is_its` says of a save, by where it was in your folders, whether it's this song's; every save in a zip
-/// that names the song (`song`) is. `holdings` and `older` are what was last read of the backup.
+/// Every save of one song the backup at `backup` holds, newest first, each once: plain files, song zips, and Older
+/// versions. `is_its` says of a save, by where it was in your folders, whether it's this song's (`None`: nobody knows
+/// whose it is), and `its_zip` whether a zip is: what nobody knows in there is this song's too. `holdings` and `older`
+/// are what was last read of the backup.
 pub fn saves_of(
     backup: &Path,
-    song: u64,
-    is_its: &dyn Fn(&Path) -> bool,
+    is_its: &dyn Fn(&Path) -> Option<bool>,
+    its_zip: &dyn Fn(&ZipList) -> bool,
     holdings: &Holdings,
     older: &Kept,
 ) -> Vec<Saved> {
+    let its = |was: &Path| is_its(was) == Some(true);
     let mut found: Vec<Saved> = Vec::new();
     for (n, (size, time, rel)) in holdings.plain().iter().enumerate() {
         // The cheap question first: a backup holds far more samples than saves.
@@ -86,7 +88,7 @@ pub fn saves_of(
             continue;
         }
         if let (Some(was), Some(at)) = (from_backup(rel), record::place(backup, rel))
-            && is_its(&was)
+            && its(&was)
             && at.is_file()
         {
             let at = At::Plain { file: at, checked: holdings.checked(n) };
@@ -94,14 +96,19 @@ pub fn saves_of(
         }
     }
     let mut from_zip = |list: &ZipList, older: bool| {
+        // Every zip is looked in, not only the one that names the song: a save can have been taken out of its song
+        // since, and a library made anew numbers its songs afresh.
+        let its_zip = its_zip(list);
         for (size, time, inside) in list.files.iter().filter(|(_, _, i)| is_save(Path::new(i))) {
-            if let Some(was) = from_backup(inside) {
+            if let Some(was) = from_backup(inside)
+                && is_its(&was).unwrap_or(its_zip)
+            {
                 let at = At::Zip { zip: list.zip.clone(), inside: inside.clone() };
                 found.push(Saved { at, was, size: *size, time: *time, older });
             }
         }
     };
-    for list in holdings.zips().iter().filter(|l| l.song == Some(song)) {
+    for list in holdings.zips() {
         from_zip(list, false);
     }
     let mut plain_older = Vec::new();
@@ -110,7 +117,7 @@ pub fn saves_of(
         for v in &run.versions {
             let Ok(rel) = v.path.strip_prefix(&top) else { continue };
             if rel.starts_with(SONGS) && rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-                if let Some(list) = list_of(&v.path).filter(|l| l.song == Some(song)) {
+                if let Some(list) = list_of(&v.path) {
                     from_zip(&list, true);
                 }
                 continue;
@@ -120,8 +127,9 @@ pub fn saves_of(
             }
             let was = record::rel_path(&top, &v.path).and_then(|rel| from_backup(&rel));
             // One kept twice in a run has a number after its name there.
-            let its = was.into_iter().flat_map(|w| [Some(w.clone()), without_number(&w)]).flatten().find(|w| is_its(w));
-            if let (Some(was), Some(time)) = (its, v.modified) {
+            let found_as =
+                was.into_iter().flat_map(|w| [Some(w.clone()), without_number(&w)]).flatten().find(|w| its(w));
+            if let (Some(was), Some(time)) = (found_as, v.modified) {
                 let at = At::Plain { file: v.path.clone(), checked: None };
                 plain_older.push(Saved { at, was, size: v.size, time: nanos(time), older: true });
             }
@@ -134,6 +142,27 @@ pub fn saves_of(
     // To the second: a zip's file and a FAT drive's keep their times in steps.
     found.retain(|s| seen.insert((case::key(&s.was.to_string_lossy()), s.size, s.time.div_euclid(2_000_000_000))));
     found
+}
+
+/// The bytes of a file on the backup, `size` big by the backup's lists: to look in a save without putting it anywhere.
+/// One that has more is damaged, or was written since: an error.
+pub fn bytes_of(at: &At, size: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let most = size.saturating_add(1);
+    match at {
+        At::Plain { file, .. } => {
+            File::open(file)?.take(most).read_to_end(&mut bytes)?;
+        }
+        At::Zip { zip, inside } => {
+            let mut zip = ZipArchive::new(File::open(zip)?).map_err(io::Error::other)?;
+            let entry = zip.by_name(inside).map_err(io::Error::other)?;
+            entry.take(most).read_to_end(&mut bytes)?;
+        }
+    }
+    if bytes.len() as u64 > size {
+        return Err(io::Error::other("It isn't as big as the backup's list says"));
+    }
+    Ok(bytes)
 }
 
 /// "Song (2).flp" as "Song.flp"; `None` when there's no number.

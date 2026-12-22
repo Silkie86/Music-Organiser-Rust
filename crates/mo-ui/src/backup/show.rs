@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use mo_app::backup::{
-    self, FORMATS, FilesCard, Format, HOW_MUCH, Overview, Row, RowMark, RowState, Settings, SongList, SongState,
-    SongView, State, Tone, level_index, no_songs, short_place, thousands,
+    self, FORMATS, FilesCard, Format, HOW_MUCH, NotGoing, Overview, Row, RowMark, RowState, Settings, SongList,
+    SongState, SongView, State, Tone, level_index, no_songs, short_place, thousands,
 };
 use mo_app::backup_gone::Warning;
 use mo_app::backup_older;
@@ -64,6 +64,7 @@ pub(super) fn row_list(overview: &Overview) -> Vec<(RowOf, BackupRow)> {
             RowMark::InBackup => 3,
         },
         tip: r.tip.as_str().into(),
+        forget: r.can_forget,
     };
     let mut rows: Vec<(RowOf, BackupRow)> =
         overview.folders.iter().enumerate().map(|(i, r)| (RowOf::Folder(i), line(0, r))).collect();
@@ -234,12 +235,14 @@ pub fn show_songs(app: &AppWindow, list: &SongList, view: &SongView, state: Stat
     let data = app.global::<BackupData>();
     data.set_songs_only_off(view.only_off);
     data.set_songs_only_new(view.only_new);
+    data.set_songs_only_gone(view.only_gone);
     data.set_songs_sort(view.order.column().into());
     data.set_songs_reversed(view.reversed);
     data.set_songs_all_on(list.all_on);
     data.set_songs_some_on(list.some_on);
     data.set_songs_new(i32::try_from(list.new_saves).unwrap_or(i32::MAX));
     data.set_songs_off(i32::try_from(list.left_out).unwrap_or(i32::MAX));
+    data.set_songs_gone(i32::try_from(list.gone).unwrap_or(i32::MAX));
     data.set_songs_none(no_songs(list, state).into());
     let hint = match list.of {
         0 => "Search songs".to_owned(),
@@ -258,6 +261,8 @@ pub fn show_songs(app: &AppWindow, list: &SongList, view: &SongView, state: Stat
             SongState::BackedUp => 2,
             SongState::Off | SongState::Unknown => 0,
         },
+        held: r.held.map_or("", NotGoing::words).into(),
+        held_tip: r.held.map_or("", NotGoing::tip).into(),
     };
     let ids: Vec<u64> = list.rows.iter().map(|r| r.id).collect();
     SONG_LINES.with(|kept| {

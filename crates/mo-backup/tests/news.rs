@@ -122,7 +122,30 @@ fn a_file_in_a_zip_is_there_only_in_its_own_songs_zip() {
     let zips = |song: u64| look(&backup, &list, &|_| Way::Zip(song), &holdings, true, &stop).unwrap();
     assert_eq!((zips(1).state(0), zips(1).state(1)), (State::There, State::New));
     assert_eq!(zips(2).state(0), State::New, "another song's zip doesn't count");
+    // Going as plain files again, it's copied, but it's no news: the backup has it as it is now.
+    let plain = look(&backup, &list, &|_| Way::Plain, &holdings, true, &stop).unwrap();
+    assert_eq!([0, 1].map(|i| (plain.is_new(i), plain.has(i))), [(true, true), (true, false)]);
     // What the backup keeps of a folder, for one that isn't plugged in now.
     assert_eq!(kept_of(&backup, &[&music, &root.join("other")], &holdings), [8, 0]);
     assert!(holdings.bytes(true) > 8);
+}
+
+#[test]
+fn a_plain_file_that_goes_in_a_zip_now_is_copied_but_is_no_news() {
+    let root = fixtures("backup-news-other-format");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    write(&music.join("A.flp"), b"FLhd one", 1000);
+    write(&music.join("B.flp"), b"FLhd two", 1000);
+    let stop = AtomicBool::new(false);
+    run(&walk(&music), &backup, &Options::new("2026-12-22 10.00"), &stop).unwrap();
+    // One is saved over since: that one is news in any format.
+    write(&music.join("B.flp"), b"FLhd two, more", 500);
+    let list = walk(&music);
+    let mut holdings = Holdings::default();
+    holdings.refresh(&backup, &stop).unwrap();
+    let zips = look(&backup, &list, &|_| Way::Zip(1), &holdings, true, &stop).unwrap();
+    assert_eq!([0, 1].map(|i| (zips.is_new(i), zips.has(i))), [(true, true), (true, false)]);
+    let plain = look(&backup, &list, &|_| Way::Plain, &holdings, true, &stop).unwrap();
+    assert_eq!([0, 1].map(|i| (plain.is_new(i), plain.has(i))), [(false, true), (true, false)]);
 }

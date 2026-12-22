@@ -18,6 +18,7 @@ mod add;
 mod choices;
 mod files_card;
 mod get_back;
+mod held;
 mod live;
 mod news;
 mod run;
@@ -30,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chrono::{Datelike, Local, NaiveDateTime};
@@ -45,12 +47,14 @@ use mo_space::size::{FileEntry, is_online_only, size_text};
 use mo_space::song::{CompactSettings, Compare, DEFAULT_KEEP_BACKUPS, SongSave, SongSpaceReport};
 use rayon::prelude::*;
 
-use crate::plugins::folder_fixes::drive_there;
+use crate::plugins::folder_fixes::{drive_root, drive_there};
 use crate::song_room::{Others, keep_prints, song_saves};
 pub use add::{ToAdd, to_add};
 pub use choices::{Choices, listed, song_goes};
 pub use files_card::{FileRow, FilesCard, MOST_FILES};
-pub use get_back::{OnBackup, Returned, SaveLine, get_back, new_folder, saves_on_backup};
+pub use get_back::{Lost, OnBackup, Returned, SaveLine, get_back, new_folder, saves_on_backup};
+use held::Whose;
+pub use held::{HeldSong, NotGoing};
 pub use live::{Live, RowDone, RowState, Telling};
 pub use news::{Count, News, Numbers, SongState, look};
 pub use run::{Problem, Progress, Ran, not_there, run, run_on};
@@ -112,6 +116,9 @@ pub struct LastRun {
     pub when: NaiveDateTime,
     /// Everything that goes went and was checked.
     pub ok: bool,
+    /// It isn't, but only because something wasn't plugged in then: what isn't now is said by itself ([`StaysOut`]), so
+    /// the page doesn't go on naming a drive that's back.
+    pub only_away: bool,
     /// One line on what happened.
     pub line: String,
 }
@@ -134,6 +141,9 @@ pub struct Settings {
     /// The folders outside the list the last plan met ([`Prepared::outside_seen`]): with the drive of one unplugged,
     /// its samples are still known to be yours, not lost for good.
     pub outside_seen: BTreeSet<PathBuf>,
+    /// Those you said are gone for good ([`Settings::forget_outside`]): what's used from them isn't missed any more. One
+    /// that's there again after all is known again ([`Prepared::forgotten`]).
+    pub forgotten: BTreeSet<PathBuf>,
     /// The folders on the list that are off and were Whole before: Whole again when they're ticked
     /// ([`Settings::set_on`]).
     pub whole_when_on: BTreeSet<PathBuf>,
@@ -240,7 +250,7 @@ impl Settings {
                     if let (Some(when), Some(ok), Some(line)) = (p.next(), p.next(), p.next())
                         && let Ok(when) = NaiveDateTime::parse_from_str(when, "%Y-%m-%d %H:%M:%S")
                     {
-                        let run = LastRun { when, ok: ok == "1", line: line.to_owned() };
+                        let run = LastRun { when, ok: ok == "1", only_away: ok == "away", line: line.to_owned() };
                         if key == "tried" || (!run.ok && was_cut_off(line)) {
                             s.last_try = Some(run);
                         } else {
@@ -262,6 +272,9 @@ impl Settings {
                 }
                 "outside-seen" if !value.is_empty() => {
                     s.outside_seen.insert(PathBuf::from(value));
+                }
+                "forgotten" if !value.is_empty() => {
+                    s.forgotten.insert(PathBuf::from(value));
                 }
                 _ => {}
             }
@@ -300,7 +313,11 @@ impl Settings {
                 out.push_str(&format!("outside\t{}\t{folder}\n", if *on { "on" } else { "off" }));
             }
         }
-        for (key, folders) in [("outside-seen", &self.outside_seen), ("whole-when-on", &self.whole_when_on)] {
+        for (key, folders) in [
+            ("outside-seen", &self.outside_seen),
+            ("forgotten", &self.forgotten),
+            ("whole-when-on", &self.whole_when_on),
+        ] {
             for folder in folders {
                 let folder = folder.to_string_lossy();
                 if !folder.contains(['\n', '\r']) {
@@ -311,7 +328,12 @@ impl Settings {
         for (key, run) in [("last", &self.last_run), ("tried", &self.last_try)] {
             let Some(r) = run else { continue };
             let line = r.line.replace(['\t', '\n', '\r'], " ");
-            out.push_str(&format!("{key}\t{}\t{}\t{line}\n", r.when.format("%Y-%m-%d %H:%M:%S"), u8::from(r.ok)));
+            let ok = match (r.ok, r.only_away) {
+                (true, _) => "1",
+                (false, true) => "away",
+                (false, false) => "0",
+            };
+            out.push_str(&format!("{key}\t{}\t{ok}\t{line}\n", r.when.format("%Y-%m-%d %H:%M:%S")));
         }
         if let Some(d) = &self.last_on {
             out.push_str(&format!("last-on\t{}\n", d.display()));
@@ -325,7 +347,8 @@ impl Settings {
     /// Notes how a run on the backup picked now ended: one that got to its end takes the place of any try before it,
     /// one that didn't is kept apart.
     pub fn note_run(&mut self, drive: &Path, ran: &Ran) {
-        if !self.last_is_here(Some(drive)) {
+        // Another backup, or the same place with nothing on it any more: what's kept isn't about this one.
+        if ran.was_empty || !self.last_is_here(Some(drive)) {
             self.last_run = None;
             self.last_try = None;
             self.on_backup = None;
@@ -350,6 +373,19 @@ impl Settings {
             self.on_backup = Some(bytes);
         }
         new
+    }
+
+    /// The backup at `drive` was looked at whole, and there's nothing on it: it was wiped, or its folder made again. The
+    /// last backup kept as being there isn't any more, so nothing may go on saying it is. Whether there was one.
+    pub fn note_empty(&mut self, drive: &Path) -> bool {
+        // With only a try, there's nothing said of what's there: that goes on saying how it went.
+        let had = self.last_run.is_some() && self.last_is_here(Some(drive));
+        if had {
+            self.last_run = None;
+            self.last_try = None;
+            self.on_backup = None;
+        }
+        had
     }
 
     /// Whether what's kept of the last run is about this backup, not one picked before.
@@ -393,6 +429,22 @@ impl Settings {
         let k = case::key(&folder.to_string_lossy());
         self.outside.retain(|p, _| case::key(&p.to_string_lossy()) != k);
         self.outside.insert(folder.to_path_buf(), on);
+    }
+
+    /// A folder outside the list that isn't plugged in is gone for good (its drive died, was sold, or has another letter
+    /// now): it's forgotten, so the page doesn't go on missing it (FIXES2#2). Nothing changes on the backup, nor in your
+    /// tick for it, should it come back.
+    pub fn forget_outside(&mut self, folder: &Path) {
+        let k = case::key(&folder.to_string_lossy());
+        self.outside_seen.retain(|p| case::key(&p.to_string_lossy()) != k);
+        self.forgotten.insert(folder.to_path_buf());
+    }
+
+    /// Whether you said this folder outside the list is gone for good, and it still isn't there: it has no line, and
+    /// nothing in it is missed, from the click on (the plan is made without it a little later).
+    pub fn is_forgotten(&self, folder: &OutsideFolder) -> bool {
+        let k = |p: &Path| case::key(&p.to_string_lossy());
+        !folder.away.is_empty() && self.forgotten.iter().any(|f| k(f) == k(&folder.path))
     }
 
     /// Writes `backup.txt` the safe way ([`write_whole`]), so a crash or power cut part way leaves the old one whole.
@@ -634,6 +686,15 @@ impl BackedUp {
         }
     }
 
+    /// Nothing is on that drive's backup any more ([`Settings::note_empty`]). Whether any song was said to be.
+    pub fn forget(&mut self, drive: &Path) -> bool {
+        let had = self.on(Some(drive)) && !self.songs.is_empty();
+        if had {
+            self.songs.clear();
+        }
+        had
+    }
+
     /// Whether the list is for this drive.
     fn on(&self, drive: Option<&Path>) -> bool {
         match (&self.drive, drive) {
@@ -702,6 +763,8 @@ pub struct Prepared {
     pub outside: Vec<OutsideFolder>,
     /// Those folders, and the ones met before that can't be looked in now: [`Settings::outside_seen`] from now on.
     pub outside_seen: BTreeSet<PathBuf>,
+    /// Of the folders you said are gone for good, those that still are: [`Settings::forgotten`] from now on.
+    pub forgotten: BTreeSet<PathBuf>,
     /// The line each file of the plan is on, by its place in [`Plan::copy`]: a folder on the list by its place there,
     /// or (from the list's length on) one of `outside`. [`NO_ROW`]: neither.
     pub row: Vec<u16>,
@@ -710,6 +773,8 @@ pub struct Prepared {
     /// Each song's part of the plan, the songs worked on last first: the order a run goes in, should the drive be too
     /// small for all of it.
     pub parts: Vec<SongParts>,
+    /// Whose each save is, for the songs the backup holds that aren't in the folders ([`HeldSong`]).
+    pub(crate) whose: Arc<Whose>,
 }
 
 /// Where a song's files that go are in the plan's [`Plan::copy`].
@@ -731,6 +796,12 @@ impl Prepared {
         // No further than there are folders, should two ever name each other.
         std::iter::successors(first, |&r| self.above.get(r).copied().flatten().map(usize::from))
             .take(self.above.len() + 1)
+    }
+
+    /// The folders that weren't plugged in as it was made: those on the list, and those with samples your songs use.
+    pub fn not_plugged_in(&self) -> Vec<PathBuf> {
+        let outside = self.outside.iter().filter(|f| !f.away.is_empty()).map(|f| &f.path);
+        self.missing.iter().chain(outside).cloned().collect()
     }
 
     /// The folder outside the list that the file at this place is in: its place in [`Prepared::outside`].
@@ -759,23 +830,48 @@ pub struct OutsideFolder {
 /// drives long gone.
 struct Away<'a> {
     known: Known<'a>,
+    /// Those you said are gone for good, by their keys: nothing in them is missed.
+    forgotten: HashSet<String>,
     /// Whether each of those folders is away, asked once.
     asked: HashMap<&'a Path, bool>,
+    /// Whether each drive that a sample wasn't found on is there, asked once: of one that isn't, no other sample is
+    /// waited for (a network place that's off can take seconds each time it's asked).
+    drives: HashMap<PathBuf, bool>,
     /// By the sample's key: its folder, and the songs that use it.
     samples: HashMap<String, (&'a Path, Vec<u64>)>,
 }
 
 impl<'a> Away<'a> {
-    fn new(folders: impl IntoIterator<Item = &'a Path>) -> Away<'a> {
-        Away { known: Known::new(folders), asked: HashMap::new(), samples: HashMap::new() }
+    /// `folders` are those known to be yours, `forgotten` the ones of them that are gone for good.
+    fn new(folders: impl IntoIterator<Item = &'a Path>, forgotten: &'a BTreeSet<PathBuf>) -> Away<'a> {
+        let known = Known::new(folders.into_iter().chain(forgotten.iter().map(PathBuf::as_path)));
+        let forgotten = forgotten.iter().map(|f| case::key(&f.to_string_lossy())).collect();
+        Away { known, forgotten, asked: HashMap::new(), drives: HashMap::new(), samples: HashMap::new() }
+    }
+
+    /// Whether a sample is on a drive that didn't answer before, so it needn't be asked for.
+    fn is_dead(&self, file: &Path) -> bool {
+        !self.drives.is_empty() && drive_root(file).is_some_and(|d| self.drives.get(&d) == Some(&false))
+    }
+
+    /// A sample wasn't there: is its drive?
+    fn note_missing(&mut self, file: &Path) {
+        if let Some(drive) = drive_root(file) {
+            self.drives.entry(drive).or_insert_with(|| drive_there(file));
+        }
+    }
+
+    /// Whether a folder isn't there because its drive isn't.
+    fn is_away(&mut self, folder: &'a Path) -> bool {
+        *self.asked.entry(folder).or_insert_with(|| !folder.is_dir() && !drive_there(folder))
     }
 
     /// The folder of yours a sample that isn't there is in (`listed`: the nearest one on the list), when that's on a
     /// drive that isn't plugged in.
     fn folder(&mut self, file: &Path, listed: Option<&'a Path>) -> Option<&'a Path> {
-        let folder = listed.or_else(|| self.known.of(file))?;
-        let away = self.asked.entry(folder).or_insert_with(|| !folder.is_dir() && !drive_there(folder));
-        away.then_some(folder)
+        let folder = listed
+            .or_else(|| self.known.of(file).filter(|f| !self.forgotten.contains(&case::key(&f.to_string_lossy()))))?;
+        self.is_away(folder).then_some(folder)
     }
 
     fn add(&mut self, key: String, folder: &'a Path, song: u64) {
@@ -939,6 +1035,7 @@ pub fn prepare_on(
     let known: Vec<PathBuf> =
         sample_folders.iter().map(PathBuf::from).chain(settings.outside.keys().cloned()).collect();
     let others = Others::new(&all_songs, &samples, sample_folders);
+    let whose = Arc::new(Whose::new(&all_songs, choices));
     let compare = compare_for(settings.level, prints);
     // Only songs with a save in the folders are this backup's (a song there only as a copy, too).
     let songs: Vec<_> = all_songs
@@ -1053,7 +1150,7 @@ pub fn prepare_on(
             || real.and_then(as_listed).is_some_and(|l| listed.off(Path::new(&l)))
     };
     let mut off_samples: HashSet<String> = HashSet::new();
-    let mut away = Away::new(known.iter().chain(&settings.outside_seen).map(PathBuf::as_path));
+    let mut away = Away::new(known.iter().chain(&settings.outside_seen).map(PathBuf::as_path), &settings.forgotten);
     // What isn't in the plan but has to be seen as left out: samples in folders that are off or only online, and what
     // the walk couldn't open or follow.
     let mut also_out: Vec<Skipped> = Vec::new();
@@ -1069,12 +1166,13 @@ pub fn prepare_on(
     let mut online: HashSet<String> =
         gathered.online_only.iter().map(|p| mo_space::key(&p.to_string_lossy())).collect();
     for m in &mut measured {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("Stopped".to_owned());
-        }
         let mut seen: HashSet<String> = HashSet::new();
         m.used.retain(|p| seen.insert(mo_space::key(&p.to_string_lossy())));
         for p in &mut m.used {
+            // Heard at each sample: one on a drive that's slow to answer can take seconds.
+            if stop.load(Ordering::Relaxed) {
+                return Err("Stopped".to_owned());
+            }
             let k = mo_space::key(&p.to_string_lossy());
             // Named as the plan names it, so the song's own list finds it (whatever slashes the project used).
             if let Some(&i) = by_key.get(&k).or_else(|| through_listed(&k).and_then(|l| by_key.get(&l))) {
@@ -1085,7 +1183,9 @@ pub fn prepare_on(
                 away.also(&k, m.id);
                 continue;
             }
-            let Some(meta) = fs::metadata(&*p).ok().filter(fs::Metadata::is_file) else {
+            let meta = if away.is_dead(p) { None } else { fs::metadata(&*p).ok().filter(fs::Metadata::is_file) };
+            let Some(meta) = meta else {
+                away.note_missing(p);
                 let on_list = nearest.of(p).map(|r| settings.folders[r].path.as_path());
                 match away.folder(p, on_list) {
                     // Off, wherever it is: it stays out by your choice.
@@ -1340,6 +1440,26 @@ pub fn prepare_on(
         })
         .collect();
     let paths: Vec<&Path> = elsewhere.iter().map(|&i| plan.copy[i].path.as_path()).collect();
+    // One you said was gone for good is there after all, when a sample was found in it.
+    let forgotten = settings.forgotten.iter().filter(|f| {
+        let only = Nearest::new([f.as_path()]);
+        !paths.iter().any(|p| only.of(p).is_some())
+    });
+    let forgotten: BTreeSet<PathBuf> = forgotten.cloned().collect();
+    // One met before that nothing is used from now is forgotten too, unless that can't be told: a folder wasn't read
+    // (or none is on), it's on a drive that isn't there, or on one where nothing of yours is now (another drive may have
+    // its letter).
+    let all_read = gathered.missing.is_empty() && gathered.unread.is_empty() && settings.any_on();
+    let mut outside_seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for f in &settings.outside_seen {
+        let same_drive = || {
+            let drive = drive_root(f);
+            plan.copy.iter().any(|c| drive_root(&c.path) == drive)
+        };
+        if !all_read || away.is_away(f) || !(f.is_dir() || same_drive()) {
+            outside_seen.insert(f.clone());
+        }
+    }
     // Those that are there, and those that aren't plugged in, in order of the folders.
     let there = mo_backup::outside::group(&paths, &known).into_iter().map(|g| (g.folder, g.files, Vec::new()));
     let gone = away.folders().into_iter().map(|(folder, songs)| (folder.to_path_buf(), Vec::new(), songs));
@@ -1356,14 +1476,12 @@ pub fn prepare_on(
         let on_backup_drive = same_drive(drives, &path, &backup);
         outside.push(OutsideFolder { path, files: files.len() + away.len(), bytes, away, on_backup_drive });
     }
-    // One met before that nothing is used from now is forgotten, unless that can't be told.
-    let all_read = gathered.missing.is_empty() && gathered.unread.is_empty();
-    let mut outside_seen: BTreeSet<PathBuf> = outside.iter().map(|f| f.path.clone()).collect();
-    outside_seen.extend(settings.outside_seen.iter().filter(|f| !(all_read && f.is_dir())).cloned());
+    outside_seen.extend(outside.iter().map(|f| f.path.clone()));
     Ok(Prepared {
         plan,
         outside,
         outside_seen,
+        forgotten,
         row,
         above,
         songs: song_files,
@@ -1378,6 +1496,7 @@ pub fn prepare_on(
         picks,
         owned,
         parts,
+        whose,
     })
 }
 
@@ -1538,6 +1657,8 @@ pub struct SongView {
     pub only_off: bool,
     /// Only the songs with a save that isn't on the backup yet.
     pub only_new: bool,
+    /// Only the songs that are on the backup and nowhere else that can be seen ([`SongList::gone`]).
+    pub only_gone: bool,
     pub order: SongOrder,
     /// The other way round.
     pub reversed: bool,
@@ -1558,6 +1679,8 @@ pub struct SongRow {
     pub always: bool,
     /// Whether its newest save is on the backup ("New save", or a tick).
     pub state: SongState,
+    /// It's only on the list because the backup has it ([`HeldSong`]), and why: there's nothing to tick.
+    pub held: Option<NotGoing>,
 }
 
 /// The song list, as shown.
@@ -1574,22 +1697,32 @@ pub struct SongList {
     pub of: usize,
     pub new_saves: usize,
     pub left_out: usize,
+    /// The songs on the backup that are nowhere else that can be seen: deleted, or on a drive that isn't there. For
+    /// "Only on backup 3".
+    pub gone: usize,
+    /// The backup has been looked at for songs that aren't in the folders: without that, one that isn't found here may
+    /// be on it.
+    pub looked: bool,
+    /// A folder on the list isn't there, so its songs aren't among those that go.
+    pub missing: bool,
 }
 
 impl SongList {
     /// The song each line's tick is about, by its place in `rows`: `None` for one in a Whole folder, whose tick can't be
-    /// taken off. Unticking it showed nothing, but was kept, and left it out once its folder wasn't Whole any more.
+    /// taken off. Unticking it showed nothing, but was kept, and left it out once its folder wasn't Whole any more. Nor
+    /// is there one for a song that's only here because the backup has it.
     pub fn ticks(&self) -> Vec<Option<u64>> {
-        self.rows.iter().map(|r| (!r.always).then_some(r.id)).collect()
+        self.rows.iter().map(|r| (!r.always && r.held.is_none()).then_some(r.id)).collect()
     }
 }
 
 /// The song list from the plan, the songs you unticked, what of it is new (`news`: none until it has been looked at),
-/// and what the list shows.
+/// the songs the backup holds that aren't in it (`held`, the same), and what the list shows.
 pub fn song_list(
     settings: &Settings,
     plan: PlanState<'_>,
     news: Option<&News>,
+    held: Option<&[HeldSong]>,
     view: &SongView,
     now: NaiveDateTime,
 ) -> SongList {
@@ -1599,47 +1732,88 @@ pub fn song_list(
         None if !p.goes(settings) => SongState::Off,
         None => SongState::Unknown,
     };
+    // One that has come back since the backup was looked at is one of the plan's.
+    let in_plan: HashSet<u64> = match held {
+        Some(_) => ready.picks.iter().map(|p| p.id).collect(),
+        None => HashSet::new(),
+    };
+    let held_now: Vec<&HeldSong> = held.unwrap_or_default().iter().filter(|h| !in_plan.contains(&h.id)).collect();
+    let is_gone = |h: &HeldSong| h.why != NotGoing::FolderOff;
     let words: Vec<String> = view.search.split_whitespace().map(case::key).collect();
-    let mut picks: Vec<&SongPick> = ready
+    let fits = |title: &str| {
+        let title = case::key(title);
+        words.iter().all(|w| title.contains(w.as_str()))
+    };
+    let mut lines: Vec<Line<'_>> = ready
         .picks
         .iter()
         .filter(|p| !view.only_off || !p.goes(settings))
         .filter(|p| !view.only_new || state(p) == SongState::NewSave)
-        .filter(|p| {
-            let title = case::key(&p.title);
-            words.iter().all(|w| title.contains(w.as_str()))
-        })
+        .filter(|p| !view.only_gone && fits(&p.title))
+        .map(Line::Goes)
         .collect();
+    lines.extend(
+        held_now
+            .iter()
+            .filter(|h| !view.only_off && !view.only_new && (!view.only_gone || is_gone(h)) && fits(&h.title))
+            .map(|h| Line::Held(h)),
+    );
     // The plan's picks are A to Z already; the others keep that order among equals.
+    if !held_now.is_empty() {
+        lines.sort_by_cached_key(|l| case::key(l.title()));
+    }
     match view.order {
         SongOrder::Title => {}
-        SongOrder::Saved => picks.sort_by_key(|p| std::cmp::Reverse(p.newest)),
-        SongOrder::Size => picks.sort_by_key(|p| std::cmp::Reverse(p.bytes)),
-        SongOrder::BackedUp => picks.sort_by_cached_key(|p| match state(p) {
-            SongState::NewSave => 0,
-            SongState::Unknown => 1,
-            SongState::BackedUp => 2,
-            SongState::Off => 3,
+        SongOrder::Saved => lines.sort_by_key(|l| std::cmp::Reverse(l.newest())),
+        SongOrder::Size => lines.sort_by_key(|l| std::cmp::Reverse(if let Line::Goes(p) = l { p.bytes } else { 0 })),
+        SongOrder::BackedUp => lines.sort_by_cached_key(|l| match l {
+            Line::Goes(p) => match state(p) {
+                SongState::NewSave => 0,
+                SongState::Unknown => 3,
+                SongState::BackedUp => 4,
+                SongState::Off => 5,
+            },
+            Line::Held(h) => match h.why {
+                NotGoing::Gone => 1,
+                NotGoing::Away => 2,
+                NotGoing::FolderOff => 6,
+            },
         }),
     }
     if view.reversed {
-        picks.reverse();
+        lines.reverse();
     }
     let date = |d: NaiveDateTime| match (now.date() - d.date()).num_days() {
         0 | 1 => when_text(d, now),
         _ if d.year() == now.year() => d.format("%-d %b").to_string(),
         _ => d.format("%-d %b %Y").to_string(),
     };
-    let rows: Vec<SongRow> = picks
+    let rows: Vec<SongRow> = lines
         .iter()
-        .map(|p| SongRow {
-            id: p.id,
-            title: p.title.clone(),
-            saved: p.newest.map(date).unwrap_or_default(),
-            size: if p.bytes == 0 { String::new() } else { size_text(p.bytes) },
-            on: p.goes(settings),
-            always: p.always,
-            state: state(p),
+        .map(|l| {
+            let (id, title, saved) = (l.id(), l.title().to_owned(), l.newest().map(date).unwrap_or_default());
+            match l {
+                Line::Goes(p) => SongRow {
+                    id,
+                    title,
+                    saved,
+                    size: if p.bytes == 0 { String::new() } else { size_text(p.bytes) },
+                    on: p.goes(settings),
+                    always: p.always,
+                    state: state(p),
+                    held: None,
+                },
+                Line::Held(h) => SongRow {
+                    id,
+                    title,
+                    saved,
+                    size: String::new(),
+                    on: false,
+                    always: false,
+                    state: SongState::Off,
+                    held: Some(h.why),
+                },
+            }
         })
         .collect();
     let on = ready.picks.iter().filter(|p| p.goes(settings)).count();
@@ -1650,13 +1824,46 @@ pub fn song_list(
         n => format!("{} of {} left out", thousands(n - on), crate::songs::plural(n, "song")),
     };
     SongList {
-        all_on: !rows.is_empty() && rows.iter().all(|r| r.on),
+        // The tick over them all is about those that have one.
+        all_on: rows.iter().any(|r| r.on) && rows.iter().all(|r| r.on || r.held.is_some()),
         some_on: rows.iter().any(|r| r.on),
         rows,
         line,
-        of: ready.picks.len(),
+        of: ready.picks.len() + held_now.len(),
         new_saves: ready.picks.iter().filter(|p| state(p) == SongState::NewSave).count(),
         left_out: ready.picks.len() - on,
+        gone: held_now.iter().filter(|h| is_gone(h)).count(),
+        looked: held.is_some(),
+        missing: !ready.missing.is_empty(),
+    }
+}
+
+/// A song of the list, before it's put in words.
+enum Line<'a> {
+    Goes(&'a SongPick),
+    Held(&'a HeldSong),
+}
+
+impl Line<'_> {
+    fn id(&self) -> u64 {
+        match self {
+            Line::Goes(p) => p.id,
+            Line::Held(h) => h.id,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            Line::Goes(p) => &p.title,
+            Line::Held(h) => &h.title,
+        }
+    }
+
+    fn newest(&self) -> Option<NaiveDateTime> {
+        match self {
+            Line::Goes(p) => p.newest,
+            Line::Held(h) => h.newest,
+        }
     }
 }
 
@@ -1721,17 +1928,23 @@ pub const HOW_MUCH: &str = "Full: every save and sound in your folders. The bigg
 pub const FORMATS: &str = "Plain folders: open it in Explorer without the app. A small file that's replaced is kept \
     as an older version.\n\
     Zip per song: one zip per song, with its saves. The samples songs use go beside them as plain files, each stored \
-    once.";
+    once.\n\
+    Changing it copies your songs again. The copies in the format before go to Older versions.";
 
 /// What stands in the song list's place when it shows no songs, or "" when it does.
 pub fn no_songs(list: &SongList, state: State) -> &'static str {
     match state {
         _ if !list.rows.is_empty() => "",
         State::NoDrive => "Pick a backup drive first",
-        State::NoFolders => "Turn on a folder with songs in it",
+        // A song you deleted may be on the backup, which hasn't been looked at (yet).
+        State::NotThere if !list.looked => "Not in your folders. Plug the backup in to look there too",
+        State::Looking | State::Running if list.of > 0 && !list.looked => "Not in your folders. Looking on the backup…",
+        State::CantLook if list.of > 0 && !list.looked => "Not in your folders, and the backup couldn't be read",
         _ if list.of > 0 => "No songs match",
+        State::NoFolders => "Turn on a folder with songs in it",
         State::Looking | State::Running => "Looking for your songs…",
         State::CantLook => "Couldn't look for your songs",
+        _ if list.missing => "The folder your songs are in isn't plugged in",
         _ => "No songs in these folders",
     }
 }
@@ -1852,10 +2065,12 @@ mod tests {
             ],
             last_run: Some(LastRun {
                 when: NaiveDateTime::parse_from_str("2026-11-01 03:40:00", "%Y-%m-%d %H:%M:%S").unwrap_or_default(),
-                ok: true,
+                ok: false,
+                only_away: true,
                 line: "3,881 checked\t· 12 new".to_owned(),
             }),
             skip_songs: [7, 42].into_iter().collect(),
+            forgotten: [PathBuf::from(r"N:\Splice")].into_iter().collect(),
             ..Settings::default()
         };
         let dir = std::env::temp_dir().join(format!("mo-backup-settings-test-{}", std::process::id()));
@@ -1869,7 +2084,9 @@ mod tests {
         assert_eq!(back.format, Format::Zips);
         assert_eq!(back.folders, s.folders);
         assert_eq!(back.skip_songs, s.skip_songs, "the songs you unticked stay unticked");
-        assert_eq!(back.last_run.map(|r| r.line), Some("3,881 checked · 12 new".to_owned()));
+        assert_eq!(back.forgotten, s.forgotten);
+        let run = back.last_run.unwrap();
+        assert_eq!((run.ok, run.only_away, run.line.as_str()), (false, true, "3,881 checked · 12 new"));
         assert_eq!(Settings::load(&dir.join("none.txt")), Settings::default());
     }
 

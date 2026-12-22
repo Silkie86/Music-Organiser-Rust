@@ -8,15 +8,18 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mo_backup::gone::Holdings;
 use mo_backup::news::{self, Way};
+use mo_backup::plan::place_on_backup;
 use mo_formats::paths::has_extension;
 use mo_space::folder_move::Drives;
 use mo_space::size::{FileEntry, is_sound};
 
-use super::{Choices, Format, Prepared, Settings, SongPick};
+use super::held::held_songs;
+use super::{Choices, Format, HeldSong, Prepared, Settings, SongPick};
 
 /// How the backup has the files of a plan, for the format it was looked at with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +35,10 @@ pub struct News {
     pub kept: Vec<u64>,
     /// How big each song's zip is now, by the song's id.
     zips: HashMap<u64, u64>,
+    /// The songs it holds that aren't among those that go: they're on the song list too.
+    pub songs: Arc<Vec<HeldSong>>,
+    /// Neither its lists nor its folders have anything ([`News::nothing_there`]).
+    empty: bool,
 }
 
 /// Files and bytes, and how many of them a run would copy.
@@ -39,19 +46,22 @@ pub struct News {
 pub struct Numbers {
     pub files: usize,
     pub bytes: u64,
-    /// Files not on the backup, or changed since.
+    /// Files not on the backup, or changed since; and those it has as they are, but in the other format.
     pub new_files: usize,
     /// The bytes copied for them (none for one whose bytes the backup has under another name).
     pub new_bytes: u64,
+    /// Of `new_files`, those it has in the other format: a run copies them, but nothing's new in them.
+    pub other_format: usize,
 }
 
 impl Numbers {
-    fn add(&mut self, size: u64, new: Option<u64>) {
+    fn add(&mut self, size: u64, new: Option<u64>, is_there: bool) {
         self.files += 1;
         self.bytes = self.bytes.saturating_add(size);
         if let Some(bytes) = new {
             self.new_files += 1;
             self.new_bytes = self.new_bytes.saturating_add(bytes);
+            self.other_format += usize::from(is_there);
         }
     }
 }
@@ -71,7 +81,7 @@ pub enum SongState {
     Off,
     /// Its newest save isn't on the backup as it is now ("New save").
     NewSave,
-    /// Its newest save is on the backup.
+    /// Its newest save is on the backup, in either format.
     BackedUp,
     /// The backup hasn't been looked at.
     Unknown,
@@ -117,13 +127,23 @@ pub fn look(
         .map(|f| f.path.as_path())
         .chain(prepared.outside.iter().map(|f| f.path.as_path()))
         .collect();
+    // A backup whose lists were lost still has its files: what's there of the plan is found by itself, and the places of
+    // your folders are asked for.
+    let has_place = |folder: &&Path| place_on_backup(backup, folder).is_some_and(|at| at.exists());
+    let empty = holdings.is_empty() && !(0..files.len()).any(|i| states.has(i)) && !rows.iter().any(has_place);
+    let songs = held_songs(prepared, backup, holdings, stop);
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     Ok(News {
         states,
         known: true,
         format: settings.format,
-        holds: holdings.bytes(shares),
-        kept: news::kept_of(backup, &rows, holdings),
+        holds: if empty { 0 } else { holdings.bytes(shares) },
+        kept: if empty { vec![0; rows.len()] } else { news::kept_of(backup, &rows, holdings) },
         zips: holdings.zips().iter().filter_map(|z| Some((z.song?, z.zip_bytes()))).collect(),
+        songs: Arc::new(songs),
+        empty,
     })
 }
 
@@ -143,6 +163,16 @@ impl News {
         self.known
     }
 
+    /// Whether the backup has the file at this place as it is now, in either format.
+    pub fn has(&self, i: usize) -> bool {
+        self.known && self.states.has(i)
+    }
+
+    /// The backup was read, and there's nothing on it: it was never used, or was wiped.
+    pub fn nothing_there(&self) -> bool {
+        self.known && self.empty
+    }
+
     /// What goes by your ticks and what of it is new, in all and by line.
     pub fn count(&self, prepared: &Prepared, choices: &Choices) -> Count {
         let mut out = Count {
@@ -152,10 +182,11 @@ impl News {
         for i in choices.going() {
             let size = prepared.plan.copy[i].size;
             let new = self.is_new(i).then(|| self.new_bytes(i, size));
-            out.total.add(size, new);
+            let is_there = self.has(i);
+            out.total.add(size, new, is_there);
             for r in prepared.rows_of(i) {
                 if let Some(row) = out.rows.get_mut(r) {
-                    row.add(size, new);
+                    row.add(size, new, is_there);
                 }
             }
         }
@@ -167,10 +198,10 @@ impl News {
         match pick.newest_at {
             _ if !pick.goes(settings) => SongState::Off,
             Some(i) if self.known => {
-                if self.is_new(i) {
-                    SongState::NewSave
-                } else {
+                if self.has(i) {
                     SongState::BackedUp
+                } else {
+                    SongState::NewSave
                 }
             }
             _ => SongState::Unknown,

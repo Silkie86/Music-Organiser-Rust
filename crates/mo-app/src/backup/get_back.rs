@@ -1,11 +1,13 @@
 //! Getting a song back from the backup, as the page asks for it (BK-8): which of its saves the backup holds, newest
 //! first ([`saves_on_backup`]), and one of them, with the samples it uses, into a new folder ([`get_back`]). The copying
-//! and its checks are `mo_backup::get_back`'s; this knows the library: which saves are a song's, and what each uses.
+//! and its checks are `mo_backup::get_back`'s; this knows the library: which saves are a song's, and what each uses. Of
+//! a song the library doesn't have (any more), the backup's own files tell ([`Lost`]).
 //!
 //! Both ask the backup drive, so never on the window's thread; and not while a backup runs or older versions are being
 //! removed: one job on the drive at a time.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -13,16 +15,27 @@ use chrono::{DateTime, Local, NaiveDateTime};
 use mo_backup::get_back::{self as engine, At, CantGetBack, GotBack, Saved, Wanted};
 use mo_backup::gone::Holdings;
 use mo_backup::older::{self, Kept};
-use mo_formats::case;
+use mo_backup::pack::ZipList;
+use mo_formats::{ableton, bitwig, case, fl, studio_one};
 use mo_library::Library;
 use mo_library::scan::daw_of;
-use mo_library::songs::{Song, SongChoices, group_songs, song_folder};
+use mo_library::songs::{Song, group_songs, song_folder};
 use mo_space::folder_move::Drives;
 use mo_space::size::size_text;
 use mo_space::song::CompactSettings;
 
-use super::{There, drive_label, sample_file, song_id, when_text};
+use super::{There, Whose, drive_label, sample_file, when_text};
+use crate::plugins::folder_fixes::drive_root;
 use crate::song_panel::count_of;
+
+/// A song only the backup has, for when the library doesn't have it any more: a library made anew, or a save it was
+/// told to forget. From the song list ([`super::HeldSong`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lost {
+    /// The library's key for it, by which its saves are told.
+    pub key: String,
+    pub title: String,
+}
 
 /// A song, and its saves on the backup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +46,10 @@ pub struct OnBackup {
     pub line: String,
     /// Newest first.
     pub saves: Vec<Saved>,
+    /// It's only known by what the backup has of it: the library doesn't have it.
+    pub lost: Option<Lost>,
+    /// The folders your songs are in, the likeliest for this one first: where it can go when its own isn't there.
+    pub homes: Vec<PathBuf>,
 }
 
 /// One line of the list of saves.
@@ -76,21 +93,33 @@ impl OnBackup {
     }
 
     /// Where a save goes when you haven't picked a folder: [`OnBackup::goes_in`], or the nearest folder over it that's
-    /// still there (the song's folder may be why you want it back). None when not even its drive is there. Asks the
-    /// drive.
+    /// still there (the song's folder may be why you want it back). With no more than its drive left, or not even that
+    /// (it died, or it isn't plugged in), a folder your songs are in: a drive with nothing of it on it may be another
+    /// one with its letter. None when there's none of those either. Asks the drives.
     pub fn starts_in(&self, save: &Saved) -> Option<PathBuf> {
-        self.goes_in(save).ancestors().find(|folder| folder.is_dir()).map(Path::to_path_buf)
+        let own = self.goes_in(save);
+        let left = own.ancestors().find(|folder| folder.is_dir());
+        // Away from Windows, a folder over its drive's (`/mnt`) is there without the drive.
+        let some_of_it = |left: &Path| drive_root(&own).is_some_and(|top| left.starts_with(&top) && left != top);
+        if let Some(left) = left.filter(|&left| left == own || some_of_it(left)) {
+            return Some(left.to_path_buf());
+        }
+        self.homes.iter().map(PathBuf::as_path).find(|home| home.is_dir()).or(left).map(Path::to_path_buf)
     }
 }
 
-/// A song as the library has it: its saves, and how to tell another save is its.
+/// A song as the library has it, or as the backup does, and how to tell another save is its.
 struct Known {
-    song: Song,
-    /// Every save the library knows, by its path's key: whether it's this song's.
-    saves: HashMap<String, bool>,
-    /// The keys its saves go under.
-    keys: HashSet<String>,
-    choices: SongChoices,
+    whose: Whose,
+    which: Which,
+    /// The folders the library looks in, and how many saves of each DAW are in each.
+    homes: Vec<(PathBuf, HashMap<String, usize>)>,
+}
+
+enum Which {
+    /// The library's, and its place in `whose`.
+    Song(usize, Box<Song>),
+    Lost(Lost),
 }
 
 fn key(path: &Path) -> String {
@@ -98,39 +127,65 @@ fn key(path: &Path) -> String {
 }
 
 impl Known {
-    fn read(library: &Library, id: u64) -> Result<Known, String> {
+    fn read(library: &Library, id: u64, lost: Option<&Lost>) -> Result<Known, String> {
         let saves = library.saves().map_err(|e| e.to_string())?;
         let choices = library.song_choices().map_err(|e| e.to_string())?;
         // Grouped as the plan groups them, so its ids are the same.
         let songs = group_songs(&saves, &choices, &CompactSettings::default().dates);
-        let song = songs.into_iter().find(|s| song_id(s) == id).ok_or("That song isn't in the library any more")?;
-        let mut known: HashMap<String, bool> = saves.iter().map(|v| (case::key(&v.path), false)).collect();
-        let mut keys = HashSet::new();
-        for v in song.saves().chain(&song.copies) {
-            known.insert(case::key(&v.path), true);
-            keys.insert(choices.key_of(&v.path, &v.folder, &v.daw, &v.name));
+        let whose = Whose::new(&songs, choices);
+        // One the library didn't have can have been read again since, under an id of its own.
+        let at = whose.at(id).or_else(|| whose.with_key(&lost?.key));
+        let song = at.and_then(|n| Some(Which::Song(n, Box::new(songs.into_iter().nth(n)?))));
+        let which = match (song, lost) {
+            (Some(song), _) => song,
+            (None, Some(lost)) => Which::Lost(lost.clone()),
+            (None, None) => return Err("That song isn't in the library any more".to_owned()),
+        };
+        let roots = library.roots().map_err(|e| e.to_string())?;
+        let mut homes: Vec<(PathBuf, HashMap<String, usize>)> =
+            roots.into_iter().map(|root| (PathBuf::from(root), HashMap::new())).collect();
+        for v in &saves {
+            for (_, of) in homes.iter_mut().filter(|(root, _)| Path::new(&v.path).starts_with(root)) {
+                *of.entry(v.daw.clone()).or_default() += 1;
+            }
         }
-        Ok(Known { song, saves: known, keys, choices })
+        Ok(Known { whose, which, homes })
+    }
+
+    /// [`OnBackup::homes`] for a song made in this DAW: where most like it are first.
+    fn homes(mut self, daw: &str, backup: &Path) -> Vec<PathBuf> {
+        self.homes.retain(|(root, _)| !root.starts_with(backup));
+        let like_it = |of: &HashMap<String, usize>| (of.get(daw).copied().unwrap_or(0), of.values().sum::<usize>());
+        self.homes.sort_by_cached_key(|(_, of)| std::cmp::Reverse(like_it(of)));
+        self.homes.into_iter().map(|(root, _)| root).collect()
     }
 
     /// Whether a save the backup has is this song's: as the library has it, or for one the library never met, by its
-    /// folder and name, as the library would.
-    fn is_its(&self, path: &Path) -> bool {
-        if let Some(its) = self.saves.get(&key(path)) {
-            return *its;
+    /// folder and name, as the library would. `None` when the library has no song it could be of: then the zip it's in
+    /// may tell.
+    fn is_its(&self, path: &Path) -> Option<bool> {
+        match &self.which {
+            Which::Song(n, _) => self.whose.of(path).map(|of| of == *n),
+            Which::Lost(lost) => {
+                Some(self.whose.of(path).is_none() && self.whose.key(path).as_ref() == Some(&lost.key))
+            }
         }
-        let text = path.to_string_lossy();
-        let (Some(daw), Some(folder), Some(name)) = (daw_of(&text), path.parent(), path.file_stem()) else {
-            return false;
-        };
-        self.keys.contains(&self.choices.key_of(&text, &folder.to_string_lossy(), daw, &name.to_string_lossy()))
     }
 
-    /// The samples a save on the backup uses, by where they are in your folders. For a save the library read just as
-    /// the backup has it, its own; for one saved over or deleted since, what any of the song's saves use, as nobody has
-    /// read it.
-    fn uses(&self, library: &Library, save: &Saved) -> Result<Vec<PathBuf>, String> {
-        let all = || self.song.saves().chain(&self.song.copies);
+    /// Whether a song zip on the backup is this song's.
+    fn its_zip(&self, zip: &ZipList) -> bool {
+        matches!(&self.which, Which::Song(n, _) if self.whose.of_zip(zip) == Some(*n))
+    }
+
+    /// The samples a save on the backup uses, by where they are in your folders; `None` when the save can't be read for
+    /// them. For a save the library read just as the backup has it, its own; for one saved over or deleted since, what
+    /// any of the song's saves use, as nobody has read it. One of a song the library doesn't have is read here.
+    fn uses(&self, library: &Library, save: &Saved) -> Result<Option<Vec<PathBuf>>, String> {
+        let song = match &self.which {
+            Which::Song(_, song) => song,
+            Which::Lost(_) => return Ok(samples_in(save)),
+        };
+        let all = || song.saves().chain(&song.copies);
         let same = |v: &&mo_library::Save| {
             // A FAT drive and a zip keep times in steps of two seconds.
             let secs = i64::try_from(save.time.div_euclid(1_000_000_000)).unwrap_or(i64::MAX);
@@ -144,27 +199,49 @@ impl Known {
         };
         let ids: Vec<i64> = from.iter().map(|v| v.id).collect();
         let named = library.sample_paths_of(&ids).map_err(|e| e.to_string())?;
-        let mut seen = HashSet::new();
-        Ok(from
-            .iter()
-            .flat_map(|v| named.get(&v.id).into_iter().flatten().filter_map(|s| sample_file(s, &v.folder)))
-            .filter(|p| seen.insert(mo_space::key(&p.to_string_lossy())))
-            .collect())
+        Ok(Some(once(
+            from.iter().flat_map(|v| named.get(&v.id).into_iter().flatten().filter_map(|s| sample_file(s, &v.folder))),
+        )))
     }
 }
 
-/// The song with this id ([`song_id`]) and every save of it the backup at `backup` holds: as plain files, in song zips
-/// and in Older versions. `holdings` is kept between asks, so only what changed is read again; `older` is what the Older
+/// Each of these files once.
+fn once(files: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    files.filter(|p| seen.insert(mo_space::key(&p.to_string_lossy()))).collect()
+}
+
+/// The samples a save on the backup names, read from the save itself there, as though it were where it was in your
+/// folders. `None` for one that can't be read.
+fn samples_in(save: &Saved) -> Option<Vec<PathBuf>> {
+    let raw = engine::bytes_of(&save.at, save.size).ok()?;
+    let was = save.was.as_path();
+    // A damaged save must never stop the app: a reader that trips over it is caught here, as a scan does.
+    let read = mo_catch::catch(AssertUnwindSafe(|| match daw_of(&was.to_string_lossy())? {
+        "FL Studio" => raw.starts_with(b"FLhd").then(|| fl::read_from(&raw, was)),
+        "Bitwig Studio" => bitwig::is_bitwig(&raw).then(|| bitwig::reader::read_from(&raw, was)),
+        ableton::DAW => Some(ableton::LiveSet::open(&raw).ok()?.in_folder(was.parent()).info()),
+        _ => Some(studio_one::Song::open(&raw).ok()?.info()),
+    }));
+    let info = read.ok()??.dedupe();
+    let folder = was.parent()?.to_string_lossy();
+    Some(once(info.samples.iter().filter_map(|s| sample_file(s, &folder))))
+}
+
+/// The song with this id ([`super::song_id`]) and every save of it the backup at `backup` holds: as plain files, in song
+/// zips and in Older versions. `lost` is what the song list knows of one that's only on the backup, for when the library
+/// doesn't have it. `holdings` is kept between asks, so only what changed is read again; `older` is what the Older
 /// versions card read, when it has.
 pub fn saves_on_backup(
     library: &Library,
     backup: &Path,
     song: u64,
+    lost: Option<&Lost>,
     holdings: &mut Holdings,
     older: Option<&Kept>,
     stop: &AtomicBool,
 ) -> Result<OnBackup, String> {
-    let known = Known::read(library, song)?;
+    let known = Known::read(library, song, lost)?;
     let gone = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => There::why_not(backup),
         std::io::ErrorKind::Interrupted => "Stopped".to_owned(),
@@ -182,13 +259,23 @@ pub fn saves_on_backup(
             &read
         }
     };
-    let saves = engine::saves_of(backup, song, &|p| known.is_its(p), holdings, older);
-    let latest = &known.song.latest;
-    let samples = library.sample_paths_of(&[latest.id]).map_err(|e| e.to_string())?;
-    let samples = samples.get(&latest.id).map_or(0, Vec::len);
-    let line =
-        if samples == 0 { latest.daw.clone() } else { format!("{} · {}", latest.daw, count_of(samples, "sample")) };
-    Ok(OnBackup { song, title: known.song.name.clone(), line, saves })
+    let saves = engine::saves_of(backup, &|p| known.is_its(p), &|z| known.its_zip(z), holdings, older);
+    let (title, daw, samples, lost) = match &known.which {
+        Which::Song(_, of) => {
+            let samples = library.sample_paths_of(&[of.latest.id]).map_err(|e| e.to_string())?;
+            let samples = samples.get(&of.latest.id).map_or(0, Vec::len);
+            (of.name.clone(), of.latest.daw.clone(), samples, None)
+        }
+        Which::Lost(lost) => {
+            let newest = saves.first();
+            let daw = newest.and_then(|s| daw_of(&s.was.to_string_lossy())).unwrap_or_default();
+            let samples = newest.and_then(samples_in).map_or(0, |s| s.len());
+            (lost.title.clone(), daw.to_owned(), samples, Some(lost.clone()))
+        }
+    };
+    let line = if samples == 0 { daw.clone() } else { format!("{daw} · {}", count_of(samples, "sample")) };
+    let homes = known.homes(&daw, backup);
+    Ok(OnBackup { song, title, line, saves, lost, homes })
 }
 
 /// The new folder a song got back into `to` would be given now ("Night Drive (from backup)", numbered when that's
@@ -203,6 +290,8 @@ pub struct Returned {
     pub back: GotBack,
     /// How many of the samples it uses the backup doesn't have.
     pub not_held: usize,
+    /// The save couldn't be read for the samples it uses, so none came with it.
+    pub unread: bool,
 }
 
 impl Returned {
@@ -213,6 +302,9 @@ impl Returned {
             0 => format!("{name} is back"),
             n => format!("{name} is back, with {}", count_of(n, "sample")),
         };
+        if self.unread {
+            line.push_str(" · couldn't read which samples it uses");
+        }
         if self.not_held > 0 {
             line.push_str(&format!(" · {} not on the backup", count_of(self.not_held, "sample")));
         }
@@ -244,11 +336,14 @@ pub fn get_back(
     tell: &dyn Fn(u64, u64),
     stop: &AtomicBool,
 ) -> Result<Returned, String> {
-    let known = Known::read(library, song.song)?;
-    let uses = known.uses(library, save)?;
+    // Asked first: a song the library doesn't have is read from there.
     if let Some(why) = There::of(backup).line(backup) {
         return Err(why);
     }
+    let known = Known::read(library, song.song, song.lost.as_ref())?;
+    let uses = known.uses(library, save)?;
+    let unread = uses.is_none();
+    let uses = uses.unwrap_or_default();
     holdings.refresh(backup, stop).map_err(|e| cant_line(&CantGetBack::from(e), backup, to))?;
     let at = engine::find_files(backup, song.song, &uses, holdings);
     let not_held = at.iter().filter(|a| a.is_none()).count();
@@ -258,7 +353,7 @@ pub fn get_back(
     let ended = engine::get_back(wanted, backup, data, drives.free(to), tell, stop);
     match ended {
         Ok(back) => {
-            let done = Returned { back, not_held };
+            let done = Returned { back, not_held, unread };
             crate::log::info("Backup", &format!("{} ({})", done.line(), done.back.folder.display()));
             for lost in done.back.lost.iter().take(super::LOGGED) {
                 crate::log::warning("Backup", &format!("Damaged on the backup: {}", lost.display()));

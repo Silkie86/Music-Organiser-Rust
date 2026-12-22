@@ -168,6 +168,8 @@ pub fn watch_window(app: &crate::AppWindow) {
             if *active {
                 // A curve kept from the plugin's editor while the app sat behind the DAW is listed now.
                 crate::presets::came_to_front(&app);
+                // What the Backup page waited for may be there now.
+                crate::backup::came_to_front(&app);
             } else {
                 crate::sounds::keys_gone(&app);
             }

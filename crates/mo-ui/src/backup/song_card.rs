@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use mo_app::background::{self, Newest};
-use mo_app::backup::{self, OnBackup, SaveLine, bytes_of, new_folder, saves_on_backup};
+use mo_app::backup::{self, Lost, OnBackup, SaveLine, bytes_of, new_folder, saves_on_backup};
 use mo_app::{backup_older, log};
 use mo_backup::older::Kept;
 use mo_library::Library;
@@ -31,6 +31,8 @@ pub(super) struct Card {
     /// it says any more, so none is got back until they're read again.
     out_of_date: bool,
     stop: Arc<AtomicBool>,
+    /// What the song list knew of the picked song as it was picked, when it isn't in your folders.
+    lost: Option<Lost>,
     /// The picked song's saves on the backup, or why they can't be told. `None` until they're read.
     on: Option<Result<Arc<OnBackup>, String>>,
     /// The save picked, by its place.
@@ -66,6 +68,7 @@ struct Got {
 struct Ask {
     asked: u64,
     song: u64,
+    lost: Option<Lost>,
     drive: PathBuf,
     library: PathBuf,
     /// The older versions, when they're known: they're read otherwise.
@@ -111,14 +114,14 @@ impl Card {
 pub(super) fn connect(app: &AppWindow) {
     let weak = app.as_weak();
     let reader = Newest::start("Backup song", move |ask: Ask| {
-        let Ask { asked, song, drive, library, older, stop } = ask;
+        let Ask { asked, song, lost, drive, library, older, stop } = ask;
         let found = background::guarded(|| {
             let mut held = holdings(&stop).ok_or("Stopped")?;
             // The guard itself stays on this thread.
             let held = &mut *held;
             background::on_bulk_pool(|| {
                 let library = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                saves_on_backup(&library, &drive, song, held, older.as_deref(), &stop)
+                saves_on_backup(&library, &drive, song, lost.as_ref(), held, older.as_deref(), &stop)
             })
         })
         .and_then(|found| found);
@@ -236,13 +239,27 @@ pub(super) fn connect(app: &AppWindow) {
 /// Another song was picked, or none.
 pub(super) fn picked(app: &AppWindow) {
     SECTION.with(|s| {
-        let card = &mut s.borrow_mut().card;
-        (card.on, card.save, card.to, card.place) = (None, 0, None, None);
+        let mut s = s.borrow_mut();
+        let lost = s.picked.and_then(|id| s.lost(id));
+        let card = &mut s.card;
+        (card.on, card.save, card.to, card.place, card.lost) = (None, 0, None, None, lost);
         card.out_of_date = false;
     });
     app.global::<BackupData>().set_saves_y(0.0);
     ask();
     show(app);
+}
+
+/// Another backup drive was picked: the picked song's saves are read from that one, and nothing of the one before is
+/// shown or got back meanwhile (the review of 22 Dec, FIXES2#6).
+pub(super) fn drive_changed(weak: &Weak<AppWindow>) {
+    SECTION.with(|s| {
+        let card = &mut s.borrow_mut().card;
+        (card.on, card.save, card.place) = (None, 0, None);
+        // A place asked for a save on the drive before isn't for this one.
+        card.place_asked += 1;
+    });
+    ask_again(weak);
 }
 
 /// What's on the backup may have changed (a run or a removal ended): the picked song's saves are read again.
@@ -286,7 +303,7 @@ fn ask() {
             _ => None,
         };
         s.card.looking = true;
-        Some(Ask { asked, song, drive, library: s.library.clone(), older, stop })
+        Some(Ask { asked, song, lost: s.card.lost.clone(), drive, library: s.library.clone(), older, stop })
     });
     if let Some(job) = job {
         READER.with(|r| {
@@ -458,7 +475,8 @@ fn panel(s: &Section) -> Option<SongPanel> {
     let id = s.picked?;
     let card = &s.card;
     let found = card.found();
-    let title = || s.prepared.as_ref()?.picks.iter().find(|p| p.id == id).map(|p| p.title.clone());
+    let listed = || s.prepared.as_ref()?.picks.iter().find(|p| p.id == id).map(|p| p.title.clone());
+    let title = || listed().or_else(|| card.lost.as_ref().map(|l| l.title.clone()));
     let place = card.place.clone();
     let note = match (&card.on, &s.settings.drive) {
         (Some(Ok(_)), _) => "Not on the backup yet".to_owned(),
@@ -552,7 +570,8 @@ mod tests {
     fn no_save_is_got_back_from_a_list_thats_out_of_date() {
         let at = At::Zip { zip: PathBuf::from("Night Drive.zip"), inside: "Night Drive.flp".to_owned() };
         let save = Saved { at, was: PathBuf::from("/music/Night Drive.flp"), size: 5, time: 0, older: false };
-        let on = OnBackup { song: 1, title: "Night Drive".to_owned(), line: String::new(), saves: vec![save] };
+        let title = "Night Drive".to_owned();
+        let on = OnBackup { song: 1, title, saves: vec![save], ..OnBackup::default() };
         let place = (PathBuf::from("/music"), PathBuf::from("/music/Night Drive (from backup)"));
         let mut s = Section { picked: Some(1), ..Section::default() };
         s.settings.drive = Some(PathBuf::from("/backup"));
