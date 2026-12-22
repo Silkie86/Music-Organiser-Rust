@@ -18,7 +18,7 @@ use mo_app::background::{self, Newest};
 use mo_app::bitwig_convert::{self as bitwig, Converted};
 use mo_app::daw_copy;
 use mo_app::finder::{self, Kind};
-use mo_app::live::{Live, LiveDetails, Updated};
+use mo_app::live::{Live, LiveDetails, Looked, Updated};
 use mo_app::log;
 use mo_app::places::Place;
 use mo_app::shell;
@@ -484,7 +484,11 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     let to_tell = tx.clone();
     let watch_tell = tx.clone();
     // Held so the loop below waits rather than ends if the watch can't start: the catch-up and the retries still run.
-    let _still_here = tx;
+    // And what a look through some folders just in case is told by ([`LookAgain`]).
+    let look_tell = tx;
+    let mut look_again = LookAgain::default();
+    // The folder links the watch was last told of ([`FolderWatch::follow`]).
+    let mut links_watched: Vec<String> = Vec::new();
     // How long FL Studio had each song open, once the list is on show and what you give songs is taken (so a star
     // given meanwhile waits for this, rather than being refused): the first pass shows the list again with it.
     let mut minutes_found = learn_minutes(live, library);
@@ -509,7 +513,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     }
     let mut watch = match watching {
         Ok(w) => {
-            log::info("Songs", &format!("Watching {} project folders", w.count()));
+            log::info("Songs", &watching_line(w.count(), w.waiting()));
             Some(w)
         }
         Err(e) => {
@@ -547,8 +551,17 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         let mut gave = Gave::default();
         // A try again at saves that couldn't be read, not a change the folder watch saw.
         let mut tried_again = false;
+        // What a look through some folders just in case found.
+        let mut looked = None;
         let changes = match next(&rx, &mut waiting, wait) {
-            Ok(Told::Changed(changes)) => Some(changes),
+            Ok(Told::Changed(mut changes)) => {
+                look_again.add(&mut changes);
+                (changes != Changes::default()).then_some(changes)
+            }
+            Ok(Told::Looked(found)) => {
+                looked = Some(found);
+                None
+            }
             Ok(Told::Give(given)) => {
                 gave.keep(live, given);
                 None
@@ -616,6 +629,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             match take_up_folders(live, library, &watch_tell, &mut watch) {
                 Ok(added) => {
                     folders_again_at = None;
+                    // A new watch hasn't heard of the links.
+                    links_watched.clear();
                     if !added.is_empty() {
                         if live.is_empty() {
                             say_looking(weak);
@@ -656,6 +671,27 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 );
             }
         }
+        if let Some(looked) = looked {
+            let folders = looked.folders.join(", ");
+            let found = live.looked(looked);
+            if !found.is_empty() {
+                log::info(
+                    "Watch",
+                    &format!(
+                        "Looked through {folders} again: {} read, {} moved, {} gone{}{}",
+                        found.read.len(),
+                        found.moved.len(),
+                        found.gone,
+                        mended_line(found.mended),
+                        quiet_line(found.quiet)
+                    ),
+                );
+            }
+            // A drive that came back brings what changed on it while it was away, as the start's catch-up does: the
+            // pages that took their saves from songs.db hear of it once it's kept.
+            tell_pages |= look_again.ended() && found.for_card();
+            updated = updated.and(found);
+        }
         // What you gave songs meanwhile is kept before the catch-up or a keep can make it wait (review SG-11). Once
         // the app is closing nothing more is read.
         let closing = gave.take_waiting(live, &rx, &mut waiting);
@@ -693,6 +729,14 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             tell_pages = true;
         }
         let closing = gave.take_waiting(live, &rx, &mut waiting);
+        if !closing {
+            look_again.start(live, &look_tell);
+            // Links the walks found in the project folders, watched on their own where the system needs that.
+            if let Some(watch) = watch.as_ref().filter(|_| live.links() != links_watched) {
+                links_watched = live.links().to_vec();
+                watch.follow(links_watched.clone());
+            }
+        }
         // Kept in songs.db with each change, or a while after it couldn't be kept. As the app closes, only when you gave
         // a song something just now: a save it went to that the library hadn't taken yet (just read) has it here only
         // till it's kept.
@@ -803,6 +847,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
 /// closing (it says back once what you gave songs is kept).
 enum Told {
     Changed(Changes),
+    // What a look through some project folders just in case found ([`LookAgain`]).
+    Looked(Looked),
     Give(Given),
     // "Not now" on the Dust off card, for the song with this key.
     PutOff(String),
@@ -818,6 +864,66 @@ enum Told {
     // A project folder was added or taken off on Settings › Folders.
     FoldersChanged,
     Finish(mpsc::Sender<()>),
+}
+
+/// The project folders to look through again though nothing says a save changed in them ([`Changes::again`]): one look
+/// at a time, on a thread of its own, so what you give songs meanwhile never waits for it.
+#[derive(Default)]
+struct LookAgain {
+    /// Still to be looked through, and whether one of them came back after it was away.
+    folders: Vec<String>,
+    came_back: bool,
+    /// A look is under way, and whether one of its folders came back.
+    looking: bool,
+    looking_at_back: bool,
+}
+
+impl LookAgain {
+    /// Takes the folders to look through out of `changes`.
+    fn add(&mut self, changes: &mut Changes) {
+        for folder in std::mem::take(&mut changes.back) {
+            log::info("Watch", &format!("{folder} is there: it's watched from now on, and looked through"));
+            self.came_back = true;
+        }
+        for folder in std::mem::take(&mut changes.again) {
+            if !self.folders.contains(&folder) {
+                self.folders.push(folder);
+            }
+        }
+    }
+
+    /// Starts looking through what's waiting, unless a look is under way: `tell` hears what it found.
+    fn start(&mut self, live: &Live, tell: &mpsc::Sender<Told>) {
+        if self.looking || self.folders.is_empty() {
+            return;
+        }
+        let look = live.look(&std::mem::take(&mut self.folders));
+        self.looking_at_back = std::mem::take(&mut self.came_back);
+        let tell = tell.clone();
+        match background::spawn("Songs: look again", move || {
+            let _ = tell.send(Told::Looked(look.run()));
+        }) {
+            Ok(_) => self.looking = true,
+            Err(e) => log::warning("Watch", &format!("Couldn't look through the project folders again: {e}")),
+        }
+    }
+
+    /// The look under way has ended: whether one of its folders had come back.
+    fn ended(&mut self) -> bool {
+        self.looking = false;
+        std::mem::take(&mut self.looking_at_back)
+    }
+}
+
+/// The log's words for the project folders being watched: `watched` of them as the watch began, and `waiting` that
+/// weren't there then.
+fn watching_line(watched: usize, waiting: usize) -> String {
+    let waits = match waiting {
+        0 => String::new(),
+        1 => " (1 isn't there now: it's watched once it is)".to_owned(),
+        n => format!(" ({n} aren't there now: they're watched once they are)"),
+    };
+    format!("Watching {watched} project folders{waits}")
 }
 
 /// A project folder was added or taken off on Settings and the page's thread hasn't taken it up yet ([`watch`]).
@@ -856,7 +962,7 @@ fn take_up_folders(
             let _ = to_watch.send(Told::Changed(c));
         }) {
             Ok(w) => {
-                log::info("Songs", &format!("Watching {} project folders", w.count()));
+                log::info("Songs", &watching_line(w.count(), w.waiting()));
                 *watch = Some(w);
             }
             Err(e) => log::warning(
@@ -2642,6 +2748,50 @@ fn copy_path(path: &str) {
 mod tests {
     use super::*;
 
+    /// The whole-app review of 22 Dec, ZD-3 and ZD-4: folders where the system may have dropped changes, or that came
+    /// back, are looked through on a thread of their own, one look at a time, and what's found is taken in.
+    #[test]
+    fn folders_to_look_through_again_are_one_look_at_a_time_away_from_the_page() {
+        let dir = std::env::temp_dir().join(format!("mo-ui-look-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = dir.join("Projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let songs = mo_library::songs_db::start_new(&dir, std::slice::from_ref(&projects)).unwrap().library;
+        let Ok(Loaded { mut live, .. }) = load(&songs, LiveDetails::default(), true) else { panic!("it should read") };
+        let mut flp = b"FLhd".to_vec();
+        flp.extend([6, 0, 0, 0, 0, 0, 3, 0, 96, 0]);
+        flp.extend(b"FLdt");
+        flp.extend([0; 4]);
+        std::fs::write(projects.join("Night Drive.flp"), flp).unwrap();
+        let folder = projects.display().to_string();
+        let mut look = LookAgain::default();
+        let (tx, rx) = mpsc::channel();
+        look.start(&live, &tx);
+        assert!(!look.looking, "nothing to look through");
+        let mut changes = Changes { again: vec![folder.clone()], back: vec![folder.clone()], ..Changes::default() };
+        look.add(&mut changes);
+        assert_eq!(changes, Changes::default(), "nothing left for the page's own walk");
+        look.start(&live, &tx);
+        // Another while that's under way waits for it.
+        look.add(&mut Changes { again: vec![folder.clone()], ..Changes::default() });
+        look.start(&live, &tx);
+        assert_eq!((look.looking, look.folders.len()), (true, 1));
+        let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
+        assert_eq!(live.looked(looked).read, ["Night Drive"]);
+        assert!(look.ended(), "its folder had come back");
+        look.start(&live, &tx);
+        let Ok(Told::Looked(looked)) = rx.recv_timeout(Duration::from_secs(60)) else { panic!("the look should end") };
+        assert!(live.looked(looked).is_empty() && !look.ended(), "nothing changed since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_says_which_project_folders_arent_there_yet() {
+        assert_eq!(watching_line(5, 0), "Watching 5 project folders");
+        assert_eq!(watching_line(4, 1), "Watching 4 project folders (1 isn't there now: it's watched once it is)");
+        assert!(watching_line(3, 2).ends_with("(2 aren't there now: they're watched once they are)"));
+    }
+
     /// Review SZ-1: the live tests' project is offered to fit to, though the list leaves it out; the recipe's saves
     /// aren't offered at all.
     #[test]
@@ -2724,9 +2874,12 @@ mod tests {
                 Told::PutOff(key) | Told::Bounces(key, _) => key,
                 Told::Finish(_) => "closing".to_owned(),
                 Told::PutAway(..) => "put away".to_owned(),
-                Told::Changed(_) | Told::AllBounces(_) | Told::Shapes(_) | Told::ShapesDone | Told::FoldersChanged => {
-                    "folders".to_owned()
-                }
+                Told::Changed(_)
+                | Told::Looked(_)
+                | Told::AllBounces(_)
+                | Told::Shapes(_)
+                | Told::ShapesDone
+                | Told::FoldersChanged => "folders".to_owned(),
             });
         }
         assert_eq!(order, ["a", "b", "closing", "folders"]);

@@ -83,7 +83,7 @@ fn a_walk_stopped_part_way_takes_nothing_it_didnt_look_at_for_gone() {
     let dir = folder("mo-library-scan-stopped");
     let root = dir.to_str().unwrap().to_owned();
     let roots = std::slice::from_ref(&root);
-    let known: Vec<mo_library::scan::KnownFile> = find_projects_until(roots, &|| false)
+    let known: Vec<mo_library::scan::KnownFile> = find_projects_until(roots, &[], &|| false)
         .files
         .iter()
         .enumerate()
@@ -101,14 +101,14 @@ fn a_walk_stopped_part_way_takes_nothing_it_didnt_look_at_for_gone() {
     let mut part_way = false;
     for looks in 0..12 {
         let looked = AtomicUsize::new(0);
-        let found = find_projects_until(roots, &|| looked.fetch_add(1, Ordering::SeqCst) >= looks);
+        let found = find_projects_until(roots, &[], &|| looked.fetch_add(1, Ordering::SeqCst) >= looks);
         let p = plan(&found, &known, roots, &|_| false, false);
         assert!(p.gone.is_empty(), "stopped after {looks} looks: {:?} taken for gone", p.gone);
         part_way |= !found.files.is_empty() && found.files.len() < known.len();
     }
     assert!(part_way, "some walks stopped between folders");
     // Stopped before it starts.
-    let found = find_projects_until(roots, &|| true);
+    let found = find_projects_until(roots, &[], &|| true);
     assert!(found.files.is_empty());
     assert_eq!(found.unreadable, roots);
 }
@@ -140,6 +140,19 @@ fn a_folder_link_back_up_its_own_tree_is_walked_once() {
     let found = find_projects(&[dir.to_str().unwrap().to_owned()]);
     let names: Vec<&str> = found.files.iter().map(|f| f.path.rsplit('/').next().unwrap()).collect();
     assert_eq!(names, ["Copper Lines.flp", "Night Drive.flp"]);
+    // The one followed is given, for the folder watch; passed over, it's as if it couldn't be read, and still given.
+    let link = dir.join("Songs/a").to_str().unwrap().to_owned();
+    assert!(found.links.len() == 1 && found.links[0].starts_with(&link[..link.len() - 1]), "{:?}", found.links);
+    let root = [dir.to_str().unwrap().to_owned()];
+    let both = [link.clone(), dir.join("Songs/b").to_str().unwrap().to_owned()];
+    let mut passed = mo_library::scan::find_projects_until(&root, &both, &|| false);
+    assert_eq!(passed.files.len(), 1);
+    let only = [found.links[0].clone()];
+    let one = mo_library::scan::find_projects_until(&root, &only, &|| false);
+    assert_eq!(one.files.len(), 1, "the other link to that folder isn't followed instead");
+    passed.links.sort();
+    passed.unreadable.sort();
+    assert_eq!((passed.links.as_slice(), passed.unreadable.as_slice()), (both.as_slice(), both.as_slice()));
 }
 
 #[test]
@@ -190,6 +203,7 @@ fn a_folder_link_that_points_nowhere_keeps_the_saves_under_it() {
     let found = find_projects(std::slice::from_ref(&root));
     assert_eq!(found.files.len(), 4);
     assert_eq!(found.unreadable, [link.to_str().unwrap().to_owned()]);
+    assert_eq!(found.links, found.unreadable, "the folder watch waits for it");
     let under = mo_library::scan::KnownFile {
         id: 7,
         path: link.join("Copper Lines.flp").to_str().unwrap().to_owned(),
