@@ -21,7 +21,7 @@ use std::time::SystemTime;
 
 use mo_audio::edit;
 
-use crate::trim_copy::{name_copy, place, version_of};
+use crate::trim_copy::{is_made, name_copy, place, version_of};
 
 /// The export folder's folder for edited copies.
 pub const FOLDER: &str = "Edited sounds";
@@ -296,9 +296,9 @@ pub fn slices_in(
     let mut made = Vec::with_capacity(spans.len());
     for (i, &span) in spans.iter().enumerate() {
         let copy = slice(&slicing, i + 1);
-        if !copy.is_file() {
+        if !is_made(&copy) {
             let _making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !copy.is_file() {
+            if !is_made(&copy) {
                 let slice = edit::part(audio, span);
                 if slice.is_empty() {
                     return Err(format!("Slice {} has no sound in it.", i + 1));
@@ -748,6 +748,12 @@ mod tests {
             assert!(first.iter().all(|copy| (level(copy) - 0.25).abs() < 1e-4), "the first ones stay");
         }
         assert_eq!(make(20_000, 0.25), first, "the first file back: its own copies");
+        // Names a power cut left with nothing under them: made again, not handed out empty.
+        for copy in &first {
+            std::fs::write(copy, b"").unwrap();
+        }
+        assert_eq!(make(20_000, 0.25), first);
+        assert!(first.iter().all(|copy| (level(copy) - 0.25).abs() < 1e-4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
