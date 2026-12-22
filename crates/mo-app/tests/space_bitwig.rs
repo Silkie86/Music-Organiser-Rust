@@ -264,8 +264,8 @@ fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
         if name.eq_ignore_ascii_case("Kick-01.wav") { vec![pack.to_string_lossy().into_owned()] } else { Vec::new() }
     };
     let stop = AtomicBool::new(false);
-    let found =
-        look(std::slice::from_ref(&projects), &[], &[], &mut None, None, Some(&named), &stop, |_, _| {}).unwrap();
+    let originals = Originals { named: Some(&named), whole: true };
+    let found = look(std::slice::from_ref(&projects), &[], &[], &mut None, None, originals, &stop, |_, _| {}).unwrap();
     let song = found.projects.iter().find(|p| p.copies.iter().any(|c| Path::new(&c.in_project) == copy)).unwrap();
     write(&projects, "Song/Song (fixed).bwproject", b"fixed");
     let mut job = ToFree {
