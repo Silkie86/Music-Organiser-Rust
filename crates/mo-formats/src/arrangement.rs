@@ -5,6 +5,7 @@
 //! Times are in beats from the song's start (a clip's notes and points from the clip's start). The readers never look
 //! at the disk: an audio part keeps the path the project saved, and the app finds the file.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 /// What a lane holds, which decides how its clips are drawn.
@@ -180,6 +181,19 @@ impl PreviewLane {
             clips: Vec::new(),
         }
     }
+
+    /// Its notes that play: none when it's muted, none in muted clips, no muted notes.
+    pub fn note_count(&self) -> usize {
+        if self.muted {
+            return 0;
+        }
+        self.clips.iter().filter(|c| !c.muted).map(|c| c.notes.iter().filter(|n| !n.muted).count()).sum()
+    }
+
+    /// Its stretches of audio files, muted ones too.
+    pub fn audio_count(&self) -> usize {
+        self.clips.iter().map(|c| c.audio.len()).sum()
+    }
 }
 
 /// A marker on the timeline, in beats.
@@ -273,7 +287,6 @@ pub struct Arrangement {
 }
 
 impl Arrangement {
-    /// Where the last clip ends, in beats.
     /// Where the last clip ends, in beats, but never past [`MOST_BEATS`]: a damaged project's clip can end at 1e20.
     pub fn length(&self) -> f64 {
         self.lanes.iter().flat_map(|l| &l.clips).map(PreviewClip::end).fold(0.0, f64::max).min(MOST_BEATS)
@@ -289,13 +302,12 @@ impl Arrangement {
 
     /// The notes that play: none on muted lanes or in muted clips, no muted notes.
     pub fn note_count(&self) -> usize {
-        self.lanes
-            .iter()
-            .filter(|l| !l.muted)
-            .flat_map(|l| &l.clips)
-            .filter(|c| !c.muted)
-            .map(|c| c.notes.iter().filter(|n| !n.muted).count())
-            .sum()
+        self.lanes.iter().map(PreviewLane::note_count).sum()
+    }
+
+    /// Every stretch of an audio file on its lanes, muted ones too.
+    pub fn audio_count(&self) -> usize {
+        self.lanes.iter().map(PreviewLane::audio_count).sum()
     }
 
     pub fn seconds(&self) -> f64 {
@@ -429,6 +441,124 @@ pub(crate) fn instrument_parts(lane: &PreviewLane, name: &str) -> Vec<(String, V
             (track, clips)
         })
         .collect()
+}
+
+/// How long a note plays in a copy for another DAW. A step from FL's step sequencer has no length of its own: it plays
+/// a sixteenth, or up to the next note on its key or the clip's end if that's sooner, as the MIDI writer gives it
+/// ([`crate::midi::write::lengthen_steps`]); written as it is, an instrument would barely sound it.
+pub(crate) fn step_length(clip: &PreviewClip, n: &PreviewNote) -> f64 {
+    if !n.step {
+        return n.length;
+    }
+    let next = clip
+        .notes
+        .iter()
+        .filter(|o| o.key == n.key && !o.muted && o.start > n.start)
+        .map(|o| o.start)
+        .fold(clip.length, f64::min);
+    n.length.max((next - n.start).min(0.25))
+}
+
+/// What a copy can't keep where it was, as [`from_song_start`] finds it: no DAW's new project has anything before its
+/// start.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BeforeStart {
+    /// The notes put on the song's very start.
+    moved: usize,
+    /// A clip, or a stretch of audio, wholly before the start is left out.
+    pub left_out: bool,
+}
+
+impl BeforeStart {
+    /// What the copy says about the notes it moved, when there are any.
+    pub fn moved_notes(&self) -> Option<String> {
+        let (notes, play) = match self.moved {
+            0 => return None,
+            1 => ("a note".to_owned(), "plays"),
+            n => (format!("{n} notes"), "play"),
+        };
+        Some(format!("Where {notes} before the song's start {play}: on its very start."))
+    }
+}
+
+/// A lane for a copy, where nothing can be before the song's start: a clip that starts before it (a Studio One part a
+/// 20th of a beat early, seen on Solomon's songs) starts with the song instead, with everything after the start where
+/// it was; one that ends before it is left out. `spb` is the song's seconds a beat. The lane as it is when nothing on
+/// it starts early.
+pub(crate) fn from_song_start<'l>(lane: &'l PreviewLane, spb: f64, before: &mut BeforeStart) -> Cow<'l, PreviewLane> {
+    if !lane.clips.iter().any(|c| c.start < 0.0) {
+        return Cow::Borrowed(lane);
+    }
+    let mut clips = Vec::with_capacity(lane.clips.len());
+    for clip in &lane.clips {
+        if clip.start < 0.0 {
+            if clip.start + clip.length > 0.0 {
+                let (moved, early) = clip_from_song_start(clip, spb);
+                before.moved += early;
+                before.left_out |= moved.audio.len() < clip.audio.len();
+                // One whose audio all played before the start has nothing left to place.
+                if moved.audio.is_empty() && moved.notes.is_empty() && !clip.audio.is_empty() {
+                    continue;
+                }
+                clips.push(moved);
+            } else {
+                before.left_out = true;
+            }
+        } else {
+            clips.push(clip.clone());
+        }
+    }
+    Cow::Owned(PreviewLane { name: lane.name.clone(), detail: lane.detail.clone(), clips, ..*lane })
+}
+
+/// A clip that starts before the song, from the song's start: its notes where they were (one before the start on the
+/// start), its audio cut at the start. Also how many notes were moved to the start. `spb` is the song's seconds a beat,
+/// for audio that doesn't say its own.
+fn clip_from_song_start(clip: &PreviewClip, spb: f64) -> (PreviewClip, usize) {
+    let shift = clip.start;
+    let mut early = 0;
+    let notes = clip
+        .notes
+        .iter()
+        .map(|n| {
+            let start = n.start + shift;
+            if start < 0.0 {
+                early += 1;
+            }
+            PreviewNote { start: start.max(0.0), ..*n }
+        })
+        .collect();
+    let audio = clip
+        .audio
+        .iter()
+        .filter_map(|p| {
+            let start = p.start + shift;
+            if start >= 0.0 {
+                return Some(AudioPart { start, ..p.clone() });
+            }
+            let cut = -start;
+            if p.length <= cut {
+                return None;
+            }
+            // A reversed part plays from its end back to `from`, so cutting its start leaves `from` where it is.
+            let from = if p.reversed { p.from } else { p.from + cut * p.seconds_per_beat.unwrap_or(spb) };
+            Some(AudioPart { start: 0.0, length: p.length - cut, from, ..p.clone() })
+        })
+        .collect();
+    let moved = PreviewClip {
+        name: clip.name.clone(),
+        start: 0.0,
+        length: clip.length + shift,
+        muted: clip.muted,
+        notes,
+        audio,
+        points: clip.points.iter().map(|p| PreviewPoint { beat: p.beat + shift, ..*p }).collect(),
+        colour: clip.colour,
+        fade_in: (clip.fade_in + shift).max(0.0),
+        fade_out: clip.fade_out.min(clip.length + shift),
+        parts: clip.parts.clone(),
+    };
+    (moved, early)
 }
 
 #[cfg(test)]

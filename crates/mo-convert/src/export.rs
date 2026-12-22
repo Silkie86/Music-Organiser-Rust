@@ -46,8 +46,8 @@ impl Daw {
     }
 
     /// The song as a project for this DAW, to go in `folder`; what couldn't go across; and the notes and audio clips
-    /// it must read back with: the song's own, or for FL Studio those that fit (it holds 500 tracks and 999 patterns,
-    /// and a song past that is copied without the rest, which is said).
+    /// it must read back with, as its writer counted them: fewer than the song's own where something is left out on
+    /// purpose, which is said (FL Studio holds 500 tracks and 999 patterns; Studio One's other takes don't go to Live).
     fn write(self, song: &Arrangement, title: &str, folder: &Path) -> (Vec<u8>, Vec<String>, (usize, usize)) {
         // What Studio One and Live keep about each audio file, from its header, when it's on this computer.
         let format = |path: &str| {
@@ -62,14 +62,20 @@ impl Daw {
             }
             Daw::StudioOne => {
                 let w = mo_formats::studio_one::write::write(song, title, &format);
-                (w.bytes, w.left_out, counts(song))
+                (w.bytes, w.left_out, (w.notes, w.audio))
             }
             // A set has no title of its own: its file's name is its name.
             Daw::AbletonLive => {
                 let w = mo_formats::ableton::write::write(song, &format, Some(&folder.to_string_lossy()));
-                (w.bytes, w.left_out, counts(song))
+                (w.bytes, w.left_out, (w.notes, w.audio))
             }
         }
+    }
+
+    /// Whether a copy for it holds a track's other takes, muted ([`arrangement::PreviewLane::layer`]): the Studio One
+    /// and Live writers leave them out.
+    fn keeps_takes(self) -> bool {
+        self == Daw::FlStudio
     }
 }
 
@@ -134,7 +140,7 @@ pub fn copy_for(
     if song.lanes.is_empty() && !song.notes.is_empty() {
         return Err(song.notes.join(" "));
     }
-    let missing = find_samples(&mut song, find);
+    let missing = find_samples(&mut song, daw, find);
     let stem = paths::stem(&project.to_string_lossy()).to_owned();
     let folder = file_for(project, export_root, daw, &stem).parent().map(Path::to_path_buf).unwrap_or_default();
     let (bytes, mut left_out, wanted) = daw.write(&song, &stem, &folder);
@@ -168,6 +174,10 @@ pub fn copy_for(
         // False when the name was taken while this saved (a second press, another program): the next name is tried.
         if save_checked_new(&file, &bytes, |b| check(&file, b))? {
             let mut message = format!("Saved a copy for {} as {}.", daw.name(), file.display());
+            // The only layout the app writes a set in: an older Live says it can't open it, but not why.
+            if daw == Daw::AbletonLive {
+                message.push_str(" It's a Live 12 set: Live 11 and older can't open it.");
+            }
             // Why the copy is laid out as it is, before what didn't go across.
             if let Some(why) = &why_not_first {
                 message.push(' ');
@@ -185,14 +195,15 @@ pub fn copy_for(
 
 /// The song's notes that play and its audio clips, as a written copy must keep them.
 fn counts(song: &Arrangement) -> (usize, usize) {
-    let audio = song.lanes.iter().flat_map(|l| &l.clips).map(|c| c.audio.len()).sum();
-    (song.note_count(), audio)
+    (song.note_count(), song.audio_count())
 }
 
-/// Points each audio clip at its sample where it is on this computer; the samples that aren't anywhere, by name.
-fn find_samples(song: &mut Arrangement, find: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+/// Points each audio clip `daw`'s copy will hold at its sample where it is on this computer; the samples that aren't
+/// anywhere, by name.
+fn find_samples(song: &mut Arrangement, daw: Daw, find: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
-    for part in song.lanes.iter_mut().flat_map(|l| &mut l.clips).flat_map(|c| &mut c.audio) {
+    let lanes = song.lanes.iter_mut().filter(|l| daw.keeps_takes() || !l.layer);
+    for part in lanes.flat_map(|l| &mut l.clips).flat_map(|c| &mut c.audio) {
         match find(&part.path) {
             Some(found) => part.path = found,
             None => {
@@ -311,6 +322,93 @@ mod tests {
         let copy = copy_for(&file, &d.join("Exports"), Daw::FlStudio, &as_named).unwrap();
         assert!(copy.message.contains("Tracks after the first 500"), "{}", copy.message);
         assert_eq!(arrangement::read(&copy.file).unwrap()[0].note_count(), 500);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A Studio One song whose one audio track has two takes, each playing a sample of its own.
+    fn two_take_song(dir: &Path) -> PathBuf {
+        use mo_formats::arrangement::{AudioPart, LaneKind, PreviewClip, PreviewLane, TimeSignature};
+        let part = |path: &str| AudioPart {
+            path: path.into(),
+            length: 4.0,
+            seconds_per_beat: Some(0.5),
+            ..AudioPart::default()
+        };
+        let clip = |path: &str| PreviewClip { length: 4.0, audio: vec![part(path)], ..PreviewClip::default() };
+        let mut vox = PreviewLane::new("Vox", LaneKind::Audio);
+        vox.clips = vec![clip(r"C:\Takes\Keeper.wav"), PreviewClip { start: 8.0, ..clip(r"C:\Takes\First try.wav") }];
+        let song = Arrangement {
+            view: "one take",
+            tempo: 120.0,
+            signature: TimeSignature::FOUR_FOUR,
+            lanes: vec![vox],
+            markers: Vec::new(),
+            notes: Vec::new(),
+        };
+        let bytes = mo_formats::studio_one::write::write(&song, "Takes", &|_| None).bytes;
+        // Its second event is put in a layer of its own, as Studio One keeps a track's takes.
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+            if name == "Song/song.xml" {
+                let xml = String::from_utf8(data).unwrap();
+                let second = xml.match_indices("<AudioEvent ").nth(1).unwrap().0;
+                let ends = second + xml[second..].find("</List>").unwrap();
+                let layered = format!(
+                    "{}</List></Attributes><Attributes id=\"1\" layerName=\"First try\"><List x:id=\"Events\">{}</List>\
+                     </Attributes></List>{}",
+                    &xml[..second],
+                    &xml[second..ends],
+                    &xml[ends + "</List>".len()..]
+                );
+                let events = layered.find("<AudioEvent ").unwrap();
+                let list = layered[..events].rfind("<List x:id=\"Events\">").unwrap();
+                data = format!(
+                    "{}<List x:id=\"Layers\"><Attributes id=\"0\">{}",
+                    layered[..list]
+                        .replace("mediaType=\"Audio\"", "layerCount=\"2\" activeLayer=\"0\" mediaType=\"Audio\""),
+                    &layered[list..]
+                )
+                .into_bytes();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut out, &data).unwrap();
+        }
+        let file = dir.join("Takes.song");
+        std::fs::write(&file, out.finish().unwrap().into_inner()).unwrap();
+        file
+    }
+
+    /// The whole-app review of 22 Dec, ZG-1: Live's copy leaves a track's other takes out on purpose, but was checked
+    /// as if they were in it, so it was turned down every time.
+    #[test]
+    fn a_studio_one_song_with_two_takes_is_copied_to_live_without_the_one_that_doesnt_play() {
+        let d = dir("takes");
+        let file = two_take_song(&d);
+        let song = arrangement::read(&file).unwrap().remove(0);
+        let layers: Vec<(bool, usize)> = song
+            .lanes
+            .iter()
+            .filter(|l| l.kind == mo_formats::arrangement::LaneKind::Audio)
+            .map(|l| (l.layer, l.audio_count()))
+            .collect();
+        assert_eq!(layers, [(false, 1), (true, 1)]);
+        let only_the_keeper = |sample: &str| sample.contains("Keeper").then(|| sample.to_owned());
+        let copy = copy_for(&file, &d.join("Exports"), Daw::AbletonLive, &only_the_keeper).unwrap();
+        assert_eq!(arrangement::read(&copy.file).unwrap()[0].audio_count(), 1);
+        assert!(copy.message.contains("Takes that don't play"), "{}", copy.message);
+        // The take's sample isn't in the copy, so it isn't one to miss.
+        assert!(!copy.message.contains("Samples not found"), "{}", copy.message);
+        // AB-6: an older Live can't open it, and doesn't say why.
+        assert!(copy.message.contains("Live 11 and older can't open it"), "{}", copy.message);
+        // FL's copy keeps the take, muted, so its sample is.
+        let fl = copy_for(&file, &d.join("Exports"), Daw::FlStudio, &only_the_keeper).unwrap();
+        assert_eq!(arrangement::read(&fl.file).unwrap()[0].audio_count(), 2);
+        assert!(fl.message.contains("First try.wav") && !fl.message.contains("Live 11"), "{}", fl.message);
         let _ = std::fs::remove_dir_all(d);
     }
 
