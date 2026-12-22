@@ -2318,6 +2318,15 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     if app.get_place() != Place::Songs.index() as i32 {
         return Err("keys: after Ctrl+F and Ctrl+2, Ctrl+1 didn't go back to Songs".into());
     }
+    // The places above and below on the rail, from a search box too, which would take these keys to move its cursor.
+    for (key, from, to) in [(Key::PageDown, Place::Songs, Place::Sounds), (Key::PageUp, Place::Sounds, Place::Songs)] {
+        start_on(app, from);
+        press(app, "f", true);
+        press(app, key, true);
+        if app.get_place() != to.index() as i32 {
+            return Err(format!("keys: Ctrl+PageUp or Ctrl+PageDown in the search box went to {}", app.get_place()));
+        }
+    }
     // Esc closes the key sheet, and the search under it, which has the keys, stays.
     start_on_songs(app);
     press(app, "f", true);

@@ -127,7 +127,8 @@ pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> R
     app.on_key(move |text, ctrl, shift, alt, meta, repeat| {
         key_pressed(&weak, &key_feed, &key_name(&text, ctrl, shift, alt, meta), repeat)
     });
-    // The same keys from a search box, for the ones it would only use to move its cursor (Ctrl+Up and Ctrl+Down).
+    // The same keys from a text box, for the ones it would only use to move its cursor (Ctrl+Up and Ctrl+Down from a
+    // page's search, Ctrl+PageUp and Ctrl+PageDown from any).
     let weak = app.as_weak();
     let key_feed = feed.clone();
     app.global::<AppKeys>().on_key(move |text, ctrl, shift, alt, meta, repeat| {

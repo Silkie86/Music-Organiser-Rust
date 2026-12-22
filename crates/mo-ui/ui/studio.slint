@@ -203,9 +203,10 @@ export global AppKeys {
     // text box loses the keys while another app's window is in front and gets them back after: a page doesn't count
     // that as the keys going to another part of the window.
     in-out property <bool> window-active: true;
-    // A key a page's search box would only use to move its cursor (Up or Down with Ctrl, Alt or Meta, in one line of
-    // text), passed on to the app's shortcuts, so Ctrl+Up and Ctrl+Down step through the list even while you type:
-    // whether it ran. The text and Ctrl, Shift, Alt, Meta and repeat, as the window's own `key`.
+    // A key a box would only use to move its cursor in one line of text, passed on to the app's shortcuts: Up or Down
+    // with Ctrl, Alt or Meta from a page's search, so Ctrl+Up and Ctrl+Down step through the list even while you type,
+    // and Page Up or Page Down with one of them from any box (Ctrl+Page Up and Ctrl+Page Down go to the place above or
+    // below). Whether it ran. The text and Ctrl, Shift, Alt, Meta and repeat, as the window's own `key`.
     callback key(string, bool, bool, bool, bool, bool) -> bool;
     // True only while a list line picks itself for its right-click menu (`ListLine` calls its `clicked` for that): a
     // pick, not a click, for a page whose click does more than pick. On Sounds a click on the sound playing stops it,
@@ -1381,7 +1382,20 @@ export component LineInput inherits Rectangle {
         selection-background-color: Theme.accent.transparentize(60%);
         accepted => { root.accepted(self.text); }
         edited => { root.edited(self.text); }
-        key-pressed(event) => { root.key-pressed(event) }
+        key-pressed(event) => {
+            if (root.key-pressed(event) == EventResult.accept) {
+                return accept;
+            }
+            // One line has no page to move by, yet the box takes Page Up and Page Down: held with Ctrl, Alt or Meta they
+            // go to the app's keys, as Ctrl+1 does by itself (the review of 22 Dec).
+            if ((event.modifiers.control || event.modifiers.alt || event.modifiers.meta)
+                && (event.text == Key.PageUp || event.text == Key.PageDown)) {
+                if (AppKeys.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta, event.repeat)) {
+                    return accept;
+                }
+            }
+            reject
+        }
         cursor-position-changed(at) => {
             if (at.x + root.slid < 0px) {
                 root.slid = -at.x;
