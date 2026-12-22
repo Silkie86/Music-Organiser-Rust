@@ -213,6 +213,12 @@ fn read_whole_content(path: &str, version: i64) -> bool {
     SourceKind::of(path) == Some(SourceKind::BitwigClip) && version % 1_000_000_000 / 1000 == WHOLE_CONTENT
 }
 
+/// Whether a read of this version ([`read_version`]) of a Bitwig curve file was from before who wrote it was kept
+/// ([`CURVE_FILES`] 1): a file the app wrote of a curve made in the editor was a line of its own then.
+fn read_without_writer(path: &str, version: i64) -> bool {
+    SourceKind::of(path) == Some(SourceKind::BitwigCurve) && version % 1_000_000_000 < 1_000_000
+}
+
 /// The song's name a save gives, to show: its file's name without its ending.
 fn song_of(path: &str) -> String {
     Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -1009,6 +1015,7 @@ impl CurvesDb {
             }
         }
         let known = self.known()?;
+        let made: HashSet<String> = self.made(None)?.into_iter().map(|m| m.id).collect();
         let tx = self.conn.transaction()?;
         for root in &there {
             tx.execute(
@@ -1061,6 +1068,13 @@ impl CurvesDb {
                 }
             }
         }
+        for (path, _, found) in &read {
+            if known.get(path).is_some_and(|k| read_without_writer(path, k.2)) {
+                for f in found {
+                    join_made(&tx, &made, f)?;
+                }
+            }
+        }
         // A curve found nowhere any more goes with its last place.
         if !gone.is_empty() || !read.is_empty() {
             tx.execute("DELETE FROM curve_shapes WHERE n NOT IN (SELECT shape FROM curve_places)", [])?;
@@ -1081,8 +1095,9 @@ impl CurvesDb {
     }
 
     fn curves(&self, only: Option<&str>) -> Result<Vec<Curve>, CurvesError> {
-        // Every curve made in the editor (there are few): a file in Bitwig's library with the very same curve in it is
-        // one you saved there, so it's another place of that curve and not a second one in the list.
+        // Every curve made in the editor (there are few): a file the app wrote in Bitwig's library with the very same
+        // curve in it is one you saved there, so it's another place of that curve and not a second one in the list.
+        // (One you made in Bitwig itself that happens to be the same stays a curve of its own.)
         let made = self.made(None)?;
         // Asked for one of them: its file is kept under the file's own shape.
         let filed_as = only.and_then(|id| made.iter().find(|m| m.id == id)).map(|m| shape_id(&m.points));
@@ -1136,7 +1151,8 @@ impl CurvesDb {
             let mut wrote_it = false;
             if kind == SourceKind::BitwigCurve {
                 wrote_it = by_app(&std::mem::take(&mut source.device));
-                if !made.is_empty()
+                if wrote_it
+                    && !made.is_empty()
                     && let Some(points) = points_of(shape)?
                     && let saved = made_id(&points, length)
                     && let Some((_, files)) = made.iter().zip(&mut made_files).find(|(m, _)| m.id == saved)
@@ -1303,6 +1319,58 @@ impl CurvesDb {
         let found = "SELECT 1 FROM curve_shapes s JOIN curve_places c ON c.shape = s.n WHERE s.id = ?1 LIMIT 1";
         Ok(self.conn.query_row(found, [id], |_| Ok(())).optional()?.is_some() || !self.made(Some(id))?.is_empty())
     }
+}
+
+/// The curve made in the editor (one of `made`, by id) that a place a curve was found is only a copy of: a curve file
+/// in Bitwig's library that the app wrote ([`save_to_bitwig`]; `writer` is what's kept of who did) with the very same
+/// points and length. It's listed as that curve's ([`CurvesDb::curves`]).
+fn copy_of(
+    path: &str,
+    writer: &str,
+    points: &[curve::CurvePoint],
+    length: f64,
+    made: &HashSet<String>,
+) -> Option<String> {
+    let by_app = !made.is_empty() && SourceKind::of(path) == Some(SourceKind::BitwigCurve) && by_app(writer);
+    by_app.then(|| made_id(points, length)).filter(|id| made.contains(id))
+}
+
+/// A curve file (`f`) that was a line of its own until now is listed as the curve made in the editor it was saved from
+/// (the 22 Dec 2026 review's LISTS#2). What you gave that line goes on to the made curve, once: if you kept the line on
+/// show, the made curve shows again (of two alike, you may have hidden that one), under the name you gave the line when
+/// it has none of yours. Nothing goes on while the line is still there for another place of its shape. Its row in
+/// `your_curves` stays, for when the made curve is taken away and the file is a line of its own again.
+fn join_made(conn: &Connection, made: &HashSet<String>, f: &Found) -> Result<(), CurvesError> {
+    let Some(now) = copy_of(&f.source.path, &f.source.device, &f.points, f.length, made) else { return Ok(()) };
+    let mut places = conn.prepare_cached(
+        "SELECT c.path, c.device, c.length, s.points FROM curve_places c JOIN curve_shapes s ON s.n = c.shape \
+         WHERE s.id = ?1",
+    )?;
+    let mut rows = places.query([&f.id])?;
+    while let Some(r) = rows.next()? {
+        let points = text_at(r, 3)?.as_deref().and_then(parse_points).unwrap_or_default();
+        if copy_of(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &points, r.get(2)?, made).is_none() {
+            return Ok(());
+        }
+    }
+    let was = conn
+        .query_row("SELECT name, hidden FROM your_curves WHERE id = ?1", [&f.id], |r| {
+            Ok((text_at(r, 0)?, r.get::<_, i64>(1)? != 0))
+        })
+        .optional()?;
+    let (name, hidden) = was.unwrap_or_default();
+    if hidden {
+        return Ok(());
+    }
+    conn.execute("UPDATE your_curves SET hidden = 0 WHERE id = ?1", [&now])?;
+    if let Some(name) = name {
+        conn.execute(
+            "INSERT INTO your_curves (id, name) VALUES (?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET name = COALESCE(your_curves.name, excluded.name)",
+            params![now, name],
+        )?;
+    }
+    Ok(())
 }
 
 /// A line of `made_curves`.
@@ -1723,6 +1791,92 @@ mod tests {
         let list = db.list().unwrap();
         assert_eq!((list.len(), list[1].name.as_str(), list[1].sources.len()), (2, "Riser", 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 22 Dec review's LISTS#2: a file you saved from Bitwig itself is a curve of its own, however alike.
+    #[test]
+    fn a_curve_file_the_app_didnt_write_is_never_a_made_curves() {
+        let dir = temp_dir("not-the-apps");
+        let yours = library_curve(&dir, "a.bwcurve", "Ramp", &[0.0, 1.0]);
+        let mut db = CurvesDb::open(&dir.join(FILE_NAME)).unwrap();
+        let made = db.save_made("My ramp", &[p(0.0, 0.0, 0.0), p(1.0, 1.0, 0.0)], 4.0, 5).unwrap();
+        db.scan(&[yours], &Progress::default()).unwrap();
+        db.set_hidden(&made.id, true).unwrap();
+        let list = db.list().unwrap();
+        let shown: Vec<(&str, bool)> = list.iter().map(|c| (c.name.as_str(), c.hidden)).collect();
+        assert_eq!(shown, [("My ramp", true), ("Ramp", false)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rest of LISTS#2: a made curve saved to Bitwig was two lines, and what you gave the file's line (that it's
+    /// the one to keep, its name) was lost as the two became one.
+    #[test]
+    fn what_you_gave_a_saved_curves_own_line_goes_on_to_the_made_curve_once() {
+        let points = [p(0.0, 0.1, 0.0), p(0.5, 0.7, 0.3), p(1.0, 0.1, 0.0)];
+        // What each line has as the update comes, and what the one line of both has after.
+        let after = |name: &str, give: &dyn Fn(&CurvesDb, &str, &str), other_place: bool| {
+            let dir = temp_dir(name);
+            let mut db = CurvesDb::open(&dir.join(FILE_NAME)).unwrap();
+            let made = db.save_made("Riser", &points, 8.0, 5).unwrap();
+            let file = save_to_bitwig(&made, &dir.join("Library")).unwrap().to_string_lossy().into_owned();
+            let mut files = vec![file.clone()];
+            if other_place {
+                files.push(dir.join("Yours.bwcurve").to_string_lossy().into_owned());
+                let yours = curve::Curve {
+                    name: "Yours".into(),
+                    creator: "Solomon".into(),
+                    comment: String::new(),
+                    category: "Sequence".into(),
+                    tags: String::new(),
+                    beat_length: Some(4.0),
+                    points: points.to_vec(),
+                };
+                std::fs::write(&files[1], curve::write(&yours).unwrap()).unwrap();
+            }
+            db.scan(&files, &Progress::default()).unwrap();
+            // As it was read before who wrote a file was kept: two lines.
+            db.conn.execute_batch("UPDATE curve_places SET device = ''").unwrap();
+            db.conn.execute_batch("UPDATE curve_reads SET version = version - 1000000").unwrap();
+            assert_eq!(db.list().unwrap().len(), 2, "{name}");
+            let line = shape_id(&points);
+            give(&db, &made.id, &line);
+            assert_eq!(db.scan(&files, &Progress::default()).unwrap(), files.len());
+            let list: Vec<(String, bool)> = db.list().unwrap().into_iter().map(|c| (c.name, c.hidden)).collect();
+            // Hidden and renamed after, it stays so however often the file is read again.
+            db.set_hidden(&made.id, true).unwrap();
+            db.conn.execute_batch("UPDATE curve_reads SET modified = 0").unwrap();
+            db.scan(&files, &Progress::default()).unwrap();
+            assert!(db.get(&made.id).unwrap().unwrap().hidden, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+            list
+        };
+        let one = |name: &str, hidden: bool| vec![(name.to_owned(), hidden)];
+        let hide_made = |db: &CurvesDb, made: &str, _: &str| drop(db.set_hidden(made, true).unwrap());
+        assert_eq!(after("join-hid-made", &hide_made, false), one("Riser", false));
+        let named = |db: &CurvesDb, made: &str, line: &str| {
+            db.set_hidden(made, true).unwrap();
+            db.rename(line, "Big riser").unwrap();
+        };
+        assert_eq!(after("join-named", &named, false), one("Big riser", false));
+        // A name of the made curve's own stays, and so does a made curve that was the one kept.
+        let both_named = |db: &CurvesDb, made: &str, line: &str| {
+            db.rename(made, "Mine").unwrap();
+            db.rename(line, "The file").unwrap();
+        };
+        assert_eq!(after("join-both-named", &both_named, false), one("Mine", false));
+        let hide_file = |db: &CurvesDb, _: &str, line: &str| {
+            db.rename(line, "The file").unwrap();
+            db.set_hidden(line, true).unwrap();
+        };
+        assert_eq!(after("join-hid-file", &hide_file, false), one("Riser", false));
+        let hide_both = |db: &CurvesDb, made: &str, line: &str| {
+            db.set_hidden(made, true).unwrap();
+            db.set_hidden(line, true).unwrap();
+        };
+        assert_eq!(after("join-hid-both", &hide_both, false), one("Riser", true));
+        // The line is still there for a file of yours of the same shape: it keeps what you gave it.
+        let kept = [("Big riser".to_owned(), false), ("Riser".to_owned(), true)];
+        assert_eq!(after("join-elsewhere", &named, true), kept);
     }
 
     fn library_curve(dir: &Path, file: &str, name: &str, ys: &[f64]) -> String {

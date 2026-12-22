@@ -287,6 +287,7 @@ impl SoundStore {
                     weak: r.get::<_, i64>(15)? != 0,
                 },
                 hash: r.get(16)?,
+                was: None,
                 fixed: None,
             })
         })?;
@@ -384,6 +385,7 @@ mod tests {
                 weak: true,
             },
             hash: "abc".to_owned(),
+            was: None,
             fixed: None,
         }
     }

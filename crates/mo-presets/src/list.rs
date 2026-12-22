@@ -4,7 +4,7 @@
 //! The page lists many songs, so an entry's settings can be let go once it's listed ([`SongPreset::forget_data`]);
 //! exporting reads the save again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mo_formats::bitwig::{OnTrack, Project};
 use mo_formats::fl::events;
@@ -31,6 +31,10 @@ pub struct SongPreset {
     /// The fingerprint a fix to its part is kept by ([`crate::fixes::fix_key`]: the plugin, its settings and the notes
     /// it plays), kept when the bytes are let go, so a fix holds for every copy of the sound in every save.
     pub hash: String,
+    /// The fingerprint it had while Bitwig tracks that share a name were taken as one (until 22 Dec 2026), when that's
+    /// another one: a part you set then goes on to [`SongPreset::hash`] ([`crate::fixes::go_on`]). Only from a save
+    /// just read, never kept.
+    pub was: Option<String>,
     /// The part you set, which wins over [`SongPreset::guess`]; the guess stays, so taking the fix away shows it again.
     pub fixed: Option<Role>,
 }
@@ -38,7 +42,7 @@ pub struct SongPreset {
 impl SongPreset {
     fn new(blob: PresetBlob, track: String, plays_nothing: bool, guess: Guess, parts: &[&[NoteEvent]]) -> SongPreset {
         let hash = crate::fixes::fix_key(&blob.plugin, &blob.data, parts);
-        SongPreset { size: blob.data.len(), blob, track, plays_nothing, guess, hash, fixed: None }
+        SongPreset { size: blob.data.len(), blob, track, plays_nothing, guess, hash, was: None, fixed: None }
     }
 
     /// The part shown: yours when you set one, else the guess.
@@ -237,6 +241,7 @@ pub fn from_bitwig_parts(
             track.lay(notes, clip.ppq);
         }
     }
+    let together = laid_by_name(clips);
     // How far each track's instrument moves its notes, where a plugin's settings on it say (see `crate::octave`).
     let mut plugin_shift: BTreeMap<usize, f64> = BTreeMap::new();
     for (on, blob) in &presets {
@@ -272,10 +277,40 @@ pub fn from_bitwig_parts(
                 .clone();
             // Only an instrument can be unused, as its device says (the Bitwig reader's `device_kind`): an effect on an
             // audio track, or a plugin the song doesn't say is a synth, isn't taken for an unused synth.
-            let plays_nothing = blob.kind == mo_formats::PluginKind::Instrument && notes.iter().all(|n| n.muted);
-            SongPreset::new(blob, track_name, plays_nothing, g, &[notes])
+            let silent = notes.iter().all(|n| n.muted);
+            let plays_nothing = blob.kind == mo_formats::PluginKind::Instrument && silent;
+            // One with no notes of its own has no part to go on to.
+            let was = together
+                .get(track_name.as_str())
+                .filter(|_| number.is_some() && !silent)
+                .map(|all| crate::fixes::fix_key(&blob.plugin, &blob.data, &[&all.notes]));
+            let mut sound = SongPreset::new(blob, track_name, plays_nothing, g, &[notes]);
+            sound.was = was.filter(|was| *was != sound.hash);
+            sound
         })
         .collect()
+}
+
+/// The notes of the tracks that share a name, all of each name's clips laid one after another in the project's order,
+/// as they were taken before each track had its own ([`SongPreset::was`]). A name only one track with notes has isn't
+/// here: its notes are that track's.
+fn laid_by_name(clips: &[(Option<OnTrack>, MidiClip)]) -> BTreeMap<&str, Laid> {
+    let mut first_of: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut shared: BTreeSet<&str> = BTreeSet::new();
+    for on in clips.iter().filter_map(|(on, _)| on.as_ref()) {
+        if *first_of.entry(&on.name).or_insert(on.number) != on.number {
+            shared.insert(&on.name);
+        }
+    }
+    let mut together: BTreeMap<&str, Laid> = BTreeMap::new();
+    for (on, clip) in clips {
+        let Some(name) = on.as_ref().map(|t| t.name.as_str()).filter(|n| shared.contains(n)) else { continue };
+        let all = together.entry(name).or_insert_with(|| Laid { notes: Vec::new(), ppq: clip.ppq, end: 0 });
+        for (_, notes) in &clip.tracks {
+            all.lay(notes, clip.ppq);
+        }
+    }
+    together
 }
 
 /// A track's clips laid one after another.
