@@ -5,6 +5,9 @@
 //! An audio clip that's warped plays its file as its warp markers say (seconds of the file at beats of the clip); one
 //! that isn't plays it at its own speed. Live's warp modes are shown by the nearest of Bitwig's: Re-Pitch is Repitch,
 //! Complex Pro Elastique Pro, Complex Elastique, Tones Elastique Solo, Beats and Texture Stretch.
+//!
+//! A group's on switch silences everything in it, and Live keeps it on the group alone, so a track is muted when it or
+//! any group it's in is off. Automation isn't read yet: a set that has any says so ([`AUTOMATION_NOT_READ`]).
 
 use std::collections::HashMap;
 
@@ -15,8 +18,8 @@ use super::{
     signature, tempo, track_name, tracks, value,
 };
 use crate::arrangement::{
-    Arrangement, AudioPart, LaneKind, NoteBudget, PreviewClip, PreviewLane, PreviewMarker, PreviewNote, Stretch,
-    TOO_MANY_NOTES, TimeSignature, fades_within,
+    Arrangement, AudioPart, LaneKind, MOST_BEATS, NoteBudget, PreviewClip, PreviewLane, PreviewMarker, PreviewNote,
+    Stretch, TOO_MANY_NOTES, TimeSignature, fades_within,
 };
 
 pub const VIEW: &str = "Ableton arrangement";
@@ -24,6 +27,19 @@ pub const SESSION_VIEW: &str = "Ableton session";
 
 /// The most times one clip's loop is drawn: far past a real song's, so a tiny loop on a huge clip can't go on for ever.
 const MOST_PASSES: usize = 100_000;
+
+/// Said when something in the set is automated, its tempo too: a copy for another DAW says it as well.
+pub const AUTOMATION_NOT_READ: &str = "Automation and tempo changes in a Live set aren't shown or copied yet.";
+/// Said when a note runs past the end of its clip's loop. What Live does with one there hasn't been checked in Live
+/// itself (its users say both that it ends with the loop and that it holds on), so it's left as long as it's saved.
+pub const NOTES_PAST_THE_LOOP: &str =
+    "Notes that run past the end of their clip's loop play on into its next pass, where Live may stop them.";
+
+/// Whether the song can have something at (or lasting) this many beats: a damaged set can say 1e300, which sums made
+/// with it later can't hold.
+fn in_song(beats: f64) -> bool {
+    beats.is_finite() && beats.abs() <= MOST_BEATS
+}
 
 impl LiveSet {
     /// The arrangement, and the session's scenes when the arrangement has no clips; a set too damaged to draw gives
@@ -44,7 +60,7 @@ impl LiveSet {
         if arranged.clip_count() > 0 {
             return Ok(vec![arranged]);
         }
-        let session = self.view(set, song_tempo, &mut budget, Some(scene_starts(set)));
+        let session = self.view(set, song_tempo, &mut budget, Some(scene_starts(set, song_tempo)));
         Ok(if session.clip_count() > 0 { vec![session, arranged] } else { vec![arranged] })
     }
 
@@ -57,7 +73,9 @@ impl LiveSet {
         scenes: Option<Vec<f64>>,
     ) -> Arrangement {
         let mut lanes = Vec::new();
-        let mut depth_of: HashMap<String, u32> = HashMap::new();
+        // How deep each track is, and whether it's off: a group comes before the tracks in it.
+        let mut groups: HashMap<String, (u32, bool)> = HashMap::new();
+        let mut past_the_loop = false;
         for track in tracks(set) {
             let tag = track.tag_name().name();
             let kind = match tag {
@@ -68,14 +86,20 @@ impl LiveSet {
                 _ => continue,
             };
             let group = value(track, &["TrackGroupId"]).unwrap_or("-1").trim().to_owned();
-            let depth = if group == "-1" { 0 } else { depth_of.get(&group).map_or(1, |d| d + 1) };
-            if let Some(id) = track.attribute("Id") {
-                depth_of.insert(id.to_owned(), depth);
-            }
+            let (depth, group_off) = if group == "-1" {
+                (0, false)
+            } else {
+                groups.get(&group).map_or((1, false), |&(d, off)| (d + 1, off))
+            };
             let mut lane = PreviewLane::new(track_name(track), kind);
             lane.depth = depth;
-            // The track's on switch (its "speaker").
-            lane.muted = value(track, &["DeviceChain", "Mixer", "Speaker", "Manual"]).is_some_and(|v| v == "false");
+            // The track's on switch (its "speaker"), or its group's: a group that's off silences the tracks in it,
+            // which keep their own switches on.
+            let off = value(track, &["DeviceChain", "Mixer", "Speaker", "Manual"]).is_some_and(|v| v == "false");
+            lane.muted = off || group_off;
+            if let Some(id) = track.attribute("Id") {
+                groups.insert(id.to_owned(), (depth, lane.muted));
+            }
             lane.detail = instrument_of(track);
             if let Some(sequencer) = at(track, &["DeviceChain", "MainSequencer"]) {
                 let placed: Vec<(f64, Node<'_, '_>, Option<f64>)> = match &scenes {
@@ -96,7 +120,7 @@ impl LiveSet {
                         .collect(),
                 };
                 for (start, c, play_for) in placed {
-                    if let Some(clip) = clip(self, c, start, play_for, song_tempo, budget) {
+                    if let Some(clip) = clip(self, c, start, play_for, song_tempo, budget, &mut past_the_loop) {
                         lane.clips.push(clip);
                     }
                 }
@@ -111,6 +135,12 @@ impl LiveSet {
         let mut notes = Vec::new();
         if budget.ran_out {
             notes.push(TOO_MANY_NOTES.to_owned());
+        }
+        if past_the_loop {
+            notes.push(NOTES_PAST_THE_LOOP.to_owned());
+        }
+        if !lanes.is_empty() && automated(set) {
+            notes.push(AUTOMATION_NOT_READ.to_owned());
         }
         Arrangement {
             view: if scenes.is_some() { SESSION_VIEW } else { VIEW },
@@ -136,6 +166,21 @@ fn instrument_of(track: Node<'_, '_>) -> String {
     instruments.iter().find(|p| !rack(&p.name)).or(instruments.first()).map(|p| p.name.clone()).unwrap_or_default()
 }
 
+/// Whether anything in the set is automated. A track's automation is in its `AutomationEnvelopes`, one envelope for each
+/// setting, and one that never moves has a single point, far before the song's start: the main track always has two of
+/// those, for the time signature and the tempo.
+fn automated(set: Node<'_, '_>) -> bool {
+    let moves = |envelope: Node<'_, '_>| {
+        at(envelope, &["Automation", "Events"])
+            .is_some_and(|events| events.children().filter(Node::is_element).nth(1).is_some())
+    };
+    tracks(set)
+        .into_iter()
+        .chain(super::master(set))
+        .filter_map(|track| at(track, &["AutomationEnvelopes", "Envelopes"]))
+        .any(|list| list.children().filter(|e| e.has_tag_name("AutomationEnvelope")).any(moves))
+}
+
 /// The set's locators, as markers.
 fn locators(set: Node<'_, '_>) -> Vec<PreviewMarker> {
     let Some(list) = at(set, &["Locators", "Locators"]) else { return Vec::new() };
@@ -144,7 +189,7 @@ fn locators(set: Node<'_, '_>) -> Vec<PreviewMarker> {
         .filter(|l| l.has_tag_name("Locator"))
         .filter_map(|l| {
             Some(PreviewMarker {
-                beat: number(l, &["Time"])?,
+                beat: number(l, &["Time"]).filter(|b| in_song(*b))?,
                 name: value(l, &["Name"]).unwrap_or_default().trim().to_owned(),
             })
         })
@@ -155,12 +200,12 @@ fn locators(set: Node<'_, '_>) -> Vec<PreviewMarker> {
 
 /// Where each scene starts when they're played one after another: each lasts as long as its longest clip (a bar
 /// when it has none), and one more start marks where the last ends.
-fn scene_starts(set: Node<'_, '_>) -> Vec<f64> {
+fn scene_starts(set: Node<'_, '_>, song_tempo: f64) -> Vec<f64> {
     let mut lengths = vec![0.0f64; scenes(set).len()];
     for track in tracks(set) {
         let Some(sequencer) = at(track, &["DeviceChain", "MainSequencer"]) else { continue };
         for (scene, c) in session_clips(sequencer) {
-            let content = Content::of(c);
+            let content = content_in_beats(c, song_tempo);
             let length = if content.looping { content.end - content.loop_start } else { content.end - content.start };
             // A slot past the scenes listed still gets a scene of its own.
             if lengths.len() <= scene && scene < 100_000 {
@@ -177,7 +222,7 @@ fn scene_starts(set: Node<'_, '_>) -> Vec<f64> {
     let mut at_beat = 0.0;
     starts.push(at_beat);
     for l in lengths {
-        at_beat += if l > 0.0 && l.is_finite() { l } else { bar };
+        at_beat += if l > 0.0 && in_song(l) { l } else { bar };
         starts.push(at_beat);
     }
     starts
@@ -196,6 +241,19 @@ fn scene_markers(set: Node<'_, '_>, starts: &[f64]) -> Vec<PreviewMarker> {
             PreviewMarker { beat, name: if name.is_empty() { format!("Scene {}", i + 1) } else { name.to_owned() } }
         })
         .collect()
+}
+
+/// What of its own timeline a clip plays, in beats. An audio clip that isn't warped keeps its times in seconds of its
+/// file, which plays at its own speed, so they're worked into the song's beats.
+fn content_in_beats(c: Node<'_, '_>, song_tempo: f64) -> Content {
+    let content = Content::of(c);
+    let in_seconds = c.has_tag_name("AudioClip") && !warped(c);
+    if in_seconds { content.scaled(song_tempo / 60.0) } else { content }
+}
+
+/// Whether an audio clip follows the song's tempo (its Warp switch).
+fn warped(c: Node<'_, '_>) -> bool {
+    value(c, &["IsWarped"]).is_none_or(|v| v != "false")
 }
 
 /// Where the clip's own beats play, one window at a time: from `from` to `to` of the content at `at` beats into the
@@ -230,13 +288,14 @@ fn clip(
     play_for: Option<f64>,
     song_tempo: f64,
     budget: &mut NoteBudget,
+    past_the_loop: &mut bool,
 ) -> Option<PreviewClip> {
-    let content = Content::of(c);
+    let content = content_in_beats(c, song_tempo);
     let length = match play_for {
         Some(l) => l,
         None => number(c, &["CurrentEnd"])? - number(c, &["CurrentStart"])?,
     };
-    if !start.is_finite() || !length.is_finite() || length <= 0.0 {
+    if !in_song(start) || !in_song(length) || length <= 0.0 {
         return None;
     }
     let mut out = PreviewClip {
@@ -250,10 +309,15 @@ fn clip(
     if c.has_tag_name("MidiClip") {
         let notes = clip_notes(c);
         'windows: for &(from, to, at_beat) in &windows {
-            for n in notes.iter().filter(|n| n.time >= from - 1e-9 && n.time < to) {
+            // The notes are in order, so each pass starts at its first: a damaged set can loop a sliver of a clip
+            // 100,000 times, and looking at every note for each pass would take minutes.
+            let first = notes.partition_point(|n| n.time < from - 1e-9);
+            for n in notes.iter().skip(first).take_while(|n| n.time < to) {
                 if !budget.take() {
                     break 'windows;
                 }
+                *past_the_loop |=
+                    content.looping && n.enabled && n.time + n.length > to + 1e-9 && at_beat + (to - from) < length;
                 let note_start = at_beat + (n.time - from);
                 out.notes.push(PreviewNote {
                     start: note_start,
@@ -272,7 +336,7 @@ fn clip(
         if path.is_empty() {
             return Some(out);
         }
-        let warped = value(c, &["IsWarped"]).is_none_or(|v| v != "false");
+        let warped = warped(c);
         let warps: Vec<(f64, f64)> = child(c, "WarpMarkers")
             .map(|w| {
                 w.children()
@@ -290,10 +354,9 @@ fn clip(
                 let rate = (b.1 - a.1) / (b.0 - a.0);
                 (rate, a.1 - a.0 * rate)
             }
-            // Not warped: the clip's own times are the file's seconds, and it plays at its own speed.
+            // Not warped: it plays at its own speed ([`content_in_beats`]).
             _ => (60.0 / song_tempo, 0.0),
         };
-        let unwarped_seconds = !warped;
         let semitones = number(c, &["PitchCoarse"]).unwrap_or(0.0) + number(c, &["PitchFine"]).unwrap_or(0.0) / 100.0;
         let gain = number(c, &["SampleVolume"]).unwrap_or(1.0);
         let gain_db = if gain > 0.0 { 20.0 * gain.log10() } else { f64::NEG_INFINITY };
@@ -309,12 +372,12 @@ fn clip(
                 other => Stretch::Other(other as i32),
             })
         };
-        // An unwarped clip's own times are seconds of the file: worked in the song's beats.
-        let windows = if unwarped_seconds { self::windows(&content.scaled(1.0 / rate), length) } else { windows };
         for &(from, to, at_beat) in &windows {
             let from_second = zero + from * rate;
-            let beats = to - from;
-            if beats <= 0.0 {
+            // A clip can start before its file does: it plays nothing until the file's first second.
+            let silent = if from_second < -1e-9 && rate > 0.0 { -from_second / rate } else { 0.0 };
+            let beats = (to - from).min(length - at_beat) - silent;
+            if beats <= 0.0 || !from_second.is_finite() {
                 continue;
             }
             // Audio parts come out of the same budget as notes: a tiny loop on a long clip can't fill the memory.
@@ -323,9 +386,9 @@ fn clip(
             }
             out.audio.push(AudioPart {
                 path: path.clone(),
-                start: at_beat,
-                length: beats.min(length - at_beat),
-                from: from_second,
+                start: at_beat + silent,
+                length: beats,
+                from: from_second.max(0.0),
                 seconds_per_beat: Some(rate),
                 whole_file_beats: None,
                 reversed: false,

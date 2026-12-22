@@ -212,3 +212,25 @@ fn ableton_file_refs_in_file_refs_read_in_good_time() {
     });
     quick("file refs in file refs", took, Duration::from_secs(20));
 }
+
+/// The 19 Dec review, AB-2: a Max for Live device looked through everything inside it for its name, and so did each one
+/// inside that: 100,000 deep took minutes.
+#[test]
+fn max_devices_in_max_devices_read_in_good_time() {
+    let levels = 100_000;
+    let devices = format!(
+        "{}{}{}",
+        r#"<MxDeviceAudioEffect Id="0"><Branches><AudioEffectBranch Id="0"><DeviceChain><Devices>"#.repeat(levels),
+        r#"<MxDeviceAudioEffect Id="0"><Patch><FileRef><Name Value="Bottom.amxd" /></FileRef></Patch></MxDeviceAudioEffect>"#,
+        "</Devices></DeviceChain></AudioEffectBranch></Branches></MxDeviceAudioEffect>".repeat(levels)
+    );
+    let xml = format!(
+        r#"<Ableton><LiveSet><Tracks><AudioTrack Id="1"><DeviceChain><DeviceChain><Devices>{devices}</Devices></DeviceChain></DeviceChain></AudioTrack></Tracks></LiveSet></Ableton>"#
+    );
+    let took = on_small_stack("max devices in max devices", move || {
+        let info = mo_formats::ableton::LiveSet::open(xml.as_bytes()).unwrap().info();
+        let names: Vec<&str> = info.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Max for Live device", "Bottom"], "each only by its own file");
+    });
+    quick("max devices in max devices", took, Duration::from_secs(20));
+}
