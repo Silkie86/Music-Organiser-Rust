@@ -2127,10 +2127,11 @@ mod tests {
     #[test]
     fn a_folder_forgotten_while_a_backup_runs_stays_forgotten() {
         let (splice, old) = (PathBuf::from("/mnt/splice/Kicks"), PathBuf::from("/mnt/old/Kicks"));
-        let mut s = Section::default();
-        s.settings_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/mo-ui-backup-forgotten.txt");
-        let plan =
-            Prepared { outside_seen: [splice.clone()].into(), forgotten: [old.clone()].into(), ..Prepared::default() };
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/mo-ui-backup-forgotten.txt");
+        let mut s = Section { settings_file: file, ..Section::default() };
+        let mut plan = Prepared::default();
+        plan.outside_seen = [splice.clone()].into();
+        plan.forgotten = [old.clone()].into();
         s.settings.forget_outside(&splice);
         s.forgotten_since.push(splice.clone());
         s.take_plan(Arc::new(plan), 0);

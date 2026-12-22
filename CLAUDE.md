@@ -15,7 +15,8 @@ This repo is the Rust rebuild of the C# app. The plan, the inventory of today's 
 - **Data folder:** every data path goes through `mo_app::paths::data_dir()` (Solomon moved his to `I:\MusicOrganiser`).
 - **Catching a panic:** only through `mo-catch` (clippy.toml forbids `catch_unwind`): `mo_catch::catch` for what a
   damaged file or a library can do (one warning line in the log), `mo_catch::catch_crash` for a bug a thread lives
-  through (still logged as a crash, in full).
+  through (still logged as a crash, in full). `mo_catch::catch_loop` is only for the window's own loop in `main`, so a
+  lost graphics card opens the app again.
 - **`vendor/femtovg`:** a patched copy of Slint's drawing library (it rebuilt its graphics card steps every frame).
   `vendor/femtovg/PATCHED.md` says what changed and when to delete it. Never edit it for anything else.
 
