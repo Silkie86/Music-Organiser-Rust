@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mo_app::log;
@@ -120,10 +121,6 @@ pub const OPENED_AGAIN: &str = "--opened-again";
 /// driver that keeps failing would have the app open and close for ever.
 const STEADY: Duration = Duration::from_secs(120);
 
-/// How long the app waits before it opens again: a new driver takes a moment before it answers, and a copy that finds
-/// no card draws on the processor for as long as it's open.
-const CARD_WAIT: Duration = Duration::from_secs(3);
-
 /// How much of an error the box says, in characters: the log has all of it.
 const MOST_SAID: usize = 300;
 
@@ -180,38 +177,105 @@ impl AfterError {
         let words = match self {
             AfterError::Say(words) => words,
             AfterError::OpenAgain => {
-                std::thread::sleep(CARD_WAIT);
-                let Err(e) = open_again() else { return };
+                let Err(e) = start_again(&[OPENED_AGAIN]) else { return };
                 let name = mo_app::product::NAME;
                 format!("{name} had to close: the graphics card stopped. It couldn't open again by itself: {e}")
             }
         };
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title(mo_app::product::NAME)
-            .set_description(words)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
+        // Shown by a program of its own, so this copy ends now: what still runs in it (a scan, a reading) would go on
+        // for as long as the box is up, beside the copy opened next.
+        if start_again(&[SAY_ERROR, &words]).is_err() {
+            show_box(true, &words);
+        }
     }
 }
 
-/// Starts this program again, cut loose from this copy as a DAW the app opens is.
-fn open_again() -> std::io::Result<()> {
+/// Starts this program with `args`, cut loose from this copy as a DAW the app opens is. Each of `args` arrives as it
+/// is here, whatever is in it (spaces, quotes, lines).
+fn start_again(args: &[&str]) -> std::io::Result<()> {
     mo_app::shell::run(&mo_app::shell::Launch {
         program: std::env::current_exe()?.display().to_string(),
-        args: vec![OPENED_AGAIN.to_owned()],
+        args: args.iter().map(|&a| a.to_owned()).collect(),
         raw: false,
         check: mo_app::shell::Check::Started,
     })
 }
 
-/// The card a copy that was opened again starts with: why the app went and came back by itself.
-pub fn say_opened_again(feed: &mo_app::activity::Feed) {
-    feed.notice(
-        &format!("{} opened again by itself", mo_app::product::NAME),
-        "The graphics card stopped answering (a new driver, a reset, or its memory was full), and the window can't go \
-         on after that. Anything still running then, such as a scan or a backup, was stopped.",
+/// Given with the words of a box, to a copy that shows it and nothing else ([`box_asked`]): why the app closed.
+const SAY_ERROR: &str = "--say-error";
+/// The same for a box that only tells something ([`waiting_box`]).
+const SAY: &str = "--say";
+
+/// The box this copy was started to show, if it was: whether it's an error's, and its words.
+pub fn box_asked(args: &[String]) -> Option<(bool, &str)> {
+    let [flag, words] = args else { return None };
+    match flag.as_str() {
+        SAY_ERROR => Some((true, words)),
+        SAY => Some((false, words)),
+        _ => None,
+    }
+}
+
+/// Says `words` in a box of the system's own, and waits until it goes: whether its OK was pressed.
+pub fn show_box(error: bool, words: &str) -> bool {
+    let shown = rfd::MessageDialog::new()
+        .set_level(if error { rfd::MessageLevel::Error } else { rfd::MessageLevel::Info })
+        .set_title(mo_app::product::NAME)
+        .set_description(words)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    shown == rfd::MessageDialogResult::Ok
+}
+
+/// The box that says the app waits for its graphics card ([`waiting_box`]). It goes when this does.
+pub struct WaitingBox(Option<Child>);
+
+/// Says that the app waits for its graphics card, for up to `longest`: it was opened again by itself, and there's no
+/// window to say it in. Shown by a program of its own, as nothing else can take such a box away again.
+pub fn waiting_box(longest: Duration) -> WaitingBox {
+    let words = format!(
+        "Waiting for the graphics card to come back (up to {} seconds).\n\nOK opens {} now, with slower drawing.",
+        longest.as_secs(),
+        mo_app::product::NAME
     );
+    let shown = std::env::current_exe().and_then(|exe| {
+        let mut command = Command::new(exe);
+        command.args([SAY, &words]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.spawn()
+    });
+    if let Err(e) = &shown {
+        log::warning("Graphics", &format!("Couldn't say that the app waits for the graphics card: {e}"));
+    }
+    WaitingBox(shown.ok())
+}
+
+impl WaitingBox {
+    /// Whether its OK has been pressed (its copy ends with 0 then, see `main`). Not when it went another way, or couldn't be shown: the app waits on then.
+    pub fn pressed(&mut self) -> bool {
+        self.0.as_mut().is_some_and(|b| matches!(b.try_wait(), Ok(Some(ended)) if ended.success()))
+    }
+}
+
+impl Drop for WaitingBox {
+    fn drop(&mut self) {
+        if let Some(b) = &mut self.0 {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
+    }
+}
+
+/// The card a copy that was opened again starts with: why the app went and came back by itself. `with_card`: the
+/// graphics card was back in time ([`crate::gpu::choose`]).
+pub fn say_opened_again(feed: &mo_app::activity::Feed, with_card: bool) {
+    let mut why =
+        "The graphics card stopped answering (a new driver, a reset, or its memory was full), and the window can't go \
+         on after that. Anything still running then, such as a scan or a backup, was stopped."
+            .to_owned();
+    if !with_card {
+        why += " The card isn't back yet, so drawing is slower: close the app and open it again later.";
+    }
+    feed.notice(&format!("{} opened again by itself", mo_app::product::NAME), &why);
 }
 
 #[cfg(test)]
@@ -254,6 +318,18 @@ mod tests {
         assert!(matches!(what_after("lost", None, false, true, false), AfterError::Say(_)));
         let AfterError::Say(words) = what_after(&"x".repeat(5000), None, true, false, false) else { panic!("said") };
         assert!(words.len() < 500, "the box isn't filled: {}", words.len());
+    }
+
+    // The review of 22 Dec (LINKS#2): the box is shown by a copy started for it alone, given its words as they are.
+    #[test]
+    fn a_copy_started_for_a_box_shows_those_words_and_nothing_else() {
+        let args = |list: &[&str]| list.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+        let words = "DAWmate had to close.\n\n\"No card\" in C:\\My logs\\";
+        assert_eq!(box_asked(&args(&[SAY_ERROR, words])), Some((true, words)));
+        assert_eq!(box_asked(&args(&[SAY, "--opened-again"])), Some((false, "--opened-again")));
+        for other in [&[][..], &[SAY], &[OPENED_AGAIN], &["song.flp", words], &[SAY, words, "more"]] {
+            assert_eq!(box_asked(&args(other)), None, "{other:?}");
+        }
     }
 
     #[test]
