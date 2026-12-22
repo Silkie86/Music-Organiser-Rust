@@ -218,6 +218,114 @@ fn sounds_that_couldnt_be_read_are_tried_again_once_when_the_reader_learns_more(
 }
 
 #[test]
+fn another_drive_in_a_folders_place_takes_nothing_from_its_sounds() {
+    let dir = folder("swapped");
+    let usb = dir.join("Usb");
+    let main = dir.join("Samples");
+    let paths: Vec<PathBuf> = (0..101).map(|i| usb.join(format!("Hat {i:03}.wav"))).collect();
+    for (i, path) in paths.iter().enumerate() {
+        tone(path, 0.01 + i as f32 * 0.001, 300.0);
+    }
+    // More elsewhere than on the drive, so it isn't over half the library.
+    let others: Vec<PathBuf> = (0..150).map(|i| main.join(format!("Kick {i:03}.wav"))).collect();
+    for (i, path) in others.iter().enumerate() {
+        tone(path, 0.2 + i as f32 * 0.001, 60.0);
+    }
+    let all: Vec<&Path> = others.iter().chain(&paths).map(PathBuf::as_path).collect();
+    let db = own_library(&dir, &all);
+    let folders = [&main, &usb].map(|f| f.to_str().unwrap().to_owned());
+    let (s, _) = scanned(&db, &folders);
+    assert_eq!(s.unwrap().kept, grow::Kept::default());
+    // Another drive in its place.
+    let own = dir.join("Own drive");
+    let other = dir.join("Other drive");
+    fs::rename(&usb, &own).unwrap();
+    for i in 0..120 {
+        tone(&usb.join(format!("Clap {i:03}.wav")), 0.5 + i as f32 * 0.001, 900.0);
+    }
+    let (s, _) = scanned(&db, &folders);
+    let s = s.unwrap();
+    assert_eq!(s.kept, grow::Kept { added: 120, ..grow::Kept::default() });
+    assert_eq!(s.left.iter().map(|l| (l.folder.as_str(), l.sounds)).collect::<Vec<_>>(), [(folders[1].as_str(), 101)]);
+    let said = mo_app::sound_scan::looks_gone_line(&s).unwrap();
+    assert!(said.starts_with(&format!("101 sounds look gone from {}.", folders[1])), "{said}");
+    // The next scan leaves them too, and doesn't say so again.
+    let (s, _) = scanned(&db, &folders);
+    let s = s.unwrap();
+    assert_eq!((s.kept, s.left.len()), (grow::Kept::default(), 1));
+    assert_eq!(mo_app::sound_scan::looks_gone_line(&s), None);
+    // Its own drive back: everything he gave its sounds is there, and the other drive's sounds are left in turn.
+    fs::rename(&usb, &other).unwrap();
+    fs::rename(&own, &usb).unwrap();
+    let (s, _) = scanned(&db, &folders);
+    assert_eq!(s.unwrap().kept, grow::Kept::default());
+    let sounds = SoundsDb::open_read_only(&compact::copy_of(&db)).unwrap();
+    let sounds = sounds.all(chrono::Local::now().naive_local()).unwrap();
+    let hats: Vec<_> = sounds.iter().filter(|s| s.path.contains("Hat ")).collect();
+    assert_eq!(hats.len(), 101);
+    assert!(hats.iter().all(|s| s.rating == 3 && s.tags == ["mine"]));
+    assert_eq!(sounds.len(), 371);
+}
+
+#[test]
+fn a_file_that_cant_be_reached_is_tried_again_at_the_next_scan() {
+    let dir = folder("unreached");
+    let samples = dir.join("Samples");
+    let kick = samples.join("Kick 01.wav");
+    tone(&kick, 0.3, 60.0);
+    let db = own_library(&dir, &[&kick]);
+    let folders = vec![samples.to_str().unwrap().to_owned()];
+    let (new, away) = (samples.join("New"), dir.join("Away"));
+    for i in 0..70 {
+        tone(&new.join(format!("Perc {i:02}.wav")), 0.05 + i as f32 * 0.001, 300.0);
+    }
+    // The drive goes once the scan has found its files, before any is listened to.
+    let s = scan(&db, &folders, &|done, _| {
+        if done == 0 {
+            fs::rename(&new, &away).unwrap();
+        }
+    });
+    let s = s.unwrap().unwrap();
+    assert_eq!((s.kept, s.unreached, s.unreadable), (grow::Kept::default(), 70, 0));
+    assert_eq!(mo_app::sound_scan::scanned_card(&s).0, "Couldn't reach your new sound files");
+    // Back: they're found as new, and listened to.
+    fs::rename(&away, &new).unwrap();
+    let (s, _) = scanned(&db, &folders);
+    assert_eq!(s.unwrap().kept, grow::Kept { added: 70, ..grow::Kept::default() });
+}
+
+#[test]
+fn what_the_app_hears_better_is_listened_to_again_once() {
+    let dir = folder("better");
+    let samples = dir.join("Samples");
+    let beat = samples.join("Drum Loops").join("Beat.wav");
+    let kick = samples.join("Kick 01.wav");
+    tone(&beat, 0.3, 60.0);
+    tone(&kick, 0.4, 60.0);
+    let db = own_library(&dir, &[&beat, &kick]);
+    let copy = compact::copy_of(&db);
+    let folders = vec![samples.to_str().unwrap().to_owned()];
+    let (s, said) = scanned(&db, &folders);
+    let s = s.unwrap();
+    assert_eq!((s.kept, s.better), (grow::Kept { updated: 1, ..grow::Kept::default() }, 1));
+    assert_eq!(said, [(0, 1), (1, 1)]);
+    assert_eq!(mo_app::sound_scan::scanned_card(&s).0, "Listened to some sounds again");
+    // Known already, so Settings' row doesn't count it as one to listen to.
+    let state = mo_app::sound_scan::state(&db).unwrap();
+    let row = state.folder(&folders[0]).unwrap();
+    assert_eq!((row.to_listen, row.listened), (0, 0));
+    let sounds = SoundsDb::open_read_only(&copy).unwrap().all(chrono::Local::now().naive_local()).unwrap();
+    let beat = sounds.iter().find(|s| s.path.ends_with("Beat.wav")).unwrap();
+    assert!(beat.analysis.as_ref().is_some_and(|a| a.is_loop));
+    assert_eq!((beat.rating, beat.tags.clone()), (3, vec!["mine".to_owned()]));
+    assert_eq!(grow::heard_again(&copy).unwrap(), grow::HeardAgain { reads: mo_audio::READS, to: None });
+    // Once: even when it still says otherwise.
+    Connection::open(&copy).unwrap().execute("UPDATE sounds SET is_loop = 0", []).unwrap();
+    let (s, said) = scanned(&db, &folders);
+    assert_eq!((s.unwrap().kept, said.len()), (grow::Kept::default(), 0));
+}
+
+#[test]
 fn a_scan_that_stops_part_way_keeps_what_it_kept() {
     let dir = folder("stops");
     let samples = dir.join("Samples");

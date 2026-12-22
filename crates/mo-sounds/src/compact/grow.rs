@@ -30,6 +30,7 @@ use super::{
 };
 use crate::SoundsError;
 use crate::analyse::Analysed;
+use crate::scan::OnDrive;
 
 /// The key in `copy_info` that holds the highest number a sound has been given: new ones are numbered after it, so a
 /// forgotten sound's number is never given again.
@@ -68,6 +69,108 @@ pub fn note_unread_tried(sounds_db: &Path, reads: i64) -> Result<(), SoundsError
         }
         Ok(Ok(()))
     })
+}
+
+/// The key in `copy_info` that holds which reader ([`mo_audio::READS`]) has listened again to the sounds the app hears
+/// better than it did ([`crate::scan::heard_better`]), and the one that holds how far that has got while it isn't done:
+/// the path of the last one listened to.
+const HEARD_AGAIN: &str = "heard_again";
+const HEARD_AGAIN_TO: &str = "heard_again_to";
+
+/// How far listening again to the sounds the app hears better than it did has got ([`HEARD_AGAIN`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeardAgain {
+    /// The reader all of them have been listened to with; 0 when never noted.
+    pub reads: i64,
+    /// Since then, the last one listened to, when that was stopped part way.
+    pub to: Option<String>,
+}
+
+/// How far listening again has got in the library at `copy` ([`HeardAgain`]).
+pub fn heard_again(copy: &Path) -> Result<HeardAgain, SoundsError> {
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(WAIT)?;
+    Ok(HeardAgain { reads: info_value(&conn, HEARD_AGAIN)?.unwrap_or(0), to: info_text(&conn, HEARD_AGAIN_TO)? })
+}
+
+/// Notes how far listening again has got in the app's own sound library beside `sounds_db`.
+pub fn note_heard_again(sounds_db: &Path, got: &HeardAgain) -> Result<(), SoundsError> {
+    write_small(sounds_db, |tx| {
+        set_info(tx, HEARD_AGAIN, got.reads)?;
+        match &got.to {
+            Some(to) => set_info(tx, HEARD_AGAIN_TO, to)?,
+            None => {
+                tx.execute("DELETE FROM copy_info WHERE key = ?1", [HEARD_AGAIN_TO])?;
+            }
+        }
+        Ok(Ok(()))
+    })
+}
+
+/// The start of the keys in `copy_info` that hold the drives each sample folder has been on ([`OnDrive`]): one for each
+/// folder ever scanned, kept when it's taken off the list, for when it's put back.
+const FOLDER: &str = "folder:";
+
+/// The key a sample folder's drives are kept under, however its path is written.
+fn folder_key(folder: &str) -> String {
+    format!("{FOLDER}{}", mo_formats::case::key(folder.replace('\\', "/").trim_end_matches('/')))
+}
+
+/// A folder's drives as `copy_info` holds them, a line each: the first number, since when its sounds have been gone (0
+/// when they aren't), and the drive.
+fn drives_text(drives: &[OnDrive]) -> String {
+    let line =
+        |d: &OnDrive| format!("{} {} {}", d.from, d.gone_since.unwrap_or(0), d.drive.as_deref().unwrap_or_default());
+    drives.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The drives `text` holds; none for a text of another shape.
+fn drives_in(text: &str) -> Vec<OnDrive> {
+    let drive = |line: &str| {
+        let mut parts = line.splitn(3, ' ');
+        let from = parts.next()?.parse().ok()?;
+        let gone_since = Some(parts.next()?.parse().ok()?).filter(|since| *since != 0);
+        Some(OnDrive { drive: parts.next().filter(|d| !d.is_empty()).map(str::to_owned), from, gone_since })
+    };
+    text.split('\n').map(drive).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The drives the library at `copy` has noted for each of `folders`, in their order: none for one it hasn't noted.
+pub fn folder_drives(copy: &Path, folders: &[&str]) -> Result<Vec<Vec<OnDrive>>, SoundsError> {
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(WAIT)?;
+    let mut drives = Vec::with_capacity(folders.len());
+    for folder in folders {
+        drives.push(info_text(&conn, &folder_key(folder))?.map(|t| drives_in(&t)).unwrap_or_default());
+    }
+    Ok(drives)
+}
+
+/// Notes the drives of sample folders in the app's own sound library beside `sounds_db`, for the next scan to tell
+/// their own drive from another by ([`crate::scan::sift_gone`]). Writes only when one isn't noted so already.
+pub fn note_folders(sounds_db: &Path, notes: &[(String, Vec<OnDrive>)]) -> Result<(), SoundsError> {
+    let folders: Vec<&str> = notes.iter().map(|(folder, _)| folder.as_str()).collect();
+    let was = folder_drives(&copy_of(sounds_db), &folders)?;
+    if notes.iter().map(|(_, drives)| drives).eq(&was) {
+        return Ok(());
+    }
+    write_small(sounds_db, |tx| {
+        for (folder, drives) in notes {
+            set_info(tx, &folder_key(folder), drives_text(drives))?;
+        }
+        Ok(Ok(()))
+    })
+}
+
+/// A text noted in `copy_info`; `None` when there's none under `key`, or something else is.
+fn info_text(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let text = conn.query_row("SELECT value FROM copy_info WHERE key = ?1", [key], |r| {
+        Ok(match r.get_ref(0)? {
+            ValueRef::Text(t) => std::str::from_utf8(t).ok().map(str::to_owned),
+            _ => None,
+        })
+    });
+    Ok(text.optional()?.flatten())
 }
 
 /// The first number the app gave a sound of its own scan ([`NEW_SINCE`]) in the library at `copy`; `None` when it has

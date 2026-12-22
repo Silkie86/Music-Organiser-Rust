@@ -10,10 +10,11 @@ use std::sync::OnceLock;
 
 use mo_formats::case;
 use mo_formats::paths::{file_name, has_extension};
-use mo_library::scan::{Found, FoundFile, find_files, is_inside};
+use mo_library::scan::{Found, FoundFile, Inside, find_files, is_inside};
+use rayon::prelude::*;
 
-use crate::KnownSound;
-use crate::types::{key_from_name, loop_from_path, tempo_from_name};
+use crate::types::{key_from_name, loop_from_path, says_otherwise, tempo_from_name};
+use crate::{HeardSound, KnownSound};
 
 /// The sound files the app reads, on every system.
 ///
@@ -159,8 +160,7 @@ pub fn plan(found: &Found, empty: &[FoundFile], known: &[KnownSound], folders: &
         present.insert(key);
     }
 
-    let away: Vec<&String> =
-        folders.iter().filter(|f| !Path::new(f.as_str()).is_dir()).chain(found.unreadable.iter()).collect();
+    let away = away(found, folders);
     let kept = |p: &str| {
         !folders.iter().any(|f| is_inside(p, f))
             || away.iter().any(|a| is_inside(p, a))
@@ -196,8 +196,193 @@ pub fn plan(found: &Found, empty: &[FoundFile], known: &[KnownSound], folders: &
     ScanPlan { listen, moves, forget }
 }
 
+/// The folders of `folders` that aren't there (an unplugged drive), and those that couldn't be read this time: the
+/// sounds in them aren't gone.
+pub fn away<'a>(found: &'a Found, folders: &'a [String]) -> Vec<&'a String> {
+    folders.iter().filter(|f| !Path::new(f.as_str()).is_dir()).chain(found.unreadable.iter()).collect()
+}
+
+/// So many sounds gone are forgotten however few there were: a pack deleted, a folder cleared out.
+pub const FEW_GONE: usize = 100;
+
+/// The most of a sample folder, and of the whole library, that's forgotten at once, past [`FEW_GONE`] sounds: when
+/// more looks gone, something is more likely wrong with the folder than so much deleted.
+pub const MOST_GONE: f64 = 0.5;
+
+/// How long most of a folder's sounds may be gone from the drive they were on before they're forgotten (seconds, a
+/// week): time to add the folder they were moved to, where a scan finds them with all they had.
+pub const GONE_FOR: i64 = 7 * 24 * 60 * 60;
+
+/// A drive a sample folder has been on, as the library notes it ([`crate::compact::grow::note_folders`]). The sounds
+/// first found there are told by their numbers: from [`OnDrive::from`] up to the next drive's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnDrive {
+    /// The name the computer keeps for the drive, whatever its letter; `None` where it says none (a network drive, a
+    /// Mac, Linux), and for sounds found before the app noted any.
+    pub drive: Option<String>,
+    /// The first number a sound found there can have.
+    pub from: i64,
+    /// Since when most of those sounds have looked gone though it isn't another drive that's there (seconds from
+    /// 1970), if they do.
+    pub gone_since: Option<i64>,
+}
+
+/// A sample folder that's there now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderNow<'a> {
+    pub folder: &'a str,
+    /// The drive it's on now, as [`OnDrive::drive`].
+    pub drive: Option<String>,
+    /// The drives noted for it, in the order of their numbers; none when nothing was noted yet.
+    pub noted: Vec<OnDrive>,
+}
+
+/// Why the sounds that look gone from a sample folder were left ([`sift_gone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftFor {
+    /// Another drive has their drive's place (a second USB drive given the letter of the first).
+    OtherDrive,
+    /// They're most of what the folder had, on the drive it was on: they're forgotten once they've been gone for
+    /// [`GONE_FOR`].
+    AWeek,
+    /// They're most of what the folder had, and the computer can't say whether it's the same drive.
+    Unsure,
+}
+
+/// The sounds that look gone from one sample folder but were left ([`sift_gone`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftIn {
+    pub folder: String,
+    pub sounds: usize,
+    pub why: LeftFor,
+    /// Whether that's new since the last scan, so worth telling: not at every start for as long as it lasts, nor each
+    /// time two drives he uses in turn change places.
+    pub news: bool,
+}
+
+/// What [`sift_gone`] makes of the sounds that look gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sifted {
+    /// The ones to forget.
+    pub forget: Vec<String>,
+    /// How many of those were left for a week already ([`LeftFor::AWeek`]).
+    pub long_gone: usize,
+    /// The sounds that were left, folder by folder.
+    pub left: Vec<LeftIn>,
+    /// The drives to note for each folder, before the scan keeps any sound it finds there.
+    pub notes: Vec<(String, Vec<OnDrive>)>,
+}
+
+/// Which of the sounds that look gone (`gone`, [`ScanPlan::forget`]) are really to be forgotten, asked of each sample
+/// folder that's there (`folders`), at `now` (seconds from 1970). Another drive with the same letter, or the empty
+/// folder a drive is mounted in, has none of the folder's sounds, and forgetting them takes their hearts, tags, types
+/// and plays (ZH-0, the review of 22 Dec 2026). A sound is asked for on the drive it was first found on:
+///
+/// - That drive is there: what's gone was deleted, and is forgotten; most of what it had ([`MOST_GONE`], and more than
+///   [`FEW_GONE`]) only after a week ([`GONE_FOR`]), as it may have been moved to a folder that isn't on the list yet.
+/// - Another drive is there: it's left, as for an unplugged drive. When all it had is there too (a copy of the old
+///   drive, given its letter), that's its drive from now on.
+/// - The computer can't say which drive, or nothing was noted yet: most of what it had is left, less is forgotten.
+pub fn sift_gone(gone: Vec<String>, known: &[KnownSound], folders: &[FolderNow<'_>], now: i64) -> Sifted {
+    let mut out = Sifted::default();
+    let paths: HashSet<&str> = gone.iter().map(String::as_str).collect();
+    let newest = known.iter().map(|k| k.id).max().unwrap_or(0);
+    let mut leave: HashSet<&str> = HashSet::new();
+    let mut long_gone: HashSet<&str> = HashSet::new();
+    for f in folders {
+        let mut drives = if f.noted.is_empty() { vec![OnDrive::default()] } else { f.noted.clone() };
+        let new_drive = f.drive.is_some() && drives.iter().all(|d| d.drive != f.drive);
+        let inside = Inside::new(&[f.folder]);
+        let there: Vec<&KnownSound> =
+            if paths.is_empty() { Vec::new() } else { known.par_iter().filter(|k| inside.holds(&k.path)).collect() };
+        for at in 0..drives.len() {
+            let until = drives.get(at + 1).map_or(i64::MAX, |next| next.from);
+            let Some(d) = drives.get_mut(at) else { continue };
+            let had: Vec<&str> =
+                there.iter().filter(|k| (d.from..until).contains(&k.id)).map(|k| k.path.as_str()).collect();
+            let missing: Vec<&str> = had.iter().copied().filter(|p| paths.contains(p)).collect();
+            let most = missing.len() > FEW_GONE && missing.len() as f64 > had.len() as f64 * MOST_GONE;
+            let its_drive = f.drive.as_ref().zip(d.drive.as_ref()).map(|(now, was)| now == was);
+            // A clock set back starts the week again.
+            let since = d.gone_since.filter(|since| *since <= now).unwrap_or(now);
+            let why = match its_drive {
+                _ if missing.is_empty() => None,
+                Some(false) => Some(LeftFor::OtherDrive),
+                Some(true) if most && now - since < GONE_FOR => Some(LeftFor::AWeek),
+                Some(true) => {
+                    long_gone.extend(missing.iter().filter(|_| most));
+                    None
+                }
+                None => most.then_some(LeftFor::Unsure),
+            };
+            let Some(why) = why else {
+                *d = OnDrive { drive: f.drive.clone().or(d.drive.take()), from: d.from, gone_since: None };
+                continue;
+            };
+            let news = if why == LeftFor::OtherDrive { new_drive } else { d.gone_since.is_none() };
+            d.gone_since = (why != LeftFor::OtherDrive).then_some(since);
+            out.left.push(LeftIn { folder: f.folder.to_owned(), sounds: missing.len(), why, news });
+            leave.extend(missing);
+        }
+        found_from_now_on(&mut drives, &f.drive, newest);
+        out.notes.push((f.folder.to_owned(), drives));
+    }
+    out.forget = gone.iter().filter(|p| !leave.contains(p.as_str())).cloned().collect();
+    out.long_gone = out.forget.iter().filter(|p| long_gone.contains(p.as_str())).count();
+    out
+}
+
+/// Makes the last of a folder's `drives` the one the sounds a scan finds there from now on belong to: `drive`, which is
+/// there now, from the number after `newest`, the highest the library has.
+fn found_from_now_on(drives: &mut Vec<OnDrive>, drive: &Option<String>, newest: i64) {
+    // One that brought no sound isn't needed any more, nor is a line between two that are one drive.
+    while drives.len() > 1 && drives.last().is_some_and(|d| d.from > newest) {
+        drives.pop();
+    }
+    drives.dedup_by(|b, a| a.drive == b.drive && a.gone_since.is_none() && b.gone_since.is_none());
+    // Where the computer can't tell drives apart, a folder with most of its sounds gone may be on another now.
+    let goes_on = |d: &OnDrive| d.drive == *drive && (drive.is_some() || d.gone_since.is_none());
+    if !drives.last().is_some_and(goes_on) {
+        drives.push(OnDrive { drive: drive.clone(), from: newest + 1, gone_since: None });
+    }
+}
+
 /// Which files the reader can read, as a number ([`mo_audio::READS`]).
 pub const READS: i64 = mo_audio::READS;
+
+/// The files found that the library has listened to, but would hear better now, in path order: those whose names and
+/// folders say something else than what it has of them ([`says_otherwise`]), and those of `kinds` (extensions) after
+/// the path `after`, which the reader reads differently now ([`mo_audio::read_anew_since`]). Not the ones already in
+/// `listen`. Paths are matched as [`again`] matches them.
+pub fn heard_better(
+    found: &Found,
+    heard: &[HeardSound],
+    listen: &[FoundFile],
+    kinds: &[&str],
+    after: Option<&str>,
+) -> Vec<FoundFile> {
+    let of_kinds = |path: &str| has_extension(file_name(path), kinds) && after.is_none_or(|after| path > after);
+    let better: HashSet<String> = heard
+        .par_iter()
+        .filter(|h| of_kinds(&h.path) || says_otherwise(&h.path, h.is_loop, h.key))
+        .map(|h| h.path.to_ascii_lowercase())
+        .collect();
+    if better.is_empty() {
+        return Vec::new();
+    }
+    let listening: HashSet<String> = listen.iter().map(|f| f.path.to_ascii_lowercase()).collect();
+    let mut again: Vec<FoundFile> = found
+        .files
+        .iter()
+        .filter(|f| {
+            let key = f.path.to_ascii_lowercase();
+            better.contains(&key) && !listening.contains(&key)
+        })
+        .cloned()
+        .collect();
+    again.sort_by(|a, b| a.path.cmp(&b.path));
+    again
+}
 
 /// What [`again`] added to a scan's plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -237,8 +422,7 @@ pub fn again(listen: &mut Vec<FoundFile>, found: &Found, unread: &[String], fold
     if !added.is_empty() {
         listen.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let away: Vec<&String> =
-        folders.iter().filter(|f| !Path::new(f.as_str()).is_dir()).chain(found.unreadable.iter()).collect();
+    let away = away(found, folders);
     let waiting = if away.is_empty() {
         0
     } else {

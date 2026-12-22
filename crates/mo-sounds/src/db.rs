@@ -114,6 +114,17 @@ pub struct KnownSound {
     /// Its file was empty (0 bytes) when it was last listened to, though it had a sound before
     /// ([`crate::Sound::is_empty_file`]): its row is kept while the file stays empty ([`crate::scan::plan`]).
     pub empty: bool,
+    /// Its number: higher than those of the sounds there before it ([`compact::grow::LAST_ID`]).
+    pub id: i64,
+}
+
+/// A sound the library could listen to, as [`SoundsDb::heard_files`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeardSound {
+    pub path: String,
+    pub is_loop: bool,
+    /// Its key (tonic, minor), when that was read from its file's name.
+    pub key: Option<(i32, bool)>,
 }
 
 /// Everything [`SoundsDb::everything`] reads in its one pass over the library.
@@ -386,6 +397,34 @@ impl SoundsDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// What the library has of each sound it could listen to, of what their names and folders have a say in: for
+    /// [`crate::scan::heard_better`], once each time the app reads files or names better. Only for the app's own sound
+    /// library; the others have none to give.
+    pub fn heard_files(&self) -> Result<Vec<HeardSound>, SoundsError> {
+        if !matches!(self.layout, Layout::Copy) {
+            return Ok(Vec::new());
+        }
+        let _turn = turns::long_turn();
+        let mut st = self.conn.prepare(
+            "SELECT path, is_loop, iif(key_source = 'file name', key_tonic, NULL), key_minor FROM sounds
+             WHERE error IS NULL AND seconds IS NOT NULL",
+        )?;
+        let rows = st.query_map([], |r| {
+            turns::give_way();
+            let path = match r.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => String::new(),
+            };
+            let whole = |at| match r.get_ref(at) {
+                Ok(rusqlite::types::ValueRef::Integer(n)) => Some(n),
+                _ => None,
+            };
+            let key = whole(2).and_then(|t| i32::try_from(t).ok()).map(|tonic| (tonic, whole(3) == Some(1)));
+            Ok(HeardSound { path, is_loop: whole(1) == Some(1), key })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Every file the library knows, as the last scan saw it. A size or time that isn't a whole number (a damaged
     /// row) reads as 0, so the file is listened to again; a path that isn't readable text, as near to it as it can be.
     pub fn known_files(&self) -> Result<Vec<KnownSound>, SoundsError> {
@@ -393,19 +432,19 @@ impl SoundsDb {
         let mut st = self.conn.prepare(match self.layout {
             Layout::Copy => {
                 "SELECT path, iif(typeof(size) = 'integer', size, 0), iif(typeof(mtime) = 'integer', mtime, 0),
-                     clap_numbers IS NOT NULL, error
+                     clap_numbers IS NOT NULL, error, id
                  FROM sounds"
             }
             // Only the app's own library is scanned (and so ever says a file is empty).
             Layout::Formerly => {
                 "SELECT path, iif(typeof(size) = 'integer', size, 0), iif(typeof(mtime) = 'integer', mtime, 0),
                      EXISTS (SELECT 1 FROM sound_hashes h WHERE h.sound_id = sounds.id AND h.clap_len IS NOT NULL),
-                     NULL
+                     NULL, id
                  FROM sounds"
             }
             Layout::Library => {
                 "SELECT path, iif(typeof(size) = 'integer', size, 0), iif(typeof(mtime) = 'integer', mtime, 0),
-                     clap IS NOT NULL, NULL
+                     clap IS NOT NULL, NULL, id
                  FROM sounds"
             }
         })?;
@@ -417,7 +456,7 @@ impl SoundsDb {
             turns::give_way();
             let empty = matches!(r.get_ref(4)?, rusqlite::types::ValueRef::Text(t)
                 if std::str::from_utf8(t).is_ok_and(crate::says_empty));
-            Ok(KnownSound { path, size: r.get(1)?, mtime: r.get(2)?, has_clap: r.get(3)?, empty })
+            Ok(KnownSound { path, size: r.get(1)?, mtime: r.get(2)?, has_clap: r.get(3)?, empty, id: r.get(5)? })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

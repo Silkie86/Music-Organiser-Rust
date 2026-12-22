@@ -1451,8 +1451,8 @@ fn scan_for_sounds(
             job.done_as(&title, &detail);
         }
     }
-    if scanned.not_forgotten > 0 {
-        cards.notice("Some sounds look gone", &mo_app::sound_scan::not_forgotten_line(&scanned));
+    if let Some(line) = mo_app::sound_scan::looks_gone_line(&scanned) {
+        cards.notice("Some sounds look gone", &line);
     }
     if !scanned.kept.any() {
         return false;
