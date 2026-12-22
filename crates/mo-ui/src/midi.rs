@@ -3384,12 +3384,25 @@ fn put_part(
             heard
         })
     };
-    let wanted = || !CLOSING.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst);
+    // Counted as on its way while the part's clip may be in the track's launcher with nothing recorded yet: an app
+    // closing just then waits a moment for it to come out again. Let go at the second yes, which is asked once the clip
+    // is in, right before Bitwig records: from there the extension takes the clip out by itself, and closing never
+    // waits for a whole recording (ZR-5 of the 21 Dec review).
+    let start = std::cell::RefCell::new(Some(crate::in_flight::Start::begin()));
+    let clip_in = std::cell::Cell::new(false);
+    let wanted = || {
+        let wanted = !CLOSING.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst);
+        if wanted && clip_in.replace(true) {
+            start.take();
+        }
+        wanted
+    };
     let put = {
         // Also when it ends in a panic, so the clock's thread always ends.
         let _over = Over(&over);
         to.put_in_song(&file, &place.bars, &turn, &wanted)
     };
+    start.take();
     // The next in Bitwig's line needn't wait for the card.
     drop(turn);
     // Bitwig has the notes, or took nothing: the file was new, under a name this gave it, and goes again.
