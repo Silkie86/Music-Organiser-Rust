@@ -10,6 +10,9 @@
 //!   tried again at the next start, and only the copies that aren't the app's own yet are written then. So an update
 //!   of the app updates the links, and a newer link put in by hand isn't swapped back for an older one. Only the link's
 //!   own files are written (`mo_dawlink::scripts`), and FL's "Let the app make changes" line stays as the user set it.
+//! - Your Bitwig Studio folder can be away (its drive isn't plugged in) while the extension goes into the one in
+//!   Documents. That write counts all the same, and the folder left out is kept with the version that wrote its copy
+//!   before ([`LeftOut`]): once it's back, its copy is updated by an app newer than that, whoever wrote the others since.
 //! - A link that isn't there goes in only at the first look ([`FIRST_LOOK_KEY`]), and only into a DAW whose user
 //!   folder is there. After that it's the user's choice: one taken out with Take out stays out. One the first look
 //!   couldn't write (Windows kept the app out of Documents, a full drive) is said on a card, kept as still to go in
@@ -52,6 +55,10 @@ pub const FL_BY_KEY: &str = "daw_links_fl_by";
 pub const BITWIG_BY_KEY: &str = "daw_links_bitwig_by";
 pub const PLUGIN_BY_KEY: &str = "daw_links_plugin_by";
 
+/// The app's own setting with your Bitwig Studio folder when it wasn't there as the extension last went in
+/// ([`LeftOut`]). Blank or none: it went in there too.
+pub const BITWIG_LEFT_OUT_KEY: &str = "daw_links_bitwig_left_out";
+
 /// The app's own setting kept while the CLAP plugin is out because you took it out on Settings › DAWs: the look
 /// never puts it in or updates it then. Install on Settings › DAWs blanks it (blank counts as none).
 pub const PLUGIN_TAKEN_OUT_KEY: &str = "daw_links_plugin_taken_out";
@@ -86,6 +93,39 @@ pub fn newer_than_writer(this: &str, written_by: Option<&str>) -> bool {
 /// next start tries that folder again (the 26 Nov review's DK-1).
 pub fn went_everywhere(done: &Installed) -> bool {
     !done.went.is_empty() && done.failed.is_empty()
+}
+
+/// Your Bitwig Studio folder, left out when the extension last went in because it wasn't there: [`BITWIG_BY_KEY`] says
+/// who wrote the other copies, not this one's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The `Bitwig Studio` folder.
+    pub folder: PathBuf,
+    /// The version of the app that last put the extension in there, when one is known.
+    pub by: Option<String>,
+}
+
+impl LeftOut {
+    /// From the setting's value: the version (`?` for none known), a space, the folder.
+    pub fn from_setting(value: Option<&str>) -> Option<LeftOut> {
+        let (by, folder) = value?.split_once(' ')?;
+        let by = Version::parse(by).is_some().then(|| by.to_owned());
+        (!folder.is_empty()).then(|| LeftOut { folder: PathBuf::from(folder), by })
+    }
+
+    /// As the setting keeps it: "" for none.
+    pub fn setting(left_out: Option<&LeftOut>) -> String {
+        left_out.map_or_else(String::new, |l| format!("{} {}", l.by.as_deref().unwrap_or("?"), l.folder.display()))
+    }
+
+    /// What's left out once the extension went into every folder that's there. `was`: what was before; `away`: the
+    /// folders that weren't there (only the one you chose can be); `written_by`: who wrote every copy before.
+    pub fn after(was: Option<LeftOut>, away: &[PathBuf], written_by: Option<&str>) -> Option<LeftOut> {
+        let folder = away.first()?;
+        // Left out before too: the version that wrote its copy is older still.
+        let still = was.filter(|w| w.folder == *folder);
+        Some(still.unwrap_or_else(|| LeftOut { folder: folder.clone(), by: written_by.map(str::to_owned) }))
+    }
 }
 
 /// The DAWs whose link the first look couldn't put in ([`STILL_TO_PUT_IN_KEY`]).
@@ -425,6 +465,29 @@ mod tests {
         assert!(newer_than_writer("0.9.0", Some("0.9.0-beta.2")));
         assert!(!newer_than_writer("0.9.0-beta.2", Some("0.9.0-beta.2")));
         assert!(!newer_than_writer("0.9.0-beta.1", Some("0.9.0-beta.2")));
+    }
+
+    /// FIXES1#1 of the 22 Dec review: which folder missed the last write, and who wrote its copy, is kept apart from who
+    /// wrote the others.
+    #[test]
+    fn a_bitwig_folder_left_out_is_kept_with_who_wrote_its_copy() {
+        let k = PathBuf::from(r"K:\My music\Bitwig Studio");
+        let left_out = |by: &str| Some(LeftOut { folder: k.clone(), by: Some(by.to_owned()) });
+        let away = std::slice::from_ref(&k);
+        assert_eq!(LeftOut::after(None, away, Some("0.9.0-beta.2")), left_out("0.9.0-beta.2"));
+        // Still away at the next write, by a later version: its copy is no newer for that.
+        assert_eq!(LeftOut::after(left_out("0.9.0-beta.2"), away, Some("0.9.0")), left_out("0.9.0-beta.2"));
+        // Another folder chosen since, that's away too; and none away: it went everywhere.
+        let l = PathBuf::from(r"L:\Bitwig Studio");
+        let other = LeftOut::after(left_out("0.9.0-beta.2"), std::slice::from_ref(&l), Some("0.9.0"));
+        assert_eq!(other, Some(LeftOut { folder: l, by: Some("0.9.0".to_owned()) }));
+        assert_eq!(LeftOut::after(left_out("0.9.0-beta.2"), &[], Some("0.9.0")), None);
+
+        for kept in [None, left_out("0.9.0-beta.2"), Some(LeftOut { folder: k.clone(), by: None })] {
+            assert_eq!(LeftOut::from_setting(Some(&LeftOut::setting(kept.as_ref()))), kept);
+        }
+        assert_eq!(LeftOut::setting(left_out("1.0.0").as_ref()), r"1.0.0 K:\My music\Bitwig Studio");
+        assert_eq!(LeftOut::from_setting(None), None);
     }
 
     #[test]
