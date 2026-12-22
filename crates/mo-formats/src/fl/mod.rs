@@ -38,7 +38,9 @@ pub const DAW: &str = "FL Studio";
 /// one inside a channel no longer reads as the channel's light or an old-style name; 19 lays the patterns of a song with
 /// nothing in its playlist one after another in the song's own bars (3 beats in 3/4 or 6/8), where every bar was 4; 20
 /// (the whole-app review of Dec 2026) says when a playlist can't be read or part of it is damaged, where it was taken
-/// for an empty one, and lists no unplayed samples then (ZF#1).
+/// for an empty one, and lists no unplayed samples then (ZF#1). The songs library doesn't go by this number: a save it
+/// read before keeps its unplayed marks until it's saved again. Its row looks no different from that of a song with a
+/// few samples it never plays, so only reading every such save again would find it, for a count on the Sounds page.
 /// The mixer inserts muted in FL (`FlSong::silenced_by`) and the bent automation lines, read since the same review,
 /// didn't raise it: only the preview and a convert read them, from the save each time, and nothing keeps them.
 ///

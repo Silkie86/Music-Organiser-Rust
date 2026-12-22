@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mo_app::sound_scan::{Scanned, scan};
+use mo_app::sound_scan::{Scanned, hear_again, scan};
 use mo_sounds::compact::{self, grow};
 use mo_sounds::{SoundsDb, count_clap_could_hear};
 use rusqlite::Connection;
@@ -294,6 +294,72 @@ fn a_file_that_cant_be_reached_is_tried_again_at_the_next_scan() {
     assert_eq!(s.unwrap().kept, grow::Kept { added: 70, ..grow::Kept::default() });
 }
 
+/// Listens to sounds with the progress it's given.
+type Listen<'a> = &'a dyn Fn(&dyn Fn(usize, usize));
+
+/// Some never can be: a file the virus scanner blocks, a bad spot on the disk. Each start said so again, for good.
+#[test]
+fn a_file_that_can_never_be_reached_is_given_up_at_the_third_scan() {
+    let dir = folder("never reached");
+    let samples = dir.join("Samples");
+    let kick = samples.join("Drum Loops").join("Kick 01.wav");
+    tone(&kick, 0.3, 60.0);
+    let db = own_library(&dir, &[&kick]);
+    let copy = compact::copy_of(&db);
+    let folders = vec![samples.to_str().unwrap().to_owned()];
+    let (perc, away) = (samples.join("Perc 01.wav"), dir.join("Away.wav"));
+    tone(&perc, 0.2, 300.0);
+    // Listed each time, and gone as it's opened: here as the file's folder is there, so it isn't its drive.
+    let blocked = |file: &Path, listen: Listen<'_>| {
+        listen(&|done, _| {
+            if done == 0 {
+                fs::rename(file, &away).unwrap();
+            }
+        });
+        if away.exists() {
+            fs::rename(&away, file).unwrap();
+        }
+    };
+    let last = RefCell::new(Scanned::default());
+    let scan_blocked = || {
+        blocked(&perc, &|progress| *last.borrow_mut() = scan(&db, &folders, progress).unwrap().unwrap());
+        last.borrow().clone()
+    };
+    for _ in 0..2 {
+        let s = scan_blocked();
+        assert_eq!((s.kept, s.unreached, s.unreadable), (grow::Kept::default(), 1, 0));
+    }
+    let s = scan_blocked();
+    assert_eq!((s.kept.added, s.unreached, s.unreadable, s.unheard_new), (1, 0, 1, 1));
+    let (s, said) = scanned(&db, &folders);
+    assert_eq!((s.clone().unwrap().kept, said.len()), (grow::Kept::default(), 0));
+    // One to listen to again keeps what the library had of it: tried at three scans, then no more.
+    let to_hear = RefCell::new(s.unwrap().to_hear);
+    for left in [1, 1, 0] {
+        assert_eq!(to_hear.borrow().iter().map(|h| h.files.len()).sum::<usize>(), 1);
+        blocked(&kick, &|progress| {
+            let h = hear_again(&db, &to_hear.borrow(), progress, &|| false);
+            assert_eq!((h.listened.len(), h.unreached), (0, left));
+        });
+        *to_hear.borrow_mut() = scanned(&db, &folders).0.unwrap().to_hear;
+    }
+    assert!(to_hear.borrow().is_empty());
+    let sounds = SoundsDb::open_read_only(&copy).unwrap().all(chrono::Local::now().naive_local()).unwrap();
+    let kick = sounds.iter().find(|s| s.path.ends_with("Kick 01.wav")).unwrap();
+    assert!(kick.error.is_none() && kick.analysis.is_some());
+}
+
+/// The number of the reader all of `folder`'s sounds have been listened to with, for each drive it has been on.
+fn heard_with(db: &Path, folder: &str) -> Vec<i64> {
+    grow::folder_drives(&compact::copy_of(db), &[folder]).unwrap()[0].iter().map(|d| d.reads).collect()
+}
+
+/// The names of the files to listen to again, folder by folder.
+fn names(s: &Scanned) -> Vec<Vec<String>> {
+    let name = |path: &str| Path::new(path).file_name().unwrap().to_str().unwrap().to_owned();
+    s.to_hear.iter().map(|h| h.files.iter().map(|f| name(&f.path)).collect()).collect()
+}
+
 #[test]
 fn what_the_app_hears_better_is_listened_to_again_once() {
     let dir = folder("better");
@@ -305,24 +371,103 @@ fn what_the_app_hears_better_is_listened_to_again_once() {
     let db = own_library(&dir, &[&beat, &kick]);
     let copy = compact::copy_of(&db);
     let folders = vec![samples.to_str().unwrap().to_owned()];
+    tone(&samples.join("New 01.wav"), 0.5, 60.0);
+    // The scan listens to the new one only: the page takes it before the other's listened to.
     let (s, said) = scanned(&db, &folders);
     let s = s.unwrap();
-    assert_eq!((s.kept, s.better), (grow::Kept { updated: 1, ..grow::Kept::default() }, 1));
+    assert_eq!(s.kept, grow::Kept { added: 1, ..grow::Kept::default() });
     assert_eq!(said, [(0, 1), (1, 1)]);
-    assert_eq!(mo_app::sound_scan::scanned_card(&s).0, "Listened to some sounds again");
+    assert_eq!(names(&s), [["Beat.wav"]]);
+    assert_eq!(heard_with(&db, &folders[0]), [0]);
     // Known already, so Settings' row doesn't count it as one to listen to.
     let state = mo_app::sound_scan::state(&db).unwrap();
-    let row = state.folder(&folders[0]).unwrap();
-    assert_eq!((row.to_listen, row.listened), (0, 0));
+    assert_eq!(state.folder(&folders[0]).unwrap().to_listen, 1);
+    let h = hear_again(&db, &s.to_hear, &|_, _| {}, &|| false);
+    assert_eq!((h.listened.len(), h.unreached, h.left, h.stopped), (1, 0, 0, None));
     let sounds = SoundsDb::open_read_only(&copy).unwrap().all(chrono::Local::now().naive_local()).unwrap();
     let beat = sounds.iter().find(|s| s.path.ends_with("Beat.wav")).unwrap();
     assert!(beat.analysis.as_ref().is_some_and(|a| a.is_loop));
     assert_eq!((beat.rating, beat.tags.clone()), (3, vec!["mine".to_owned()]));
-    assert_eq!(grow::heard_again(&copy).unwrap(), grow::HeardAgain { reads: mo_audio::READS, to: None });
+    assert_eq!(heard_with(&db, &folders[0]), [mo_audio::READS]);
     // Once: even when it still says otherwise.
     Connection::open(&copy).unwrap().execute("UPDATE sounds SET is_loop = 0", []).unwrap();
     let (s, said) = scanned(&db, &folders);
-    assert_eq!((s.unwrap().kept, said.len()), (grow::Kept::default(), 0));
+    assert_eq!((names(&s.unwrap()).len(), said.len()), (0, 0));
+}
+
+/// Three starts after the update with a drive unplugged at the first: its sounds were never listened to again. And one
+/// pulled out half way: nor were the rest of its.
+#[test]
+fn a_drive_that_wasnt_there_has_its_sounds_heard_again_once_its_back() {
+    let dir = folder("better later");
+    let (main, usb) = (dir.join("Samples"), dir.join("Usb"));
+    let beats = [&main, &usb].map(|f| f.join("Drum Loops").join("Beat.wav"));
+    for (i, beat) in beats.iter().enumerate() {
+        tone(beat, 0.3 + i as f32 * 0.1, 60.0);
+    }
+    let db = own_library(&dir, &[&beats[0], &beats[1]]);
+    let folders = [&main, &usb].map(|f| f.to_str().unwrap().to_owned());
+    let away = dir.join("Unplugged");
+    fs::rename(&usb, &away).unwrap();
+    let s = scanned(&db, &folders).0.unwrap();
+    assert_eq!(names(&s), [["Beat.wav"]]);
+    hear_again(&db, &s.to_hear, &|_, _| {}, &|| false);
+    assert_eq!((heard_with(&db, &folders[0]), heard_with(&db, &folders[1])), (vec![mo_audio::READS], vec![]));
+    // Plugged in, and pulled out before its sound is listened to.
+    fs::rename(&away, &usb).unwrap();
+    let s = scanned(&db, &folders).0.unwrap();
+    assert_eq!(s.to_hear.iter().map(|h| h.folder.as_str()).collect::<Vec<_>>(), [folders[1].as_str()]);
+    let pull = |done: usize, _: usize| {
+        if done == 0 {
+            fs::rename(&usb, &away).unwrap();
+        }
+    };
+    let h = hear_again(&db, &s.to_hear, &pull, &|| false);
+    assert_eq!((h.listened.len(), h.unreached), (0, 1));
+    // Back again: now it is, once.
+    fs::rename(&away, &usb).unwrap();
+    let s = scanned(&db, &folders).0.unwrap();
+    assert_eq!(hear_again(&db, &s.to_hear, &|_, _| {}, &|| false).listened.len(), 1);
+    assert!(scanned(&db, &folders).0.unwrap().to_hear.is_empty());
+}
+
+/// A scan asked for meanwhile (a folder added in Settings) goes first; then it goes on where it stopped.
+#[test]
+fn listening_again_stops_for_a_scan_and_goes_on_from_there() {
+    let dir = folder("better stops");
+    let samples = dir.join("Samples");
+    let paths: Vec<PathBuf> = (0..130).map(|i| samples.join("Drum Loops").join(format!("Beat {i:03}.wav"))).collect();
+    for (i, path) in paths.iter().enumerate() {
+        tone(path, 0.05 + i as f32 * 0.001, 60.0);
+    }
+    let all: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let db = own_library(&dir, &all);
+    let folders = vec![samples.to_str().unwrap().to_owned()];
+    let s = scanned(&db, &folders).0.unwrap();
+    let asked = RefCell::new(0);
+    let h = hear_again(&db, &s.to_hear, &|done, _| *asked.borrow_mut() = done, &|| *asked.borrow() > 0);
+    assert_eq!((h.listened.len(), h.left), (64, 66));
+    // Those keep saying otherwise by their own marks: they aren't listened to again all the same.
+    Connection::open(compact::copy_of(&db)).unwrap().execute("UPDATE sounds SET is_loop = 0", []).unwrap();
+    let s = scanned(&db, &folders).0.unwrap();
+    assert_eq!(names(&s)[0].first().map(String::as_str), Some("Beat 064.wav"));
+    assert_eq!(hear_again(&db, &s.to_hear, &|_, _| {}, &|| false).listened.len(), 66);
+}
+
+/// A fresh install closed part way through its first scan listened again to all it had just listened to.
+#[test]
+fn a_new_folders_sounds_are_noted_as_heard_before_any_is() {
+    let dir = folder("better fresh");
+    let samples = dir.join("Samples");
+    tone(&samples.join("Drum Loops").join("Beat.wav"), 0.3, 60.0);
+    let db = own_library(&dir, &[]);
+    let folders = vec![samples.to_str().unwrap().to_owned()];
+    let s = scan(&db, &folders, &|done, _| {
+        if done == 0 {
+            assert_eq!(heard_with(&db, &folders[0]), [mo_audio::READS]);
+        }
+    });
+    assert_eq!(s.unwrap().unwrap().kept.added, 1);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use mo_library::scan::{find_projects, find_projects_until, plan};
+use mo_library::scan::{Walked, find_projects, find_projects_until, plan};
 
 /// The test songs, in a folder of the test's own (tests run at the same time).
 fn folder(name: &str) -> PathBuf {
@@ -83,7 +83,7 @@ fn a_walk_stopped_part_way_takes_nothing_it_didnt_look_at_for_gone() {
     let dir = folder("mo-library-scan-stopped");
     let root = dir.to_str().unwrap().to_owned();
     let roots = std::slice::from_ref(&root);
-    let known: Vec<mo_library::scan::KnownFile> = find_projects_until(roots, &[], &|| false)
+    let known: Vec<mo_library::scan::KnownFile> = find_projects_until(roots, &[], &Walked::default(), &|| false)
         .files
         .iter()
         .enumerate()
@@ -101,14 +101,15 @@ fn a_walk_stopped_part_way_takes_nothing_it_didnt_look_at_for_gone() {
     let mut part_way = false;
     for looks in 0..12 {
         let looked = AtomicUsize::new(0);
-        let found = find_projects_until(roots, &[], &|| looked.fetch_add(1, Ordering::SeqCst) >= looks);
+        let found =
+            find_projects_until(roots, &[], &Walked::default(), &|| looked.fetch_add(1, Ordering::SeqCst) >= looks);
         let p = plan(&found, &known, roots, &|_| false, false);
         assert!(p.gone.is_empty(), "stopped after {looks} looks: {:?} taken for gone", p.gone);
         part_way |= !found.files.is_empty() && found.files.len() < known.len();
     }
     assert!(part_way, "some walks stopped between folders");
     // Stopped before it starts.
-    let found = find_projects_until(roots, &[], &|| true);
+    let found = find_projects_until(roots, &[], &Walked::default(), &|| true);
     assert!(found.files.is_empty());
     assert_eq!(found.unreadable, roots);
 }
@@ -145,14 +146,47 @@ fn a_folder_link_back_up_its_own_tree_is_walked_once() {
     assert!(found.links.len() == 1 && found.links[0].starts_with(&link[..link.len() - 1]), "{:?}", found.links);
     let root = [dir.to_str().unwrap().to_owned()];
     let both = [link.clone(), dir.join("Songs/b").to_str().unwrap().to_owned()];
-    let mut passed = mo_library::scan::find_projects_until(&root, &both, &|| false);
+    let mut passed = mo_library::scan::find_projects_until(&root, &both, &Walked::default(), &|| false);
     assert_eq!(passed.files.len(), 1);
     let only = [found.links[0].clone()];
-    let one = mo_library::scan::find_projects_until(&root, &only, &|| false);
+    let one = mo_library::scan::find_projects_until(&root, &only, &Walked::default(), &|| false);
     assert_eq!(one.files.len(), 1, "the other link to that folder isn't followed instead");
     passed.links.sort();
     passed.unreadable.sort();
     assert_eq!((passed.links.as_slice(), passed.unreadable.as_slice()), (both.as_slice(), both.as_slice()));
+}
+
+/// The review of the 22 Dec fixes: a walk of one project folder alone followed a link the walk of them all leaves, into
+/// another project folder or where a link in another one leads, and listed what's there a second time.
+#[cfg(unix)]
+#[test]
+fn a_link_to_whats_walked_elsewhere_isnt_followed() {
+    use std::os::unix::fs::symlink;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mo-library-scan-walked");
+    let _ = fs::remove_dir_all(&dir);
+    let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    for (place, song) in [("Bitwig", "Day_1"), ("FL/Old", "Night_1"), ("Outside/Mixes", "Dusk_1")] {
+        fs::create_dir_all(dir.join(place)).unwrap();
+        fs::write(dir.join(place).join(format!("{song}.flp")), b"x").unwrap();
+    }
+    symlink(at("FL/Old"), at("Bitwig/Old")).unwrap();
+    symlink(at("Outside"), at("Bitwig/Outside")).unwrap();
+    symlink(at("Outside"), at("FL/Outside")).unwrap();
+    let (bitwig, fl) = ([at("Bitwig")], [at("FL")]);
+    let all = find_projects(&[bitwig[0].clone(), fl[0].clone()]);
+    assert_eq!(all.files.len(), 3, "each once");
+    let [link] = all.links.as_slice() else { panic!("{:?}", all.links) };
+    let real = |path: &str| all.places.iter().find(|(p, _)| p == path).map(|(_, real)| real.clone()).unwrap();
+    // Alone, knowing where the other one is, and where the link followed leads.
+    for alone in [&bitwig, &fl] {
+        let other = if alone == &bitwig { &fl[0] } else { &bitwig[0] };
+        let links = if link.starts_with(&alone[0]) { Vec::new() } else { vec![real(link)] };
+        let walked = Walked { folders: vec![real(other)], links };
+        let found = find_projects_until(alone, &[], &walked, &|| false);
+        let theirs = all.files.iter().filter(|f| f.path.starts_with(&alone[0])).cloned().collect::<Vec<_>>();
+        assert_eq!(found.files, theirs);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

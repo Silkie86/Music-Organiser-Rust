@@ -1217,8 +1217,8 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
             // read again between the two, its answer would be from before that and the copies would go on it (ZC#0).
             let reread = mo_library::song_writes::bitwig_reread(&library);
             // Your say on which saves are one song, and the saves in other folders that use a copy: from the library,
-            // here off the window's thread. Unread, nothing goes; nor before the library has every save there is (asked
-            // first, as it may get there meanwhile).
+            // here off the window's thread. Unread, nothing goes; nor while the library may not have every save there is
+            // (asked first, as it may get there meanwhile).
             let caught_up = mo_app::live::caught_up();
             let lib = open_library(&library);
             let choices = lib.as_ref().map(|l| l.song_choices().map_err(|e| e.to_string()));
@@ -1246,8 +1246,12 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                 if let Some(using) = &using {
                     job.elsewhere = using.as_ref().map(|rows| space_bitwig::rows_for(job, rows)).map_err(Clone::clone);
                 }
-                if !caught_up {
-                    job.elsewhere = Err(space_bitwig::STILL_LOOKING.to_owned());
+                // A library that isn't the app's own never gets there: that's said for itself (`ToFree::reread`).
+                if let Err(why) = &caught_up
+                    && job.elsewhere.is_ok()
+                    && reread != mo_library::song_writes::BitwigReread::NotOwn
+                {
+                    job.elsewhere = Err(why.clone());
                 }
                 // And the copies the app made of its songs for another DAW, which the library doesn't have.
                 if let (Ok(using), Some(folder)) = (&job.elsewhere, &export_folder) {
@@ -1258,7 +1262,7 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                 }
             }
             for job in &mut jobs {
-                job.reread = reread;
+                job.reread = reread.clone();
                 // The song's older fixed projects still as Fix wrote them: left behind with it (FS-3).
                 job.older_fixed = space_bitwig::older_fixed(job, &space_fix_note::file());
             }

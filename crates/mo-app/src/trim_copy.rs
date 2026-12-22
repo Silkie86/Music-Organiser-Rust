@@ -227,14 +227,26 @@ fn make(original: &Path, db: i32, copy: &Path, folder: &Path, changed: Option<Sy
 /// Beside a copy made before copies were stamped, dated when it was made, one more is made.
 pub(crate) fn place(first: PathBuf, changed: Option<SystemTime>, later: impl FnOnce() -> PathBuf) -> (PathBuf, bool) {
     match std::fs::metadata(&first) {
+        Ok(c) if is_empty(&c) => (first, false),
         Ok(c) if c.is_file() && c.modified().ok().zip(changed).is_none_or(same_date) => (first, true),
         Ok(_) => {
             let later = later();
-            let there = later.is_file();
+            let there = is_made(&later);
             (later, there)
         }
         Err(_) => (first, false),
     }
+}
+
+/// Whether the copy at `path` is there: a file with something in it.
+pub(crate) fn is_made(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && !is_empty(&m))
+}
+
+/// Whether a file is only a copy's name, taken while [`name_copy`] gave it: the power went before the copy came. It
+/// holds no sound for a song to play, so the copy may still take its place.
+fn is_empty(file: &std::fs::Metadata) -> bool {
+    file.is_file() && file.len() == 0
 }
 
 /// What tells one version of a sound's file from another that had its name: its size, and its date to the second.
@@ -245,18 +257,22 @@ pub(crate) fn version_of(bytes: u64, changed: Option<SystemTime>) -> String {
 
 /// Gives the finished copy at `mine` its name, never over a file that has it: a song may play that one. One that's
 /// there by now was made of the same file at the same moment by another program (the app, or the plugin in a DAW), so
-/// it's this copy too, and `mine` goes.
+/// it's this copy too, and `mine` goes. Only an empty one ([`is_made`]) is written over.
 pub(crate) fn name_copy(mine: &Path, copy: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind::AlreadyExists;
-    let named = match std::fs::hard_link(mine, copy) {
-        // No links on this drive (a USB stick's exFAT): the name is taken with an empty file first, and only that one
-        // is written over.
-        Err(e) if e.kind() != AlreadyExists => std::fs::File::create_new(copy).map(drop).and_then(|()| {
-            std::fs::rename(mine, copy).inspect_err(|_| {
-                let _ = std::fs::remove_file(copy);
-            })
-        }),
-        linked => linked,
+    let named = if std::fs::metadata(copy).is_ok_and(|m| is_empty(&m)) {
+        std::fs::rename(mine, copy)
+    } else {
+        match std::fs::hard_link(mine, copy) {
+            // No links on this drive (a USB stick's exFAT): the name is taken with an empty file first, and only that
+            // one is written over.
+            Err(e) if e.kind() != AlreadyExists => std::fs::File::create_new(copy).map(drop).and_then(|()| {
+                std::fs::rename(mine, copy).inspect_err(|_| {
+                    let _ = std::fs::remove_file(copy);
+                })
+            }),
+            linked => linked,
+        }
     };
     if named.as_ref().is_err_and(|e| e.kind() != AlreadyExists) {
         return named;
@@ -423,6 +439,10 @@ mod tests {
         assert!(marks[0].is_some() && marks[0] == marks[1], "both lead to the sound");
         assert_eq!(for_drag(&original, -60, &copies), Made::Copy(other.clone()), "made once");
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept", "the song's copy stays");
+        // Either left empty by a power cut: made again under its own name.
+        std::fs::write(&other, b"").unwrap();
+        assert_eq!(for_drag(&original, -60, &copies), Made::Copy(other.clone()));
+        assert_eq!(mo_audio::read(&other, 60.0).unwrap().len(), 310);
         // The first kick back: its own copy again.
         stamp(&original, Some(march)).unwrap();
         assert_eq!(for_drag(&original, -60, &copies), Made::Copy(copy));
@@ -440,6 +460,11 @@ mod tests {
         std::fs::write(&mine, b"newer").unwrap();
         name_copy(&mine, &copy).unwrap();
         assert_eq!((std::fs::read(&copy).unwrap(), mine.exists()), (b"new".to_vec(), false));
+        // An empty one is a name taken as the power went: the copy takes its place.
+        std::fs::write(&copy, b"").unwrap();
+        std::fs::write(&mine, b"newer").unwrap();
+        name_copy(&mine, &copy).unwrap();
+        assert_eq!((std::fs::read(&copy).unwrap(), mine.exists()), (b"newer".to_vec(), false));
         assert!(name_copy(&dir.join("gone.wav"), &dir.join("Other.wav")).is_err());
         assert!(!dir.join("Other.wav").exists(), "no empty file left under its name");
         let _ = std::fs::remove_dir_all(&dir);

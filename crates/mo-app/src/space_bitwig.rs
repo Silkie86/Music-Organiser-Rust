@@ -22,7 +22,7 @@ use std::time::SystemTime;
 use mo_convert::export::Daw;
 use mo_convert::relink::{self, Relink};
 use mo_formats::paths;
-use mo_library::song_writes::BitwigReread;
+use mo_library::song_writes::{BitwigReread, OwedSave};
 use mo_library::songs::SongChoices;
 use mo_space::bitwig::{self, LibraryCopy, LibraryIndex, Save};
 use mo_space::size::size_text;
@@ -526,9 +526,10 @@ pub struct ToFree {
     /// How far the library is with reading every Bitwig save again for the samples and multisamples it finds outside its
     /// folder by their full path (`mo_library::song_writes::bitwig_reread`): until it's done, [`ToFree::elsewhere`]
     /// can't name every save in another folder that uses a copy, so every copy stays (the whole-app reviews of 19 Nov,
-    /// FS-5, and Dec 2026, ZC#0: it only kept the multisamples). Read just before it, off the window's thread: read
-    /// after it, the saves could have been read again in between, and what [`ToFree::elsewhere`] says would be from
-    /// before that.
+    /// FS-5, and Dec 2026, ZC#0: it only kept the multisamples). Of a few saves that couldn't be read again, only the
+    /// copies one of them may use stay (`OwedSave::may_use`). Read just before it, off the window's thread: read after
+    /// it, the saves could have been read again in between, and what [`ToFree::elsewhere`] says would be from before
+    /// that.
     pub reread: BitwigReread,
     /// Each checked save's older fixed projects beside it that are still as Fix wrote them, with when each last
     /// changed: they're left behind with the song's older saves ([`older_fixed`]). Read with it, off the window's
@@ -779,21 +780,13 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
         }
     };
     // The same words for every copy, so the card can give them when nothing went (FS-15).
-    let not_yet = match job.reread {
-        BitwigReread::Done => None,
+    let not_yet = match &job.reread {
+        BitwigReread::Done | BitwigReread::Owed(_) => None,
         BitwigReread::Waiting => Some(
             "The app is still reading your Bitwig saves again to see which use a sample or multisample from another \
              folder, so the copies stay. Try again once that's done (the Songs page's look through your folders)."
                 .to_owned(),
         ),
-        BitwigReread::Owed(n) => Some(format!(
-            "{} couldn't be read again (outside your project folders now, or on a drive that's away), so whether \
-             {} a sample or multisample from another folder isn't known and the copies stay. {} tried again at each \
-             start.",
-            plural(n, "Bitwig save"),
-            if n == 1 { "it uses" } else { "they use" },
-            if n == 1 { "It's" } else { "They're" }
-        )),
         BitwigReread::NotOwn => Some(
             "The app doesn't keep its own song library yet, so which saves in other folders use a copy can't be told, \
              and the copies stay."
@@ -805,6 +798,34 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
     };
     if let Some(why) = not_yet {
         done.problems.extend(everyone(&why));
+        return done;
+    }
+    // A few saves that couldn't be read again don't hold up every copy: one may be on a drive that's gone for good.
+    // Only the copies one of them may use stay, all with the same words here too (FS-15), which name one to look for.
+    let owed: Vec<&OwedSave> = match &job.reread {
+        BitwigReread::Owed(owed) => {
+            owed.iter().filter(|s| job.project.copies.iter().any(|c| s.may_use(&c.in_project))).collect()
+        }
+        _ => Vec::new(),
+    };
+    let one_owed = owed.first().map(|first| match owed.len() - 1 {
+        0 => format!(
+            "{} couldn't be read again (is its drive away?), so the copies it may use stay. It's tried again at each \
+             start.",
+            first.path
+        ),
+        more => format!(
+            "{} and {} couldn't be read again (is a drive away?), so the copies they may use stay. They're tried again \
+             at each start.",
+            first.path,
+            plural(more, "other Bitwig save")
+        ),
+    });
+    let may_be_used = |copy: &str| one_owed.clone().filter(|_| owed.iter().any(|s| s.may_use(copy)));
+    if let Some(why) = &one_owed
+        && job.project.copies.iter().all(|c| may_be_used(&c.in_project).is_some())
+    {
+        done.problems.extend(everyone(why));
         return done;
     }
     // Without the drive letter: the library keeps a save under the letter its drive had when it was read.
@@ -880,7 +901,7 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
     };
     let asked = std::sync::Mutex::new(ask());
     let still_named = |copy: &Path, _: &Path| {
-        if let Some(why) = used_elsewhere(copy) {
+        if let Some(why) = used_elsewhere(copy).or_else(|| may_be_used(&copy.to_string_lossy())) {
             return Some(why);
         }
         // A save of the checked songs made while Free runs (one Ctrl+S in Bitwig) stops the rest going (FS-18): it's
@@ -995,6 +1016,7 @@ pub fn free_noted(
                 .collect();
             let marked: Vec<PathBuf> = job.checked.iter().map(|(_, f)| f.clone()).collect();
             crate::space_fix_note::unfreed(note, &marked, when);
+            crate::space_fix_note::marks_changed();
             return done;
         }
     }
@@ -1017,6 +1039,8 @@ pub fn free_noted(
     if !none_went.is_empty() {
         crate::space_fix_note::unfreed(note, &none_went, when);
     }
+    // Only now are the marks the ones that stay: the Songs list takes in the projects that have one.
+    crate::space_fix_note::marks_changed();
     done
 }
 

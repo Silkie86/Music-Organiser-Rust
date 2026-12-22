@@ -654,6 +654,15 @@ fn read_curves_before_shown(app: &AppWindow) {
     }
 }
 
+impl Page {
+    /// Whether the curves are to be read again now that Curves is on show, as songs were saved since the last read
+    /// ([`songs_saved`]): asked as the page comes into view and as its section is picked. Not while a read is under way:
+    /// the next time Curves is opened, then.
+    fn curves_due(&mut self) -> bool {
+        self.section == Section::Curves && self.curves_reading.is_none() && std::mem::take(&mut self.curves_stale)
+    }
+}
+
 /// The page came into view: the sounds are read the first time.
 pub fn shown(app: &AppWindow) {
     // Not connected yet (the app starting on this page, before `connect`): `connect` shows it once it's wired.
@@ -666,7 +675,7 @@ pub fn shown(app: &AppWindow) {
         // Read before the Songs page had caught up: again now, as the page opens ([`songs_caught_up`]).
         let again = !start && p.reading.is_none() && std::mem::take(&mut p.sounds_stale);
         // Read before your last saves: again now, with what's kept on show meanwhile.
-        let curves = p.section == Section::Curves && std::mem::take(&mut p.curves_stale) && p.curves_reading.is_none();
+        let curves = p.curves_due();
         (start, again, curves)
     });
     if start {
@@ -755,12 +764,13 @@ pub fn show_song(app: &AppWindow, save: &str, name: &str, modified: i64) {
 fn pick_section(app: &AppWindow, s: Section) {
     // The search box is shared, but each section's filters keep their own words (the box always edits the section on
     // show), so a switch only puts the other section's words in the box (`show_all`).
-    let first_curves = PAGE.with(|p| {
+    let read = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         p.section = s;
-        s == Section::Curves && !std::mem::replace(&mut p.curves_started, true)
+        let first = s == Section::Curves && !std::mem::replace(&mut p.curves_started, true);
+        first || p.curves_due()
     });
-    if first_curves {
+    if read {
         read_curves(app);
     }
     show_all(app);
@@ -3895,6 +3905,21 @@ mod tests {
         // Left at its own speed and shown at half speed now, "b" wouldn't come back as it was left; nor one that's gone.
         assert_eq!(curve_of_card_id(&p, "b"), None);
         assert_eq!(curve_of_card_id(&p, "gone"), None);
+    }
+
+    /// The review of the 22 Dec fixes: a curve in a song saved with Sounds on show wasn't there when you went over to
+    /// Curves, only once you'd left the page and come back.
+    #[test]
+    fn curves_older_than_your_last_save_are_read_again_when_curves_is_opened() {
+        let mut p = Page { curves_started: true, curves_stale: true, ..Page::default() };
+        p.section = Section::Sounds;
+        assert!(!p.curves_due() && p.curves_stale, "Curves isn't on show yet");
+        p.section = Section::Curves;
+        p.curves_reading = Some((0, 0));
+        assert!(!p.curves_due() && p.curves_stale, "not forgotten while a read is under way");
+        p.curves_reading = None;
+        assert!(p.curves_due());
+        assert!(!p.curves_due(), "once");
     }
 
     #[test]

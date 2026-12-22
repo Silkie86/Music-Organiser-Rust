@@ -821,6 +821,15 @@ fn a_plugin_setting_automated_later_in_the_song_is_said_once() {
         ["Automation: until the bar it starts in, what these move may be set differently than in FL Studio: \
           \"Bass - Cutoff\" (bar 5), \"Pro-Q 3 - Gain\" (bar 2)"]
     );
+    // Two clips of one name are two (FLBW#6 of the same review's second look).
+    s.automation[2] = automation("Bass - Cutoff", Some(0), FlControl::PluginParameter, &[(120.0, 0.5)]);
+    s.automation[2].parameter = 1;
+    let p = plan(&s);
+    assert!(
+        p.notes.iter().any(|n| n.contains("\"Bass - Cutoff\" (bar 5)") && n.contains("\"Bass - Cutoff\" (bar 31)")),
+        "{:?}",
+        p.notes
+    );
 }
 
 /// ZG#5: only the clips that come across are named.

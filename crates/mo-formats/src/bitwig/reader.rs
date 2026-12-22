@@ -35,14 +35,15 @@ pub const DAW: &str = "Bitwig Studio";
 /// save's samples, and it reads every Bitwig save again once for it (`mo_library::song_writes::to_mend`); raising it
 /// would extract every save's MIDI, presets and curves again for nothing.
 ///
+/// Nor did two changes of the whole-app review of Dec 2026, for the same reason (`to_mend` has the songs library read
+/// every Bitwig save again once more for them): a sample the save plays from another project's folder is listed, though
+/// the project has a file of its own by the same name (ZC#0: another project's `samples\Kick.wav` beside this one's own
+/// wasn't, so Space could offer to bin a sample this song plays), and a listed plugin is what its kind field says it is,
+/// where it has one (ZF#5).
+///
 /// 5 leaves a note muted in a clip out of the clip's notes, as FL Studio's reader does (the whole-app review of 26 Nov,
 /// CX-1): the MIDI page listed and played them, and its key and chord fits counted them.
-///
-/// 6 (the whole-app review of Dec 2026) lists a sample the save says it keeps no copy of, though the project has a file
-/// of its own by the same name (ZC#0: another project's `samples\Kick.wav` beside this one's own wasn't listed, so
-/// Space could offer to bin a sample this song plays; `mo_library::song_writes::to_mend` has the songs library read
-/// every Bitwig save again once for it), and takes what a device is from its kind field where it has one (ZF#5).
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 5;
 
 /// Said when the plugin settings stored at the end of a project are missing or can't be opened.
 pub const ZIP_DAMAGED: &str = "The plugin settings stored in this project can't be read: the end of the file is \
@@ -397,10 +398,17 @@ fn read_decoded(project: &Project, save: &str, collected: &HashSet<String>, info
     // goes by its name, except where the sample file itself says the project keeps no copy of it ([`kept_outside`]):
     // that one is always listed, as the file by the same name in the project is another one (this song's own
     // "Kick-2.wav" beside the "Kick-2.wav" it plays from another project's folder). Hidden by its name, Space didn't
-    // know the other project's sample was in use, and could offer to bin it (the review of Dec 2026, ZC#0).
+    // know the other project's sample was in use, and could offer to bin it (the review of Dec 2026, ZC#0). In a save
+    // that doesn't say (one from an older Bitwig, perhaps), one in another project's folder counts: at worst the
+    // project has a copy of it, and that sample is kept for nothing.
     let played_from_outside: HashSet<ObjId> = ids(doc)
-        .filter(|&o| doc.obj(o).class == CLS_SAMPLE_FILE && kept_outside(doc.obj(o)) == Some(true))
-        .filter_map(|o| doc.field_obj(o, F_SAMPLE_FILE_REF))
+        .filter(|&o| doc.obj(o).class == CLS_SAMPLE_FILE)
+        .filter_map(|o| {
+            let r = doc.field_obj(o, F_SAMPLE_FILE_REF)?;
+            let outside =
+                kept_outside(doc.obj(o)).unwrap_or_else(|| in_another_project(save, doc.obj(r).str(F_FILE_PATH)));
+            outside.then_some(r)
+        })
         .collect();
     for o in ids(doc).filter(|&o| doc.obj(o).class == CLS_FILE_REF) {
         let f = doc.obj(o).str(F_FILE_PATH);
@@ -504,24 +512,39 @@ pub fn copied_from(doc: &Document) -> Vec<(String, String)> {
     found
 }
 
-/// Whether a multisample's full path is in the project's own `multi-samples` folder, by the project folder's name (the
-/// save's own folder, or the one above Bitwig's `auto-backups`): the drive may have had another letter then. `save` is
-/// the save's full path, with either separator.
+/// Whether a multisample's full path is in the project's own `multi-samples` folder. `save` is the save's full path,
+/// with either separator.
 fn in_own_multisamples(save: &str, path: &str) -> bool {
-    let mut folders = path.rsplit(['/', '\\']).skip(1);
-    let (Some(multi), Some(project)) = (folders.next(), folders.next()) else { return false };
+    kept_in(path, &["multi-samples"]).is_some_and(|project| is_own_folder(save, project))
+}
+
+/// Whether a full path is in a folder another project keeps its files in ("…\Other Song\samples\Kick.wav").
+fn in_another_project(save: &str, path: &str) -> bool {
+    paths::is_absolute(path) && kept_in(path, &PROJECT_FOLDERS).is_some_and(|project| !is_own_folder(save, project))
+}
+
+/// The name of the project folder a file is kept in, when it's straight in one of these folders of it.
+fn kept_in<'a>(path: &'a str, folders: &[&str]) -> Option<&'a str> {
+    let mut above = path.rsplit(['/', '\\']).skip(1);
+    let (inside, project) = (above.next()?, above.next()?);
+    folders.iter().any(|f| f.eq_ignore_ascii_case(inside)).then_some(project)
+}
+
+/// Whether a project folder of this name is the save's own (the one it's in, or the one above Bitwig's `auto-backups`).
+/// Only the name is compared: the drive may have had another letter then.
+fn is_own_folder(save: &str, project: &str) -> bool {
     let mut above = save.rsplit(['/', '\\']).skip(1);
     let own = match above.next() {
         Some(n) if n.eq_ignore_ascii_case("auto-backups") => above.next(),
         n => n,
     };
-    multi.eq_ignore_ascii_case("multi-samples") && own.is_some_and(|o| o.to_lowercase() == project.to_lowercase())
+    own.is_some_and(|o| o.to_lowercase() == project.to_lowercase())
 }
 
 /// The names a file collected into the project can have had before: its own, and its name without each "-2" style
 /// ending Bitwig adds when the name is taken ("Snare.wav" collected as "Snare-2.wav"). Only the copy's endings are
 /// taken off, so collecting "Kick-01.wav" doesn't hide an original "Kick-02.wav".
-fn collected_names(copy: &str) -> Vec<String> {
+pub fn collected_names(copy: &str) -> Vec<String> {
     let name = paths::file_name(copy);
     let ext = paths::extension(name);
     let mut stem = &name[..name.len() - ext.len()];
@@ -1017,10 +1040,14 @@ fn text_scan(
                 info.samples.push(p.to_owned());
             }
             if textscan::is_audio_path(s) {
-                // As in a full read, an original that was collected into the project counts once, as its copy.
+                // As in a full read, an original that was collected into the project counts once, as its copy; but one
+                // in another project's folder may be played from there, which can't be told here, so it counts too.
                 if let Some(p) = scanned_path(s) {
                     let original = paths::is_absolute(p);
-                    if !(original && collected.is_some_and(|c| c.contains(&paths::file_name(p).to_lowercase()))) {
+                    if !original
+                        || in_another_project(save, p)
+                        || !collected.is_some_and(|c| c.contains(&paths::file_name(p).to_lowercase()))
+                    {
                         info.samples.push(if original { p.to_owned() } else { paths::full_path(dir, p) });
                     }
                 }

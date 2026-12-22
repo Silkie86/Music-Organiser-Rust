@@ -300,6 +300,9 @@ pub fn measure(
                 // yours, and so are your own versions there ("Backups\MySong v3.flp").
                 add(&mut report.backups, f.size);
                 backups.push((path, f.size, f.modified));
+            } else if is_lives_backup(folders, name) {
+                // Counted with them, but never offered, nor left out of the backup: it's a save you made.
+                add(&mut report.backups, f.size);
             } else if studio_one && folders.first().is_some_and(|d| case::eq_ignore_case(d, "Cache")) {
                 add(&mut report.caches, f.size);
                 cache = Some(dir.join(folders.first().map_or("Cache", |d| d.as_str())).to_string_lossy().into_owned());
@@ -525,7 +528,9 @@ fn own_folder_files(
         is_project_file(&p)
             && !save_keys.contains(&key(&p))
             && !fixed_of(path, save_keys)
-            && !relative_parts(dir, path).split_last().is_some_and(|(name, folders)| is_daws_autosave(folders, name))
+            && !relative_parts(dir, path)
+                .split_last()
+                .is_some_and(|(name, folders)| is_daws_autosave(folders, name) || is_lives_backup(folders, name))
     };
     if let Some(walked) = walked.and_then(|w| w(folder, &anothers)) {
         if stop.load(Ordering::Relaxed) {
@@ -565,19 +570,27 @@ fn own_folder_files(
 
 /// Whether a project file in the song's folder (in `folders` below it, called `name`) is one its DAW made by itself,
 /// by the DAW's own way of naming them: FL Studio's "(autosave)" and "(overwritten at …)" copies, Bitwig's
-/// auto-backups folder, Studio One's History folder, and the sets Live keeps in its Backup folder with their time in
-/// the name ([`lives_backup_name`]; the whole-app review of 19 Dec, AB-3: with them taken for another song's, nearly no
-/// Ableton song had its folder to itself). Any other project file is yours, even in a folder called "Backup" (the C#
-/// app took every project file in a Backup(s), History or Autosave(s) folder for an autosave).
+/// auto-backups folder and Studio One's History folder. Any other project file is yours, even in a folder called
+/// "Backup" (the C# app took every project file in a Backup(s), History or Autosave(s) folder for an autosave). The
+/// sets Live keeps aren't among these: [`is_lives_backup`].
 pub(crate) fn is_daws_autosave(folders: &[String], name: &str) -> bool {
     let in_folder = |want: &str| folders.iter().any(|d| case::eq_ignore_case(d, want));
     let ext = case::to_lower(extension(name));
     is_autosave_file(name)
         || (ext == ".bwproject" && in_folder("auto-backups"))
         || (ext == ".song" && in_folder("History"))
-        || (ext == ".als"
-            && folders.last().is_some_and(|d| case::eq_ignore_case(d, "Backup"))
-            && lives_backup_name(stem(name)))
+}
+
+/// Whether a set in the song's folder (in `folders` below it, called `name`) is one Live keeps in its Backup folder,
+/// with its time in the name ([`lives_backup_name`]). It's the song's, so it doesn't make the folder a shared one (the
+/// whole-app review of 19 Dec, AB-3: with these taken for another song's, nearly no Ableton song had its folder to
+/// itself). But it isn't an autosave: Live puts the save you made before there each time you save again, and for a
+/// song saved over in one set these are the only older versions. So it's never offered for the Recycle Bin, and it goes
+/// into the backup.
+fn is_lives_backup(folders: &[String], name: &str) -> bool {
+    case::eq_ignore_case(extension(name), ".als")
+        && folders.last().is_some_and(|d| case::eq_ignore_case(d, "Backup"))
+        && lives_backup_name(stem(name))
 }
 
 /// Whether a set's name (without its ending) ends as Live names the ones it keeps in its Backup folder each time you

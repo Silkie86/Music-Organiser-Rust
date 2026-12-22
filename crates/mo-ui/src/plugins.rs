@@ -69,6 +69,8 @@ struct Page {
     years: Vec<(i32, usize)>,
     /// Counts the reads of copies, so one for a plugin picked before is dropped.
     copies_asked: u64,
+    /// The plugin whose copies were asked for last, by name: its lines are the ones up, or on their way.
+    copies_of: Option<String>,
     shortcuts: Shortcuts,
     feed: Feed,
     /// Clean up for the picked plugin, if one is open, and what this session's clean-ups sent to the Recycle Bin.
@@ -1188,15 +1190,21 @@ fn fill_uses(app: &AppWindow) {
 }
 
 fn ask_copies(app: &AppWindow) {
-    let job = PAGE.with(|p| {
+    let (job, same) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         p.copies_asked += 1;
-        let name = p.picked.and_then(|r| p.plugins.as_ref()?.rows.get(r)).map(|r| r.name.clone())?;
-        Some((p.copies_asked, p.library.clone(), name))
+        let name = p.picked.and_then(|r| p.plugins.as_ref()?.rows.get(r)).map(|r| r.name.clone());
+        let same = name.is_some() && p.copies_of == name;
+        p.copies_of.clone_from(&name);
+        (name.map(|name| (p.copies_asked, p.library.clone(), name)), same)
     });
-    let data = app.global::<PluginsData>();
-    data.set_copies(ModelRc::new(VecModel::from(Vec::<CopyRow>::new())));
-    data.set_copies_note("Reading…".into());
+    // The page is read again after each save the Songs watch keeps: the same plugin's lines stay up until the new ones
+    // are here, or the card would blink at every Ctrl+S.
+    if !same {
+        let data = app.global::<PluginsData>();
+        data.set_copies(ModelRc::new(VecModel::from(Vec::<CopyRow>::new())));
+        data.set_copies_note("Reading…".into());
+    }
     if let Some(job) = job {
         COPIES.with(|c| {
             if let Some(c) = c.borrow().as_ref() {

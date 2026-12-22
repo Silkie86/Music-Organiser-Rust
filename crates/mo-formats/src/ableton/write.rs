@@ -22,12 +22,15 @@
 //!
 //! An audio clip is always warped, with two warp markers that say how many seconds of the file a beat plays: so it
 //! plays at the speed the song had it. Re-Pitch (speed moves pitch) when the song's clip wasn't stretched, Complex
-//! (keeps pitch) when it was.
+//! (keeps pitch) when it was. Nothing in a copy is before the song's start ([`from_song_start`]).
 
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use crate::arrangement::{Arrangement, AudioPart, LaneKind, PreviewClip, PreviewMarker, Stretch, TimeSignature};
+use crate::arrangement::{
+    Arrangement, AudioPart, BeforeStart, LaneKind, PreviewClip, PreviewMarker, Stretch, TimeSignature, from_song_start,
+    step_length,
+};
 use crate::studio_one::write::{FormatOf, Written, attr};
 
 const SET: &str = include_str!("live12/set.xml");
@@ -74,6 +77,8 @@ pub fn write(song: &Arrangement, format: &FormatOf, folder: Option<&str>) -> Wri
         reversed: false,
     };
     let (mut automation, mut groups, mut layers, mut instruments) = (false, false, false, false);
+    let mut before = BeforeStart::default();
+    let (mut notes, mut audio) = (0, 0);
     for lane in &song.lanes {
         match lane.kind {
             LaneKind::Automation => {
@@ -90,6 +95,9 @@ pub fn write(song: &Arrangement, format: &FormatOf, folder: Option<&str>) -> Wri
             layers = true;
             continue;
         }
+        let lane = &*from_song_start(lane, 60.0 / tempo, &mut before);
+        notes += lane.note_count();
+        audio += lane.audio_count();
         automation |= lane.clips.iter().any(|c| !c.points.is_empty());
         groups |= lane.depth > 0;
         let name = if lane.name.trim().is_empty() { format!("Track {}", out.count + 1) } else { lane.name.clone() };
@@ -112,6 +120,10 @@ pub fn write(song: &Arrangement, format: &FormatOf, folder: Option<&str>) -> Wri
     }
     if out.reversed {
         left_out.push("Reversed audio: it plays forwards.".into());
+    }
+    left_out.extend(before.moved_notes());
+    if before.left_out {
+        left_out.push("Clips before the song's start.".into());
     }
     if automation {
         left_out.push("Automation.".into());
@@ -142,7 +154,7 @@ pub fn write(song: &Arrangement, format: &FormatOf, folder: Option<&str>) -> Wri
         Ok(()) => gz.finish().unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    Written { bytes, left_out }
+    Written { bytes, left_out, notes, audio }
 }
 
 /// Whether Live can show a time signature: a top of 1 to 99 over 1, 2, 4, 8 or 16.
@@ -318,7 +330,7 @@ fn key_tracks(clip: &PreviewClip) -> (String, u32) {
             "<MidiNoteEvent Time=\"{}\" Duration=\"{}\" Velocity=\"{}\" VelocityDeviation=\"0\" OffVelocity=\"64\" \
              Probability=\"1\" IsEnabled=\"{}\" NoteId=\"{note_id}\" />",
             number(n.start.max(0.0)),
-            number(n.length.max(1.0 / 960.0)),
+            number(step_length(clip, n).max(1.0 / 960.0)),
             number(velocity),
             !n.muted,
         ));

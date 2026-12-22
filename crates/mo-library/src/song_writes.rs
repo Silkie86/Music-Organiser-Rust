@@ -11,7 +11,7 @@
 //! id while it still has the path the library knew the save by ([`Put::known_as`]). A new one takes the id the app
 //! gave it while that's free, or the next free one, and [`Written::ids`] says so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -150,19 +150,59 @@ fn bitwig_to_mend(conn: &rusqlite::Connection) -> Result<Option<Vec<i64>>, Libra
 /// How far the library at `songs_db` is with reading every Bitwig save again for the samples and multisamples it finds
 /// outside its folder by their full path ([`to_mend`]). Until it's [`BitwigReread::Done`], which saves use another
 /// project's copy isn't known, so Space's Free the space keeps every copy (the whole-app reviews of 19 Nov, FS-5, and
-/// Dec 2026, ZC#0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Dec 2026, ZC#0), or once only a few saves are left, every copy one of those may use.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BitwigReread {
     /// Every Bitwig save has been read again (or none needed it).
     Done,
     /// Not yet: it's read again with the next walk of the project folders.
     Waiting,
-    /// Read again but for these many, which couldn't be (a drive that's away, say): tried again at each start.
-    Owed(usize),
+    /// Read again but for these, which couldn't be (a drive that's away, say): tried again at each start. Never none.
+    /// Free the space only keeps the copies one of them may use ([`OwedSave::may_use`]): a drive can be away for good.
+    Owed(Vec<OwedSave>),
     /// The library isn't the app's own, so it's never read again here.
     NotOwn,
     /// The library couldn't be read just now (busy with a big write, say): try again in a moment.
     Unknown,
+}
+
+/// A Bitwig save that couldn't be read again ([`BitwigReread::Owed`]), and what its last read may have left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedSave {
+    pub path: String,
+    /// The names, in small letters, a sample in another folder was left out by: those of the project's own files, and
+    /// the names those can have had before ([`mo_formats::bitwig::collected_names`]). None when that isn't known (its
+    /// last read failed, so the library has no samples of it).
+    pub left_out: Option<HashSet<String>>,
+}
+
+impl OwedSave {
+    /// Whether the save may use the file at `path` with the library not saying so (`Library::saves_using` gives the ones
+    /// it does): any multisample, and a sample by a name the project has a file of its own by. Those are the two things
+    /// the reader left out before the saves were read again.
+    pub fn may_use(&self, path: &str) -> bool {
+        let name = mo_formats::paths::file_name(path).to_lowercase();
+        name.ends_with(".multisample") || self.left_out.as_ref().is_none_or(|names| names.contains(&name))
+    }
+}
+
+/// The Bitwig saves `ids` as [`BitwigReread::Owed`] has them, by path.
+fn owed_saves(conn: &Connection, ids: &[i64]) -> Result<Vec<OwedSave>, LibraryError> {
+    let mut row = conn.prepare("SELECT path, error IS NULL FROM projects WHERE id = ?1")?;
+    let mut samples = conn.prepare("SELECT path FROM samples WHERE project_id = ?1")?;
+    let mut owed = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (path, whole): (String, bool) = row.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let left_out = if whole {
+            let own = samples.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Some(own.iter().flat_map(|s| mo_formats::bitwig::collected_names(s)).map(|n| n.to_lowercase()).collect())
+        } else {
+            None
+        };
+        owed.push(OwedSave { path, left_out });
+    }
+    owed.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(owed)
 }
 
 /// [`BitwigReread`] for the library at `songs_db`.
@@ -176,7 +216,7 @@ pub fn bitwig_reread(songs_db: &Path) -> BitwigReread {
         Ok(match bitwig_to_mend(&conn)? {
             None => BitwigReread::Done,
             Some(_) if !noted => BitwigReread::Waiting,
-            Some(owed) => BitwigReread::Owed(owed.len()),
+            Some(owed) => BitwigReread::Owed(owed_saves(&conn, &owed)?),
         })
     });
     state.unwrap_or(BitwigReread::Unknown)

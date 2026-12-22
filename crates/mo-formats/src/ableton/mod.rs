@@ -18,7 +18,9 @@
 //! - A MIDI clip's notes are in `Notes/KeyTracks/KeyTrack`, each with its key (`MidiKey`) and `MidiNoteEvent`s timed in
 //!   the clip's beats, with a velocity from 0 to 127 (a fraction from Live 11) and `IsEnabled` false when muted.
 //! - An audio clip's file is `SampleRef/FileRef`: `Path` in full (Live 11 on), `RelativePath` from the project folder,
-//!   or, before Live 11, `RelativePath` and `SearchHint/PathHint` as lists of folders with the file's `Name`.
+//!   or, before Live 11, `RelativePath` and `SearchHint/PathHint` as lists of folders with the file's `Name`. Beside it,
+//!   `SampleRef/SourceContext/SourceContext/OriginalFileRef/FileRef` says where the file was first taken from, which
+//!   isn't what plays once Live has collected it into the project.
 //! - Devices are in `DeviceChain/DeviceChain/Devices`, each by its own element: `PluginDevice` (a VST2 or a VST3, by
 //!   `PluginDesc/VstPluginInfo` or `Vst3PluginInfo`), `AuPluginDevice` (an Audio Unit), Max for Live devices
 //!   (`MxDevice...`), and Live's own (`OriginalSimpler`, `Eq8`, `Compressor2`...). Racks hold more devices inside.
@@ -37,8 +39,9 @@ pub mod arrangement;
 pub mod write;
 
 pub const DAW: &str = "Ableton Live";
-/// Goes up by one whenever the reader finds more (or different) things in the same files (rule 7).
-pub const VERSION: u32 = 1;
+/// Goes up by one whenever the reader finds more (or different) things in the same files (rule 7). 2 leaves out where a
+/// sample first came from (`OriginalFileRef`): only the file that plays is one of the set's samples.
+pub const VERSION: u32 = 2;
 pub const EXTENSIONS: [&str; 1] = ["als"];
 
 /// Live times notes in beats; the MIDI made from them has this many ticks a beat.
@@ -91,6 +94,9 @@ impl LiveSet {
     }
 
     fn doc(&self) -> Result<Document<'_>, String> {
+        if crate::zipped::too_much_xml(&self.text) {
+            return Err("it has more in it than any Live set holds".into());
+        }
         let options = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: u32::MAX, ..Default::default() };
         Document::parse_with_options(&self.text, options).map_err(|e| e.to_string())
     }
@@ -129,8 +135,8 @@ impl LiveSet {
             devices(master, &mut info.plugins);
         }
         // Every audio file the set points at, wherever: clips, Simplers, Samplers, Drum Racks. Not a frozen track's
-        // audio, which Live made itself and keeps in the project.
-        for e in file_refs_not_frozen(set) {
+        // audio, which Live made itself and keeps in the project, nor where a file first came from.
+        for e in playing_file_refs(set) {
             let path = self.file_ref_path(e);
             if !path.is_empty() && textscan::is_audio_path(&path) {
                 info.samples.push(path);
@@ -517,14 +523,16 @@ const EFFECT_NAMES: [(&str, &str); 14] = [
     ("Hybrid", "Hybrid Reverb"),
 ];
 
-/// Every `FileRef` in the set, in the file's order, but none inside a `FreezeSequencer` (a frozen track's audio). The
-/// frozen parts are left out as the walk meets them, rather than each `FileRef` looking up through everything above it:
+/// Every `FileRef` in the set that says what plays, in the file's order: none inside a `FreezeSequencer` (a frozen
+/// track's audio), nor inside an `OriginalFileRef` (where a sample or preset was first taken from: a set collected into
+/// its project would list that pack's or desktop's file too, and miss it on another computer). Both
+/// are left out as the walk meets them, rather than each `FileRef` looking up through everything above it:
 /// a damaged or made-up set nested thousands deep would take minutes that way.
-fn file_refs_not_frozen<'a, 'i>(set: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+fn playing_file_refs<'a, 'i>(set: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
     let mut found = Vec::new();
     let mut next = vec![set];
     while let Some(e) = next.pop() {
-        if e.has_tag_name("FreezeSequencer") {
+        if e.has_tag_name("FreezeSequencer") || e.has_tag_name("OriginalFileRef") {
             continue;
         }
         if e.has_tag_name("FileRef") {
@@ -657,17 +665,26 @@ fn au_device(d: Node<'_, '_>, instrument_seen: bool) -> Option<PluginRef> {
     })
 }
 
-/// A Max for Live device: named by its `.amxd` file.
+/// A Max for Live device: named by its `.amxd` file. Devices inside it are left to their own turn: looking through
+/// them for each device around them would take minutes on a damaged or made-up set nested thousands deep.
 fn max_device(d: Node<'_, '_>) -> PluginRef {
-    let file = d
-        .descendants()
-        .filter(|e| e.has_tag_name("FileRef"))
-        .find_map(|f| {
-            let given = |name: &str| value(f, &[name]).filter(|v| !v.trim().is_empty());
-            let path = given("Path").or_else(|| given("RelativePath")).or_else(|| given("Name"))?;
-            Some(paths::stem(paths::file_name(path)).to_owned()).filter(|n| !n.is_empty())
-        })
-        .unwrap_or_else(|| "Max for Live device".to_owned());
+    let name_of = |f: Node<'_, '_>| {
+        let given = |name: &str| value(f, &[name]).filter(|v| !v.trim().is_empty());
+        let path = given("Path").or_else(|| given("RelativePath")).or_else(|| given("Name"))?;
+        Some(paths::stem(paths::file_name(path)).to_owned()).filter(|n| !n.is_empty())
+    };
+    let mut file = None;
+    let mut next = vec![d];
+    while let Some(e) = next.pop() {
+        file = Some(e).filter(|e| e.has_tag_name("FileRef")).and_then(name_of);
+        if file.is_some() {
+            break;
+        }
+        let own = |c: &Node<'_, '_>| !["Branches", "ReturnBranches", "Devices"].contains(&c.tag_name().name());
+        // In reverse, so the first is taken first.
+        next.extend(e.children().rev().filter(|c| c.is_element() && own(c)));
+    }
+    let file = file.unwrap_or_else(|| "Max for Live device".to_owned());
     let kind = match d.tag_name().name() {
         "MxDeviceInstrument" => PluginKind::Instrument,
         "MxDeviceMidiEffect" => PluginKind::NoteEffect,

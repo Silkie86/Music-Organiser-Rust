@@ -172,6 +172,18 @@ fn the_text_scan_reads_network_and_accented_paths_whole_and_counts_collected_fil
     let copy = dir.join("recordings").join("BD 1-2.wav").to_string_lossy().into_owned();
     let expected = [copy.as_str(), network, r"F:\Samples\Drums\Kick 01.wav", accented, cyrillic, japanese];
     assert_eq!(sorted(info.samples), sorted(expected.map(String::from).to_vec()));
+
+    // The same recording in another project's folder may be played from there, which the text scan can't tell: it's
+    // listed beside the project's own copy, so Space keeps it (FLBW#1, Dec 2026).
+    let (own, other) = (br"Projects\Song\recordings", br"Projects\Gong\recordings");
+    let mut bytes = bitwig_scan_paths_bytes();
+    let at = bytes.windows(own.len()).position(|w| w == own).expect("where it was recorded");
+    bytes[at..at + own.len()].copy_from_slice(other);
+    std::fs::write(&path, bytes).expect("write");
+    let info = bitwig::read(&path).expect("read");
+    let gong = r"F:\Bitwig Studio\Projects\Gong\recordings\BD 1-2.wav";
+    assert!(info.samples.iter().any(|s| s == gong) && info.samples.contains(&copy), "{:?}", info.samples);
+    assert_eq!(info.samples.len(), expected.len() + 1);
 }
 
 #[test]
@@ -297,8 +309,19 @@ fn a_sample_played_from_another_projects_folder_is_listed_beside_this_ones_own_o
         r"D:\Before\Snare.wav",
         0x7f24,
     );
-    // A save without the field can't say, so the name decides, as it always did.
+    // A save without the field can't say, so the name decides, as it always did, but for one in another project's folder:
+    // that one counts (FLBW#1 of the same review's second look). Not one in this project's own, on the drive it was on.
     add_sample_file(&mut doc, "Kick-01.wav", None, r"E:\Older\Kick-01.wav", r"D:\Before\Kick-01.wav", 0x7f25);
+    let fourth = r"K:\Bitwig Studio\Projects\Fourth Song\samples\Kick-01.wav";
+    add_sample_file(&mut doc, "Kick-01.wav", None, fourth, r"K:\Projects\Fifth Song\samples\Kick-01.wav", 0x7f26);
+    add_sample_file(
+        &mut doc,
+        "Kick-01.wav",
+        None,
+        r"E:\Projects\song\samples\Kick-01.wav",
+        r"D:\Before\Kick-01.wav",
+        0x7f27,
+    );
 
     let raw = bitwig::encode(&doc, None).unwrap();
     let info = bitwig::read_from(&raw, Path::new("/nowhere/Song/Song.bwproject"));
@@ -311,6 +334,7 @@ fn a_sample_played_from_another_projects_folder_is_listed_beside_this_ones_own_o
         snare,
         snare_2,
         odd,
+        fourth,
     ];
     let slashes = |s: String| if s.contains("nowhere") { s.replace('\\', "/") } else { s };
     assert_eq!(

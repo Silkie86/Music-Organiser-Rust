@@ -657,7 +657,9 @@ mod tests {
                 assert_eq!((s.folders.len(), s.folders[0].shared_with.len()), (1, 1), "{s:?}");
             }
         }
-        let _ = std::fs::remove_dir_all(&d);
+        // Closed first: Windows doesn't delete a file that's open.
+        drop(lib);
+        std::fs::remove_dir_all(&d).unwrap();
         std::fs::create_dir_all(&d).unwrap();
         let lib = library_with(&d, &[both[0].clone(), (added_folders_key("kontakt8"), "[]")]);
         let fixes = saved(&lib, &[stored("kontakt8", vec![stored_folder("D:\\NI", 100, true)])]).unwrap();

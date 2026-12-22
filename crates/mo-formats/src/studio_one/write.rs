@@ -22,13 +22,17 @@
 //! length and where they start in the file in seconds, so a file plays at its own speed, sped up or slowed down by
 //! `speed` where the song had it faster or slower.
 //!
+//! Nothing in a copy is before the song's start ([`from_song_start`]). The empty song has none of the external devices
+//! and control surfaces of whoever saved it, and its inputs have Studio One's own plain names (taken out of the recipe
+//! save itself: see its README).
+//!
 //! The empty song's record of the audio interface's settings (`Devices/hardwarestoragemanager.xml`: preamp gains,
 //! phantom power) is left empty, so opening a copy never changes them.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 
-use crate::arrangement::{Arrangement, LaneKind, PreviewClip, PreviewNote, Stretch};
+use crate::arrangement::{Arrangement, BeforeStart, LaneKind, PreviewClip, Stretch, from_song_start, step_length};
 
 /// Studio One's empty song (recipe save 01).
 const TEMPLATE: &[u8] = include_bytes!("../../tests/fixtures/recipe/studio-one/MO Recipe 01 empty.song");
@@ -47,6 +51,11 @@ const EMPTY_END: f64 = 600.0;
 pub struct Written {
     pub bytes: Vec<u8>,
     pub left_out: Vec<String>,
+    /// The notes that play in what was written, counted as [`Arrangement::note_count`] counts them, and the audio
+    /// clips: what the copy must read back with. Less than the song's own where something was left out on purpose (a
+    /// track's other takes, a clip before the song's start), which [`Written::left_out`] says.
+    pub notes: usize,
+    pub audio: usize,
 }
 
 /// What an audio file is, by its path, when it can be read.
@@ -70,6 +79,8 @@ pub fn write(song: &Arrangement, title: &str, format: &FormatOf) -> Written {
     }
     let mut out = Parts { spb: 60.0 / tempo, format: Some(format), ..Parts::default() };
     let (mut automation, mut layers, mut instruments) = (false, false, false);
+    let mut before = BeforeStart::default();
+    let (mut notes, mut audio) = (0, 0);
     for lane in &song.lanes {
         match lane.kind {
             LaneKind::Automation => {
@@ -83,6 +94,9 @@ pub fn write(song: &Arrangement, title: &str, format: &FormatOf) -> Written {
             layers = true;
             continue;
         }
+        let lane = &*from_song_start(lane, 60.0 / tempo, &mut before);
+        notes += lane.note_count();
+        audio += lane.audio_count();
         automation |= lane.clips.iter().any(|c| !c.points.is_empty());
         let name = if lane.name.trim().is_empty() { format!("Track {}", out.tracks + 1) } else { lane.name.clone() };
         // A track can hold notes and audio both (an FL playlist track, a Bitwig hybrid track): Studio One's can't, so
@@ -116,6 +130,10 @@ pub fn write(song: &Arrangement, title: &str, format: &FormatOf) -> Written {
     if out.reversed {
         left_out.push("Reversed audio: it plays forwards.".into());
     }
+    left_out.extend(before.moved_notes());
+    if before.left_out {
+        left_out.push("Clips before the song's start.".into());
+    }
     if automation {
         left_out.push("Automation.".into());
     }
@@ -132,7 +150,7 @@ pub fn write(song: &Arrangement, title: &str, format: &FormatOf) -> Written {
     let end = out.end;
     let song_end = if end > EMPTY_END - 16.0 { (end / 4.0).ceil() * 4.0 + 16.0 } else { EMPTY_END };
     let bytes = assemble(song, title, tempo, out.tracks, song_end, &out).unwrap_or_default();
-    Written { bytes, left_out }
+    Written { bytes, left_out, notes, audio }
 }
 
 /// What the tracks add to each of the song's files.
@@ -195,7 +213,7 @@ impl Parts<'_> {
         ));
     }
 
-    /// An instrument track's parts. A clip that starts before the song is moved to its start.
+    /// An instrument track's parts, none of them before the song ([`from_song_start`]).
     fn music_events(&mut self, track: &str, clips: &[PreviewClip]) -> String {
         let mut events = String::new();
         for clip in clips {
@@ -397,22 +415,6 @@ fn musicx(clip: &PreviewClip) -> Vec<u8> {
     b.extend_from_slice(b"[]");
     b.push(b'}');
     b
-}
-
-/// How long a note plays. A step from FL's step sequencer has no length of its own: it plays a sixteenth, or up to the
-/// next note on its key or the clip's end if that's sooner, as the MIDI writer gives it
-/// ([`crate::midi::write::lengthen_steps`]); written as it is, an instrument would barely sound it.
-fn step_length(clip: &PreviewClip, n: &PreviewNote) -> f64 {
-    if !n.step {
-        return n.length;
-    }
-    let next = clip
-        .notes
-        .iter()
-        .filter(|o| o.key == n.key && !o.muted && o.start > n.start)
-        .map(|o| o.start)
-        .fold(clip.length, f64::min);
-    n.length.max((next - n.start).min(0.25))
 }
 
 /// A binary JSON key: its length, then its letters.

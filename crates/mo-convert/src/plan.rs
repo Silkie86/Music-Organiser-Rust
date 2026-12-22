@@ -1264,9 +1264,10 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
             }
         }
     }
-    // One FL clip can move a setting on several tracks (an insert's effect, copied to each): said once.
+    // One FL clip can move a setting on several tracks (an insert's effect, copied to each): said once. By its bar too,
+    // as two clips can have one name, or none.
     let mut named = HashSet::new();
-    unknown_before.retain(|(name, _)| named.insert(name.clone()));
+    unknown_before.retain(|at| named.insert(at.clone()));
     let unknown_before: Vec<(&str, u64)> = unknown_before.iter().map(|(name, bar)| (name.as_str(), *bar)).collect();
     planner.notes.extend(notes::before_first_automation(&unknown_before));
 
