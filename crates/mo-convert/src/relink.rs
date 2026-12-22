@@ -25,6 +25,7 @@
 //! every copy. The original still uses its copies; it's kept as it is, so Solomon can go back to it while the copies
 //! are still there.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -85,7 +86,8 @@ pub struct Fixed {
 
 /// A listed copy, as the project's texts are compared with it.
 struct Listed {
-    /// Its file name, as shown.
+    /// Where it is, and its file name, as shown.
+    copy: PathBuf,
     shown: String,
     /// Its bare name may stand for it: not when the Library file has the same name.
     bare: bool,
@@ -179,6 +181,7 @@ fn listed(project_dir: &Path, relinks: &[Relink]) -> Result<Vec<Listed>, String>
                 vec![format!("{inside}/{shown}"), format!("{inside}\\{shown}")]
             };
             Ok(Listed {
+                copy: r.copy.clone(),
                 needles: needles(&forms),
                 original: needles(&[full.replace('\\', "/"), full.replace('/', "\\")]),
                 multisample: inside == COPY_FOLDERS[0],
@@ -193,18 +196,60 @@ fn listed(project_dir: &Path, relinks: &[Relink]) -> Result<Vec<Listed>, String>
         .collect()
 }
 
-/// Which copy a text leads to: its bare name, "multi-samples/<name>", or an absolute path ending
-/// "<this project's folder>/multi-samples/<name>" (where it was saved, maybe on another drive since).
-fn copy_of(text: &str, project_folder: &str, listed: &[Listed]) -> Option<usize> {
-    let k = key(text);
-    listed.iter().position(|c| {
-        (c.bare && k == c.name)
-            || k == c.tail
-            || (!project_folder.is_empty()
-                && k.strip_suffix(c.tail.as_str())
-                    .and_then(|rest| rest.strip_suffix('/'))
-                    .is_some_and(|rest| rest.ends_with(&format!("/{project_folder}")) || rest == project_folder))
-    })
+/// The listed copies, and the project's folder its texts are compared with.
+struct Copies<'a> {
+    listed: &'a [Listed],
+    /// [`key`] of the project's folder now, and of its name alone.
+    here: String,
+    folder: String,
+    /// What [`Copies::another`] found, by copy and path: many sample files share a path, and each is asked of the disk
+    /// once.
+    asked: RefCell<HashMap<(usize, String), bool>>,
+}
+
+impl<'a> Copies<'a> {
+    fn new(project_dir: &Path, listed: &'a [Listed]) -> Self {
+        let here = std::path::absolute(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        Copies {
+            listed,
+            here: key(&here.to_string_lossy()).trim_end_matches('/').to_owned(),
+            folder: key(&project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            asked: RefCell::default(),
+        }
+    }
+
+    /// Which copy a text leads to: its bare name, "multi-samples/<name>", or a full path ending "<this project's
+    /// folder>/multi-samples/<name>" (where it was saved, maybe on another drive since), unless another file is there.
+    fn of(&self, text: &str) -> Option<usize> {
+        let k = key(text);
+        self.listed.iter().enumerate().position(|(at, c)| {
+            (c.bare && k == c.name)
+                || k == c.tail
+                || k.strip_suffix(c.tail.as_str()).and_then(|rest| rest.strip_suffix('/')).is_some_and(|rest| {
+                    rest == self.here
+                        || (!self.folder.is_empty()
+                            && (rest.ends_with(&format!("/{}", self.folder)) || rest == self.folder)
+                            && !self.another(at, text))
+                })
+        })
+    }
+
+    /// Whether the file at `path` is there and isn't the copy `at`: another project's folder can have this one's name,
+    /// and another sound under the copy's (the whole-app review of 22 Dec, ZC-5: Fix gave it the copy's original's). One
+    /// that can't be read counts as another, so it's left alone; one that isn't there says nothing.
+    fn another(&self, at: usize, path: &str) -> bool {
+        paths::is_absolute(path)
+            && *self.asked.borrow_mut().entry((at, path.to_owned())).or_insert_with(|| {
+                let (file, copy) = (Path::new(path), &self.listed[at].copy);
+                file.is_file() && !same_file_once(file, copy, &AtomicBool::new(false))
+            })
+    }
+
+    /// Whether a file of this size (as the project saved it, if it did) can't be the copy `at`.
+    fn another_size(&self, at: usize, size: Option<u64>) -> bool {
+        let copy = std::fs::metadata(&self.listed[at].copy).map(|m| m.len());
+        size.is_some_and(|s| s > 0 && copy.is_ok_and(|c| c != s))
+    }
 }
 
 /// Every text a value holds that may name a file: a text, a list of texts, or the text beside an object.
@@ -243,11 +288,11 @@ fn relink_listed(
     if let Some(e) = &doc.body_error {
         return Err(format!("the project couldn't be read to the end ({e}), so it's left as it is"));
     }
-    let folder = key(&project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let copies = Copies::new(project_dir, listed);
     let mut changed = vec![false; listed.len()];
     // Points a text at the Library file, and says which copy it named.
     let point = |t: &mut Text| -> Option<usize> {
-        let c = copy_of(t.as_str(), &folder, listed)?;
+        let c = copies.of(t.as_str())?;
         let to = if t.as_str().contains(['/', '\\']) { &listed[c].full } else { &listed[c].library_name };
         *t = Text::new(to);
         Some(c)
@@ -258,7 +303,7 @@ fn relink_listed(
         if name.as_str() == "used_files"
             && let Value::Strings(ts) = value
         {
-            ts.retain(|t| match copy_of(t.as_str(), &folder, listed) {
+            ts.retain(|t| match copies.of(t.as_str()) {
                 Some(c) => {
                     changed[c] = true;
                     false
@@ -279,8 +324,11 @@ fn relink_listed(
     // and the files it was found at before all the Library file.
     let mut held: Vec<(ObjId, Vec<usize>)> = Vec::new();
     // Sample files left as they are: the general pass below leaves their own texts alone too (their file references,
-    // being paths, still lead to a copy only by its place in this project).
+    // being paths, still lead to a copy only by its place in this project; those of one that plays another file aren't
+    // looked at).
     let mut others: HashSet<ObjId> = HashSet::new();
+    // The ones of those that play a file that's there, in another folder of this project's name.
+    let mut elsewhere: HashSet<ObjId> = HashSet::new();
     for i in 0..doc.objects.len() {
         let id = ObjId(i as u32);
         if doc.obj(id).class != SAMPLE_FILE {
@@ -291,7 +339,7 @@ fn relink_listed(
         // One kept inside the project that isn't a copy listed here is another file (left as it is).
         if let Some(Value::Str(inside)) = o.get(F_IN_PROJECT)
             && !inside.as_str().is_empty()
-            && copy_of(inside.as_str(), &folder, listed).is_none()
+            && copies.of(inside.as_str()).is_none()
         {
             others.insert(id);
             continue;
@@ -308,12 +356,34 @@ fn relink_listed(
             Some(Value::Str(t)) => Some(t.as_str()),
             _ => None,
         });
-        let Some(c) = texts.chain(paths).find_map(|t| copy_of(t, &folder, listed)) else {
+        let Some(c) = texts.chain(paths).find_map(|t| copies.of(t)) else {
             if outside {
                 others.insert(id);
             }
             continue;
         };
+        // One Bitwig doesn't keep inside the project may lead to the copy only by its name, or by an older place of it
+        // in a folder of this project's name, and play another file: the one its path leads to now, or when that isn't
+        // there, one of another size. Left as it is, its file references too.
+        if !matches!(o.get(F_IN_PROJECT), Some(Value::Str(t)) if !t.as_str().is_empty()) {
+            let plays = doc.field_obj(id, F_FILE).and_then(|f| match doc.obj(f).get(F_PATH) {
+                Some(Value::Str(t)) => Some(t.as_str()),
+                _ => None,
+            });
+            let there = plays.filter(|p| paths::is_absolute(p) && Path::new(p).is_file());
+            let another = match there {
+                Some(path) => copies.another(c, path),
+                None => copies.another_size(c, integer(o.get(F_SIZE))),
+            };
+            if another {
+                if there.is_some() {
+                    elsewhere.insert(id);
+                }
+                others.insert(id);
+                others.extend(refs);
+                continue;
+            }
+        }
         let l = &listed[c];
         let o = doc.obj_mut(id);
         if o.has(F_IN_PROJECT) {
@@ -406,7 +476,7 @@ fn relink_listed(
             add(at);
         }
     }
-    let found = found_again(&mut doc, project_dir, &libraries);
+    let found = found_again(&mut doc, project_dir, &libraries, &elsewhere);
     let bytes = bitwig::encode(&doc, None)?;
     Ok(Relinked { bytes, changed, found })
 }
@@ -480,9 +550,15 @@ fn integer(value: Option<&Value>) -> Option<u64> {
 /// folder moved to another drive, its Library with it), or Bitwig's Library on its own (from Documents to K:, say).
 /// Each file reference that's gone is pointed at the same place in the moved folder, or in Bitwig's Library now (what
 /// came after "Library" in the old path), when a file is there with the same name and the size the project saved.
-/// Files inside the project's folder that are there are found already and aren't touched. Says which files were found
-/// again.
-fn found_again(doc: &mut Document, project_dir: &Path, libraries: &[PathBuf]) -> Vec<String> {
+/// Files inside the project's folder that are there are found already and aren't touched, nor are the ones that play a
+/// file that's there in another folder of this project's name (`elsewhere`): an older place of theirs isn't in this
+/// project's folder. Says which files were found again.
+fn found_again(
+    doc: &mut Document,
+    project_dir: &Path,
+    libraries: &[PathBuf],
+    elsewhere: &HashSet<ObjId>,
+) -> Vec<String> {
     let moves = moved_from(doc, project_dir);
     let mut found = Vec::new();
     if moves.is_empty() && libraries.is_empty() {
@@ -497,7 +573,7 @@ fn found_again(doc: &mut Document, project_dir: &Path, libraries: &[PathBuf]) ->
             .entry(path.to_path_buf())
             .or_insert_with(|| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()))
     };
-    for file in files {
+    for file in files.into_iter().filter(|f| !elsewhere.contains(f)) {
         let o = doc.obj(file);
         if let Some(Value::Str(inside)) = o.get(F_IN_PROJECT)
             && !inside.as_str().is_empty()
