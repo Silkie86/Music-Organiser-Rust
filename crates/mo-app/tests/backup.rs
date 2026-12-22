@@ -748,11 +748,14 @@ fn a_drive_thats_too_small_gets_the_songs_first_and_says_what_didnt_fit() {
     // The sample two songs use comes last in the plan's order, and what no song uses first.
     let (kick, only, snare) = (music.join("Samples/z Kick.wav"), root.join("Only.wav"), music.join("Samples/y.wav"));
     let mib = 1usize << 20;
-    for (path, len) in [(&save1, 100), (&save2, 100), (&other, 100), (&kick, mib), (&only, mib), (&snare, mib)] {
-        write(path, &vec![7u8; len]);
+    // Each with bytes of its own: two files the same are stored once, so one that takes no room could still go on a full
+    // drive, or not, by which of them was looked at first.
+    let files = [(&save1, 100), (&save2, 100), (&other, 100), (&kick, mib), (&only, mib), (&snare, mib)];
+    for (byte, (path, len)) in (100u8..).zip(files) {
+        write(path, &vec![byte; len]);
     }
     for i in 0..9u8 {
-        write(&music.join(format!("A pack/{i}.wav")), &vec![i + 1; mib]);
+        write(&music.join(format!("A pack/{i}.wav")), &vec![i; mib]);
     }
     let lib = two_songs(&root, [&save1, &save2], &other, &kick, &only, &snare);
     let stop = AtomicBool::new(false);
@@ -796,7 +799,8 @@ fn a_drive_thats_too_small_gets_the_songs_first_and_says_what_didnt_fit() {
             assert!(on_backup(&drive.at, sample), "{format:?}: {sample}");
         }
         let rest = (0..9).filter(|i| on_backup(&drive.at, &format!("{i}.wav"))).count();
-        assert!((1..9).contains(&rest), "{rest}");
+        // Nearly 6 MB may be used, and the songs' samples take 3: no file is refused that would have fitted.
+        assert_eq!(rest, 2, "{format:?}: {line}");
         assert_eq!(ran.didnt_fit, Some(((9 - rest) * mib) as u64));
         assert!(free() >= 8 << 20, "{}", free());
         let left = mo_space::size::files(&drive.at, &stop).unwrap();
