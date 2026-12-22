@@ -93,12 +93,12 @@ fn item(app: &AppWindow, at: usize) -> Option<(SoundItem, Option<Unread>)> {
         let now = p.list.now(at)?;
         let s = now.sound;
         let tint = drag::tint(app, list::type_colour(now.sound_type));
-        let card = super::peaks::with(s, |wave| drag_out::sound_card(s, wave, tint));
+        let card = super::peaks::with(s, |wave| drag_out::sound_card(&now, wave, tint));
         let unread = match (&card, &s.analysis, &p.galaxy.db) {
             (None, Some(_), Some(db)) => Some(Unread { db: db.clone(), id: s.id }),
             _ => None,
         };
-        let card = card.unwrap_or_else(|| drag_out::sound_card(s, &Peaks::default(), tint));
+        let card = card.unwrap_or_else(|| drag_out::sound_card(&now, &Peaks::default(), tint));
         Some((SoundItem { path: PathBuf::from(&s.path), card }, unread))
     })
 }

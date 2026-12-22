@@ -5,8 +5,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use mo_sounds::KnownSound;
-use mo_sounds::scan::{find_sounds, plan};
+use mo_library::scan::{Found, FoundFile};
+use mo_sounds::scan::{FolderNow, GONE_FOR, LeftFor, OnDrive, Sifted, find_sounds, heard_better, plan, sift_gone};
+use mo_sounds::{HeardSound, KnownSound};
 
 fn folder(name: &str, files: &[(&str, usize)]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -75,8 +76,14 @@ fn plans_what_to_listen_to_follow_and_forget() {
     let (found, empty) = find_sounds(std::slice::from_ref(&root));
     let stamp = |name: &str| found.files.iter().find(|f| f.path.ends_with(name)).map(|f| (f.size, f.mtime)).unwrap();
     let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-    let known =
-        |path: String, (size, mtime): (i64, i64)| KnownSound { path, size, mtime, has_clap: false, empty: false };
+    let known = |path: String, (size, mtime): (i64, i64)| KnownSound {
+        path,
+        size,
+        mtime,
+        has_clap: false,
+        empty: false,
+        id: 1,
+    };
     let unplugged = r"Z:\Unplugged".to_owned();
     let known = [
         // Renamed folder: follows, and isn't listened to again.
@@ -132,6 +139,144 @@ fn leaves_out_the_files_in_a_temp_folder_and_forgets_the_ones_taken_in_before() 
     let names: Vec<String> = found.files.iter().map(|f| rel(&root, &f.path)).collect();
     assert_eq!(names, ["Music/Samples/Temp/Kick.wav"]);
     let render = dir.join("AppData/Local/Temp/Image-Line/{1FD56D3D}_U.wav").to_str().unwrap().to_owned();
-    let known = [KnownSound { path: render.clone(), size: 99, mtime: 1, has_clap: false, empty: false }];
+    let known = [KnownSound { path: render.clone(), size: 99, mtime: 1, has_clap: false, empty: false, id: 1 }];
     assert_eq!(plan(&found, &empty, &known, std::slice::from_ref(&root)).forget, [render]);
+}
+
+/// The sounds numbered `ids` in E:\, as the library knows them.
+fn on_e(ids: std::ops::RangeInclusive<i64>) -> Vec<KnownSound> {
+    ids.map(|id| KnownSound {
+        path: format!(r"E:\Kick {id}.wav"),
+        size: id,
+        mtime: 1,
+        has_clap: false,
+        empty: false,
+        id,
+    })
+    .collect()
+}
+
+/// A scan at `now` of E:\, with the drive `drive` in it, holding only the sounds numbered `there`.
+fn sifted(known: &[KnownSound], there: &[i64], drive: Option<&str>, noted: &[OnDrive], now: i64) -> Sifted {
+    let gone = known.iter().filter(|k| !there.contains(&k.id)).map(|k| k.path.clone()).collect();
+    let folder = FolderNow { folder: r"E:\", drive: drive.map(str::to_owned), noted: noted.to_vec() };
+    sift_gone(gone, known, &[folder], now)
+}
+
+fn ids(range: std::ops::RangeInclusive<i64>) -> Vec<i64> {
+    range.collect()
+}
+
+/// What was left, and whether it's told.
+fn left(s: &Sifted) -> Vec<(usize, LeftFor, bool)> {
+    s.left.iter().map(|l| (l.sounds, l.why, l.news)).collect()
+}
+
+fn on(drive: Option<&str>, from: i64, gone_since: Option<i64>) -> OnDrive {
+    OnDrive { drive: drive.map(str::to_owned), from, gone_since }
+}
+
+#[test]
+fn another_drive_with_the_letter_forgets_nothing() {
+    let known = on_e(1..=1000);
+    // His drive: a deleted sound is forgotten, and the drive is noted.
+    let s = sifted(&known, &ids(1..=999), Some("{a}"), &[], 0);
+    assert_eq!(s.forget, [r"E:\Kick 1000.wav"]);
+    assert_eq!(s.notes, [(r"E:\".to_owned(), vec![on(Some("{a}"), 0, None)])]);
+    let noted = s.notes[0].1.clone();
+    // Another drive in its place, even with a sound of the same name: everything else is left, and told.
+    let s = sifted(&known, &[7], Some("{b}"), &noted, 0);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(999, LeftFor::OtherDrive, true)]));
+    let noted = s.notes[0].1.clone();
+    assert_eq!(noted, [on(Some("{a}"), 0, None), on(Some("{b}"), 1001, None)]);
+    // The scan took in more sounds from it than the first had: still left, but not told again.
+    let known = on_e(1..=3000);
+    let s = sifted(&known, &ids(1001..=3000), Some("{b}"), &noted, 0);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(1000, LeftFor::OtherDrive, false)]));
+    assert_eq!(s.notes[0].1, noted);
+    // One deleted from the other drive is forgotten.
+    let s = sifted(&known, &ids(1001..=2999), Some("{b}"), &noted, 0);
+    assert_eq!(s.forget, [r"E:\Kick 3000.wav"]);
+    // The first drive is back: now it's the other one's sounds that are left.
+    let s = sifted(&known, &ids(1..=1000), Some("{a}"), &noted, 0);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(2000, LeftFor::OtherDrive, false)]));
+    let back = s.notes[0].1.clone();
+    assert_eq!(back, [on(Some("{a}"), 0, None), on(Some("{b}"), 1001, None), on(Some("{a}"), 3001, None)]);
+    // And in turns, with nothing new on either: nothing more is noted.
+    let s = sifted(&known, &ids(1001..=3000), Some("{b}"), &back, 0);
+    assert_eq!((s.forget.len(), &s.notes[0].1), (0, &noted));
+    // Even one the computer can't name takes nothing.
+    let s = sifted(&known, &[], None, &noted, 0);
+    assert_eq!(s.forget.len(), 0);
+}
+
+#[test]
+fn a_copy_of_the_drive_takes_its_place() {
+    let known = on_e(1..=1000);
+    let s = sifted(&known, &ids(1..=1000), Some("{new}"), &[on(Some("{a}"), 0, None)], 0);
+    assert_eq!(s.notes[0].1, [on(Some("{new}"), 0, None)]);
+    // What's deleted from it later is forgotten.
+    let s = sifted(&known, &ids(1..=900), Some("{new}"), &s.notes[0].1, 0);
+    assert_eq!((s.forget.len(), s.left.len()), (100, 0));
+}
+
+#[test]
+fn a_folder_really_emptied_is_forgotten_after_a_week() {
+    let known = on_e(1..=1000);
+    let noted = [on(Some("{a}"), 0, None)];
+    let s = sifted(&known, &[], Some("{a}"), &noted, 500);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(1000, LeftFor::AWeek, true)]));
+    let noted = s.notes[0].1.clone();
+    assert_eq!(noted, [on(Some("{a}"), 0, Some(500))]);
+    let s = sifted(&known, &[], Some("{a}"), &noted, 499 + GONE_FOR);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(1000, LeftFor::AWeek, false)]));
+    let s = sifted(&known, &[], Some("{a}"), &noted, 500 + GONE_FOR);
+    assert_eq!((s.forget.len(), s.long_gone, s.left.len()), (1000, 1000, 0));
+    assert_eq!(s.notes[0].1, [on(Some("{a}"), 0, None)]);
+    // Back before the week is over: nothing is noted of it any more.
+    let s = sifted(&known, &ids(1..=1000), Some("{a}"), &noted, 600);
+    assert_eq!(s.notes[0].1, [on(Some("{a}"), 0, None)]);
+    // A small folder, or a pack that's less than half of it, is forgotten at once.
+    let s = sifted(&known[..100], &[], Some("{a}"), &[on(Some("{a}"), 0, None)], 0);
+    assert_eq!((s.forget.len(), s.long_gone), (100, 0));
+    let s = sifted(&known, &ids(1..=500), Some("{a}"), &[on(Some("{a}"), 0, None)], 0);
+    assert_eq!((s.forget.len(), s.long_gone), (500, 0));
+}
+
+#[test]
+fn where_drives_have_no_name_most_of_a_folder_is_left() {
+    let known = on_e(1..=1000);
+    // As on a Mac or Linux, and at the first scan that notes drives.
+    let s = sifted(&known, &[], None, &[], 50);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(1000, LeftFor::Unsure, true)]));
+    let noted = s.notes[0].1.clone();
+    assert_eq!(noted, [on(None, 0, Some(50)), on(None, 1001, None)]);
+    // What's found there meanwhile doesn't make the first ones a small part of it.
+    let known = on_e(1..=3000);
+    let s = sifted(&known, &ids(1001..=3000), None, &noted, 60);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(1000, LeftFor::Unsure, false)]));
+    let s = sifted(&known, &ids(1..=1000), None, &noted, 60);
+    assert_eq!((s.forget.len(), left(&s)), (0, vec![(2000, LeftFor::Unsure, true)]));
+    // Everything there again: one drive, for all it can tell.
+    let s = sifted(&known, &ids(1..=3000), None, &noted, 60);
+    assert_eq!(s.notes[0].1, [on(None, 0, None)]);
+    // A pack deleted is forgotten.
+    let s = sifted(&known, &ids(1..=2000), None, &[on(None, 0, None)], 60);
+    assert_eq!((s.forget.len(), s.left.len()), (1000, 0));
+}
+
+#[test]
+fn what_the_app_hears_better_now_is_listened_to_again() {
+    let file = |path: &str| FoundFile { path: path.to_owned(), size: 1, mtime: 1 };
+    let paths = ["/s/Drum Loops/Beat.wav", "/s/Kick.mp3", "/s/Kick.wav", "/s/One.mp3", "/s/Tune.M4A"];
+    let found = Found { files: paths.map(file).to_vec(), ..Found::default() };
+    let heard = paths.map(|path| HeardSound { path: path.to_owned(), is_loop: false, key: None });
+    let names = |again: Vec<FoundFile>| again.into_iter().map(|f| f.path).collect::<Vec<_>>();
+    // The loop that was taken for a one-shot, by its folder.
+    assert_eq!(names(heard_better(&found, &heard, &[], &[], None)), [paths[0]]);
+    // And the kinds read otherwise now, but not one that's listened to anyway.
+    let kinds = ["mp3", "m4a"];
+    assert_eq!(names(heard_better(&found, &heard, &[file(paths[3])], &kinds, None)), [paths[0], paths[1], paths[4]]);
+    // Goes on where it stopped.
+    assert_eq!(names(heard_better(&found, &heard, &[], &kinds, Some(paths[1]))), [paths[0], paths[3], paths[4]]);
 }

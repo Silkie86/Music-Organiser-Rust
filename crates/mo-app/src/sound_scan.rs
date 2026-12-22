@@ -9,6 +9,11 @@
 //!
 //! A file that couldn't be listened to is kept with why and left alone until it changes, or until the reader learns
 //! to read more ([`mo_audio::READS`]): then the next scan tries just those again, once, and notes it in the library.
+//! One that only couldn't be reached just now (its drive pulled out, another program holding it) isn't kept at all, so
+//! the next scan finds it new or changed again (ZH-1, the review of 22 Dec 2026).
+//!
+//! Forgetting a sound takes what you gave it, so sounds that look gone are asked twice: of their own sample folder,
+//! whose drive the library notes ([`scan::sift_gone`]), and of the whole library ([`scan::MOST_GONE`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +24,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, NaiveDateTime};
 use mo_library::scan::{Found, FoundFile, count_inside, is_inside};
 use mo_sounds::compact::{self, grow};
-use mo_sounds::scan::{self, ScanPlan};
+use mo_sounds::scan::{self, FEW_GONE, LeftFor, LeftIn, MOST_GONE, ScanPlan};
 use mo_sounds::{KnownSound, SoundsDb, analyse};
 use rayon::prelude::*;
 
@@ -30,12 +35,9 @@ use crate::backup::thousands;
 /// loses no more than this.
 const AT_A_TIME: usize = 64;
 
-/// The most of the library a scan forgets at once: past it (and past [`FEW_GONE`] sounds), the sounds that look gone
-/// are left, as something is more likely wrong with the folders than half the samples deleted.
-const MOST_GONE: f64 = 0.5;
-
-/// So many sounds gone are forgotten however few the library has.
-const FEW_GONE: usize = 100;
+/// How many times that are listened to again, of the sounds the app hears better now, before the library notes how far
+/// that has got.
+const NOTED_EVERY: usize = 8;
 
 /// What a scan did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,11 +56,20 @@ pub struct Scanned {
     pub tried_again: usize,
     /// Of those, how many could be listened to this time.
     pub heard_now: usize,
+    /// How many unchanged sounds were listened to again as the app hears them better than it did
+    /// ([`scan::heard_better`]). They count in [`grow::Kept::updated`].
+    pub better: usize,
+    /// How many files couldn't be reached just now ([`cant_reach`]): nothing was kept of them, and the next scan tries
+    /// them again.
+    pub unreached: usize,
     /// Why the library couldn't note that its unread sounds were tried, when it couldn't: they're tried again at the
     /// next scan, and nothing else is lost.
     pub unnoted: Option<String>,
-    /// How many sounds looked gone but weren't forgotten: too many at once ([`MOST_GONE`]).
+    /// How many sounds looked gone but weren't forgotten: too many of the library at once ([`MOST_GONE`]).
     pub not_forgotten: usize,
+    /// The sample folders whose sounds looked gone but weren't forgotten, as it may not be their own drive that's
+    /// there, or they may have been moved ([`scan::sift_gone`]).
+    pub left: Vec<LeftIn>,
     /// How long it took.
     pub took: Duration,
     /// Why it stopped part way, when it did: what was kept before stays kept, and the rest is tried again at the next
@@ -95,27 +106,51 @@ pub fn scan(sounds_db: &Path, folders: &[String], progress: &dyn Fn(usize, usize
     let ScanPlan { mut listen, moves, forget } = scan::plan(&found, &empty, &known, folders);
     let mut scanned = Scanned { found: found.files.len(), ..Scanned::default() };
     let again = try_again(&copy, &mut listen, &found, &moves, folders);
-    told.found(&found, &listen, again.as_ref().map(|a| &a.added));
-    let forget = if forget.len() > FEW_GONE && forget.len() as f64 > known.len() as f64 * MOST_GONE {
-        scanned.not_forgotten = forget.len();
-        Vec::new()
-    } else {
-        forget
-    };
-    let to_do = ToDo { listen: &listen, moves: &moves, forget: &forget, again: again.as_ref().map(|a| &a.added) };
-    let progress = |done: usize, of: usize, files: &[FoundFile], listened: &[grow::Listened]| {
-        told.listened(files, listened);
-        progress(done, of);
-    };
-    match keep_all(sounds_db, &known, &to_do, &mut scanned, &progress) {
-        // Noted only once every one was tried: a scan stopped part way, or one with an unread sound on an unplugged
-        // drive, tries them again at the next. A note that can't be written costs only that.
-        Ok(()) => {
-            if again.is_some_and(|a| a.waiting == 0) {
-                scanned.unnoted = grow::note_unread_tried(sounds_db, scan::READS).err().map(|e| e.to_string());
+    let better = hear_better(&copy, &found, &listen, &moves);
+    told.found(&found, &listen, again.as_ref().map(|a| &a.added), better.as_ref().map_or(&[], |b| &b.files));
+    let sifted = ask_folders(&copy, forget, &known, &found, folders);
+    let forget = match sifted {
+        Ok(sifted) => {
+            scanned.left = sifted.left;
+            // Which drive each folder is on is noted before any sound found there is kept: they're told by it.
+            scanned.stopped = grow::note_folders(sounds_db, &sifted.notes).err().map(|e| e.to_string());
+            let all_at_once = sifted.forget.len() - sifted.long_gone;
+            if all_at_once > FEW_GONE && all_at_once as f64 > known.len() as f64 * MOST_GONE {
+                scanned.not_forgotten = sifted.forget.len();
+                Vec::new()
+            } else {
+                sifted.forget
             }
         }
-        Err(why) => scanned.stopped = Some(why),
+        Err(why) => {
+            scanned.stopped = Some(why);
+            Vec::new()
+        }
+    };
+    let to_do = ToDo {
+        folders,
+        listen: &listen,
+        moves: &moves,
+        forget: &forget,
+        again: again.as_ref().map(|a| &a.added),
+        better: better.as_ref(),
+    };
+    let progress = |done: usize, of: usize, files: &[FoundFile], heard: &[bool]| {
+        told.listened(files, heard);
+        progress(done, of);
+    };
+    if scanned.stopped.is_none() {
+        match keep_all(sounds_db, &known, &to_do, &mut scanned, &progress) {
+            // Noted only once every one was tried: a scan stopped part way, or one with an unread sound on an
+            // unplugged drive or that couldn't be reached, tries them again at the next. A note that can't be written
+            // costs only that.
+            Ok(again_unreached) => {
+                if again.is_some_and(|a| a.waiting + again_unreached == 0) {
+                    scanned.unnoted = grow::note_unread_tried(sounds_db, scan::READS).err().map(|e| e.to_string());
+                }
+            }
+            Err(why) => scanned.stopped = Some(why),
+        }
     }
     scanned.took = began.elapsed();
     told.ended(scanned.stopped.clone());
@@ -216,8 +251,9 @@ pub fn show_state(sounds_db: &Path, state: ScanState) {
 struct Told {
     sounds_db: PathBuf,
     folders: Vec<String>,
-    /// The sounds that couldn't be read before, tried again as the reader learnt more ([`scan::Again::added`]): not
-    /// new, and known to be unreadable already, so the rows leave them out, as [`Scanned::unreadable`] does.
+    /// The unchanged sounds listened to again: those that couldn't be read before, tried again as the reader learnt
+    /// more ([`scan::Again::added`]), and those the app hears better now ([`scan::heard_better`]). They're not new,
+    /// so the rows leave them out.
     again: HashSet<String>,
     /// Whether it was told the scan ended: if it's let go before (a scan that tripped up), it says so itself.
     ended: bool,
@@ -259,9 +295,10 @@ impl Told {
     }
 
     /// The sound files are found, and `listen` are the ones to listen to: counted for each folder (a file in a folder
-    /// inside another listed one counts in both).
-    fn found(&mut self, found: &Found, listen: &[FoundFile], again: Option<&HashSet<String>>) {
+    /// inside another listed one counts in both). `again` and `better` are the ones left out ([`Told::again`]).
+    fn found(&mut self, found: &Found, listen: &[FoundFile], again: Option<&HashSet<String>>, better: &[FoundFile]) {
         self.again = again.cloned().unwrap_or_default();
+        self.again.extend(better.iter().map(|f| f.path.to_ascii_lowercase()));
         let new: Vec<FoundFile>;
         let listen = if self.again.is_empty() {
             listen
@@ -290,14 +327,15 @@ impl Told {
         });
     }
 
-    /// These `files` were listened to, with what was heard.
-    fn listened(&self, files: &[FoundFile], listened: &[grow::Listened]) {
+    /// These `files` were listened to, and whether each could be. One that couldn't be reached counts as unreadable
+    /// too: the row says how many of its files the page can't show.
+    fn listened(&self, files: &[FoundFile], heard: &[bool]) {
         self.change(|s| {
             for f in &mut s.folders {
-                for (file, heard) in files.iter().zip(listened) {
+                for (file, heard) in files.iter().zip(heard) {
                     if is_inside(&file.path, &f.folder) && !self.again.contains(&file.path.to_ascii_lowercase()) {
                         f.listened += 1;
-                        f.unreadable += usize::from(heard.analysed.is_err());
+                        f.unreadable += usize::from(!heard);
                     }
                 }
             }
@@ -339,45 +377,125 @@ fn try_again(
     Some(scan::again(listen, found, &unread, folders))
 }
 
-/// What a scan has to do: [`ScanPlan`]'s parts, and the unread sounds tried again among `listen`, if any (in lower
-/// case, as [`scan::Again::added`] has them).
+/// When the app has learnt to hear sounds better since they were listened to ([`scan::READS`]), the ones to listen to
+/// again, once, after the new and changed ones ([`scan::heard_better`]). `None` when there's no need, or the library
+/// can't say just now: the next scan asks again. The ones on an unplugged drive aren't waited for: they were heard
+/// well enough to be there.
+fn hear_better(copy: &Path, found: &Found, listen: &[FoundFile], moves: &[(String, String)]) -> Option<Better> {
+    let got = grow::heard_again(copy).ok()?;
+    if got.reads >= scan::READS {
+        return None;
+    }
+    let mut heard = SoundsDb::open_read_only(copy).and_then(|db| db.heard_files()).ok()?;
+    let now_at: HashMap<String, &String> = moves.iter().map(|(from, to)| (from.to_ascii_lowercase(), to)).collect();
+    for h in &mut heard {
+        if let Some(to) = now_at.get(&h.path.to_ascii_lowercase()) {
+            h.path = (*to).clone();
+        }
+    }
+    let kinds = mo_audio::read_anew_since(got.reads);
+    let better = || scan::heard_better(found, &heard, listen, kinds, got.to.as_deref());
+    Some(Better { files: background::on_bulk_pool(better), reads: got.reads })
+}
+
+/// The sounds the app hears better now ([`hear_better`]).
+struct Better {
+    files: Vec<FoundFile>,
+    /// The reader all such sounds were listened to with before ([`grow::HeardAgain::reads`]).
+    reads: i64,
+}
+
+/// Asks each sample folder that's there which of the sounds that look gone (`forget`) to forget ([`scan::sift_gone`]).
+fn ask_folders(
+    copy: &Path,
+    forget: Vec<String>,
+    known: &[KnownSound],
+    found: &Found,
+    folders: &[String],
+) -> Result<scan::Sifted, String> {
+    let away = scan::away(found, folders);
+    let here: Vec<&str> =
+        folders.iter().filter(|f| !away.iter().any(|a| is_inside(f, a))).map(String::as_str).collect();
+    let noted = grow::folder_drives(copy, &here).map_err(|e| e.to_string())?;
+    let here: Vec<scan::FolderNow<'_>> = here
+        .into_iter()
+        .zip(noted)
+        .map(|(folder, noted)| scan::FolderNow { folder, drive: mo_space::clean::drive_id(Path::new(folder)), noted })
+        .collect();
+    let now = Local::now().timestamp();
+    Ok(background::on_bulk_pool(|| scan::sift_gone(forget, known, &here, now)))
+}
+
+/// What a scan of `folders` has to do: [`ScanPlan`]'s parts, the unread sounds tried again among `listen`, if any (in
+/// lower case, as [`scan::Again::added`] has them), and the ones to listen to again after them, if that's due.
 struct ToDo<'a> {
+    folders: &'a [String],
     listen: &'a [FoundFile],
     moves: &'a [(String, String)],
     forget: &'a [String],
     again: Option<&'a HashSet<String>>,
+    better: Option<&'a Better>,
 }
 
 /// Follows the moved and gone sounds, then listens to the new and changed ones a few at a time, each few kept in one
-/// write, counting what was kept in `scanned` as it goes.
+/// write, then those the app hears better now, counting what was kept in `scanned` as it goes. How many of the unread
+/// sounds tried again couldn't be reached.
 fn keep_all(
     sounds_db: &Path,
     known: &[KnownSound],
     to_do: &ToDo<'_>,
     scanned: &mut Scanned,
     progress: &Progress<'_>,
-) -> Result<(), String> {
-    let ToDo { listen, moves, forget, again } = *to_do;
+) -> Result<usize, String> {
+    let ToDo { folders, listen, moves, forget, again, better } = *to_do;
     let again = again.filter(|a| !a.is_empty());
     if !moves.is_empty() || !forget.is_empty() {
         let followed = grow::follow(sounds_db, moves, forget).map_err(|e| e.to_string())?;
         scanned.kept.moved = followed.moved;
         scanned.kept.forgotten = followed.forgotten;
     }
-    if listen.is_empty() {
-        return Ok(());
+    let hear_again: &[FoundFile] = better.map_or(&[], |b| &b.files);
+    let of = listen.len() + hear_again.len();
+    if of > 0 {
+        progress(0, of, &[], &[]);
     }
-    progress(0, listen.len(), &[], &[]);
     // The paths the library knows (letter case aside, as SQLite compares them), to tell a new file that couldn't be
     // listened to from a changed one: gathered only once there's one.
     let mut known_paths: Option<HashSet<String>> = None;
     let mut done = 0;
-    for files in listen.chunks(AT_A_TIME) {
-        let listened: Vec<grow::Listened> = background::on_bulk_pool(|| files.par_iter().map(listen_to).collect());
+    let mut again_unreached = 0;
+    // The sample folders that went away while the scan listened (a drive pulled out): the rest of their files aren't
+    // tried, as each would take a while to say so on a network drive.
+    let mut went: Vec<&String> = Vec::new();
+    let parts = listen.chunks(AT_A_TIME).map(|files| (files, false));
+    let parts = parts.chain(hear_again.chunks(AT_A_TIME).map(|files| (files, true)));
+    for (at, (files, is_better)) in parts.enumerate() {
+        let hear = |f: &FoundFile| if went.iter().any(|w| is_inside(&f.path, w)) { None } else { listen_to(f) };
+        let heard: Vec<Heard> = background::on_bulk_pool(|| files.par_iter().map(hear).collect());
+        let could: Vec<bool> = heard.iter().map(|l| l.as_ref().is_some_and(|l| l.analysed.is_ok())).collect();
+        let missed = heard.iter().filter(|l| l.is_none()).count();
+        if missed > 0 {
+            scanned.unreached += missed;
+            went = folders.iter().filter(|f| !Path::new(f.as_str()).is_dir()).collect();
+            again_unreached += files
+                .iter()
+                .zip(&heard)
+                .filter(|(f, l)| l.is_none() && again.is_some_and(|a| a.contains(&f.path.to_ascii_lowercase())))
+                .count();
+        }
+        let listened: Vec<grow::Listened> = heard.into_iter().flatten().collect();
         let kept = grow::keep(sounds_db, &listened).map_err(|e| e.to_string())?;
         scanned.kept.added += kept.added;
         scanned.kept.updated += kept.updated;
         scanned.listened.extend(listened.iter().map(|l| l.path.clone()));
+        if let Some(b) = better.filter(|_| is_better) {
+            scanned.better += listened.len();
+            if at % NOTED_EVERY == 0 {
+                note_better(sounds_db, b.reads, files.last());
+            }
+        }
+        done += files.len();
+        progress(done, of, files, &could);
         for l in &listened {
             if again.is_some_and(|a| a.contains(&l.path.to_ascii_lowercase())) {
                 scanned.tried_again += 1;
@@ -400,26 +518,50 @@ fn keep_all(
                 scanned.unheard_new += 1;
             }
         }
-        done += files.len();
-        progress(done, listen.len(), files, &listened);
     }
-    Ok(())
+    if better.is_some() {
+        note_better(sounds_db, scan::READS, None);
+    }
+    Ok(again_unreached)
+}
+
+/// Notes how far listening again to the sounds the app hears better now has got ([`grow::HeardAgain`]): all of them
+/// with the reader `reads`, and since then as far as `last`. What it can't note costs only that they're listened to
+/// once more, so it only goes in the log.
+fn note_better(sounds_db: &Path, reads: i64, last: Option<&FoundFile>) {
+    if let Err(e) = grow::note_heard_again(sounds_db, &grow::HeardAgain { reads, to: last.map(|f| f.path.clone()) }) {
+        crate::log::warning("Sounds", &format!("Couldn't note which sounds were listened to again: {e}"));
+    }
 }
 
 /// What [`keep_all`] tells as it goes: how many files have been listened to, of how many, and the few just listened to
-/// with what was heard.
-type Progress<'a> = dyn Fn(usize, usize, &[FoundFile], &[grow::Listened]) + 'a;
+/// with whether each could be.
+type Progress<'a> = dyn Fn(usize, usize, &[FoundFile], &[bool]) + 'a;
+
+/// What came of listening to a file; `None` when it couldn't be reached ([`cant_reach`]).
+type Heard = Option<grow::Listened>;
+
+/// Whether a sound file only couldn't be reached just now (its drive went away, the network did, another program holds
+/// it), which says nothing of the file itself. Reading past its end, or being told no for good, does; so does a disk
+/// that has lost part of it (Windows' errors 23 and 1392).
+fn cant_reach(e: &mo_audio::AudioError) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, PermissionDenied, UnexpectedEof, Unsupported};
+    let mo_audio::AudioError::Io(e) = e else { return false };
+    let lost = cfg!(windows) && matches!(e.raw_os_error(), Some(23 | 1392));
+    !lost && !matches!(e.kind(), InvalidData | InvalidInput | PermissionDenied | UnexpectedEof | Unsupported)
+}
 
 /// Listens to one sound file. A file that can't be read, or that trips the reader up (a damaged file), is kept with
-/// why, as the C# app kept it: it isn't listened to again until it changes.
-fn listen_to(file: &FoundFile) -> grow::Listened {
+/// why, as the C# app kept it: it isn't listened to again until it changes. `None` when it couldn't be reached.
+fn listen_to(file: &FoundFile) -> Heard {
     let path = Path::new(&file.path);
     let analysed = match mo_catch::catch(|| analyse::analyse_file(path)) {
         Ok(Ok(analysed)) => Ok(analysed),
+        Ok(Err(e)) if cant_reach(&e) => return None,
         Ok(Err(e)) => Err(format!("Couldn't read the file: {e}")),
         Err(_) => Err("Couldn't read the file: it tripped the reader up (the file may be damaged)".to_owned()),
     };
-    grow::Listened { path: file.path.clone(), size: file.size, mtime: file.mtime, analysed }
+    Some(grow::Listened { path: file.path.clone(), size: file.size, mtime: file.mtime, analysed })
 }
 
 /// What the log says a scan did.
@@ -447,6 +589,24 @@ pub fn scanned_line(s: &Scanned) -> String {
     if let Some(why) = &s.unnoted {
         line.push_str(&format!("; couldn't note that they were tried, so they will be again: {why}"));
     }
+    if s.better > 0 {
+        line.push_str(&format!("; {} were listened to again as the app hears them better now", thousands(s.better)));
+    }
+    if s.unreached > 0 {
+        line.push_str(&format!(
+            "; {} couldn't be reached and are tried again at the next scan",
+            thousands(s.unreached)
+        ));
+    }
+    for left in &s.left {
+        let why = match left.why {
+            LeftFor::OtherDrive => "another drive is there now",
+            LeftFor::AWeek => "they're most of it, so they're kept for a week",
+            LeftFor::Unsure => "they're most of it, and it may be another drive",
+        };
+        let sounds = thousands(left.sounds);
+        line.push_str(&format!("; {sounds} that look gone from {} were left, as {why}", left.folder));
+    }
     if s.not_forgotten > 0 {
         line.push_str(&format!(
             "; {} that look gone were left, as that's over half the library",
@@ -463,14 +623,16 @@ pub fn scanned_line(s: &Scanned) -> String {
 pub fn scanned_card(s: &Scanned) -> (String, String) {
     let k = &s.kept;
     // A file that couldn't be listened to isn't a sound found.
-    // Sounds tried again because the reader learnt more didn't change.
-    let changed = k.updated.saturating_sub(s.tried_again);
-    let title = match (k.added.saturating_sub(s.unheard_new), changed, s.tried_again) {
-        (0, 0, 0) => "Couldn't listen to your new sound files".to_owned(),
-        (0, 0, _) => "Tried the sounds that couldn't be read before".to_owned(),
-        (0, _, _) => "Listened to your changed sounds".to_owned(),
-        (1, _, _) => "Found a new sound".to_owned(),
-        (n, _, _) => format!("Found {} new sounds", thousands(n)),
+    // Sounds listened to again because the app learnt more didn't change.
+    let changed = k.updated.saturating_sub(s.tried_again + s.better);
+    let title = match (k.added.saturating_sub(s.unheard_new), changed, s.tried_again, s.better) {
+        (0, 0, 0, 0) if s.unreached > 0 && s.unreadable == 0 => "Couldn't reach your new sound files".to_owned(),
+        (0, 0, 0, 0) => "Couldn't listen to your new sound files".to_owned(),
+        (0, 0, 0, _) => "Listened to some sounds again".to_owned(),
+        (0, 0, _, _) => "Tried the sounds that couldn't be read before".to_owned(),
+        (0, _, _, _) => "Listened to your changed sounds".to_owned(),
+        (1, _, _, _) => "Found a new sound".to_owned(),
+        (n, _, _, _) => format!("Found {} new sounds", thousands(n)),
     };
     let mut detail = Vec::new();
     if changed > 0 {
@@ -483,6 +645,9 @@ pub fn scanned_card(s: &Scanned) -> (String, String) {
             n => format!("{} of {} that couldn't be read before can be now", thousands(n), thousands(s.tried_again)),
         });
     }
+    if s.better > 0 {
+        detail.push(format!("{} the app hears better now", thousands(s.better)));
+    }
     if k.moved > 0 {
         detail.push(format!("{} moved", thousands(k.moved)));
     }
@@ -491,6 +656,9 @@ pub fn scanned_card(s: &Scanned) -> (String, String) {
     }
     if s.unreadable > 0 {
         detail.push(format!("{} couldn't be listened to", thousands(s.unreadable)));
+    }
+    if s.unreached > 0 {
+        detail.push(format!("{} couldn't be reached, tried again next time", thousands(s.unreached)));
     }
     // Never empty: the card would keep saying how far listening got.
     if detail.is_empty() {
@@ -515,13 +683,33 @@ pub fn stopped_card(s: &Scanned) -> (String, String) {
     )
 }
 
-/// What the card says when sounds that look gone were left ([`MOST_GONE`]).
-pub fn not_forgotten_line(s: &Scanned) -> String {
-    format!(
-        "{} sounds look gone from your sample folders, over half your library, so they weren't forgotten. If a drive \
-         or folder moved, check the sample folders in Settings.",
-        thousands(s.not_forgotten)
-    )
+/// What the card says when sounds that look gone were left, of the whole library ([`MOST_GONE`]) or of a sample folder
+/// where that's news ([`LeftIn::news`]); `None` when there's nothing to say.
+pub fn looks_gone_line(s: &Scanned) -> Option<String> {
+    let mut lines = Vec::new();
+    if s.not_forgotten > 0 {
+        lines.push(format!(
+            "{} sounds look gone from your sample folders, over half your library, so they weren't forgotten. If a \
+             drive or folder moved, check the sample folders in Settings.",
+            thousands(s.not_forgotten)
+        ));
+    }
+    for left in s.left.iter().filter(|l| l.news) {
+        let why = match left.why {
+            LeftFor::OtherDrive => "Another drive is in their place, so they were kept, with all you gave them.",
+            LeftFor::AWeek => {
+                "They're kept for a week. If you moved them, add their new folder in Settings, and they keep all you \
+                 gave them."
+            }
+            LeftFor::Unsure => {
+                "They were kept, in case their drive isn't plugged in. If they're really gone, take the folder off \
+                 the list in Settings to hide them."
+            }
+        };
+        let (sounds, look) = if left.sounds == 1 { ("sound", "looks") } else { ("sounds", "look") };
+        lines.push(format!("{} {sounds} {look} gone from {}. {why}", thousands(left.sounds), left.folder));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -535,13 +723,8 @@ mod tests {
             kept: grow::Kept { added: 1_204, updated: 3, moved: 12, forgotten: 2 },
             unreadable: 2,
             unheard_new: 1,
-            tried_again: 0,
-            heard_now: 0,
-            unnoted: None,
-            not_forgotten: 0,
             took: Duration::from_millis(61_250),
-            stopped: None,
-            listened: Vec::new(),
+            ..Scanned::default()
         };
         assert_eq!(
             scanned_line(&s),
@@ -561,8 +744,21 @@ mod tests {
             ("Found a new sound".to_owned(), "They're in your sound library now.".to_owned())
         );
         let left = Scanned { not_forgotten: 230_000, ..Scanned::default() };
-        assert!(not_forgotten_line(&left).starts_with("230,000 sounds look gone"));
+        assert!(looks_gone_line(&left).unwrap().starts_with("230,000 sounds look gone"));
         assert!(scanned_line(&left).ends_with("230,000 that look gone were left, as that's over half the library"));
+        // One sample folder's, told once.
+        let of = |why, news| LeftIn { folder: r"E:\".to_owned(), sounds: 1_204, why, news };
+        let other = Scanned { left: vec![of(LeftFor::OtherDrive, true)], ..Scanned::default() };
+        assert_eq!(
+            looks_gone_line(&other).unwrap(),
+            r"1,204 sounds look gone from E:\. Another drive is in their place, so they were kept, with all you gave them."
+        );
+        assert!(
+            scanned_line(&other).ends_with(r"; 1,204 that look gone from E:\ were left, as another drive is there now")
+        );
+        let told = Scanned { left: vec![of(LeftFor::AWeek, false)], ..Scanned::default() };
+        assert_eq!(looks_gone_line(&told), None);
+        assert!(scanned_line(&told).contains("1,204 that look gone"));
         // Only new files that couldn't be listened to.
         let unheard = Scanned {
             kept: grow::Kept { added: 2, ..grow::Kept::default() },
@@ -571,6 +767,22 @@ mod tests {
             ..Scanned::default()
         };
         assert_eq!(scanned_card(&unheard).0, "Couldn't listen to your new sound files");
+        // Only files that couldn't be reached: nothing was kept of them.
+        let unreached = Scanned { unreached: 1_100, ..Scanned::default() };
+        assert_eq!(
+            scanned_card(&unreached),
+            (
+                "Couldn't reach your new sound files".to_owned(),
+                "1,100 couldn't be reached, tried again next time.".to_owned()
+            )
+        );
+        // Only sounds the app hears better now.
+        let better =
+            Scanned { kept: grow::Kept { updated: 9, ..grow::Kept::default() }, better: 9, ..Scanned::default() };
+        assert_eq!(
+            scanned_card(&better),
+            ("Listened to some sounds again".to_owned(), "9 the app hears better now.".to_owned())
+        );
         // Only sounds tried again with a reader that reads more.
         let again = Scanned {
             kept: grow::Kept { updated: 40, ..grow::Kept::default() },

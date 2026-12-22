@@ -28,6 +28,17 @@ pub fn copy_name(path: &str, db: i32) -> String {
     format!("{} (trimmed {db} dB, {}).wav", stem_of(path), mark(path))
 }
 
+/// The name of a copy of the sound as it is now, when the one called `name` ([`copy_name`], [`part_name`]) was made of
+/// it as it was before its file was replaced: songs may play that one, so it's never written over. `version` is any
+/// text that tells one version of the sound from another (its size and date), which goes in as eight hex digits:
+/// "Kick 01 (trimmed -60 dB 5e6f7a8b, 1a2b3c4d).wav". (An edited copy and slices take it into their own digits.)
+pub fn later_name(name: &str, version: &str) -> String {
+    match name.rsplit_once(", ") {
+        Some((head, mark)) => format!("{head} {}, {mark}", key_of(version)),
+        None => name.to_owned(),
+    }
+}
+
 /// The file name of the part of the sound at `path` from `from` to `to` seconds in: to the millisecond, so the same
 /// part dragged again is the same copy.
 pub fn part_name(path: &str, from: f64, to: f64) -> String {
@@ -110,6 +121,11 @@ pub fn mark_in(file_name: &str) -> Option<&str> {
     let rest = file_name.strip_suffix(").wav").or_else(|| file_name.strip_suffix(").WAV"))?;
     let (head, mark) = rest.rsplit_once(", ")?;
     let what = head.rsplit_once(" (")?.1;
+    // A later version's digits ([`later_name`]) after a trim's or a part's.
+    let what = match what.rsplit_once(' ') {
+        Some((was, version)) if is_key(version) && (was.ends_with(" dB") || was.ends_with(" s")) => was,
+        _ => what,
+    };
     let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let seconds = |s: &str| s.split_once('.').is_some_and(|(whole, ms)| number(whole) && ms.len() == 3 && number(ms));
     let made = if let Some(level) = what.strip_prefix("trimmed ").and_then(|w| w.strip_suffix(" dB")) {
@@ -122,6 +138,38 @@ pub fn mark_in(file_name: &str) -> Option<&str> {
         false
     };
     (made && is_key(mark)).then_some(mark)
+}
+
+/// What a copy's name keeps of its original's own name ([`original_in`]): a slice's is cut shorter than the others'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kept {
+    /// Up to [`NAME_KEPT`] characters.
+    Long,
+    /// Up to [`SLICE_NAME_KEPT`] characters.
+    Short,
+}
+
+impl Kept {
+    /// What a copy of the sound at `path` keeps of its name.
+    pub fn of(self, path: &str) -> String {
+        match self {
+            Kept::Long => stem_of(path),
+            Kept::Short => slice_stem_of(path),
+        }
+    }
+}
+
+/// The start of a copy's file name that is its original's own, and how much of one it keeps; `None` for any other
+/// name. For a copy whose mark leads nowhere, as its original has been moved since ([`crate::usage`]).
+pub fn original_in(file_name: &str) -> Option<(Kept, &str)> {
+    mark_in(file_name)?;
+    let (stem, what) = file_name.rsplit_once(" (")?;
+    if !what.starts_with("slice ") {
+        return Some((Kept::Long, stem));
+    }
+    // Its number is between the name and the bracket.
+    let (stem, number) = stem.rsplit_once(' ')?;
+    (number.len() >= 2 && number.bytes().all(|b| b.is_ascii_digit())).then_some((Kept::Short, stem))
 }
 
 #[cfg(test)]
@@ -212,6 +260,36 @@ mod tests {
         // A name cut at a space has no space left before what follows it.
         let spaced = format!("D:\\{} tail.wav", "y".repeat(59));
         assert!(slices_folder(&spaced, "cuts").starts_with(&format!("{} slices (", "y".repeat(59))));
+    }
+
+    #[test]
+    fn a_later_copys_name_is_another_and_still_leads_to_its_original() {
+        let path = "D:\\Samples\\Kick 01.wav";
+        for name in [copy_name(path, -60), part_name(path, 1.0, 2.5)] {
+            let later = later_name(&name, "4242 12 Dec");
+            assert_ne!(later, name);
+            assert_eq!(later, later_name(&name, "4242 12 Dec"), "the same version, the same copy");
+            assert_ne!(later, later_name(&name, "4243 12 Dec"));
+            assert_eq!(mark_in(&later), Some(mark(path).as_str()), "{later}");
+            assert_eq!(original_in(&later), Some((Kept::Long, "Kick 01")));
+        }
+        assert!(later_name(&copy_name(path, -60), "x").starts_with("Kick 01 (trimmed -60 dB "));
+        assert_eq!(mark_in("Kick (trimmed -60 dB 12345678 9, 1234abcd).wav"), None);
+        assert_eq!(mark_in("Kick (take 12345678, 1234abcd).wav"), None);
+    }
+
+    #[test]
+    fn a_copys_name_starts_with_its_originals() {
+        let path = "D:\\Samples\\Loop (dry) 128.wav";
+        for name in [copy_name(path, -60), part_name(path, 0.0, 1.0), edit_name(path, "[]")] {
+            assert_eq!(original_in(&name), Some((Kept::Long, "Loop (dry) 128")), "{name}");
+        }
+        assert_eq!(original_in(&slice_name(path, "cuts", 7)), Some((Kept::Short, "Loop (dry) 128")));
+        let long = format!("D:\\{}.wav", "x".repeat(300));
+        for (kept, name) in [(Kept::Long, copy_name(&long, -60)), (Kept::Short, slice_name(&long, "cuts", 1))] {
+            assert_eq!(original_in(&name), Some((kept, kept.of(&long).as_str())));
+        }
+        assert_eq!(original_in("Loop 128.wav"), None);
     }
 
     #[test]

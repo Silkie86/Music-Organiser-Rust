@@ -891,7 +891,7 @@ impl SoundList {
 
     /// The sound at `i`'s copies (the same audio) as a group, by its number, once the copies are known: None when it
     /// has none.
-    fn copy_group(&self, i: usize) -> Option<u32> {
+    pub fn copy_group(&self, i: usize) -> Option<u32> {
         self.copies.as_ref()?.group_of.get(&i).copied()
     }
 
@@ -902,6 +902,20 @@ impl SoundList {
         group
             .and_then(|g| g.iter().copied().filter(|&c| !left_out(c)).min_by(|&a, &b| self.keep_first(a, b)))
             .unwrap_or(i)
+    }
+
+    /// Whether Rediscover leaves the sound at `i` out as a copy (the same audio, once the copies are known): of one
+    /// your songs use more than `most_uses` times, wherever that one is, as it isn't a forgotten sound; or of one that
+    /// may be suggested itself, as one of each sound's copies is enough: the one Hide duplicates shows, of those not
+    /// `left_out` (ZJ-1, the review of 22 Dec 2026: a second copy of a kick used everywhere was "never used", and near
+    /// the top for being like it).
+    pub fn copy_not_rediscovered(&self, i: usize, most_uses: u32, left_out: &impl Fn(usize) -> bool) -> bool {
+        let Some(group) = self.copy_group(i).and_then(|g| self.copies.as_ref()?.groups.get(g as usize)) else {
+            return false;
+        };
+        let used = |c: usize| self.usage(c).map_or(0, |u| u.songs) > most_uses;
+        // One used that much isn't suggested, but teaches your taste.
+        !used(i) && (group.iter().any(|&c| used(c)) || self.kept_copy(i, left_out) != i)
     }
 
     /// Sounds like the one at `at` that are new on the way you came to it: Sounds like this, most alike first, as
@@ -3177,6 +3191,32 @@ mod tests {
         assert!(busy.hide_copies && !busy.any());
         busy.toggle(HIDE_COPIES);
         assert!(!busy.hide_copies);
+    }
+
+    /// ZJ-1 of 22 Dec 2026: a second copy of a sound your songs use is no forgotten sound, and one copy of a sound
+    /// none uses is enough.
+    #[test]
+    fn rediscover_leaves_out_copies() {
+        let mut sounds: Vec<Sound> = (1..=6).map(|i| sound(i, &format!(r"I:\S\{i} Kick.wav"), "Kick", None)).collect();
+        sounds[4].favourite = true;
+        let mut list = SoundList::new(sounds);
+        let left_out = |list: &SoundList, most_uses: u32, hidden: &[i64]| {
+            let hidden = |i: usize| hidden.contains(&list.sound(i).unwrap().id);
+            let out = |i: &usize| list.copy_not_rediscovered(*i, most_uses, &hidden);
+            (0..list.len()).filter(out).map(|i| list.sound(i).unwrap().id).collect::<Vec<_>>()
+        };
+        assert_eq!(left_out(&list, 0, &[]), Vec::<i64>::new(), "copies not known yet");
+        // 1 and 2 are one sound, used as 1; so are 3 and 4, and 5 and 6, which none uses; 5 is a favourite.
+        list.set_copies(&SameAudio { groups: vec![vec![1, 2], vec![3, 4], vec![5, 6]], ..SameAudio::default() });
+        list.set_used(HashMap::from([(1, Usage { songs: 1, ..Usage::default() })]));
+        let out = left_out(&list, 0, &[]);
+        assert!(out.contains(&2) && !out.contains(&1), "{out:?}");
+        assert_eq!(out.iter().filter(|id| [3, 4].contains(id)).count(), 1, "{out:?}");
+        assert!(out.contains(&6) && !out.contains(&5), "the favourite is the one kept: {out:?}");
+        // The used one hidden on the folder tree: its copy is still no forgotten sound.
+        assert!(left_out(&list, 0, &[1]).contains(&2));
+        // With sounds used once let in, the used one stands for both.
+        assert!(left_out(&list, 1, &[]).contains(&2));
     }
 
     /// The whole-app review of 19 Nov, SN-5: a list read again after a scan knew no copies and no closeness to your

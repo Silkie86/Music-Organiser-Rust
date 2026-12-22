@@ -395,6 +395,22 @@ fn a_move_just_as_the_sound_ends_still_ends_it() {
 }
 
 #[test]
+fn a_part_ends_where_its_told_also_on_another_output() {
+    let outputs = FakeOutputs::new(&["Speakers", "Headphones"]);
+    let (player, ended) = player(&outputs);
+    player.play_part(ramp(), "a", 1.0, 2.0);
+    settle(&player);
+    outputs.pull(500);
+    // The output goes: it plays on through the next one, still only as far as the part's end.
+    outputs.lose();
+    settle(&player);
+    let heard = outputs.pull(1000);
+    assert!(heard.iter().any(|s| *s > 0.18), "it plays on: {:?}", &heard[480..520]);
+    assert!(heard.iter().all(|s| *s < 0.2) && heard[501..].iter().all(|s| *s == 0.0), "{:?}", &heard[480..520]);
+    assert_eq!(ended.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("a"));
+}
+
+#[test]
 fn an_end_is_noticed_with_no_order_to_wake_the_player() {
     // The output's thread hands the end back without waking the player's thread (MP-3): it looks by itself.
     let outputs = FakeOutputs::new(&["Speakers"]);

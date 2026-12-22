@@ -39,8 +39,10 @@ pub const FILE_NAME: &str = "sound-copies.db";
 const APP_ID: i32 = 0x4D4F_5343;
 
 /// The file's layout, and how a print is made: a change to either starts the file afresh (its prints are only a
-/// cache: they're made again as needed).
-const LAYOUT: i32 = 1;
+/// cache: they're made again as needed). 2: an MP3 joined end to end is read whole ([`mo_audio::READS`] 4), so two
+/// with the same first part aren't taken for the same sound by the print of that part (ZH-2, the review of 22 Dec
+/// 2026); and an Ogg's or a damaged file's sound as reader 5 gives it.
+const LAYOUT: i32 = 2;
 
 /// How many seconds of a WAV or AIFF are decoded at a time: a long file is gone through a part at a time, so it never
 /// has to be held whole (about 11 MB a part for 48 kHz stereo).
