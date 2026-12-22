@@ -50,7 +50,8 @@ static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Why the card the window is drawn with was lost, once that has happened: its driver was reset or replaced, or the
 /// card ran out of memory in the middle of its work, or went on refusing every frame ([`after_frame`]). Slint doesn't
 /// go on after that (it neither looks for the card again nor draws another way): its window loop ends with an error at
-/// the next frame, and the app opens again by itself ([`crate::startup::after_error`]).
+/// the next frame, or crashes in the middle of one (its drawing library asks the card for memory and takes for granted
+/// that it's given), and either way the app opens again by itself (`main`, [`crate::startup::after_error`]).
 pub fn lost() -> Option<&'static str> {
     LOST.get().map(String::as_str)
 }
