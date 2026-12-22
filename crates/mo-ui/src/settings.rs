@@ -177,8 +177,8 @@ fn show_scan_states(force: bool) {
 
 /// Reads the settings before the window opens: this app's file in `folder` and the C# app's choices from `library`,
 /// opened read-only. What went wrong goes to the log; the app opens whatever happens. Also whether changes may be
-/// saved this run (not when the file is there but couldn't be read).
-pub fn load(folder: &Path, library: &Path) -> (AppSettings, bool) {
+/// saved this run (not when the file is there but couldn't be read), and what a card should say about it.
+pub fn load(folder: &Path, library: &Path) -> app_settings::Loaded {
     let lib = match Library::open_read_only(library) {
         Ok(lib) => Some(lib),
         // No library yet (a new computer): only this app's own settings.
@@ -199,7 +199,7 @@ pub fn load(folder: &Path, library: &Path) -> (AppSettings, bool) {
     let s = &loaded.settings;
     log::info("Settings", &page::programs_line(|k| s.get(k).map(str::to_owned), |k| s.changed_here(k), Os::THIS));
     EARLY.with(|e| *e.borrow_mut() = Some(loaded.settings.clone()));
-    (loaded.settings, loaded.writable)
+    loaded
 }
 
 /// The look the settings choose.
@@ -2276,7 +2276,13 @@ fn show(app: &AppWindow) {
             _ => "",
         };
         let how = if how.is_empty() { String::new() } else { format!("\n\n{how}") };
-        data.set_summary(format!("{}.{how}\n\nYour changes are saved as you make them.", tab.summary()).into());
+        // Not so when the settings file couldn't be read at the start (the screenshots keep nothing either way).
+        let kept = if p.live && !p.writable {
+            format!("{}. {}", app_settings::UNREAD_TITLE, app_settings::NOT_KEPT_THIS_RUN)
+        } else {
+            "Your changes are saved as you make them.".to_owned()
+        };
+        data.set_summary(format!("{}.{how}\n\n{kept}", tab.summary()).into());
 
         let cards: Vec<ThemeCardInfo> = page::theme_cards(s.get(THEME_KEY))
             .into_iter()

@@ -3138,7 +3138,7 @@ mod tests {
         .expect("made");
         c.execute("INSERT INTO settings (key, value) VALUES ('daw_exe:FL Studio', ?1)", [fl]).expect("kept");
         drop(c);
-        let (settings, _) = crate::settings::load(&dir.join("no-settings-folder"), &library);
+        let settings = crate::settings::load(&dir.join("no-settings-folder"), &library).settings;
         let program = |daw: &str| crate::settings::value(&shell::daw_exe_key(daw));
         assert_eq!(settings.get("daw_exe:FL Studio"), Some(fl));
         assert_eq!(program(mo_formats::fl::DAW).as_deref(), Some(fl));

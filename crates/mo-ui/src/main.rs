@@ -145,7 +145,11 @@ fn main() -> Result<(), slint::PlatformError> {
         // read out of library.db itself; songs.db needs no copy).
         mo_library::list_copy::keep(&library, &data.join(mo_library::list_copy::FILE_NAME));
     }
-    let (settings, writable) = mo_ui::settings::load(&data, &library);
+    let mo_app::app_settings::Loaded { settings, writable, notice, .. } = mo_ui::settings::load(&data, &library);
+    // The app would look like a new one, and might keep nothing you set again, without a word otherwise.
+    if let Some(notice) = notice {
+        feed.notice(mo_app::app_settings::UNREAD_TITLE, &notice);
+    }
     let shortcuts = Shortcuts::from_setting(settings.get(mo_app::shortcuts::SETTING_KEY));
     // Settings' pace: how many low-priority threads background work gets, from now until the app closes.
     let pace = Pace::from_setting(settings.get(mo_app::app_settings::PACE_KEY));

@@ -6829,10 +6829,10 @@ mod tests {
         // Here only the C# app's choices, from the song library: the folder for the app's own settings file isn't there.
         let kept = [(VIEW_KEY, "List"), (AUTOPLAY_KEY, "1"), (COUNT_KEY, "50")];
         let library = song_library("kept-choices.db", &kept);
-        let (settings, writable) = crate::settings::load(&library.with_file_name("no-settings-folder"), &library);
-        assert!(writable);
+        let loaded = crate::settings::load(&library.with_file_name("no-settings-folder"), &library);
+        assert!(loaded.writable);
         for (key, value) in kept {
-            assert_eq!(settings.get(key), Some(value), "{key}");
+            assert_eq!(loaded.settings.get(key), Some(value), "{key}");
             assert_eq!(crate::settings::value(key).as_deref(), Some(value), "{key}");
         }
     }

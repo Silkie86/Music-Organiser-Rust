@@ -112,6 +112,13 @@ pub struct AppSettings {
     csharp: HashMap<String, String>,
 }
 
+/// The title of the card at the start when the app's own settings couldn't be read ([`Loaded::notice`]).
+pub const UNREAD_TITLE: &str = "Your settings couldn't be read";
+
+/// What that card says when the file is still in its place, and Settings' "i" for as long.
+pub const NOT_KEPT_THIS_RUN: &str = "The app opened with its usual ones, and changes aren't kept until it starts \
+    again. Close it and open it again to get yours back.";
+
 /// What loading found that the log should hear about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Loaded {
@@ -121,6 +128,25 @@ pub struct Loaded {
     /// Whether changes may be saved. Not when the file is there but couldn't be read and is still in its place
     /// (locked by another program, say): saving would write over your settings with only this run's changes.
     pub writable: bool,
+    /// What a card at the start says when this app's own settings couldn't be read, or `None`: the app opens looking
+    /// like a new one then, and what you set again may not be kept.
+    pub notice: Option<String>,
+}
+
+/// How often a settings file that's there but can't be opened is tried again, and how long apart: a backup or virus
+/// program that has it open is mostly done in a moment.
+const OPEN_AGAIN: usize = 2;
+const OPEN_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The text of the file at `path` as bytes, tried again ([`OPEN_AGAIN`]) when something has it open.
+fn read_patiently(path: &Path) -> io::Result<Vec<u8>> {
+    for _ in 0..OPEN_AGAIN {
+        match fs::read(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(OPEN_AGAIN_AFTER),
+            done => return done,
+        }
+    }
+    fs::read(path)
 }
 
 impl AppSettings {
@@ -152,7 +178,7 @@ impl AppSettings {
         }
         let path = folder.join(FILE);
         // Bytes, so a file with a broken character counts as unreadable (and is put aside) rather than as missing.
-        let text = match fs::read(&path) {
+        let text = match read_patiently(&path) {
             Ok(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|e| e.to_string()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -168,15 +194,26 @@ impl AppSettings {
                      starts again",
                     path.display()
                 ));
-                return Loaded { settings: AppSettings { own: BTreeMap::new(), csharp }, problems, writable: false };
+                return Loaded {
+                    settings: AppSettings { own: BTreeMap::new(), csharp },
+                    problems,
+                    writable: false,
+                    notice: Some(NOT_KEPT_THIS_RUN.to_owned()),
+                };
             }
         };
         match parsed {
-            Ok(settings) => Loaded { settings, problems, writable: true },
+            Ok(settings) => Loaded { settings, problems, writable: true, notice: None },
             Err(why) => {
                 let aside = free_name(&path);
                 let kept = fs::rename(&path, &aside);
                 let writable = kept.is_ok();
+                let notice = if writable {
+                    let name = aside.file_name().unwrap_or_default().to_string_lossy();
+                    format!("The app opened with its usual ones. The old file is kept in the data folder, as {name}.")
+                } else {
+                    NOT_KEPT_THIS_RUN.to_owned()
+                };
                 problems.push(match kept {
                     Ok(()) => format!(
                         "{FILE} couldn't be read ({why}), so it was kept as {} and the app opened in the C# app's settings",
@@ -187,7 +224,12 @@ impl AppSettings {
                          changes until it starts again"
                     ),
                 });
-                Loaded { settings: AppSettings { own: BTreeMap::new(), csharp }, problems, writable }
+                Loaded {
+                    settings: AppSettings { own: BTreeMap::new(), csharp },
+                    problems,
+                    writable,
+                    notice: Some(notice),
+                }
             }
         }
     }
@@ -400,9 +442,21 @@ mod tests {
         let loaded = AppSettings::load(&dir, None);
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         assert!(loaded.writable);
+        assert_eq!(loaded.notice, None);
         assert_eq!(loaded.settings.get("start_page"), Some("Sounds"));
         assert_eq!(loaded.settings.get("sound_output"), Some(""));
         assert_eq!(start_place(&loaded.settings), places::Place::Sounds);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_opened_is_left_alone_and_a_card_says_changes_arent_kept() {
+        let dir = scratch("held");
+        // A folder in its place can't be read as a file, as one another program holds can't.
+        fs::create_dir(dir.join(FILE)).unwrap();
+        let loaded = AppSettings::load(&dir, None);
+        assert!(!loaded.writable && dir.join(FILE).is_dir());
+        assert_eq!(loaded.notice.as_deref(), Some(NOT_KEPT_THIS_RUN));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -416,6 +470,10 @@ mod tests {
         assert!(!dir.join(FILE).exists());
         assert_eq!(fs::read_to_string(dir.join(format!("{FILE}.unreadable"))).unwrap(), "{broken");
         assert!(loaded.writable, "put aside, so saving can't lose it");
+        assert!(
+            loaded.notice.is_some_and(|n| n.contains("as rust-settings.json.unreadable.")),
+            "a card names the file"
+        );
         // A second bad file is kept beside the first, never over it.
         fs::write(dir.join(FILE), [0xFF, 0xFE]).unwrap();
         let again = AppSettings::load(&dir, None);
