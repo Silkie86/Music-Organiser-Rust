@@ -79,9 +79,10 @@ pub fn midi_read_pool() -> Option<&'static rayon::ThreadPool> {
     READ.as_ref()
 }
 
-/// Runs Open in Bitwig's convert of an FL Studio song on a small pool of its own, built as the bulk pool is: it reads
-/// every sample the song uses to its end, and a sample that isn't where FL Studio saved it is looked for in the
-/// project's folders, the DAWs' folders and the Sounds library (rule 13), each read once while the others wait for it.
+/// Runs Open in Bitwig's convert of an FL Studio song, and Open a copy in another DAW, on a small pool of its own,
+/// built as the bulk pool is: a convert reads every sample the song uses to its end, and both look for a sample that
+/// isn't where the song saved it in the project's folders, the DAWs' folders and the Sounds library (rule 13), each
+/// read once while the others wait for it.
 /// On [`on_pool`] every thread could end up waiting there, and every page's quick asks with them; on [`on_bulk_pool`]
 /// it would wait behind a scan, and the Songs page's waveforms behind it (the 26 Nov review's CX-2). Waits for it, so
 /// never on the window's thread.

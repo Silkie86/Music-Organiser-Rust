@@ -19,6 +19,11 @@ offset in the files stays the same (the readers were checked to read every save 
 | audio interface names | `Test Audio`, `Test Input` |
 | FL's user name field | `motst` |
 
+`studio-one/MO Recipe 01 empty.song` is also the song every Studio One copy is built on, so it goes out inside the app
+and into every copy. On 22 December 2026 the studio set-up in it was taken out too: its external devices
+(`Devices/musiciomanager.xml` and `Presets/External Devices/`), its control surfaces (`Devices/surfacemanager.xml`),
+and the three inputs named after gear (now `Input L`, `Input 3+4` and `Input 5+6`). Nothing else in it changed.
+
 ## The steps
 
 FL Studio (`fl/`): 01 empty at 140; 02 FL Keys with C D E G at 128; 03 volume automation full to half over bar 1;

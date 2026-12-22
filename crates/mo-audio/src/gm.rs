@@ -225,7 +225,7 @@ impl SongSound {
         for (part, &channel) in parts.iter().zip(&channels) {
             for n in part.notes {
                 let on = at(part, n.start);
-                let off = at(part, n.start.saturating_add(n.length.max(1))).max(on + 1);
+                let off = at(part, n.start.saturating_add(n.length.max(1))).max(on.saturating_add(1));
                 notes.push((on, off, channel, n.key.min(127), n.velocity.clamp(1, 127)));
             }
         }
@@ -243,7 +243,7 @@ impl SongSound {
     /// it says stop. None past the end. The app's player asks through [`crate::play::Maker`], which only a build with
     /// that player has (the `play` feature); a build without it (the plugin's) has this.
     pub fn make_from(&self, from: usize, put: &mut dyn FnMut(Vec<Vec<f32>>) -> bool) -> Result<(), String> {
-        let total = self.end + TAIL_FRAMES;
+        let total = self.end.saturating_add(TAIL_FRAMES);
         if from >= total {
             return Ok(());
         }

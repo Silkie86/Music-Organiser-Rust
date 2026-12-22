@@ -245,3 +245,26 @@ fn audio_fitted_to_its_beats_plays_at_the_speed_that_fits_and_a_percent_in_its_p
     assert!((part.seconds_per_beat.unwrap() - 1.2).abs() < 1e-9, "{:?}", part.seconds_per_beat);
     assert!(!file_of(&written.bytes, "Devices/hardwarestoragemanager.xml").contains("48v"));
 }
+
+/// The 19 Dec review, WR-2: the empty song every copy is built on listed Solomon's synths and control surfaces, and named
+/// its inputs after them.
+#[test]
+fn a_copy_lists_no_ones_gear() {
+    let bytes = write::write(&made_up_song(), "Plain", &unknown).bytes;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
+    let names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("Presets/")), "{names:?}");
+    for name in names.iter().filter(|n| n.ends_with(".xml")) {
+        let text = file_of(&bytes, name);
+        for gear in ["MKII", "MK2", "Octatrack", "Digitakt", "DDJ", "deviceName=\"Fire\"", "Keystep", "title=\"Mic\""] {
+            assert!(!text.contains(gear), "{name} names {gear}");
+        }
+    }
+    assert!(!file_of(&bytes, "Devices/surfacemanager.xml").contains("instanceID"));
+    assert!(!file_of(&bytes, "Devices/musiciomanager.xml").contains("instanceID"));
+    // Its inputs are still there, under Studio One's own names.
+    let mixer = file_of(&bytes, "Devices/audiomixer.xml");
+    for input in ["Input L+R", "Input L", "Input R", "Input 3+4", "Input 5+6"] {
+        assert!(mixer.contains(&format!("label=\"{input}\"")), "{input}");
+    }
+}

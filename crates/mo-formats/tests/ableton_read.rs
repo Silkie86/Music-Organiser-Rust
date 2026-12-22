@@ -7,6 +7,7 @@ mod common;
 
 use common::ableton::*;
 use common::test_dir;
+use mo_formats::ableton::arrangement::{AUTOMATION_NOT_READ, NOTES_PAST_THE_LOOP};
 use mo_formats::ableton::{self, LiveSet};
 use mo_formats::arrangement::{LaneKind, Stretch, TimeSignature};
 use mo_formats::{PluginKind, velocity};
@@ -191,4 +192,156 @@ fn an_unwarped_clip_plays_its_seconds_at_any_tempo() {
     let part = &set.arrangements()[0].lanes[0].clips[0].audio[0];
     assert_eq!((part.start, part.length, part.from, part.seconds_per_beat), (0.0, 5.0, 0.0, Some(2.0)));
     assert_eq!(part.stretch, Some(Stretch::Raw));
+}
+
+/// The whole-app review of 22 Dec, ZF-0: Live keeps a group's on switch on the group alone, so a group that was off had
+/// its tracks shown, played and copied as playing.
+#[test]
+fn a_track_in_a_group_thats_off_is_muted_and_so_is_one_in_a_group_inside_it() {
+    let track = |tag: &str, id: u32, group: i32, on: bool| {
+        format!(
+            r#"<{tag} Id="{id}"><Name><EffectiveName Value="{id}" /></Name><TrackGroupId Value="{group}" />
+            <DeviceChain><Mixer><Speaker><Manual Value="{on}" /></Speaker></Mixer></DeviceChain></{tag}>"#
+        )
+    };
+    let tracks = [
+        track("GroupTrack", 1, -1, false),
+        track("MidiTrack", 2, 1, true),
+        track("GroupTrack", 3, 1, true),
+        track("AudioTrack", 4, 3, true),
+        track("GroupTrack", 5, -1, true),
+        track("MidiTrack", 6, 5, true),
+        track("MidiTrack", 7, 5, false),
+        track("MidiTrack", 8, -1, true),
+    ];
+    let xml = format!("<Ableton><LiveSet><Tracks>{}</Tracks></LiveSet></Ableton>", tracks.concat());
+    let lanes: Vec<(String, u32, bool)> = LiveSet::open(xml.as_bytes())
+        .unwrap()
+        .arrangements()
+        .remove(0)
+        .lanes
+        .into_iter()
+        .map(|l| (l.name, l.depth, l.muted))
+        .collect();
+    let lane = |name: &str, depth: u32, muted: bool| (name.to_owned(), depth, muted);
+    assert_eq!(
+        lanes,
+        [
+            lane("1", 0, true),
+            lane("2", 1, true),
+            lane("3", 1, true),
+            lane("4", 2, true),
+            lane("5", 0, false),
+            lane("6", 1, false),
+            lane("7", 1, true),
+            lane("8", 0, false),
+        ]
+    );
+}
+
+/// ZF-2: a clip whose start marker is before its file begins with silence, not with a place before the file's start.
+#[test]
+fn a_clip_that_starts_before_its_file_plays_it_from_where_the_file_starts() {
+    // Half a second a beat, the file's first second on beat 1 of the clip's own beats, played from beat -1.
+    let clip = |to: f64| {
+        format!(
+            r#"<AudioClip Id="0" Time="8"><CurrentStart Value="8" /><CurrentEnd Value="{}" />
+            <Loop><LoopStart Value="-1" /><LoopEnd Value="{to}" /><LoopOn Value="false" /></Loop>
+            <SampleRef><FileRef><Path Value="C:/Samples/Pad.wav" /></FileRef></SampleRef><IsWarped Value="true" />
+            <WarpMarkers><WarpMarker SecTime="0" BeatTime="1" /><WarpMarker SecTime="2" BeatTime="5" /></WarpMarkers>
+            </AudioClip>"#,
+            9.0 + to
+        )
+    };
+    let read = |to: f64| {
+        let set = LiveSet::open(small_set(&clip(to), 120.0, true).as_bytes()).unwrap();
+        set.arrangements().remove(0).lanes.remove(0).clips.remove(0)
+    };
+    let shown = read(3.0);
+    assert_eq!((shown.start, shown.length, shown.audio.len()), (8.0, 4.0, 1));
+    let part = &shown.audio[0];
+    assert_eq!((part.start, part.length, part.from, part.seconds_per_beat), (2.0, 2.0, 0.0, Some(0.5)));
+    // One that ends before its file starts plays nothing.
+    assert!(read(0.5).audio.is_empty());
+}
+
+/// ZF-3: an unwarped clip's times are seconds of its file; its scene took them for beats.
+#[test]
+fn an_unwarped_clip_in_a_scene_makes_it_as_long_as_it_plays() {
+    // 120 BPM: thirty seconds are sixty beats.
+    let clip = r#"<AudioClip Id="0" Time="0"><CurrentStart Value="0" /><CurrentEnd Value="30" />
+        <Loop><LoopStart Value="0" /><LoopEnd Value="30" /><LoopOn Value="false" /></Loop>
+        <SampleRef><FileRef><Path Value="C:/Samples/Take.wav" /></FileRef></SampleRef><IsWarped Value="false" />
+        </AudioClip>"#;
+    let views = LiveSet::open(small_set(clip, 120.0, false).as_bytes()).unwrap().arrangements();
+    assert_eq!(views[0].view, "Ableton session");
+    let shown = &views[0].lanes[0].clips[0];
+    assert_eq!((shown.length, shown.audio[0].length), (60.0, 60.0));
+}
+
+/// The 19 Dec review, WR-3: a copy of a set with automation said nothing of it.
+#[test]
+fn a_set_with_automation_says_it_isnt_read() {
+    let envelope = |points: &str| {
+        format!(
+            "<AutomationEnvelopes><Envelopes><AutomationEnvelope Id=\"0\"><Automation><Events>{points}</Events>\
+             </Automation></AutomationEnvelope></Envelopes></AutomationEnvelopes>"
+        )
+    };
+    let start = r#"<FloatEvent Id="0" Time="-63072000" Value="128" />"#;
+    let ramp = format!(r#"{start}<FloatEvent Id="1" Time="16" Value="140" />"#);
+    let notes = |before: &str, points: &str| {
+        let xml = set_xml().replacen(before, &format!("{before}{}", envelope(points)), 1);
+        LiveSet::open(xml.as_bytes()).unwrap().arrangements().remove(0).notes
+    };
+    // Every set keeps where its tempo starts as an envelope of one point: nothing moves.
+    assert_eq!(notes("<MainTrack>", start), Vec::<String>::new());
+    assert_eq!(notes("<MainTrack>", &ramp), [AUTOMATION_NOT_READ]);
+    assert_eq!(notes(r#"<MidiTrack Id="11">"#, &ramp), [AUTOMATION_NOT_READ]);
+}
+
+/// AB-4: a sample collected into the project also names the pack or desktop it came from, which isn't what plays.
+#[test]
+fn where_a_sample_first_came_from_isnt_one_of_the_sets_samples() {
+    let clip = r#"<AudioClip Id="0" Time="0"><CurrentStart Value="0" /><CurrentEnd Value="4" />
+        <Loop><LoopStart Value="0" /><LoopEnd Value="4" /><LoopOn Value="false" /></Loop>
+        <SampleRef><FileRef><Path Value="C:/Song Project/Samples/Imported/Kick.wav" /></FileRef>
+          <SourceContext><SourceContext Id="0"><OriginalFileRef><FileRef Id="0">
+            <Path Value="D:/Packs/Kick.wav" /></FileRef></OriginalFileRef></SourceContext></SourceContext>
+        </SampleRef></AudioClip>"#;
+    let info = LiveSet::open(small_set(clip, 120.0, true).as_bytes()).unwrap().info();
+    assert_eq!(info.samples, [r"C:\Song Project\Samples\Imported\Kick.wav"]);
+}
+
+/// ZF-4: what Live does with a note that runs past its loop's end isn't known, so it's left as it's saved and said.
+#[test]
+fn a_note_past_the_end_of_its_loop_is_said() {
+    let clip = |length: f64| {
+        format!(
+            r#"<MidiClip Id="0" Time="0"><CurrentStart Value="0" /><CurrentEnd Value="8" />
+            <Loop><LoopStart Value="0" /><LoopEnd Value="4" /><LoopOn Value="true" /></Loop>
+            <Notes><KeyTracks><KeyTrack Id="0"><Notes><MidiNoteEvent Time="3" Duration="{length}" Velocity="90" />
+            </Notes><MidiKey Value="48" /></KeyTrack></KeyTracks></Notes></MidiClip>"#
+        )
+    };
+    let read = |length: f64| {
+        let view = LiveSet::open(small_set(&clip(length), 120.0, true).as_bytes()).unwrap().arrangements().remove(0);
+        let notes: Vec<(f64, f64)> = view.lanes[0].clips[0].notes.iter().map(|n| (n.start, n.length)).collect();
+        (notes, view.notes)
+    };
+    assert_eq!(read(1.0), (vec![(3.0, 1.0), (7.0, 1.0)], Vec::new()));
+    assert_eq!(read(2.0), (vec![(3.0, 2.0), (7.0, 1.0)], vec![NOTES_PAST_THE_LOOP.to_owned()]));
+}
+
+/// The 19 Dec review, YT-2: a damaged set's places in the song were taken as they came, and sums made with them later
+/// ran past what a number holds.
+#[test]
+fn a_clip_or_locator_no_song_reaches_is_left_out() {
+    for (time, there) in [("16", true), ("1e17", false), ("-1e300", false)] {
+        let xml = set_xml()
+            .replace(r#"<MidiClip Id="1" Time="16">"#, &format!(r#"<MidiClip Id="1" Time="{time}">"#))
+            .replace(r#"<Time Value="32" />"#, &format!(r#"<Time Value="{time}" />"#));
+        let view = LiveSet::open(xml.as_bytes()).unwrap().arrangements().remove(0);
+        assert_eq!((view.lanes[1].clips.len(), view.markers.len()), if there { (1, 2) } else { (0, 1) }, "{time}");
+    }
 }

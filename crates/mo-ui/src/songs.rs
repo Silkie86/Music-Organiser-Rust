@@ -2685,7 +2685,8 @@ fn open_as_copy(page: &Page, save: &mo_library::Save, daw: daw_copy::Daw) {
             .and_then(|setting| bitwig::export_folder(setting.as_deref(), bitwig::documents().as_deref()));
         let locator = sound_library::locator(Some(&sound_library::database_beside(&db)));
         let made = root.and_then(|root| {
-            background::on_pool(move || {
+            // The convert pool, as Open in Bitwig: a long song's copy doesn't hold up the pages' quick jobs.
+            background::on_convert_pool(move || {
                 let find = |sample: &str| locator.locate_to_use(sample, &path);
                 // A damaged song can make a reader give up: that's one warning, and the card says so.
                 mo_catch::catch(std::panic::AssertUnwindSafe(|| {
@@ -2700,7 +2701,10 @@ fn open_as_copy(page: &Page, save: &mo_library::Save, daw: daw_copy::Daw) {
                 let exe = chosen.as_deref().filter(|e| shell::usable_exe(e));
                 let file = copy.file.to_string_lossy().into_owned();
                 match shell::run(&shell::open(&file, exe, shell::Os::THIS)) {
-                    Ok(()) => job.done(&copy.message),
+                    Ok(()) => match shell::sent_with(chosen.as_deref(), exe.is_some(), shell::Os::THIS) {
+                        Some(with) => job.done(&format!("{} {with}", copy.message)),
+                        None => job.done(&copy.message),
+                    },
                     Err(e) => {
                         log::warning("Copy for DAW", &format!("{file}: {e}"));
                         job.failed(&format!("{} It couldn't be opened in {}: {e}", copy.message, daw.name()));
