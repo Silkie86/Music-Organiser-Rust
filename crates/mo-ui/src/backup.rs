@@ -5,33 +5,51 @@
 //! backup keeps that are gone from your folders (not while a backup runs: it's writing what's looked at). A run works
 //! out what goes for itself and hands that to the page, so it's never done twice at once. The drive's older versions
 //! are read again when the drive changes and after a run that kept some, or a removal.
+//!
+//! What the page shows is put on it in `show` (from plain data, so `mo-screens` can too); the card of a picked song, its
+//! saves on the backup and getting one back are in `song_card`; the made-up pictures' data in `samples`. One job at a
+//! time writes to the backup, or reads it in earnest: a run, a removal of older versions, or a song being got back.
+
+mod samples;
+mod show;
+mod song_card;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
-    self, BackedUp, DriveRoom, Facts, News, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList,
-    SongOrder, SongView, State, level_at, library_folders, page_lines, song_list, turn_to_work_out,
+    self, BackedUp, DriveRoom, Facts, FilesCard, LeftOutWords, News, PlanState, Prepared, Problem, Progress, Ran,
+    Settings, SongOrder, SongView, State, bytes_of, level_at, library_folders, song_list, turn_to_work_out,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
 use mo_app::log;
+use mo_app::places::Place;
 use mo_app::song_room::{self, BACKUP_PRINTS};
 use mo_backup::folders::Mode;
 use mo_backup::gone::Holdings;
-use mo_backup::older::{self, Kept, Run};
+use mo_backup::older::{self, Kept};
+use mo_backup::plan::LeftOut;
 use mo_library::Library;
 use mo_space::folder_move::SystemDrives;
 use mo_space::prints::Prints;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Weak};
 
-use crate::{AppWindow, BackupData, BackupFolderLine, BackupSongLine, GoneLine, LeftOutLine, MenuItem};
+pub use samples::{
+    Sample, sample, sample_files, sample_gone, sample_no_older, sample_older, sample_song, sample_songs,
+};
+pub use show::{
+    OlderCard, show_choices, show_files, show_gone, show_keys, show_older, show_overview, show_removing, show_songs,
+};
+pub use song_card::{SongPanel, show_song_card};
+
+use crate::{AppWindow, BackupData};
 
 /// What the page knows, on the window's thread.
 #[derive(Default)]
@@ -71,27 +89,70 @@ struct Section {
     shown: bool,
     /// The older versions on the drive as last read, and the drive they were read from; or why they couldn't be.
     kept: Option<(PathBuf, Result<Arc<Kept>, String>)>,
-    /// Counts the reads of the older versions, so one for a drive picked before is dropped.
+    /// Counts the reads of the older versions, so one for a drive picked before is dropped; and the one `kept` is of.
     older_asked: u64,
+    older_read: u64,
     /// Stops the read of the older versions when a newer one is asked for.
     older_stop: Arc<AtomicBool>,
     /// The question asked before older versions go: the drive, and exactly what goes on a yes.
     older_ask: Option<(PathBuf, backup_older::Ask)>,
     /// What the last removal did.
     older_done: String,
-    /// The removal of older versions running now: what stops it.
+    /// The removal of older versions running now: what stops it, and how far it is.
     removing: Option<Arc<AtomicBool>>,
+    removed: (String, f32),
     /// The files the backup keeps that are gone from your folders, and the drive they were looked for on.
     gone: Option<(PathBuf, Warning)>,
     /// Where Show on the backup reports a file it couldn't show.
     feed: Feed,
-    /// What the song list shows (its search, the Unticked chip, its order), and the song each line's tick is about, in
-    /// its order: none for one that always goes ([`SongList::ticks`]).
+    /// What goes, by song: whether that's what's on show (not by folder), what the list shows (its search, its chips,
+    /// its order), the song on each of its lines, and the one each line's tick is about: none for one that always goes
+    /// ([`backup::SongList::ticks`]).
+    by_song: bool,
     song_view: SongView,
+    song_rows: Vec<u64>,
     song_ids: Vec<Option<u64>>,
+    /// The picked song, and what its card shows.
+    picked: Option<u64>,
+    card: song_card::Card,
+    /// What each line of what goes by folder is, and whether it's ticked.
+    rows: Vec<(RowOf, bool)>,
+    /// The reasons on the Left out card, by line.
+    left_out: Vec<LeftOutWords>,
+    /// The list of files open on the right, and what it lists; `files_asked` counts the asks, so one made for older
+    /// choices is dropped.
+    files: Option<(Listed, FilesCard)>,
+    files_asked: u64,
+    /// The drive the last run went to, and what it couldn't take: the first of them, and how many there were.
+    problems: Option<(PathBuf, (Vec<Problem>, usize))>,
+    /// What the page shows, which a run's progress only changes a part of.
+    overview: Option<backup::Overview>,
+    /// The drive wasn't there: it's looked for again soon ([`watch_drive`]).
+    watching: bool,
+    /// When a run's progress was last put on the page.
+    drawn: Option<Instant>,
     /// A choice changed while a backup ran: it was stopped, and starts again with the change once it has stopped (the
     /// whole-app review of 19 Dec, BK-3: a folder turned off during a run went on being copied).
     again: bool,
+}
+
+/// What a line of what goes, by folder, is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowOf {
+    /// A folder on the list, by its place.
+    Folder(usize),
+    /// The heading over the folders outside it.
+    Heading,
+    /// One of those.
+    Outside(PathBuf),
+}
+
+/// What the list of files on the right lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listed {
+    LeftOut(LeftOut),
+    New,
+    Trouble,
 }
 
 /// A job for the planner.
@@ -128,6 +189,29 @@ static FILES: Mutex<[Option<(PathBuf, String)>; 2]> = Mutex::new([None, None]);
 /// Held while files are written, so a newer text never lands before an older one.
 static WRITING: Mutex<()> = Mutex::new(());
 
+/// What the backup holds as last read, so each look only reads again what changed on the drive (tens of MB for a big
+/// backup). Shared by the planner and the picked song's card, one at a time ([`holdings`]).
+static HOLDINGS: LazyLock<Mutex<Holdings>> = LazyLock::new(Mutex::default);
+
+/// [`HOLDINGS`], once nobody else reads the drive for it. `None` when `stop` is set meanwhile. Never on the window's
+/// thread: a first look at a big backup takes a while.
+fn holdings(stop: &AtomicBool) -> Option<MutexGuard<'static, Holdings>> {
+    loop {
+        match HOLDINGS.try_lock() {
+            Ok(held) => return Some(held),
+            // A look that broke part way: read afresh.
+            Err(TryLockError::Poisoned(broken)) => {
+                let mut held = broken.into_inner();
+                *held = Holdings::default();
+                HOLDINGS.clear_poison();
+                return Some(held);
+            }
+            Err(TryLockError::WouldBlock) if stop.load(Ordering::Relaxed) => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
+}
+
 const SETTINGS_SLOT: usize = 0;
 const SONGS_SLOT: usize = 1;
 
@@ -153,8 +237,6 @@ fn write_waiting() {
     }
 }
 
-/// A run's end, handed from its thread: what it did and the drive it went to. The window's thread takes it; as the
-/// app closes, [`finish_up`] does.
 /// The fingerprints of the songs' saves the last plans read, so a plan doesn't read an unchanged save again to find
 /// its copies (the whole-app review of 6 Nov, E1-5): kept here between plans and in their store between starts, taken
 /// from it by the first plan. Shared by the planner and a run, which works out what goes afresh as it starts.
@@ -168,6 +250,8 @@ fn prints() -> Arc<Prints> {
     }))
 }
 
+/// A run's end, handed from its thread: what it did and the drive it went to. The window's thread takes it; as the
+/// app closes, [`finish_up`] does.
 static FINISHED: Mutex<Option<(Ran, Option<PathBuf>)>> = Mutex::new(None);
 static FINISHED_READY: Condvar = Condvar::new();
 
@@ -198,6 +282,7 @@ pub fn finish_up() {
             None => log::warning("Backup", "The backup didn't stop in time: its record may be a run behind"),
         }
     }
+    song_card::finish_up();
     write_waiting();
 }
 
@@ -216,10 +301,10 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         s.library = library;
         s.feed = feed;
         s.drive_busy = drive_busy.clone();
+        // The song you worked on last first: the one you'd look for.
+        s.song_view.order = SongOrder::Saved;
     });
     let weak = app.as_weak();
-    // What the backup holds as last read, so each look only reads again what changed on the drive.
-    let mut holdings = Holdings::default();
     // The fingerprints of the songs' saves (`PRINTS`): after a plan that broke they're forgotten, in case what was
     // kept is why.
     let planner = Newest::start("Backup plan", move |Job { asked, settings, library, stop, plan }: Job| {
@@ -231,6 +316,25 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         let store = mo_app::paths::data_dir().join(BACKUP_PRINTS);
         let mut broke = false;
         let only_look = plan.is_some();
+        // Whether the drive is there is said at once: walking your folders can take a minute.
+        if !only_look {
+            let (weak, on, room) = (weak.clone(), drive.clone(), room.clone());
+            let _ = slint::invoke_from_event_loop(move || {
+                let current = SECTION.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let current = s.asked == asked;
+                    if current {
+                        s.room = room;
+                        s.there = Some((on, there));
+                    }
+                    current
+                });
+                if current {
+                    show(&weak);
+                    song_card::ask_if_unknown(&weak);
+                }
+            });
+        }
         // Nothing to walk yet: only the drive's room is wanted.
         let result = plan.map(Ok).or_else(|| {
             settings.any_on().then(|| {
@@ -290,6 +394,8 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 put_gone(&plan_weak, None);
             }
             show(&plan_weak);
+            list_again(&plan_weak);
+            song_card::ask_if_unknown(&plan_weak);
         });
         // Then what's new, and the files the backup keeps that are gone from the folders just walked: slower (the
         // backup's record and every song zip are read), so the plan is shown first. Not while a backup is writing them:
@@ -298,13 +404,17 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         if drive_busy.load(Ordering::Relaxed) {
             return;
         }
-        match background::on_bulk_pool(|| backup::look(&prepared, &settings, &mut holdings, &SystemDrives, &stop)) {
+        let Some(mut held) = holdings(&stop) else { return };
+        // The guard itself stays on this thread.
+        let holdings: &mut Holdings = &mut held;
+        match background::on_bulk_pool(|| backup::look(&prepared, &settings, holdings, &SystemDrives, &stop)) {
             Ok(news) => {
                 let (weak, on) = (weak.clone(), drive.clone());
                 let _ = slint::invoke_from_event_loop(move || {
                     if SECTION.with(|s| s.borrow().asked == asked) {
                         take_news(&on, Arc::new(news));
                         show(&weak);
+                        list_again(&weak);
                     }
                 });
             }
@@ -329,7 +439,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 });
             }
         }
-        let found = background::on_bulk_pool(|| backup_gone::find(&prepared, &settings, &drive, &mut holdings, &stop));
+        let found = background::on_bulk_pool(|| backup_gone::find(&prepared, &settings, &drive, holdings, &stop));
         let warning = match found {
             Ok(gone) => backup_gone::warning(&gone),
             // A newer plan is on its way, and looks again.
@@ -339,6 +449,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 return;
             }
         };
+        drop(held);
         let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let current = SECTION.with(|s| s.borrow().asked == asked);
@@ -363,10 +474,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 if s.older_asked != asked {
                     return;
                 }
+                s.older_read = asked;
                 if let Some(room) = room {
                     s.room = Some((drive.clone(), room));
                 }
-                s.kept = Some((drive, read.map(Arc::new).map_err(|e| kept_error(&e))));
+                let read = read.map(Arc::new).map_err(|e| kept_error(&e, &drive));
+                s.kept = Some((drive, read));
             });
             show(&weak);
         });
@@ -380,25 +493,120 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         Err(e) => log::error("Backup", &format!("Couldn't start the backup files' writer: {e}")),
     }
 
+    song_card::connect(app);
+    connect_top(app);
+    connect_folders(app);
+    connect_songs(app);
+    connect_choices(app);
+    show(&app.as_weak());
+    // The app opened on the page. It may have been shown already, before the settings were read and the planner
+    // started (when nothing could be worked out): worked out now, for the settings as read.
+    let already = SECTION.with(|s| s.borrow().shown);
+    if already {
+        replan();
+        reread_older();
+    } else if app.get_place() == Place::Backup.index() as i32 {
+        shown();
+    }
+}
+
+/// The top card's buttons.
+fn connect_top(app: &AppWindow) {
     let data = app.global::<BackupData>();
     let weak = app.as_weak();
-    data.on_level_picked(move |i| change(&weak, |s| s.level = level_at(usize::try_from(i).unwrap_or(1))));
-    let weak = app.as_weak();
-    data.on_format_picked(move |i| {
-        // What goes doesn't depend on the format: kept and shown, not worked out again.
-        let format = if i == 1 { backup::Format::Zips } else { backup::Format::Folders };
-        keep(|s| s.format = format);
-        // A backup running starts again in the new format. What's new does depend on it.
-        if !run_again(&weak) {
-            look_again();
-        }
-        show(&weak);
+    data.on_run(move || start_run(&weak));
+    data.on_stop(|| {
+        SECTION.with(|s| {
+            let mut s = s.borrow_mut();
+            s.again = false;
+            for stop in [&s.running, &s.removing].into_iter().flatten().chain(s.card.stops()) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
     });
-    // The song list: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
-    // file is).
+    for id in ["backup.pickDrive", "backup.reveal", "backup.olderReveal"] {
+        let weak = app.as_weak();
+        let act = move || {
+            if let Some(app) = weak.upgrade() {
+                run_action(&app, id);
+            }
+        };
+        match id {
+            "backup.pickDrive" => data.on_pick_drive(act),
+            "backup.reveal" => data.on_reveal(act),
+            _ => data.on_older_reveal(act),
+        }
+    }
+    let weak = app.as_weak();
+    data.on_menu_chosen(move |id| {
+        if let Some(app) = weak.upgrade() {
+            run_action(&app, &id);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_list_new(move || list_files(&weak, Listed::New));
+    let weak = app.as_weak();
+    data.on_list_trouble(move || list_files(&weak, Listed::Trouble));
+    data.on_gone_show(|i| {
+        let found = SECTION.with(|s| {
+            let s = s.borrow();
+            let line = usize::try_from(i).ok().and_then(|i| s.gone.as_ref()?.1.lines.get(i).cloned());
+            line.map(|l| (l.show, s.feed.clone()))
+        });
+        if let Some((path, feed)) = found {
+            reveal(&feed, &path);
+        }
+    });
+}
+
+/// Shows a file in its folder.
+fn reveal(feed: &Feed, path: &Path) {
+    let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
+    crate::files::reveal(feed, &path.display().to_string(), &folder);
+}
+
+/// What goes, by folder.
+fn connect_folders(app: &AppWindow) {
+    let data = app.global::<BackupData>();
+    let weak = app.as_weak();
+    data.on_view_picked(move |i| {
+        if let Some(app) = weak.upgrade() {
+            show_view(&app, i == 1);
+        }
+    });
+    let row = |i: i32| SECTION.with(|s| usize::try_from(i).ok().and_then(|i| s.borrow().rows.get(i).cloned()));
+    let weak = app.as_weak();
+    data.on_row_ticked(move |i| match row(i) {
+        Some((RowOf::Folder(n), on)) => change(&weak, |s| s.set_on(n, !on)),
+        // The plan knows which samples those are, so what goes isn't worked out again.
+        Some((RowOf::Outside(path), on)) => {
+            keep(|s| s.set_outside(&path, !on));
+            run_again(&weak);
+            show(&weak);
+            list_again(&weak);
+        }
+        _ => {}
+    });
+    let weak = app.as_weak();
+    data.on_mode_picked(move |i, m| {
+        if let Some((RowOf::Folder(n), _)) = row(i) {
+            change(&weak, |s| s.set_mode(n, if m == 0 { Mode::Whole } else { Mode::Slimmed }));
+        }
+    });
+    let weak = app.as_weak();
+    data.on_row_removed(move |i| {
+        if let Some((RowOf::Folder(n), _)) = row(i) {
+            change(&weak, |s| s.remove_folder(n));
+        }
+    });
+}
+
+/// What goes, by song: a tick is kept and shown at once; what goes isn't worked out again (the plan knows whose each
+/// file is).
+fn connect_songs(app: &AppWindow) {
+    let data = app.global::<BackupData>();
     let weak = app.as_weak();
     data.on_song_ticked(move |row| {
-        // A backup running starts again with the change.
         let id = SECTION.with(|s| {
             let s = s.borrow();
             usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied().flatten())
@@ -408,8 +616,10 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 let on = s.song_on(id);
                 s.set_songs([id], !on);
             });
+            // A backup running starts again with the change.
             run_again(&weak);
             show(&weak);
+            list_again(&weak);
         }
     });
     let weak = app.as_weak();
@@ -419,6 +629,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             keep(|s| s.set_songs(ids, on));
             run_again(&weak);
             show(&weak);
+            list_again(&weak);
         }
     });
     let weak = app.as_weak();
@@ -427,10 +638,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         show_song_list(&weak);
     });
     let weak = app.as_weak();
-    data.on_songs_only_off_toggled(move || {
+    data.on_songs_chip(move |chip| {
         SECTION.with(|s| {
             let view = &mut s.borrow_mut().song_view;
-            view.only_off = !view.only_off;
+            // One or the other: no song is both.
+            let (new, off) = (chip == "new" && !view.only_new, chip == "off" && !view.only_off);
+            (view.only_new, view.only_off) = (new, off);
         });
         show_song_list(&weak);
     });
@@ -446,62 +659,65 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         show_song_list(&weak);
     });
     let weak = app.as_weak();
-    data.on_mode_picked(move |row, m| {
-        let mode = match m {
-            0 => Mode::Whole,
-            2 => Mode::Off,
-            _ => Mode::Slimmed,
-        };
-        change(&weak, |s| s.set_mode(usize::try_from(row).unwrap_or(usize::MAX), mode));
+    data.on_song_picked(move |row| {
+        let id = SECTION.with(|s| usize::try_from(row).ok().and_then(|i| s.borrow().song_rows.get(i).copied()));
+        if let (Some(app), Some(id)) = (weak.upgrade(), id) {
+            pick_song(&app, Some(id));
+        }
     });
     let weak = app.as_weak();
-    data.on_remove_folder(move |row| change(&weak, |s| s.remove_folder(usize::try_from(row).unwrap_or(usize::MAX))));
+    data.on_step(move |by| {
+        if let Some(app) = weak.upgrade() {
+            step(&app, by);
+        }
+    });
+}
+
+/// The card on the right.
+fn connect_choices(app: &AppWindow) {
+    let data = app.global::<BackupData>();
     let weak = app.as_weak();
-    data.on_add_folder(move || {
-        let weak = weak.clone();
-        pick_folder("Pick a folder to back up", move |path| {
-            add_folders(&weak, true, move || Ok(vec![path]));
-        });
+    data.on_closed(move || {
+        if let Some(app) = weak.upgrade() {
+            close_side(&app);
+        }
     });
     let weak = app.as_weak();
-    data.on_pick_drive(move || {
-        let weak = weak.clone();
-        pick_folder("Pick the backup drive (or a folder on it)", move |path| {
-            // A question asked about the old drive's older versions isn't for this one.
-            SECTION.with(|s| {
-                let mut s = s.borrow_mut();
-                s.older_ask = None;
-                s.older_done.clear();
-            });
-            // Nor are the files the old drive keeps.
-            put_gone(&weak, None);
-            use_place(&weak, path);
-        });
+    data.on_level_picked(move |i| change(&weak, |s| s.level = level_at(usize::try_from(i).unwrap_or(1))));
+    let weak = app.as_weak();
+    data.on_format_picked(move |i| {
+        // What goes doesn't depend on the format: kept and shown, not worked out again.
+        let format = if i == 1 { backup::Format::Zips } else { backup::Format::Folders };
+        keep(|s| s.format = format);
+        // A backup running starts again in the new format. What's new does depend on it.
+        if !run_again(&weak) {
+            look_again();
+        }
+        show(&weak);
     });
     let weak = app.as_weak();
-    data.on_add_library_folders(move || {
-        let library = SECTION.with(|s| s.borrow().library.clone());
-        add_folders(&weak, false, move || {
-            Library::open_read_only(&library).and_then(|lib| library_folders(&lib)).map_err(|e| e.to_string())
-        });
+    data.on_left_out_picked(move |i| {
+        let why = SECTION.with(|s| usize::try_from(i).ok().and_then(|i| s.borrow().left_out.get(i).map(|l| l.why)));
+        if let Some(why) = why {
+            list_files(&weak, Listed::LeftOut(why));
+        }
     });
-    let weak = app.as_weak();
-    data.on_run(move || start_run(&weak));
-    data.on_stop(|| {
-        SECTION.with(|s| {
-            let mut s = s.borrow_mut();
-            s.again = false;
-            for stop in [&s.running, &s.removing].into_iter().flatten() {
-                stop.store(true, Ordering::Relaxed);
-            }
+    data.on_file_shown(|i| {
+        let found = SECTION.with(|s| {
+            let s = s.borrow();
+            let (_, card) = s.files.as_ref()?;
+            Some((card.rows.get(usize::try_from(i).ok()?)?.path.clone(), s.feed.clone()))
         });
+        if let Some((path, feed)) = found {
+            reveal(&feed, &path);
+        }
     });
     let weak = app.as_weak();
     data.on_older_picked(move |id| {
         let now = Local::now().naive_local();
         SECTION.with(|s| {
             let mut s = s.borrow_mut();
-            if s.running.is_some() || s.removing.is_some() {
+            if s.busy().is_some() {
                 return;
             }
             let Some(drive) = s.settings.drive.clone() else { return };
@@ -512,6 +728,12 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             s.older_ask = ask.map(|a| (drive, a));
             s.older_done.clear();
         });
+        // Asked on the choices' card (Remove older versions is on the top card too, when the drive is too small).
+        if let Some(app) = weak.upgrade() {
+            while SECTION.with(|s| s.borrow().side()) != Side::Choices {
+                close_side(&app);
+            }
+        }
         show(&weak);
     });
     let weak = app.as_weak();
@@ -521,41 +743,259 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     });
     let weak = app.as_weak();
     data.on_older_remove(move || start_removal(&weak));
-    data.on_gone_show(|i| {
-        let found = SECTION.with(|s| {
-            let s = s.borrow();
-            let line = usize::try_from(i).ok().and_then(|i| s.gone.as_ref()?.1.lines.get(i).cloned());
-            line.map(|l| (l.show, s.feed.clone()))
-        });
-        if let Some((path, feed)) = found {
-            let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
-            crate::files::reveal(&feed, &path.display().to_string(), &folder);
-        }
+}
+
+/// Shows what goes by song or by folder.
+fn show_view(app: &AppWindow, by_song: bool) {
+    SECTION.with(|s| s.borrow_mut().by_song = by_song);
+    app.global::<BackupData>().set_view(i32::from(by_song));
+    show_side(app);
+}
+
+/// Ctrl+F: what goes by song, whose search box it's for.
+pub fn to_search(app: &AppWindow) {
+    show_view(app, true);
+}
+
+/// What the card on the right shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Choices,
+    Song,
+    Files,
+}
+
+fn show_side(app: &AppWindow) {
+    let side = SECTION.with(|s| s.borrow().side());
+    app.global::<BackupData>().set_side(match side {
+        Side::Choices => 0,
+        Side::Song => 1,
+        Side::Files => 2,
     });
-    show(&app.as_weak());
-    // The app opened on the page. It may have been shown already, before the settings were read and the planner
-    // started (when nothing could be worked out): worked out now, for the settings as read.
-    let already = SECTION.with(|s| s.borrow().shown);
-    if already {
-        replan();
-        reread_older();
-    } else if app.get_place() == mo_app::places::Place::Backup.index() as i32 {
-        shown();
+}
+
+/// Puts away what's over the choices: a list of files first, then the picked song's card. Whether there was any.
+fn close_side(app: &AppWindow) -> bool {
+    match SECTION.with(|s| s.borrow().side()) {
+        Side::Choices => return false,
+        Side::Files => SECTION.with(|s| {
+            let mut s = s.borrow_mut();
+            s.files = None;
+            s.files_asked += 1;
+        }),
+        Side::Song => pick_song(app, None),
+    }
+    show_side(app);
+    true
+}
+
+/// Esc on the page (`app.escape`), the same order on every page, one step a press (the whole-app review of 6 Nov,
+/// X3-12): the song search is cleared, else the card over the choices closes. Says whether it did either.
+pub fn escape(app: &AppWindow) -> bool {
+    let data = app.global::<BackupData>();
+    if data.get_view() == 1 && !data.get_songs_search().is_empty() {
+        data.set_songs_search(slint::SharedString::new());
+        data.invoke_songs_searched(slint::SharedString::new());
+        return true;
+    }
+    close_side(app)
+}
+
+/// Picks a song (or none) and shows its card.
+fn pick_song(app: &AppWindow, id: Option<u64>) {
+    let changed = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        // Its card is what you asked to see, not the files listed before.
+        s.files = None;
+        s.files_asked += 1;
+        std::mem::replace(&mut s.picked, id) != id
+    });
+    if changed {
+        song_card::picked(app);
+    }
+    show_picked(app);
+    show_side(app);
+}
+
+/// Lights the picked song's line.
+fn show_picked(app: &AppWindow) {
+    let at = SECTION.with(|s| {
+        let s = s.borrow();
+        s.picked.and_then(|id| s.song_rows.iter().position(|&r| r == id))
+    });
+    app.global::<BackupData>().set_songs_picked(at.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1));
+}
+
+/// The song above (`by` -1) or below (1) the picked one, or the first.
+pub fn step(app: &AppWindow, by: i32) -> bool {
+    let next = SECTION.with(|s| {
+        let s = s.borrow();
+        let last = s.song_rows.len().checked_sub(1).filter(|_| s.by_song)?;
+        let at = match s.picked.and_then(|id| s.song_rows.iter().position(|&r| r == id)) {
+            None => 0,
+            Some(i) => i.saturating_add_signed(by as isize).min(last),
+        };
+        Some((at, s.song_rows[at]))
+    });
+    let Some((at, id)) = next else { return false };
+    pick_song(app, Some(id));
+    let data = app.global::<BackupData>();
+    data.set_show_row(i32::try_from(at).unwrap_or(i32::MAX));
+    data.set_show_ask(data.get_show_ask().wrapping_add(1));
+    true
+}
+
+/// Lists the files behind a count on the right. Listing goes over every file there is, so it's done off the window's
+/// thread, newest ask wins; the card opens at once.
+fn list_files(weak: &Weak<AppWindow>, what: Listed) {
+    let Some(app) = weak.upgrade() else { return };
+    let job = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        s.files_asked += 1;
+        let made = match what {
+            Listed::Trouble => s.trouble().map(|(problems, of)| FilesCard::couldnt_go(problems, of)),
+            _ => None,
+        };
+        let words = match what {
+            Listed::LeftOut(why) => s.left_out.iter().find(|l| l.why == why).cloned(),
+            _ => None,
+        };
+        // Nothing behind it any more: an open list of it closes.
+        let gone = match what {
+            Listed::Trouble => made.is_none(),
+            Listed::LeftOut(_) => words.is_none(),
+            Listed::New => s.facts().news.is_none(),
+        };
+        if gone {
+            s.files = None;
+            return None;
+        }
+        let same = matches!(&s.files, Some((shown, _)) if *shown == what);
+        if let Some(card) = made {
+            s.files = Some((what, card));
+            return None;
+        }
+        // Until it's made: its name over an empty list, or the list before a change.
+        if !same {
+            let title = words.as_ref().map_or_else(|| "New files".to_owned(), |w| w.title.clone());
+            s.files = Some((what, FilesCard { title, line: "Looking…".to_owned(), ..FilesCard::default() }));
+        }
+        let news = s.facts().news.is_some().then(|| s.news.as_ref().map(|(_, n)| Arc::clone(n))).flatten();
+        Some((s.files_asked, s.prepared.clone()?, s.settings.clone(), news, words))
+    });
+    show_files_open(&app);
+    let Some((asked, prepared, settings, news, words)) = job else { return };
+    let weak = weak.clone();
+    let started = background::spawn("Backup files list", move || {
+        let made = background::guarded(|| match (&words, &news) {
+            (Some(words), _) => FilesCard::left_out(&prepared, &settings, words),
+            (None, Some(news)) => FilesCard::new_since(&prepared, &settings, news),
+            (None, None) => FilesCard::default(),
+        });
+        // Off the window's thread, when it's the last to hold the plan.
+        drop((prepared, news));
+        let _ = slint::invoke_from_event_loop(move || {
+            let current = SECTION.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.files_asked != asked {
+                    return false;
+                }
+                let card = made.unwrap_or_else(|why| FilesCard {
+                    title: "Couldn't list them".to_owned(),
+                    line: why,
+                    ..FilesCard::default()
+                });
+                s.files = Some((what, card));
+                true
+            });
+            if let (true, Some(app)) = (current, weak.upgrade()) {
+                show_files_open(&app);
+            }
+        });
+    });
+    if let Err(e) = started {
+        log::error("Backup", &format!("Couldn't start listing files: {e}"));
     }
 }
 
-/// Runs one of the page's own actions, from its key or Ctrl+K (the whole-app review of 6 Nov, X3-21), as its buttons
-/// do: Back up now once what goes is worked out and nothing runs, Stop while something does. Whether it did anything,
-/// so an unused key goes on.
+/// What a list of files open on the right was made from has changed: made again.
+fn list_again(weak: &Weak<AppWindow>) {
+    if let Some(what) = SECTION.with(|s| s.borrow().files.as_ref().map(|(what, _)| *what)) {
+        list_files(weak, what);
+    }
+}
+
+fn show_files_open(app: &AppWindow) {
+    let card = SECTION.with(|s| s.borrow().files.as_ref().map(|(_, card)| card.clone()));
+    show_side(app);
+    if let Some(card) = card {
+        show_files(app, &card);
+    }
+}
+
+/// Runs one of the page's own actions, from its key, a menu or Ctrl+K (the whole-app review of 6 Nov, X3-21), as its
+/// buttons do: Back up now while nothing runs, Stop while something does. Whether it did anything, so an unused key
+/// goes on.
 pub fn run_action(app: &AppWindow, id: &str) -> bool {
     let data = app.global::<BackupData>();
-    let idle = data.get_busy().is_empty();
+    let weak = app.as_weak();
+    let (busy, running, stoppable, drive, here, feed) = SECTION.with(|s| {
+        let s = s.borrow();
+        let stoppable = s.running.is_some() || s.removing.is_some() || s.card.stops().is_some();
+        let here = s.here(&s.there) != Some(&false);
+        (s.busy().is_some(), s.running.is_some(), stoppable, s.settings.drive.clone(), here, s.feed.clone())
+    });
     match id {
-        "backup.now" if idle && data.get_can_run() => data.invoke_run(),
-        "backup.stop" if !idle => data.invoke_stop(),
+        "backup.now" if data.get_top().can_run => data.invoke_run(),
+        "backup.stop" if stoppable => data.invoke_stop(),
+        "backup.reveal" if here && let Some(drive) = &drive => {
+            crate::files::open_folder(&feed, &drive.display().to_string());
+        }
+        "backup.olderReveal"
+            if here
+                && !data.get_older_size().is_empty()
+                && let Some(drive) = &drive =>
+        {
+            let folder = drive.join(mo_backup::copy::OLDER_VERSIONS);
+            crate::files::open_folder(&feed, &folder.display().to_string());
+        }
+        "backup.pickDrive" if !busy => pick_drive(&weak),
+        "backup.look" if !running && drive.is_some() => {
+            replan();
+            reread_older();
+            show(&weak);
+        }
+        "backup.addFolder" => pick_folder("Pick a folder to back up", move |path| {
+            add_folders(&weak, true, move || Ok(vec![path]));
+        }),
+        "backup.addFound" => {
+            let library = SECTION.with(|s| s.borrow().library.clone());
+            add_folders(&weak, false, move || {
+                Library::open_read_only(&library).and_then(|lib| library_folders(&lib)).map_err(|e| e.to_string())
+            });
+        }
+        "backup.folders" => show_view(app, false),
+        "backup.songs" => show_view(app, true),
+        "backup.getBack" if data.get_song().can_get && data.get_side() == 1 => data.invoke_get_back(),
         _ => return false,
     }
     true
+}
+
+/// Asks for the backup's place, and takes it.
+fn pick_drive(weak: &Weak<AppWindow>) {
+    let weak = weak.clone();
+    pick_folder("Pick the backup drive (or a folder on it)", move |path| {
+        // A question asked about the old drive's older versions isn't for this one.
+        SECTION.with(|s| {
+            let mut s = s.borrow_mut();
+            s.older_ask = None;
+            s.older_done.clear();
+        });
+        // Nor are the files the old drive keeps.
+        put_gone(&weak, None);
+        use_place(&weak, path);
+    });
 }
 
 /// The page is on show: the first time, its folders are walked to work out what goes, and the drive's older versions
@@ -580,6 +1020,57 @@ pub fn shown() {
     if first || failed {
         reread_older();
     }
+    // What the drive watch found while the page was away isn't sure any more.
+    watch_drive();
+}
+
+/// How often a backup drive that isn't there is looked for while the page is on show.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// The drive isn't plugged in: it's looked for every few seconds while the page is on show, so the page comes to life
+/// by itself once it is. Only one that isn't there is asked; one that is can sleep.
+fn watch_drive() {
+    let start = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let start = !s.watching && s.shown && s.running.is_none() && s.here(&s.there) == Some(&false);
+        s.watching |= start;
+        start
+    });
+    if start {
+        slint::Timer::single_shot(LOOK_EVERY, look_for_drive);
+    }
+}
+
+fn look_for_drive() {
+    let away = SECTION.with(|s| {
+        let s = s.borrow();
+        let away = s.here(&s.there) == Some(&false) && s.running.is_none();
+        s.settings.drive.clone().filter(|_| away && crate::place() == Some(Place::Backup))
+    });
+    // Opening the page again looks for it, and starts this again.
+    let Some(drive) = away else {
+        SECTION.with(|s| s.borrow_mut().watching = false);
+        return;
+    };
+    let started = background::spawn("Backup drive watch", move || {
+        let there = drive.is_dir();
+        let _ = slint::invoke_from_event_loop(move || {
+            let same = SECTION.with(|s| {
+                let mut s = s.borrow_mut();
+                s.watching = false;
+                s.settings.drive.as_ref() == Some(&drive)
+            });
+            if there && same {
+                look_again();
+                reread_older();
+            } else {
+                watch_drive();
+            }
+        });
+    });
+    if started.is_err() {
+        SECTION.with(|s| s.borrow_mut().watching = false);
+    }
 }
 
 /// Asks for the drive's older versions (and its room) to be read again.
@@ -602,18 +1093,27 @@ fn reread_older() {
 }
 
 /// Why the older versions couldn't be read, as the card says it.
-fn kept_error(e: &std::io::Error) -> String {
+fn kept_error(e: &std::io::Error, drive: &Path) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
-        "The backup drive isn't plugged in, so its older versions can't be seen.".to_owned()
+        backup_older::away(drive)
     } else {
-        format!("Couldn't read the older versions on the backup drive: {e}")
+        format!("Couldn't read them: {e}")
     }
 }
 
 /// Opens the system's folder picker without holding up the window, and hands on the folder picked.
 pub(crate) fn pick_folder(title: &'static str, then: impl FnOnce(PathBuf) + 'static) {
+    pick_folder_from(title, None, then);
+}
+
+/// [`pick_folder`], opening on a folder.
+fn pick_folder_from(title: &'static str, start: Option<PathBuf>, then: impl FnOnce(PathBuf) + 'static) {
     let asked = slint::spawn_local(async move {
-        if let Some(folder) = rfd::AsyncFileDialog::new().set_title(title).pick_folder().await {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        if let Some(folder) = dialog.pick_folder().await {
             then(folder.path().to_path_buf());
         }
     });
@@ -643,6 +1143,7 @@ fn change(weak: &Weak<AppWindow>, edit: impl FnOnce(&mut Settings)) {
         replan();
     }
     show(weak);
+    list_again(weak);
 }
 
 /// Adds folders to the list: those that `found` finds, less the ones on it already under another name and (unless you
@@ -690,7 +1191,7 @@ fn run_again(weak: &Weak<AppWindow>) -> bool {
         true
     });
     if stopping {
-        set_busy(weak, "Starting again with your change…", 0.0);
+        show_running(weak);
     }
     stopping
 }
@@ -735,6 +1236,12 @@ fn ask_planner(only_look: bool) {
 }
 
 impl Section {
+    /// Which song is on each line of the list.
+    fn note_songs(&mut self, list: &backup::SongList) {
+        self.song_ids = list.ticks();
+        self.song_rows = list.rows.iter().map(|r| r.id).collect();
+    }
+
     /// Shows a plan just worked out. The one before is let go off the window's thread (BK-20).
     fn take_plan(&mut self, plan: Arc<Prepared>) {
         self.drop_plan();
@@ -759,6 +1266,30 @@ impl Section {
             (Some(p), None) => PlanState::Ready(p),
             (None, None) => PlanState::Working,
         }
+    }
+
+    /// What the card on the right shows.
+    fn side(&self) -> Side {
+        match (&self.files, self.picked) {
+            (Some(_), _) => Side::Files,
+            (None, Some(_)) if self.by_song => Side::Song,
+            _ => Side::Choices,
+        }
+    }
+
+    /// What keeps the backup drive busy, in a few words: one job at a time writes to it, or reads it in earnest.
+    fn busy(&self) -> Option<&'static str> {
+        match (&self.running, &self.removing) {
+            (Some(_), _) => Some("A backup is running"),
+            (None, Some(_)) => Some("Removing older versions"),
+            (None, None) => self.card.getting().then_some("Getting a song back"),
+        }
+    }
+
+    /// What the last run on this drive couldn't take: the first of them, and how many there were.
+    fn trouble(&self) -> Option<(&[Problem], usize)> {
+        let (problems, of) = self.here(&self.problems)?;
+        (*of > 0).then_some((problems, *of))
     }
 
     /// Of what's kept about a drive, only that of the one picked now.
@@ -796,21 +1327,25 @@ fn take_news(drive: &Path, news: Arc<News>) {
     }
 }
 
-/// Whether a run can start: a drive, a folder that's on, and no removal of older versions going.
+/// Whether a run can start once the one going (if any) has ended: a drive, a folder that's on, and nothing else going
+/// on the drive.
 fn can_run(s: &Section) -> bool {
-    s.settings.drive.is_some() && s.settings.any_on() && s.removing.is_none()
+    s.settings.drive.is_some() && s.settings.any_on() && s.removing.is_none() && !s.card.getting()
 }
 
+/// The most often a run's progress is put on the page.
+const DRAW_EVERY: Duration = Duration::from_millis(150);
+
 fn start_run(weak: &Weak<AppWindow>) {
-    let Some((library, settings, stop, asked)) = SECTION.with(|s| {
+    let Some((library, settings, stop, asked, feed)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        // Not while older versions are being removed: one job on the drive at a time.
         if s.running.is_some() || !can_run(&s) {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
         s.running = Some(stop.clone());
         s.progress = Some(Progress::Looking);
+        s.drawn = None;
         // The run changes the drive: a question about its older versions would be out of date, and a look for gone
         // files still going stops.
         s.older_ask = None;
@@ -820,21 +1355,25 @@ fn start_run(weak: &Weak<AppWindow>) {
         s.plan_stop.store(true, Ordering::Relaxed);
         s.asked += 1;
         s.failed = None;
-        Some((s.library.clone(), s.settings.clone(), stop, s.asked))
+        Some((s.library.clone(), s.settings.clone(), stop, s.asked, s.feed.clone()))
     }) else {
         return;
     };
     // The run looks through the folders and songs first, so what has changed since the page's plan was made (a new
     // save, a new song, a folder turned off) goes as it is now (the whole-app review of 19 Dec, BK-2).
-    set_busy(weak, &Progress::Looking.line(), 0.0);
     // The question about older versions goes from the page at once.
     show(weak);
+    // Its line in the rail, on whatever page you are.
+    let job = feed.start("Backing up", &Progress::Looking.line());
     let run_weak = weak.clone();
     let started = background::spawn("Backup", move || {
         let weak = run_weak;
         let progress_weak = weak.clone();
         let drive = settings.drive.clone().unwrap_or_default();
-        let progress = move |p: Progress| {
+        let progress = |p: Progress| {
+            if let Progress::Going(live) = &p {
+                job.progress(live.done(), Some(&bytes_of(live.bytes_done, live.bytes_of)));
+            }
             let weak = progress_weak.clone();
             let drive = drive.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -842,7 +1381,6 @@ fn start_run(weak: &Weak<AppWindow>) {
                 if SECTION.with(|s| s.borrow().again) {
                     return;
                 }
-                set_busy(&weak, &p.line(), p.done());
                 let looked = match &p {
                     // Of the run's own plan, which the page has by now.
                     Progress::Looked(news) if SECTION.with(|s| s.borrow().asked == asked && !s.borrow().old) => {
@@ -851,9 +1389,20 @@ fn start_run(weak: &Weak<AppWindow>) {
                     }
                     _ => false,
                 };
-                SECTION.with(|s| s.borrow_mut().progress = Some(p));
+                let draw = SECTION.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.progress = Some(p);
+                    let draw = s.drawn.is_none_or(|t| t.elapsed() >= DRAW_EVERY);
+                    if draw {
+                        s.drawn = Some(Instant::now());
+                    }
+                    draw
+                });
                 if looked {
                     show(&weak);
+                    list_again(&weak);
+                } else if draw {
+                    show_running(&weak);
                 }
             });
         };
@@ -890,6 +1439,7 @@ fn start_run(weak: &Weak<AppWindow>) {
                         });
                         if shown {
                             show(&weak);
+                            list_again(&weak);
                         }
                     });
                     background::on_copy_pool(|| backup::run(&prepared, &settings, &stop, &progress))
@@ -898,6 +1448,7 @@ fn start_run(weak: &Weak<AppWindow>) {
             }
         }))
         .unwrap_or_else(|_| backup::Ran::broke(Local::now().naive_local()));
+        let (went, line) = (ran.finished, ran.last.line.clone());
         *FINISHED.lock().unwrap_or_else(PoisonError::into_inner) = Some((ran, settings.drive.clone()));
         FINISHED_READY.notify_all();
         let _ = slint::invoke_from_event_loop(move || {
@@ -908,8 +1459,16 @@ fn start_run(weak: &Weak<AppWindow>) {
                 let mut s = s.borrow_mut();
                 std::mem::take(&mut s.again) && can_run(&s)
             });
+            let ok = ran.last.ok;
             let reread = ended(ran, drive, again);
-            set_busy(&weak, "", 0.0);
+            // Its line in the rail says how it went; you stopped it or changed something, and that's no failure.
+            match (again, went, ok) {
+                (true, ..) => job.done_as("Backing up again", "With your change"),
+                (_, true, true) => job.done_as("Backed up", &line),
+                (_, true, false) => job.failed_as("Backed up, but not everything", &line),
+                _ if stop.load(Ordering::Relaxed) => job.done_as("Backup stopped", &line),
+                _ => job.failed_as("The backup didn't finish", &line),
+            }
             if reread {
                 reread_older();
             }
@@ -922,6 +1481,9 @@ fn start_run(weak: &Weak<AppWindow>) {
                 look_again();
             }
             show(&weak);
+            // The picked song's new save is on the backup now.
+            song_card::ask_again(&weak);
+            list_again(&weak);
         });
     });
     if let Err(e) = started {
@@ -932,7 +1494,6 @@ fn start_run(weak: &Weak<AppWindow>) {
             s.progress = None;
             s.drive_busy.store(false, Ordering::Relaxed);
         });
-        set_busy(weak, "", 0.0);
         // The look that was stopped is asked for again.
         look_again();
         show(weak);
@@ -967,6 +1528,7 @@ fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
         // A run stopped only to start again with a change isn't the last backup: the one it starts is.
         if let Some(d) = drive.as_deref().filter(|_| ran.finished || !again) {
             s.settings.note_run(d, &ran);
+            s.problems = Some((d.to_path_buf(), (ran.problems.clone(), ran.problems_of)));
         }
         ((s.settings_file.clone(), s.settings.to_text()), songs, reread)
     });
@@ -982,9 +1544,9 @@ const LOGGED_LEFT: usize = 20;
 
 /// Yes to the question: removes exactly what it named, on a low-priority thread, then reads the older versions again.
 fn start_removal(weak: &Weak<AppWindow>) {
-    let Some((drive, ask, stop)) = SECTION.with(|s| {
+    let Some((drive, ask, stop, feed)) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        if s.running.is_some() || s.removing.is_some() {
+        if s.busy().is_some() {
             return None;
         }
         let (drive, ask) = s.older_ask.take()?;
@@ -995,27 +1557,33 @@ fn start_removal(weak: &Weak<AppWindow>) {
         let stop = Arc::new(AtomicBool::new(false));
         s.removing = Some(stop.clone());
         s.older_done.clear();
-        Some((drive, ask, stop))
+        let total: usize = ask.runs().iter().map(|r| r.versions.len()).sum();
+        s.removed = (backup_older::removing_line(0, total), 0.0);
+        Some((drive, ask, stop, s.feed.clone()))
     }) else {
         show(weak);
         return;
     };
-    let total: usize = ask.runs().iter().map(|r| r.versions.len()).sum();
-    set_busy(weak, &backup_older::removing_line(0, total), 0.0);
     show(weak);
+    let job = feed.start("Removing older versions", "");
     let run_weak = weak.clone();
     let started = background::spawn("Backup remove older versions", move || {
         let weak = run_weak;
         let progress_weak = weak.clone();
         // The window hears each hundredth of the way, not every file.
         let heard = Cell::new(usize::MAX);
-        let progress = move |done: usize, of: usize| {
+        let progress = |done: usize, of: usize| {
             let step = done.saturating_mul(100) / of.max(1);
             if heard.replace(step) != step {
                 let weak = progress_weak.clone();
                 let part = done as f32 / of.max(1) as f32;
+                let line = backup_older::removing_line(done, of);
+                job.progress(part, Some(&line));
                 let _ = slint::invoke_from_event_loop(move || {
-                    set_busy(&weak, &backup_older::removing_line(done, of), part);
+                    SECTION.with(|s| s.borrow_mut().removed = (line.clone(), part));
+                    if let Some(app) = weak.upgrade() {
+                        show_removing(&app, &line, part);
+                    }
                 });
             }
         };
@@ -1033,6 +1601,10 @@ fn start_removal(weak: &Weak<AppWindow>) {
             Err(_) => "The backup drive isn't there, so nothing was removed".to_owned(),
         };
         log::info("Backup", &format!("Older versions on {}: {line}", drive.display()));
+        match &removed {
+            Ok(_) => job.done_as("Older versions", &line),
+            Err(_) => job.failed_as("Older versions", &line),
+        }
         let _ = slint::invoke_from_event_loop(move || {
             SECTION.with(|s| {
                 let mut s = s.borrow_mut();
@@ -1042,34 +1614,27 @@ fn start_removal(weak: &Weak<AppWindow>) {
                 // nothing in it can be asked about again.
                 s.kept = None;
             });
-            set_busy(&weak, "", 0.0);
             reread_older();
             show(&weak);
+            // The older ones of the picked song may be gone.
+            song_card::ask_again(&weak);
         });
     });
     if let Err(e) = started {
         log::error("Backup", &format!("Couldn't start removing older versions: {e}"));
         SECTION.with(|s| s.borrow_mut().removing = None);
-        set_busy(weak, "", 0.0);
         show(weak);
     }
 }
 
-fn set_busy(weak: &Weak<AppWindow>, text: &str, done: f32) {
-    if let Some(app) = weak.upgrade() {
-        let data = app.global::<BackupData>();
-        data.set_busy(SharedString::from(text));
-        data.set_done(done);
-    }
-}
-
-/// Puts the words on the page.
+/// Puts everything on the page.
 fn show(weak: &Weak<AppWindow>) {
     let Some(app) = weak.upgrade() else { return };
     let now = Local::now().naive_local();
-    let (lines, older, songs, view, why_not): (PageLines, OlderCard, SongList, SongView, String) = SECTION.with(|s| {
+    let (overview, settings, busy, trouble, older, songs, view) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let facts = s.facts();
+        let overview = backup::overview(&facts);
         let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
         // And its older versions, not another drive's.
         let kept = match (&s.kept, &s.settings.drive) {
@@ -1081,64 +1646,79 @@ fn show(weak: &Weak<AppWindow>) {
             lines: backup_older::lines(s.settings.drive.is_some(), kept, now),
             ask: s.older_ask.as_ref().map(|(_, a)| a.question.clone()).unwrap_or_default(),
             done: s.older_done.clone(),
+            ready: s.busy().is_none(),
+            removing: s.removing.is_some().then(|| s.removed.clone()),
         };
-        let mut lines = page_lines(&s.settings, facts.room, facts.plan, now);
-        let status = backup::overview(&facts).status;
-        lines.last_line = match (facts.running, s.settings.drive.is_some()) {
-            // The run says so itself, above.
-            (Some(_), _) | (None, false) => lines.last_line,
-            (None, true) if status.trouble.is_empty() => format!("{} · {}", status.head, status.line),
-            (None, true) => format!("{} · {}\n{}", status.head, status.line, status.trouble),
-        };
-        s.song_ids = songs.ticks();
-        (lines, older, songs, s.song_view.clone(), status.why_not)
+        let trouble = s.trouble().is_some();
+        // The run says so itself.
+        let busy = s.busy().filter(|_| s.running.is_none());
+        s.rows = show::row_list(&overview).into_iter().map(|(of, row)| (of, row.on)).collect();
+        s.left_out.clone_from(&overview.left_out);
+        s.note_songs(&songs);
+        s.overview = Some(overview.clone());
+        (overview, s.settings.clone(), busy, trouble, older, songs, s.song_view.clone())
     });
-    show_lines(&app, lines);
-    app.global::<BackupData>().set_can_run(why_not.is_empty());
-    app.global::<BackupData>().set_run_why(why_not.into());
+    show_overview(&app, &overview, &settings, busy, trouble);
+    show_again(&app);
+    show_choices(&app, &settings);
     show_older(&app, older);
-    show_songs(&app, &songs, &view);
+    show_songs(&app, &songs, &view, overview.status.state);
+    show_picked(&app);
+    show_side(&app);
+    song_card::show(&app);
     // The song panel's "Backed up" line follows the drive and the last run.
     crate::songs::backup_changed(&app);
+    watch_drive();
 }
 
-/// Puts only the song list on the page, for what changes nothing else (the search, the Unticked chip, the order):
+/// Puts how far a run is on the page, and nothing else.
+fn show_running(weak: &Weak<AppWindow>) {
+    let Some(app) = weak.upgrade() else { return };
+    // Nobody looks: opening the page shows all of it.
+    if crate::place() != Some(Place::Backup) {
+        return;
+    }
+    let shown = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let mut overview = s.overview.take()?;
+        overview.go_on(&s.facts());
+        s.overview = Some(overview.clone());
+        Some((overview, s.settings.clone()))
+    });
+    if let Some((overview, settings)) = shown {
+        show_overview(&app, &overview, &settings, None, false);
+        show_again(&app);
+    }
+}
+
+/// A run that was stopped to start again with a change says so, until it does.
+fn show_again(app: &AppWindow) {
+    if SECTION.with(|s| s.borrow().again) {
+        let data = app.global::<BackupData>();
+        let mut top = data.get_top();
+        top.line = "Starting again with your change…".into();
+        data.set_top(top);
+    }
+}
+
+/// Puts only the song list on the page, for what changes nothing else (the search, the chips, the order), from its top:
 /// the rest of the page isn't worked out again for each letter typed.
 fn show_song_list(weak: &Weak<AppWindow>) {
     let Some(app) = weak.upgrade() else { return };
     let now = Local::now().naive_local();
-    let (songs, view) = SECTION.with(|s| {
+    let (songs, view, state) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
         let facts = s.facts();
         let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
-        s.song_ids = songs.ticks();
-        (songs, s.song_view.clone())
+        s.note_songs(&songs);
+        let state = s.overview.as_ref().map_or(State::Looking, |o| o.status.state);
+        (songs, s.song_view.clone(), state)
     });
-    show_songs(&app, &songs, &view);
-}
-
-/// What the Older versions card shows: its words, the question being asked (or none) and the last removal's line.
-pub struct OlderCard {
-    pub lines: backup_older::Lines,
-    pub ask: String,
-    pub done: String,
-}
-
-/// Puts the Older versions card's words on the page.
-pub fn show_older(app: &AppWindow, card: OlderCard) {
+    show_songs(&app, &songs, &view, state);
+    show_picked(&app);
     let data = app.global::<BackupData>();
-    data.set_older_size(card.lines.size.into());
-    data.set_older_count(card.lines.count.into());
-    data.set_older_note(card.lines.note.into());
-    let choices: Vec<MenuItem> = card
-        .lines
-        .choices
-        .into_iter()
-        .map(|c| MenuItem { what: c.what.into(), key: SharedString::new(), id: c.id.into(), enabled: c.enabled })
-        .collect();
-    data.set_older_choices(ModelRc::new(VecModel::from(choices)));
-    data.set_older_ask(card.ask.into());
-    data.set_older_done(card.done.into());
+    data.set_show_row(0);
+    data.set_show_ask(data.get_show_ask().wrapping_add(1));
 }
 
 /// Keeps the files gone from your folders that were found on a drive (or none), and puts them on the page when that's
@@ -1158,17 +1738,6 @@ fn put_gone(weak: &Weak<AppWindow>, gone: Option<(PathBuf, Warning)>) {
     if let (Some(shown), Some(app)) = (shown, weak.upgrade()) {
         show_gone(&app, &shown);
     }
-}
-
-/// Puts the warning about files gone from your folders on the page (an empty one hides the strip).
-pub fn show_gone(app: &AppWindow, warning: &Warning) {
-    let data = app.global::<BackupData>();
-    data.set_gone_line(warning.line.as_str().into());
-    data.set_gone_quiet(warning.quiet);
-    data.set_gone_note(warning.note.as_str().into());
-    let lines: Vec<GoneLine> =
-        warning.lines.iter().map(|l| GoneLine { was: l.was.as_str().into(), note: l.note.as_str().into() }).collect();
-    data.set_gone(ModelRc::new(VecModel::from(lines)));
 }
 
 /// Takes a picked folder as the backup's place: a whole drive gets a folder of the app's own on it
@@ -1200,229 +1769,4 @@ pub fn song_line(song: &mo_library::songs::Song, newest: chrono::NaiveDateTime) 
         }
         s.backed.song_line(s.settings.drive.as_deref(), id, newest, Local::now().naive_local())
     })
-}
-
-/// The song list's songs as last put on the page, by id, and the lines it shows them with.
-type SongLines = (Vec<u64>, std::rc::Rc<VecModel<BackupSongLine>>);
-
-thread_local! {
-    /// The song list's lines as last put on the page: a tick changes only its own line, so the list keeps its place.
-    static SONG_LINES: RefCell<Option<SongLines>> = const { RefCell::new(None) };
-}
-
-/// Puts the song list on the page. The same songs in the same order as before are changed line by line (a tick, a
-/// size), so the list stays where it was scrolled to; any other list is put in whole.
-pub fn show_songs(app: &AppWindow, list: &SongList, view: &SongView) {
-    use slint::Model;
-    let data = app.global::<BackupData>();
-    data.set_songs_only_off(view.only_off);
-    data.set_songs_sort(view.order.column().into());
-    data.set_songs_reversed(view.reversed);
-    data.set_songs_line(list.line.as_str().into());
-    data.set_songs_all_on(list.all_on);
-    data.set_songs_some_on(list.some_on);
-    let line = |r: &backup::SongRow| BackupSongLine {
-        title: r.title.as_str().into(),
-        saved: r.saved.as_str().into(),
-        size: r.size.as_str().into(),
-        on: r.on,
-        always: r.always,
-    };
-    let ids: Vec<u64> = list.rows.iter().map(|r| r.id).collect();
-    let reused = SONG_LINES.with(|kept| {
-        let kept = kept.borrow();
-        let Some((was, model)) = kept.as_ref().filter(|(was, _)| *was == ids) else { return false };
-        debug_assert_eq!(was.len(), model.row_count());
-        for (i, r) in list.rows.iter().enumerate() {
-            let new = line(r);
-            if model.row_data(i).as_ref() != Some(&new) {
-                model.set_row_data(i, new);
-            }
-        }
-        true
-    });
-    if !reused {
-        let model = std::rc::Rc::new(VecModel::from(list.rows.iter().map(line).collect::<Vec<_>>()));
-        data.set_songs(ModelRc::from(model.clone()));
-        SONG_LINES.with(|kept| *kept.borrow_mut() = Some((ids, model)));
-    }
-}
-
-/// Puts a set of words on the page.
-pub fn show_lines(app: &AppWindow, lines: PageLines) {
-    let data = app.global::<BackupData>();
-    data.set_drive(lines.drive.into());
-    data.set_drive_fill(lines.drive_fill);
-    data.set_drive_state(lines.drive_state);
-    data.set_drive_line(lines.drive_line.into());
-    data.set_last_line(lines.last_line.into());
-    data.set_level(lines.level as i32);
-    data.set_level_note(lines.level_note.into());
-    data.set_format(lines.format as i32);
-    data.set_format_note(lines.format_note.into());
-    let folders: Vec<BackupFolderLine> = lines
-        .folders
-        .into_iter()
-        .map(|f| BackupFolderLine { path: f.path.into(), size: f.size.into(), mode: f.mode as i32 })
-        .collect();
-    data.set_folders(ModelRc::new(VecModel::from(folders)));
-    data.set_goes(lines.goes.into());
-    data.set_of_all(lines.of_all.into());
-    data.set_goes_part(lines.goes_part);
-    data.set_updating(lines.updating);
-    let left: Vec<LeftOutLine> = lines
-        .left_out
-        .into_iter()
-        .map(|(why, note, size)| LeftOutLine { why: why.into(), note: note.into(), size: size.into() })
-        .collect();
-    data.set_left_out(ModelRc::new(VecModel::from(left)));
-    data.set_plan_note(lines.plan_note.into());
-}
-
-/// Made-up words for the screenshots: a drive, five folders (one unplugged) and a worked-out plan, with two of its
-/// songs unticked.
-pub fn sample_lines() -> PageLines {
-    let (settings, prepared) = sample();
-    let room = Some(DriveRoom { free: 1100 * GB, total: 1862 * GB });
-    page_lines(&settings, room, PlanState::Ready(&prepared), Local::now().naive_local())
-}
-
-/// The made-up plan's song list, as it first shows.
-pub fn sample_songs() -> SongList {
-    let (settings, prepared) = sample();
-    song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), Local::now().naive_local())
-}
-
-const GB: u64 = 1 << 30;
-
-fn sample() -> (Settings, Prepared) {
-    use mo_app::backup::{LastRun, Owned, SongPick};
-    use mo_backup::folders::Folder;
-    use mo_backup::plan::{LeftOut, Plan, Skipped};
-    use mo_space::size::FileEntry;
-    let now = Local::now().naive_local();
-    let folder = |p: &str, mode| Folder { path: PathBuf::from(p), mode };
-    let settings = Settings {
-        drive: Some(PathBuf::from(r"E:\Music Backup")),
-        folders: vec![
-            folder(r"I:\FL Studio Data\Projects", Mode::Slimmed),
-            folder(r"I:\Samples", Mode::Slimmed),
-            folder(r"K:\Bitwig Studio\Projects", Mode::Slimmed),
-            folder(r"K:\Bitwig Studio\Library", Mode::Whole),
-            folder(r"F:\Old Projects 2019", Mode::Slimmed),
-        ],
-        last_run: Some(LastRun {
-            when: now - chrono::Duration::days(1),
-            ok: true,
-            line: "3,881 checked · 12 new or changed".to_owned(),
-        }),
-        // "Test Loop 3" and "Untitled 14" unticked.
-        skip_songs: [4, 9].into_iter().collect(),
-        ..Settings::default()
-    };
-    let file = |size| FileEntry { path: PathBuf::from("x"), size, modified: now };
-    let skipped = |size, why| Skipped { file: file(size), why };
-    let songs = [
-        ("Night Drive", 2, 1_900),
-        ("Garage Project", 9, 6_400),
-        ("Neon Remix 40", 30, 10_500),
-        ("Test Loop 3", 70, 41_000),
-        ("Jazzy Garage 14", 120, 12_300),
-        ("Sunday Keys", 200, 820),
-        ("Dub Sketch", 260, 3_100),
-        ("Late Bus", 400, 2_250),
-        ("Untitled 14", 700, 19_800),
-        ("Rain on Glass", 900, 5_600),
-    ];
-    let mut copy = vec![file(512 * GB)];
-    let mut picks = Vec::new();
-    let mut owned = Vec::new();
-    for (i, (title, days, kb)) in songs.into_iter().enumerate() {
-        let id = i as u64 + 1;
-        let bytes = kb << 10;
-        copy.push(file(bytes));
-        owned.push(Owned { songs: vec![id], files: vec![copy.len() - 1], bytes });
-        picks.push(SongPick {
-            id,
-            title: title.to_owned(),
-            newest: Some(now - chrono::Duration::days(days)),
-            newest_at: Some(copy.len() - 1),
-            bytes,
-            always: false,
-        });
-    }
-    picks.sort_by(|a, b| a.title.cmp(&b.title));
-    let prepared = Prepared {
-        plan: Plan {
-            copy,
-            left_out: vec![
-                skipped(214 * GB, LeftOut::UnusedSound),
-                skipped(31 * GB, LeftOut::MidSittingSave),
-                skipped(13 * GB, LeftOut::OldAutosave),
-                skipped(6 * GB, LeftOut::Cache),
-            ],
-        },
-        all_bytes: 781 * GB,
-        folder_bytes: vec![Some(184 * GB), Some(412 * GB), Some(96 * GB), Some(58 * GB), None],
-        made_for: (settings.folders.clone(), settings.level),
-        picks,
-        owned,
-        ..Prepared::default()
-    };
-    (settings, prepared)
-}
-
-/// Made-up older versions for the screenshots: 38 backups' worth over the past year, and (with `asking`) the question
-/// asked before the ones more than 6 months old go.
-pub fn sample_older(asking: bool) -> OlderCard {
-    use mo_backup::older::Version;
-    let now = Local::now().naive_local();
-    let runs: Vec<Run> = (0..38u32)
-        .rev()
-        .map(|i| {
-            let when = now - chrono::Duration::days(i64::from(10 * i + 1));
-            let versions = (0..20 + i)
-                .map(|n| Version { path: PathBuf::from(format!("x{n}")), size: 700_000, modified: None, shared: None })
-                .collect();
-            Run { stamp: older::stamp(when), when, versions }
-        })
-        .collect();
-    let kept = Arc::new(Kept { runs, others: 0 });
-    let ask = if asking { backup_older::ask(&kept, "older-6", now).map(|a| a.question) } else { None };
-    OlderCard {
-        lines: backup_older::lines(true, KeptState::Ready(&kept), now),
-        ask: ask.unwrap_or_default(),
-        done: String::new(),
-    }
-}
-
-/// Made-up files gone from your folders for the screenshots: three of yours (one kept in a song zip too) and two
-/// autosaves FL Studio cleared away.
-pub fn sample_gone() -> Warning {
-    use mo_backup::gone::{Gone, Kept};
-    let now = Local::now();
-    let saved = |days: i64| i128::from((now - chrono::Duration::days(days)).timestamp()) * 1_000_000_000;
-    let on_backup = |path: &str| PathBuf::from(format!(r"E:\Music Backup\{}", path.replacen(":", "", 1)));
-    let gone = |was: &str, size: u64, days: i64, zip: Option<&str>| {
-        let mut kept = vec![Kept::Copy(on_backup(was))];
-        kept.extend(zip.map(|z| Kept::InZip(PathBuf::from(format!(r"E:\Music Backup\Songs\{z}")))));
-        Gone { was: PathBuf::from(was), size, time: saved(days), kept }
-    };
-    backup_gone::warning(&[
-        gone(r"I:\FL Studio Data\Projects\Night Drive\Night Drive_3.flp", 412_000, 40, Some("Night Drive.zip")),
-        gone(r"I:\Samples\Drums\Kicks\Kick Deep 04.wav", 1_180_000, 120, None),
-        gone(r"I:\Samples\Vocals\Chop Ah.wav", 2_640_000, 200, None),
-        gone(
-            r"I:\FL Studio Data\Projects\Night Drive\Backup\Night Drive (overwritten at 2213h05).flp",
-            400_000,
-            3,
-            None,
-        ),
-        gone(
-            r"I:\FL Studio Data\Projects\Night Drive\Backup\Night Drive (overwritten at 2240h11).flp",
-            401_000,
-            3,
-            None,
-        ),
-    ])
 }
