@@ -12,7 +12,7 @@ use std::time::Duration;
 use mo_app::activity::Feed;
 use mo_app::daw_links::{
     self, BITWIG_BY_KEY, BITWIG_LOADED_FROM_KEY, Done, FIRST_LOOK_KEY, FL_BY_KEY, PLUGIN_BY_KEY, PLUGIN_DECLINED_KEY,
-    PLUGIN_FAILED_KEY, PLUGIN_TAKEN_OUT_KEY, PluginChoice, PluginDone, Step,
+    PLUGIN_FAILED_KEY, PLUGIN_TAKEN_OUT_KEY, PluginChoice, PluginDone, STILL_TO_PUT_IN_KEY, Step, StillToPutIn,
 };
 use mo_app::{app_settings, background, log};
 use mo_dawlink::scripts::{self, Installed, ScriptState};
@@ -60,10 +60,12 @@ pub(crate) fn plugin_by_hand() -> MutexGuard<'static, ()> {
     PLUGIN_STEP.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// What the look keeps in the settings once it's done.
+/// What the look keeps in the settings: the links' once they're in, the plugin's once Windows' question is answered.
 #[derive(Debug, Default)]
 struct Keep {
     first_look: bool,
+    /// The links that couldn't be put in yet, when that changed.
+    still: Option<StillToPutIn>,
     fl: bool,
     bitwig: bool,
     plugin: bool,
@@ -93,6 +95,7 @@ pub fn keep_up_to_date(library: PathBuf, feed: Feed) {
     let value = |key: &str| settings::value(key).filter(|v| !v.trim().is_empty());
     let chosen = value(app_settings::BITWIG_FOLDER_KEY);
     let first_look = value(FIRST_LOOK_KEY).is_none();
+    let still = StillToPutIn::from_setting(value(STILL_TO_PUT_IN_KEY).as_deref());
     let newer = |key: &str| daw_links::newer_than_writer(VERSION, value(key).as_deref());
     let (fl_newer, bw_newer) = (newer(FL_BY_KEY), newer(BITWIG_BY_KEY));
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -113,19 +116,38 @@ pub fn keep_up_to_date(library: PathBuf, feed: Feed) {
         // Where Bitwig loads the extension from, asked of the link when Bitwig is open, else as last seen.
         let asked = mo_dawlink::bitwig::Bitwig::default().check().ok().map(|h| h.loaded_from).filter(|f| !f.is_empty());
         let loaded_from = asked.clone().or_else(|| kept_loaded_from.clone());
-        let mut keep =
-            Keep { first_look, loaded_from: asked.filter(|a| Some(a) != kept_loaded_from.as_ref()), ..Keep::default() };
-        let mut done = Done::default();
         {
             let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if CHOSEN.load(Ordering::Relaxed) {
                 return;
             }
             let links = settings::find_links(&library, chosen.as_deref(), loaded_from.as_deref());
-            put_in(&links, first_look, (fl_newer, bw_newer), &mut done);
+            let mut done = Done::default();
+            let first = (first_look || still.fl, first_look || still.bitwig);
+            let still_now = put_in(&links, first, (fl_newer, bw_newer), still, &mut done);
+            if let Some((title, detail)) = daw_links::card(&done) {
+                feed.told(&title, &detail);
+            }
+            // Said once: a start that couldn't either only logs it.
+            if first_look && let Some((title, detail)) = daw_links::couldnt_card(&done) {
+                feed.notice(&title, &detail);
+            }
+            // Said and kept now, not once the plugin's step is through: Windows' question can wait a long time, and an
+            // app closed meanwhile would never say what to do in the DAW next (ZR-2 of the 21 Dec review).
+            let keep = Keep {
+                first_look,
+                still: (still_now != still).then_some(still_now),
+                // Kept only when every folder took it: a folder Bitwig had open is tried again at the next start (DK-1).
+                fl: done.fl.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(d)),
+                bitwig: done.bitwig.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(&d.installed)),
+                loaded_from: asked.filter(|a| Some(a) != kept_loaded_from.as_ref()),
+                ..Keep::default()
+            };
+            let _ = slint::invoke_from_event_loop(move || remember(&keep));
         }
         // After the links' files, not while they're held: the plugin step writes none of them, and Windows' question
         // can wait a long time for an answer, which would hold up Install and Take out on Settings › DAWs (DK-3).
+        let mut keep = Keep::default();
         let (step, asked) = put_in_plugin(&plugin, &feed);
         match asked {
             Asked::SaidNo => keep.declined = true,
@@ -133,13 +155,10 @@ pub fn keep_up_to_date(library: PathBuf, feed: Feed) {
             Asked::TestPlugin => keep.forget_plugin = plugin.before,
             Asked::Not | Asked::Went => {}
         }
-        done.plugin = step;
+        let done = Done { plugin: step, ..Done::default() };
         if let Some((title, detail)) = daw_links::card(&done) {
             feed.told(&title, &detail);
         }
-        // Kept only when every folder took it: a folder Bitwig had open is tried again at the next start (DK-1).
-        keep.fl = done.fl.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(d));
-        keep.bitwig = done.bitwig.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(&d.installed));
         keep.plugin = done.plugin.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(d));
         let _ = slint::invoke_from_event_loop(move || remember(&keep));
     });
@@ -154,6 +173,9 @@ fn remember(keep: &Keep) {
     let mut put = |key: &str, value: &str| kept &= settings::remember(key, value);
     if keep.first_look {
         put(FIRST_LOOK_KEY, "done");
+    }
+    if let Some(still) = keep.still {
+        put(STILL_TO_PUT_IN_KEY, &still.setting());
     }
     for (wrote, key) in [(keep.fl, FL_BY_KEY), (keep.bitwig, BITWIG_BY_KEY), (keep.plugin, PLUGIN_BY_KEY)] {
         if wrote {
@@ -178,13 +200,20 @@ fn remember(keep: &Keep) {
     }
 }
 
-/// Puts in or updates each link as [`daw_links::step`] says. `newer`: whether this app is newer than the one that
-/// last wrote FL's link, and Bitwig's.
+/// Puts in or updates each link as [`daw_links::step`] says. `first`: whether this is the first look for FL's link, and
+/// Bitwig's (or one after a first look that couldn't write it: `still`). `newer`: whether this app is newer than the
+/// one that last wrote each. Returns the links still to be put in ([`daw_links::still_to_put_in`]).
 ///
 /// Only the folders whose copy isn't the app's own yet are written: after a start when one copy couldn't be (Bitwig
 /// had it open), the next writes only that one, not the ones that went in again (DK-1).
-fn put_in(links: &Links, first_look: bool, newer: (bool, bool), done: &mut Done) {
-    let fl = daw_links::step(links.fl_state, first_look, !links.fl_folders.is_empty(), newer.0);
+fn put_in(
+    links: &Links,
+    first: (bool, bool),
+    newer: (bool, bool),
+    still: StillToPutIn,
+    done: &mut Done,
+) -> StillToPutIn {
+    let fl = daw_links::step(links.fl_state, first.0, !links.fl_folders.is_empty(), newer.0);
     log::info("DAW links", &format!("FL Studio script: {:?}, so {fl:?}", links.fl_state));
     if fl != Step::Leave {
         let not_yet: Vec<PathBuf> = links
@@ -197,6 +226,8 @@ fn put_in(links: &Links, first_look: bool, newer: (bool, bool), done: &mut Done)
         settings::log_fl_install(&installed, "DAW links");
         done.fl = Some((fl, installed));
     }
+    let went = done.fl.as_ref().map(|(_, d)| d);
+    let mut now = StillToPutIn { fl: daw_links::still_to_put_in(still.fl, links.fl_state, fl, went), ..still };
     // Only into Bitwig user folders that are there: a chosen folder on a drive that isn't plugged in would stop the
     // whole install (it's all or nothing), and a folder that isn't there isn't Bitwig's.
     let users: Vec<PathBuf> = links.bw_users.iter().filter(|u| u.is_dir()).cloned().collect();
@@ -204,9 +235,9 @@ fn put_in(links: &Links, first_look: bool, newer: (bool, bool), done: &mut Done)
         links.bw_folders.iter().filter(|f| f.parent().is_some_and(Path::is_dir)).cloned().collect();
     let Some(source) = &links.bw_source else {
         log::info("DAW links", "No Bitwig extension beside the app, so Bitwig's is left as it is");
-        return;
+        return now;
     };
-    let bw = daw_links::step(links.bw_state, first_look, !folders.is_empty(), newer.1);
+    let bw = daw_links::step(links.bw_state, first.1, !folders.is_empty(), newer.1);
     log::info("DAW links", &format!("Bitwig extension: {:?}, so {bw:?}", links.bw_state));
     if bw != Step::Leave {
         let not_yet: Vec<PathBuf> = folders
@@ -218,6 +249,9 @@ fn put_in(links: &Links, first_look: bool, newer: (bool, bool), done: &mut Done)
         settings::log_bitwig_install(&installed, "DAW links");
         done.bitwig = Some((bw, installed));
     }
+    let went = done.bitwig.as_ref().map(|(_, d)| &d.installed);
+    now.bitwig = daw_links::still_to_put_in(still.bitwig, links.bw_state, bw, went);
+    now
 }
 
 /// The shared CLAP folder every DAW looks in: on Windows `Common Files\CLAP` (Solomon, 2026-11-25: here, with Windows'
@@ -302,8 +336,7 @@ pub(crate) fn plugin_look() -> mo_app::settings::PluginLook {
     // A Mac's plugin is a bundle folder, which Take out takes whole (`scripts::take_out_clap_bundle`).
     let mut files = files;
     if let Some(f) = &folder
-        && cfg!(target_os = "macos")
-        && fs::symlink_metadata(f.join(scripts::CLAP_PLUGIN_NAME)).is_ok_and(|m| m.is_dir())
+        && own_bundle(&f.join(scripts::CLAP_PLUGIN_NAME))
     {
         files.push(f.join(scripts::CLAP_PLUGIN_NAME));
     }
@@ -422,14 +455,21 @@ pub(crate) fn plugin_by_choice(choice: PluginChoice) -> PluginDone {
     done
 }
 
+/// Whether `plugin` is the app's own on a Mac, which Take out may take whole: a bundle folder, not a link nor reached
+/// through one.
+fn own_bundle(plugin: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && fs::symlink_metadata(plugin).is_ok_and(|m| m.is_dir())
+        && !scripts::through_a_link(plugin)
+}
+
 /// Why Take out can't take out what's under the plugin's name in `folder`, when it's there but isn't the app's own
-/// plain file (`scripts::clap_installed_files`): it's a link, or reached through one, and the app never removes through
-/// a link (rule 28). None when there's nothing there or it's the app's own.
+/// plain file (`scripts::clap_installed_files`) or, on a Mac, its bundle ([`own_bundle`]): it's a link, or reached
+/// through one, and the app never removes through a link (rule 28). None when there's nothing there or it's the app's
+/// own.
 fn not_taken_out(folder: &Path) -> Option<String> {
     let plugin = folder.join(scripts::CLAP_PLUGIN_NAME);
-    // On a Mac the app's own is a bundle folder (never a link: `symlink_metadata` doesn't follow one).
-    let bundle = cfg!(target_os = "macos") && fs::symlink_metadata(&plugin).is_ok_and(|m| m.is_dir());
-    let own = bundle || scripts::clap_installed_files(folder).contains(&plugin);
+    let own = own_bundle(&plugin) || scripts::clap_installed_files(folder).contains(&plugin);
     (scripts::clap_plugin_there(folder) && !own).then(|| {
         format!(
             "{} is a link, or in a linked folder, and the app never takes anything out through a link: take it out by \
@@ -523,6 +563,9 @@ fn put_in_plugin(plugin: &Plugin, feed: &Feed) -> (Option<(Step, Installed)>, As
         }
         for (f, why) in &done.failed {
             log::warning("DAW links", &format!("Couldn't put the CLAP plugin in {}: {why}", f.display()));
+        }
+        for (f, why) in &done.left {
+            log::warning("DAW links", &format!("Couldn't take out the older CLAP plugin {}: {why}", f.display()));
         }
         if done.went.is_empty() {
             // The card that follows says only what went in, so this one says what didn't.
@@ -661,7 +704,8 @@ mod tests {
         };
         assert_eq!((links.fl_state, links.bw_state), (ScriptState::Installed, ScriptState::Outdated));
         let mut done = Done::default();
-        put_in(&links, false, (true, true), &mut done);
+        let still = put_in(&links, (false, false), (true, true), StillToPutIn::default(), &mut done);
+        assert_eq!(still, StillToPutIn::default());
         assert!(done.fl.is_none(), "FL's script is the app's own: left as it is");
         let (step, bitwig) = done.bitwig.expect("Bitwig's copy in Documents is older");
         assert_eq!(step, Step::Update);
@@ -669,6 +713,52 @@ mod tests {
         assert!(daw_links::went_everywhere(&bitwig.installed));
         assert_eq!(std::fs::read(documents.join(scripts::BITWIG_EXTENSION_NAME)).unwrap(), b"the app's extension");
     }
+
+    /// ZR-0 of the 21 Dec review: a first look that can't write a link (Windows keeps the app out of Documents, say)
+    /// leaves it still to go in, and a later start puts it in; one you took out meanwhile isn't still to go in.
+    #[test]
+    fn a_first_put_in_that_couldnt_be_written_goes_in_at_a_later_start() {
+        let root = fixture("first-refused");
+        let source = root.join(scripts::BITWIG_EXTENSION_NAME);
+        std::fs::write(&source, "the app's extension").unwrap();
+        let bitwig = root.join("Bitwig Studio");
+        std::fs::create_dir_all(&bitwig).unwrap();
+        let hardware = root.join("FL").join("Settings").join("Hardware");
+        std::fs::create_dir_all(hardware.parent().unwrap()).unwrap();
+        // A file where each folder is to be made: neither can be written.
+        std::fs::write(&hardware, "in the way").unwrap();
+        std::fs::write(bitwig.join("Extensions"), "in the way").unwrap();
+        let (fl_folders, bw_folders) = (vec![hardware.join(scripts::FL_FOLDER)], vec![bitwig.join("Extensions")]);
+        let look = || Links {
+            fl_state: scripts::fl_state(&fl_folders),
+            fl_folders: fl_folders.clone(),
+            bw_users: vec![bitwig.clone()],
+            bw_state: scripts::bitwig_state(&source, &bw_folders),
+            bw_folders: bw_folders.clone(),
+            bw_source: Some(source.clone()),
+        };
+        let mut done = Done::default();
+        let still = put_in(&look(), (true, true), (true, true), StillToPutIn::default(), &mut done);
+        assert_eq!(still, StillToPutIn { fl: true, bitwig: true });
+        assert!(daw_links::card(&done).is_none());
+        assert_eq!(daw_links::couldnt_card(&done).unwrap().0, "Couldn't put DAWmate in FL Studio and Bitwig");
+
+        // The next start, with room: both go in, and nothing is still to go in after it.
+        std::fs::remove_file(&hardware).unwrap();
+        std::fs::remove_file(bitwig.join("Extensions")).unwrap();
+        let mut done = Done::default();
+        let now = put_in(&look(), (still.fl, still.bitwig), (true, true), still, &mut done);
+        assert_eq!(now, StillToPutIn::default());
+        assert_eq!(daw_links::card(&done).unwrap().0, "DAWmate is now in FL Studio and Bitwig");
+        assert_eq!((look().fl_state, look().bw_state), (ScriptState::Installed, ScriptState::Installed));
+
+        // Taken out by hand after that: it stays out.
+        std::fs::remove_file(bw_folders[0].join(scripts::BITWIG_EXTENSION_NAME)).unwrap();
+        let mut done = Done::default();
+        put_in(&look(), (now.fl, now.bitwig), (true, true), now, &mut done);
+        assert!(done.bitwig.is_none() && look().bw_state == ScriptState::NotInstalled);
+    }
+
     /// Rule 12: the plugin's state is worked out again only when one of the two copies changed (its size or time), and
     /// then it's right again (the review of 27 Nov).
     #[test]
