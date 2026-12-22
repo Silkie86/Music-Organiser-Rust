@@ -101,7 +101,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 enum Order {
-    Play { id: u64, sound: Arc<AudioData>, start: f64, looping: bool },
+    Play { id: u64, sound: Arc<AudioData>, start: f64, looping: bool, till: Option<f64> },
     Stream { id: u64, stream: Stream },
     Seek { id: u64, new_id: u64, seconds: f64 },
     Stop,
@@ -167,6 +167,13 @@ impl Player {
         let _ = self.play_if(sound, key, start_seconds, || Ok::<(), std::convert::Infallible>(()));
     }
 
+    /// [`Player::play`] only as far as `till` seconds into the sound: it has faded out by then, so nothing of what
+    /// comes after is heard, and ends there (`on_end` is called as at a sound's own end).
+    pub fn play_part(&self, sound: Arc<AudioData>, key: impl Into<String>, start_seconds: f64, till: f64) {
+        let from = |_: Option<(&str, f64)>| Ok::<f64, std::convert::Infallible>(start_seconds);
+        let _ = self.start_from(sound, key.into(), false, Some(till), from);
+    }
+
     /// [`Player::play`] going round and round: at its end it starts again with no gap, until it's stopped or
     /// replaced. `on_end` is never called for it.
     pub fn play_looped(&self, sound: Arc<AudioData>, key: impl Into<String>, start_seconds: f64) {
@@ -195,19 +202,21 @@ impl Player {
         key: impl Into<String>,
         from: impl FnOnce(Option<(&str, f64)>) -> Result<f64, E>,
     ) -> Result<(), E> {
-        self.start_from(sound, key.into(), true, from)
+        self.start_from(sound, key.into(), true, None, from)
     }
 
     /// [`Player::play`], from where `from` says, given the key of the sound playing and where it is at that moment (in
     /// seconds), with nothing able to start or stop meanwhile; or not at all when it says no (`Err`). So one sound takes
     /// another's place from the same moment in it (the Sounds Edit strip's original, while it's held, and its edit).
+    /// Only as far as `till` when there is one, as [`Player::play_part`].
     pub fn play_from<E>(
         &self,
         sound: Arc<AudioData>,
         key: impl Into<String>,
+        till: Option<f64>,
         from: impl FnOnce(Option<(&str, f64)>) -> Result<f64, E>,
     ) -> Result<(), E> {
-        self.start_from(sound, key.into(), false, from)
+        self.start_from(sound, key.into(), false, till, from)
     }
 
     /// [`Player::play`], only if `wanted` still says so as the sound starts, with no other play or stop able to come
@@ -231,7 +240,7 @@ impl Player {
         looping: bool,
         wanted: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        self.start_from(sound, key, looping, |_| wanted().map(|()| start_seconds))
+        self.start_from(sound, key, looping, None, |_| wanted().map(|()| start_seconds))
     }
 
     fn start_from<E>(
@@ -239,6 +248,7 @@ impl Player {
         sound: Arc<AudioData>,
         key: String,
         looping: bool,
+        till: Option<f64>,
         from: impl FnOnce(Option<(&str, f64)>) -> Result<f64, E>,
     ) -> Result<(), E> {
         // Held until the order is sent, as `seek` and `stop` hold it, so the player's thread gets the orders in the
@@ -252,7 +262,7 @@ impl Player {
         let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         *now = Some(Now { id, key, start });
-        self.send(Order::Play { id, sound, start, looping });
+        self.send(Order::Play { id, sound, start, looping, till });
         Ok(())
     }
 
@@ -284,7 +294,7 @@ impl Player {
         let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         *now = Some(Now { id, key: key.to_owned(), start });
-        self.send(Order::Play { id, sound, start, looping: true });
+        self.send(Order::Play { id, sound, start, looping: true, till: None });
         true
     }
 
@@ -371,6 +381,8 @@ struct Playing {
     /// Where it was told to start, or had got to, in seconds.
     start: f64,
     looping: bool,
+    /// Where it ends, in seconds, when that's before the sound's own end.
+    till: Option<f64>,
     /// For a sound read as it plays: the file, to read it again from another place (none for one made in memory)…
     source: Option<stream::Source>,
     /// …and the rest of what was read, until it goes to the output's mixer.
@@ -489,9 +501,9 @@ impl Keeper {
 
     fn obey(&mut self, order: Order) {
         match order {
-            Order::Play { id, sound, start, looping } => {
+            Order::Play { id, sound, start, looping, till } => {
                 self.reopens = 0;
-                self.playing = Some(Playing { id, sound, start, looping, source: None, flow: None });
+                self.playing = Some(Playing { id, sound, start, looping, till, source: None, flow: None });
                 self.start_now();
             }
             Order::Stream { id, stream } => {
@@ -499,7 +511,7 @@ impl Keeper {
                 let start = stream.start_seconds();
                 let Stream { source, first, more, said, start: frame } = stream;
                 let flow = Some(Box::new(Flow::new(frame, more, said)));
-                self.playing = Some(Playing { id, sound: first, start, looping: false, source, flow });
+                self.playing = Some(Playing { id, sound: first, start, looping: false, till: None, source, flow });
                 self.start_now();
             }
             Order::Seek { id, new_id, seconds } => match self.playing.as_mut().filter(|p| p.id == id) {
@@ -515,6 +527,7 @@ impl Keeper {
                 Some(p) => {
                     p.id = new_id;
                     p.start = seconds;
+                    p.till = p.till.filter(|till| seconds < *till);
                     let from = seconds * f64::from(p.sound.sample_rate);
                     self.tell(ToMixer::Seek { id, new_id, from });
                 }
@@ -587,14 +600,16 @@ impl Keeper {
     fn start_playing(&mut self) {
         let Some(p) = self.playing.as_mut() else { return };
         let order = if !p.streams() {
-            let from = p.start * f64::from(p.sound.sample_rate);
-            ToMixer::Play { id: p.id, sound: Arc::clone(&p.sound), from, looping: p.looping, flow: None }
+            let rate = f64::from(p.sound.sample_rate);
+            let (from, till) = (p.start * rate, p.till.map(|till| till * rate));
+            ToMixer::Play { id: p.id, sound: Arc::clone(&p.sound), from, looping: p.looping, till, flow: None }
         } else if let Some(flow) = p.flow.take() {
-            ToMixer::Play { id: p.id, sound: Arc::clone(&p.sound), from: 0.0, looping: false, flow: Some(flow) }
+            let sound = Arc::clone(&p.sound);
+            ToMixer::Play { id: p.id, sound, from: 0.0, looping: false, till: None, flow: Some(flow) }
         } else {
             match p.source.as_ref().map(|s| s.read_from(p.start)) {
                 Some(Ok((sound, flow))) => {
-                    ToMixer::Play { id: p.id, sound, from: 0.0, looping: false, flow: Some(flow) }
+                    ToMixer::Play { id: p.id, sound, from: 0.0, looping: false, till: None, flow: Some(flow) }
                 }
                 // It can't be read again: what was playing of it (before a move) stops too.
                 read => {

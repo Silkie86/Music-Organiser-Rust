@@ -12,7 +12,8 @@ use super::stream::{Parts, Said};
 use crate::{AudioData, AudioError};
 
 /// How long a sound takes to fade out when another replaces it or it's stopped, and to fade in when it starts part way
-/// through: 3 ms, too short to hear as a fade, long enough that the jump isn't a click.
+/// through, and to fade out by the end of a part: 3 ms, too short to hear as a fade, long enough that the jump isn't a
+/// click.
 const FADE_SECONDS: f32 = 0.003;
 
 /// How much of each channel past the first two goes into each side: -3 dB.
@@ -27,6 +28,9 @@ pub(crate) enum ToMixer {
         from: f64,
         /// Goes round to its start at its end, with no gap, until it's stopped or replaced.
         looping: bool,
+        /// Plays only as far as this frame, and has faded out by it: a part of the sound. Not for a loop, nor for a
+        /// sound played as it's read.
+        till: Option<f64>,
         /// For a sound played as it's read: `sound` is its first part, and the rest come through this.
         flow: Option<Box<Flow>>,
     },
@@ -160,6 +164,8 @@ struct Voice {
     gain: f32,
     target: f32,
     looping: bool,
+    /// The frame it ends at, when that's before the sound's own end.
+    till: Option<f64>,
     /// The parts after `sound`, for a sound played as it's read.
     flow: Option<Box<Flow>>,
 }
@@ -222,13 +228,15 @@ impl Mixer {
     fn take_orders(&mut self) {
         loop {
             match self.from_player.try_recv() {
-                Ok(ToMixer::Play { id, sound, from, looping, flow }) => {
+                Ok(ToMixer::Play { id, sound, from, looping, till, flow }) => {
                     self.fade_out_current();
                     // Part way into its file, it fades in, so the jump doesn't click.
                     let gain = if from > 0.0 || flow.as_ref().is_some_and(|f| f.offset > 0) { 0.0 } else { 1.0 };
                     let at =
                         if looping && !sound.is_empty() { from.max(0.0) % sound.len() as f64 } else { from.max(0.0) };
-                    self.voice = Some(Voice { id, sound, at, gain, target: 1.0, looping, flow });
+                    // To the sound's own end, there's nothing to fade: it ends as it does played whole.
+                    let till = till.filter(|t| !looping && flow.is_none() && *t < sound.len() as f64);
+                    self.voice = Some(Voice { id, sound, at, gain, target: 1.0, looping, till, flow });
                 }
                 Ok(ToMixer::Seek { id, new_id, from }) => {
                     let Some(v) = self.voice.as_ref().filter(|v| v.id == id) else {
@@ -257,6 +265,8 @@ impl Mixer {
                         gain: 0.0,
                         target: 1.0,
                         looping: v.looping,
+                        // Moved past the part's end, it plays on to the sound's.
+                        till: v.till.filter(|t| at < *t),
                         flow: None,
                     };
                     self.fade_out_current();
@@ -350,11 +360,19 @@ fn mix(v: &mut Voice, out: &mut [f32], rate: u32, channels: usize, fade_step: f3
         if fade(&mut v.gain, v.target, fade_step) {
             return true;
         }
+        let mut gain = v.gain;
+        if let Some(till) = v.till {
+            let left = till - v.at;
+            if left <= 0.0 {
+                return true;
+            }
+            gain *= ((left / step) as f32 * fade_step).min(1.0);
+        }
         // Channels past the first two (centre, surrounds, LFE) go into both sides at -3 dB, so nothing in a quad or
         // 5.1 file goes silent (as C#).
         let folded: f32 = rest.iter().map(|ch| cubic(ch, v.at, wrap)).sum::<f32>() * FOLD_SHARE;
-        let l = (cubic(left, v.at, wrap) + folded) * v.gain;
-        let r = (cubic(right, v.at, wrap) + folded) * v.gain;
+        let l = (cubic(left, v.at, wrap) + folded) * gain;
+        let r = (cubic(right, v.at, wrap) + folded) * gain;
         put(frame, l, r);
         v.at += step;
     }
@@ -478,8 +496,15 @@ mod tests {
     fn a_loop_goes_round_with_no_gap() {
         let (mut m, tx, rx, _) = mixer();
         let ramp: Vec<f32> = (0..10).map(|i| i as f32 / 10.0).collect();
-        tx.send(ToMixer::Play { id: 1, sound: sound(100, vec![ramp.clone()]), from: 0.0, looping: true, flow: None })
-            .unwrap();
+        tx.send(ToMixer::Play {
+            id: 1,
+            sound: sound(100, vec![ramp.clone()]),
+            from: 0.0,
+            looping: true,
+            till: None,
+            flow: None,
+        })
+        .unwrap();
         let mut out = vec![0.0; 25];
         m.render(&mut out, 100, 1);
         let want: Vec<f32> = (0..25).map(|i| ramp[i % 10]).collect();
@@ -515,6 +540,7 @@ mod tests {
             sound: sound(48_000, vec![samples.clone()]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -542,6 +568,7 @@ mod tests {
             sound: sound(24_000, vec![vec![0.5; 100], vec![-0.5; 100]]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -562,6 +589,7 @@ mod tests {
             sound: sound(100, vec![vec![0.4; 10], vec![0.2; 10]]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -578,6 +606,7 @@ mod tests {
             sound: sound(48_000, vec![vec![1.0; 48_000]]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -588,6 +617,7 @@ mod tests {
             sound: sound(48_000, vec![vec![0.0; 48_000]]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -603,11 +633,58 @@ mod tests {
     }
 
     #[test]
+    fn a_part_is_silent_by_its_end_and_nothing_after_it_is_heard() {
+        // Quiet up to frame 600, then the next hit: none of it may be heard.
+        let (mut m, tx, rx, place) = mixer();
+        let samples: Vec<f32> = (0..1000).map(|i| if i < 600 { 0.25 } else { 1.0 }).collect();
+        let part = sound(10_000, vec![samples.clone()]);
+        tx.send(ToMixer::Play {
+            id: 1,
+            sound: Arc::clone(&part),
+            from: 100.0,
+            looping: false,
+            till: Some(600.0),
+            flow: None,
+        })
+        .unwrap();
+        let mut out = vec![0.0; 800];
+        m.render(&mut out, 10_000, 1);
+        // In full until 3 ms (30 frames) before its end, then down to nothing a little at a time.
+        assert!(out[40..470].iter().all(|s| (*s - 0.25).abs() < 1e-6), "{:?}", &out[..60]);
+        assert!(out[470..500].windows(2).all(|w| w[1] < w[0] && w[0] - w[1] < 0.02), "{:?}", &out[460..500]);
+        assert!(out[499] < 0.01);
+        assert!(out[500..].iter().all(|s| *s == 0.0), "{:?}", &out[490..520]);
+        assert_eq!(place.of(1), Some(0.06));
+        assert!(rx.try_iter().any(|m| matches!(m, FromMixer::Ended(1))));
+        // At an output of twice the sound's rate, it ends at the same moment.
+        tx.send(ToMixer::Play { id: 2, sound: part, from: 0.0, looping: false, till: Some(600.0), flow: None })
+            .unwrap();
+        let mut out = vec![0.0; 1600];
+        m.render(&mut out, 20_000, 1);
+        assert!((out[1100] - 0.25).abs() < 1e-6 && out[1199] < 0.02, "{:?}", &out[1130..1210]);
+        assert!(out[1200..].iter().all(|s| *s == 0.0));
+        // A part to the sound's own end ends as the sound does: with no fade.
+        let whole = sound(10_000, vec![samples]);
+        tx.send(ToMixer::Play { id: 3, sound: whole, from: 0.0, looping: false, till: Some(1000.0), flow: None })
+            .unwrap();
+        let mut out = vec![0.0; 1100];
+        m.render(&mut out, 10_000, 1);
+        assert_eq!((out[999], out[1000]), (1.0, 0.0));
+    }
+
+    #[test]
     fn seek_moves_only_the_sound_playing() {
         let (mut m, tx, rx, place) = mixer();
         let ramp: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
-        tx.send(ToMixer::Play { id: 5, sound: sound(1000, vec![ramp]), from: 0.0, looping: false, flow: None })
-            .unwrap();
+        tx.send(ToMixer::Play {
+            id: 5,
+            sound: sound(1000, vec![ramp]),
+            from: 0.0,
+            looping: false,
+            till: None,
+            flow: None,
+        })
+        .unwrap();
         let mut out = vec![0.0; 10];
         m.render(&mut out, 1000, 1);
         tx.send(ToMixer::Seek { id: 4, new_id: 6, from: 900.0 }).unwrap();
@@ -628,6 +705,7 @@ mod tests {
             sound: sound(1000, vec![vec![1.0; 1000]]),
             from: 0.0,
             looping: false,
+            till: None,
             flow: None,
         })
         .unwrap();
@@ -644,7 +722,8 @@ mod tests {
     fn surround_channels_fold_into_both_sides() {
         let (mut m, tx, _rx, _) = mixer();
         let five = vec![vec![0.1; 10], vec![0.2; 10], vec![0.3; 10], vec![0.4; 10], vec![0.0; 10]];
-        tx.send(ToMixer::Play { id: 1, sound: sound(100, five), from: 0.0, looping: false, flow: None }).unwrap();
+        tx.send(ToMixer::Play { id: 1, sound: sound(100, five), from: 0.0, looping: false, till: None, flow: None })
+            .unwrap();
         let mut out = vec![0.0; 4];
         m.render(&mut out, 100, 2);
         assert!((out[0] - (0.1 + 0.7 * FOLD_SHARE)).abs() < 1e-6);
@@ -670,7 +749,8 @@ mod tests {
     }
 
     fn play_flow(tx: &Sender<ToMixer>, first: Arc<AudioData>, flow: Box<Flow>) {
-        tx.send(ToMixer::Play { id: 1, sound: first, from: 0.0, looping: false, flow: Some(flow) }).unwrap();
+        tx.send(ToMixer::Play { id: 1, sound: first, from: 0.0, looping: false, till: None, flow: Some(flow) })
+            .unwrap();
     }
 
     #[test]
@@ -736,8 +816,15 @@ mod tests {
     fn at_another_rate_a_flow_sounds_as_its_whole_sound_would() {
         let wave: Vec<f32> = (0..40).map(|i| (i as f32 * 0.7).sin()).collect();
         let (mut whole, tx, _rx, _) = mixer();
-        tx.send(ToMixer::Play { id: 1, sound: sound(300, vec![wave.clone()]), from: 0.0, looping: false, flow: None })
-            .unwrap();
+        tx.send(ToMixer::Play {
+            id: 1,
+            sound: sound(300, vec![wave.clone()]),
+            from: 0.0,
+            looping: false,
+            till: None,
+            flow: None,
+        })
+        .unwrap();
         let mut want = vec![0.0; 100];
         whole.render(&mut want, 700, 1);
         let (mut m, tx, _rx, _) = mixer();

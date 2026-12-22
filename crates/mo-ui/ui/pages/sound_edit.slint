@@ -126,6 +126,8 @@ export global SoundEdit {
     // it to carry (with the Slices on, only once a slice is picked), and whether it's being carried or has just landed.
     in property <string> drag-text: "Drag the edit";
     in property <bool> can-drag: true;
+    // It carries the sound's own file, not a copy: nothing is edited, and no part is picked.
+    in property <bool> drags-itself;
     in property <bool> lifted;
     in property <bool> landed;
     // The Save button: what it says ("Save copy", "Saving…", "Saved"), whether it can be pressed, and whether the copy
@@ -1331,7 +1333,9 @@ export component EditStrip inherits Rectangle {
                 DragHandle {
                     width: 170px;
                     text: SoundEdit.drag-text;
-                    tip: !SoundEdit.slicing ? "Drag it into your DAW or a folder, as edited: a copy in " + SoundEdit.folder-text
+                    tip: SoundEdit.drags-itself ? "Drag it into your DAW or a folder: the sound itself, as nothing is edited yet"
+                        : !SoundEdit.slicing && !SoundEdit.has-edits ? "Drag this part into your DAW or a folder: a copy in " + SoundEdit.folder-text
+                        : !SoundEdit.slicing ? "Drag it into your DAW or a folder, as edited: a copy in " + SoundEdit.folder-text
                         : SoundEdit.can-drag ? "Drag this slice into your DAW or a folder: a copy in " + SoundEdit.folder-text
                         : "Click a slice, or its pad, to pick it: then it can be dragged out from here";
                     lit: SoundEdit.slicing ? SoundEdit.can-drag : SoundEdit.has-edits;

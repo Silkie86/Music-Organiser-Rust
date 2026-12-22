@@ -2461,6 +2461,10 @@ fn brought_up_to_date(app: &AppWindow, r: Refreshed) {
     if after.gone.picked {
         data.set_panel_shown(false);
         data.set_alike(ModelRc::default());
+        // The Edit strip and the part picked were that sound's: left up, the strip's edit of a sound that's gone went
+        // on playing and dragging nothing (its edits are kept, should it come back).
+        part::forget();
+        edit_strip::close(app);
     } else if let Some(at) = after.picked {
         PAGE.with(|p| {
             let p = p.borrow();
@@ -4596,7 +4600,12 @@ fn play_in_memory(app: &AppWindow, at: usize, sound: Arc<mo_audio::AudioData>, f
     });
     playing_changed(app);
     if !here {
-        player().play(sound, ask.to_string(), from);
+        // The player itself ends a part, to the sample: the page's ticker only looks every 40 ms, and the start of
+        // the next hit was heard by then (19 Dec, ES-2).
+        match till {
+            Some(till) => player().play_part(sound, ask.to_string(), from, till),
+            None => player().play(sound, ask.to_string(), from),
+        }
     }
 }
 

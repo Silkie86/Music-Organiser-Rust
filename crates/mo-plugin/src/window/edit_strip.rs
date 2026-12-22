@@ -773,6 +773,7 @@ impl Host for OnPanel {
             levels,
             drag_text,
             can_drag,
+            drags_itself,
             save_text,
             can_save,
             saved,
@@ -835,6 +836,7 @@ impl Host for OnPanel {
         data.set_drag_text(drag_text.into());
         // Only where a file can be carried out of the window at all (`crate::drag`).
         data.set_can_drag(can_drag && crate::drag::CAN);
+        data.set_drags_itself(drags_itself);
         data.set_save_text(save_text.into());
         data.set_can_save(can_save);
         data.set_saved(saved);

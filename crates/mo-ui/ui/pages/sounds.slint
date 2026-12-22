@@ -697,8 +697,9 @@ component SoundTileView inherits Rectangle {
             shape: root.tile.wave;
             points: root.tile.points;
             tint: Theme.sound-type(root.tile.colour);
-            playing: root.tile.playing;
-            played: root.tile.playing ? SoundsData.tile-played : 1;
+            // The Edit strip shows its own play: where that is in the edit isn't where it is in the sound.
+            playing: root.tile.playing && !SoundEdit.playing;
+            played: root.tile.playing && !SoundEdit.playing ? SoundsData.tile-played : 1;
         }
     }
 }
