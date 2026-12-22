@@ -695,14 +695,14 @@ pub fn highlight_sample() -> Option<(f64, f64)> {
     card(|c| c.highlight()).map(|h| (h.start, h.end))
 }
 
-/// A graphics card was handed over (the window opened, or the card was reset): the painter is set up on it, away from
+/// A graphics card was handed over (the window is up): the painter is set up on it, away from
 /// the window's thread, and the picture is drawn again on it once it's ready (by the processor until then).
 pub fn graphics_ready(app: &AppWindow) {
     gpu::prepare(app, "Curve editor", &CARD, |gpu| Canvas::new(&gpu.device, &gpu.queue, Kind::Picture), redraw);
     redraw(app);
 }
 
-/// The card went (the window closed, or the card was reset): the painter goes with it, at once.
+/// The card went (the window closed): the painter goes with it, at once.
 pub fn card_gone() {
     CARD.with(|c| c.borrow_mut().gone());
 }

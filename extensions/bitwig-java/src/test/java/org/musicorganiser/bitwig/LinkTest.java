@@ -1021,6 +1021,117 @@ class LinkTest {
         assertEquals("Low Tom", bitwig.state.tracks.get(0).devices.get(0).pads.get(40).name);
     }
 
+    /** A studio with a kit on a Drum Machine of its own ("Kit #1", track 1) and a new, empty one ("Kit #2", track 2). */
+    private Map<Integer, FakeBitwig.PadSpec> studioWithTwoKits(boolean ids) {
+        studio(m -> m.newTrackIds = ids);
+        for (int t = 1; t <= 2; t++) {
+            app.waitFor(obj("id", 1, "cmd", "newtrack", "name", "Kit #" + t));
+            app.waitFor(obj("id", 2, "cmd", "insert", "track", t, "kind", "bitwig", "device", DRUM_MACHINE));
+        }
+        app.waitFor(obj("id", 3, "cmd", "pads", "track", 1, "device", 0, "pads", list(
+            obj("note", 36, "path", "C:\\Old\\Boom.wav", "name", "Boom"), obj("note", 38, "path", "C:\\Old\\Crack.wav", "name", "Crack"))));
+        return bitwig.state.tracks.get(1).devices.get(0).pads;
+    }
+
+    private static final List<Object> NEW_KIT = list(obj("note", 36, "path", "C:\\Kit\\Kick.wav", "name", "Big Kick"),
+                                                     obj("note", 38, "path", "C:\\Kit\\Snare.wav", "name", "Big Snare"));
+
+    /** Whether the extension has dropped a sample on a pad since `calls` calls. */
+    private boolean droppedSince(int calls) {
+        return bitwig.calls.stream().skip(calls).anyMatch(c -> c.get(0).equals("insertFile") && c.size() > 2 && String.valueOf(c.get(2)).startsWith("pad "));
+    }
+
+    private static List<List<Object>> padNames(Map<Integer, FakeBitwig.PadSpec> pads) {
+        return pads.entrySet().stream().map(e -> List.<Object>of(e.getKey(), e.getValue().name)).collect(Collectors.toList());
+    }
+
+    @Test
+    @DisplayName("goes back to the kit's own Drum Machine when another is clicked while the samples load (extension 3.34)")
+    void namesOnlyTheKitsOwnPads() {
+        for (boolean ids : new boolean[] {true, false}) {
+            Map<Integer, FakeBitwig.PadSpec> old = studioWithTwoKits(ids);
+            int calls = bitwig.calls.size();
+            bitwig.during("pads", () -> droppedSince(calls), () -> bitwig.clickDevice(1, 0));
+            assertJson(obj("filled", list(36, 38), "replaced", list(), "skipped", list(), "failed", list(), "taken", list()),
+                       app.waitFor(obj("id", 4, "cmd", "pads", "track", 2, "device", 0, "pads", NEW_KIT)).get("result"));
+            assertEquals(List.of(List.of(36, "Boom"), List.of(38, "Crack")), padNames(old), "the other kit's pads keep their names");
+            assertEquals(List.of(List.of(36, "Big Kick"), List.of(38, "Big Snare")), padNames(bitwig.state.tracks.get(2).devices.get(0).pads));
+        }
+    }
+
+    @Test
+    @DisplayName("drops no sample on another Drum Machine clicked just before (extension 3.34)")
+    void dropsNothingOnAnotherDrumMachine() {
+        Map<Integer, FakeBitwig.PadSpec> old = studioWithTwoKits(true);
+        List<Object> kit = list(obj("note", 40, "path", "C:\\Kit\\Tom.wav", "name", "Low Tom"));
+        // The click comes as the pads of the kit's own Drum Machine are catching up, just before the sample is dropped.
+        bitwig.during("pads", () -> bitwig.cursorDevice.drum.v.equals(true) && bitwig.cursorIsOn(2), () -> bitwig.clickDevice(1, 0));
+        assertJson(obj("filled", list(40), "replaced", list(), "skipped", list(), "failed", list(), "taken", list()),
+                   app.waitFor(obj("id", 4, "cmd", "pads", "track", 2, "device", 0, "pads", kit)).get("result"));
+        assertEquals(List.of(List.of(36, "Boom"), List.of(38, "Crack")), padNames(old));
+        assertEquals(List.of(List.of(40, "Low Tom")), padNames(bitwig.state.tracks.get(2).devices.get(0).pads));
+    }
+
+    @Test
+    @DisplayName("says it can't tell the pads of the selected Drum Machine once another device is selected (extension 3.34)")
+    void cantTellThePadsOfADrumMachineNoLongerSelected() {
+        Map<Integer, FakeBitwig.PadSpec> old = studioWithTwoKits(true);
+        app.waitFor(obj("id", 4, "cmd", "select", "track", 2, "device", 0));
+        // Only the selected device is known, so the link can't go back to it: before the samples are dropped, nothing is put
+        // anywhere.
+        int before = bitwig.calls.size();
+        bitwig.during("pads", () -> bitwig.cursorIsOn(2), () -> bitwig.clickDevice(1, 0));
+        assertEquals(Link.OTHER_DEVICE, error(app.waitFor(obj("id", 5, "cmd", "pads", "pads", list(obj("note", 40, "path", "C:\\Kit\\Tom.wav"))))));
+        assertFalse(droppedSince(before));
+        assertEquals(List.of(List.of(36, "Boom"), List.of(38, "Crack")), padNames(old));
+
+        // After: the samples are on their way to the right pads, but nothing on the other Drum Machine says how they went.
+        app.waitFor(obj("id", 6, "cmd", "select", "track", 2, "device", 0));
+        int calls = bitwig.calls.size();
+        bitwig.during("pads", () -> droppedSince(calls), () -> bitwig.clickDevice(1, 0));
+        assertJson(obj("filled", list(), "replaced", list(), "skipped", list(), "failed", list(), "taken", list(), "unsure", list(36, 38)),
+                   app.waitFor(obj("id", 7, "cmd", "pads", "pads", NEW_KIT)).get("result"));
+        assertEquals(List.of(List.of(36, "Boom"), List.of(38, "Crack")), padNames(old));
+        assertEquals(List.of(List.of(36, "Kick"), List.of(38, "Snare")), padNames(bitwig.state.tracks.get(2).devices.get(0).pads));
+    }
+
+    @Test
+    @DisplayName("gives up on its Drum Machine when something else is clicked again and again (extension 3.34)")
+    void givesUpWhenSomethingElseIsClickedEachTime() {
+        studioWithTwoKits(true);
+        int calls = bitwig.calls.size();
+        clicksElsewhereEachTime(calls, Link.BACK_TRIES + 1);
+        assertJson(list(36, 38), at(app.waitFor(obj("id", 4, "cmd", "pads", "track", 2, "device", 0, "pads", NEW_KIT)), "result", "unsure"));
+        // The next change isn't held up.
+        assertEquals(true, app.waitFor(obj("id", 5, "cmd", "newtrack", "name", "Lead")).get("ok"));
+    }
+
+    /** Each time the link is back on the kit's Drum Machine (track 2), the other one is clicked again, `times` times. */
+    private void clicksElsewhereEachTime(int calls, int times) {
+        if (times == 0) return;
+        bitwig.during("pads", () -> droppedSince(calls) && bitwig.cursorIsOn(2), () -> {
+            bitwig.clickDevice(1, 0);
+            clicksElsewhereEachTime(calls, times - 1);
+        });
+    }
+
+    @Test
+    @DisplayName("waits for a big kit's pads for as long as they keep arriving, up to a limit (extension 3.34)")
+    void waitsWhilePadsKeepArriving() {
+        for (long every : new long[] {1500, 4000}) {
+            studio(m -> m.padEvery = every);
+            app.waitFor(obj("id", 1, "cmd", "newtrack", "name", "Slices"));
+            app.waitFor(obj("id", 2, "cmd", "insert", "track", 1, "kind", "bitwig", "device", DRUM_MACHINE));
+            List<Object> slices = new ArrayList<>();
+            for (int n = 0; n < 8; n++) slices.add(obj("note", 36 + n, "path", "C:\\Loop\\Slice " + n + ".wav", "name", "S" + n));
+            Map<String, Object> reply = app.waitFor(obj("id", 3, "cmd", "pads", "track", 1, "device", 0, "pads", slices), 29000);
+            // 8 at a second and a half each: 12 seconds, more than the 5 a single change gets. At 4 seconds each, the link stops
+            // at its limit, so its answer still comes before the app gives up on it.
+            assertEquals(every == 1500 ? 8 : 5, listAt(reply, "result", "filled").size(), () -> Json.write(reply));
+            assertEquals(every == 1500 ? 0 : 3, listAt(reply, "result", "failed").size(), () -> Json.write(reply));
+        }
+    }
+
     @Test
     @DisplayName("doesn't start a change that waited its turn once another project is in front")
     void doesntStartAQueuedChangeInAnotherProject() {

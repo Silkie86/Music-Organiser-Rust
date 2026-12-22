@@ -91,7 +91,7 @@ pub fn for_place(place: Place) -> PageHelp {
             what: "Where the app looks, its links to your DAWs, your keys and its look.",
             tips: &[
                 "Folders: add where your songs, samples and MIDI are; each page fills from them.",
-                "DAWs: put in or take out the Bitwig extension and the FL Studio script.",
+                "DAWs: the Bitwig extension, the FL Studio script and the DAWmate plugin, in or out.",
                 "Changes are kept as you make them.",
             ],
         },

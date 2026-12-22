@@ -224,14 +224,14 @@ fn put_up(app: &AppWindow, shown: u64, number: Option<u64>, drawn: Drawn) {
     WORDS.with(|w| canvas::refill(w, drawn.labels));
 }
 
-/// A graphics card was handed over (the window opened, or the card was reset): the painter is set up on it, away from
+/// A graphics card was handed over (the window is up): the painter is set up on it, away from
 /// the window's thread, and the roll is drawn again on it once it's ready (by the processor until then).
 pub fn graphics_ready(app: &AppWindow) {
     gpu::prepare(app, "MIDI roll", &CARD, |gpu| Canvas::new(&gpu.device, &gpu.queue, Kind::Picture), redraw);
     redraw(app);
 }
 
-/// The card went (the window closed, or the card was reset): the painter goes with it, at once, even as the window
+/// The card went (the window closed): the painter goes with it, at once, even as the window
 /// itself goes.
 pub fn card_gone() {
     CARD.with(|c| c.borrow_mut().gone());

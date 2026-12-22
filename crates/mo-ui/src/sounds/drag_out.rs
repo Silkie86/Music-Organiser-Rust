@@ -122,7 +122,7 @@ pub(super) fn carry_edit(app: &AppWindow, at: usize, what: Carried) {
 }
 
 /// Drags the sound at `at` in the library out of the app, picked up at `spot`: the whole file; a copy of a part of it
-/// ([`mo_app::edit_copy::part_to_drag`]), or of it as edited in the Edit strip ([`mo_app::edit_copy::edit_to_keep`]).
+/// ([`mo_app::edit_copy::part_while`]), or of it as edited in the Edit strip ([`mo_app::edit_copy::edit_to_drag`]).
 /// A part longer than [`mo_app::edit_copy::MOST_SECONDS`] goes as the whole file, and the card says so.
 fn carry(app: &AppWindow, at: usize, spot: Spot, what: Carried) {
     let too_long = matches!(what, Carried::Part(from, to) if to - from > mo_app::edit_copy::MOST_SECONDS);
@@ -141,7 +141,7 @@ fn carry(app: &AppWindow, at: usize, spot: Spot, what: Carried) {
     let under_way = drag::start(
         app,
         Drag {
-            make: Box::new(move || {
+            make: Box::new(move |wanted| {
                 // Looked for here, off the window's thread: the file may be on a drive that's slow to wake.
                 if !item.path.is_file() {
                     return Err(format!(
@@ -154,9 +154,9 @@ fn carry(app: &AppWindow, at: usize, spot: Spot, what: Carried) {
                 // it.
                 let mut untrimmed = false;
                 if let Carried::Part(from, to) = what {
-                    item.path = mo_app::edit_copy::part_to_drag(&item.path, from, to)?;
+                    item.path = mo_app::edit_copy::part_while(&item.path, from, to, wanted)?;
                 } else if let Carried::Edit { source, audio, changed, edits } = &what {
-                    item.path = mo_app::edit_copy::edit_to_keep(source, audio, *changed, edits)?;
+                    item.path = mo_app::edit_copy::edit_to_drag(source, audio, *changed, edits, wanted)?;
                 } else {
                     // Trim silence on: the trimmed copy goes instead (made now, or the one made before). One that
                     // can't be made leaves the original to go: the card says so, and the log says why (SN-12).

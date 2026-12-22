@@ -51,8 +51,11 @@ fn kept_setting(line: &str, setting: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptState {
     NotInstalled,
-    /// Every copy is the app's own (apart from the kept setting).
+    /// Every folder has a copy, and each is the app's own (apart from the kept setting).
     Installed,
+    /// Every copy there is the app's own, but one of the folders has none ([`fl_without`], [`bitwig_without`]): a
+    /// folder chosen or found since. Install puts it there.
+    SomeWithout,
     /// A copy is older (or otherwise not the app's own): Install puts the app's in.
     Outdated,
 }
@@ -119,7 +122,27 @@ pub fn fl_state(folders: &[PathBuf]) -> ScriptState {
             return ScriptState::Outdated;
         }
     }
-    if any { ScriptState::Installed } else { ScriptState::NotInstalled }
+    whole(any, &fl_without(folders))
+}
+
+/// The ones of `folders` with no copy of the script in them.
+pub fn fl_without(folders: &[PathBuf]) -> Vec<PathBuf> {
+    without(folders, FL_SCRIPT_NAME)
+}
+
+/// The ones of `folders` with no file called `name` in them.
+fn without(folders: &[PathBuf], name: &str) -> Vec<PathBuf> {
+    folders.iter().filter(|f| !f.join(name).is_file()).cloned().collect()
+}
+
+/// How a link stands when none of its copies is another one: `any`: there's one at all. `without`: the folders with
+/// none.
+fn whole(any: bool, without: &[PathBuf]) -> ScriptState {
+    match (any, without) {
+        (false, _) => ScriptState::NotInstalled,
+        (true, []) => ScriptState::Installed,
+        (true, _) => ScriptState::SomeWithout,
+    }
 }
 
 /// What Install did.
@@ -362,7 +385,12 @@ pub fn bitwig_state(source: &Path, folders: &[PathBuf]) -> ScriptState {
             return ScriptState::Outdated;
         }
     }
-    if any { ScriptState::Installed } else { ScriptState::NotInstalled }
+    whole(any, &bitwig_without(folders))
+}
+
+/// The ones of `folders` with no copy of the extension in them.
+pub fn bitwig_without(folders: &[PathBuf]) -> Vec<PathBuf> {
+    without(folders, BITWIG_EXTENSION_NAME)
 }
 
 /// Puts the extension from `source` into every folder and takes out the copy from before the rename
@@ -585,10 +613,13 @@ pub fn install_clap(source: &Path, folder: &Path) -> Installed {
     let placed = if real_folder(source) {
         install_bundle(source, folder, CLAP_PLUGIN_NAME)
     } else {
-        fs::read(source).and_then(|bytes| write_checked(folder, CLAP_PLUGIN_NAME, &bytes))
+        fs::read(source).and_then(|bytes| write_checked(folder, CLAP_PLUGIN_NAME, &bytes)).map(|()| None)
     };
     match placed {
-        Ok(()) => done.went.push(folder.to_owned()),
+        Ok(left) => {
+            done.went.push(folder.to_owned());
+            done.left.extend(left);
+        }
         Err(e) => done.failed.push((folder.to_owned(), e.to_string())),
     }
     done
@@ -599,13 +630,21 @@ fn real_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// Every file in the folder `root`, by its path inside it, with its size, in name order. A link anywhere inside, or
-/// anything that isn't a plain file or folder, is an error: a plugin bundle the app made holds none.
+/// Whether `name` is a file a Mac puts in folders by itself: Finder's `.DS_Store` (how it showed the folder), and the
+/// `._name` files that keep a Mac's own marks on a drive that can't. They're never the user's, nor part of a plugin, so
+/// a bundle Finder was opened on is still the app's own (the 19 Dec review's MC-5).
+fn macs_own(name: &std::ffi::OsStr) -> bool {
+    name == ".DS_Store" || name.to_string_lossy().starts_with("._")
+}
+
+/// Every file in the folder `root`, by its path inside it, with its size, in name order, without the ones a Mac puts
+/// there by itself ([`macs_own`]). A link anywhere inside, or anything that isn't a plain file or folder, is an error:
+/// a plugin bundle the app made holds none.
 fn listing(root: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
     fn walk(root: &Path, inside: &Path, out: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
         let mut entries = fs::read_dir(root.join(inside))?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(fs::DirEntry::file_name);
-        for entry in entries {
+        for entry in entries.into_iter().filter(|e| !macs_own(&e.file_name())) {
             let kind = entry.file_type()?;
             let path = inside.join(entry.file_name());
             if kind.is_dir() {
@@ -645,7 +684,8 @@ fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
 /// folder of that name, never a link or a file) is moved aside (`name.mo-old`), the new one put in its place, and the
 /// old one taken out. If the new one can't be put in place, the old one goes back. What a cut-off install left beside
 /// it (`.mo-part`, `.mo-old` folders of this name) is cleared first; nothing else in `folder` is touched (rule 28).
-fn install_bundle(source: &Path, folder: &Path, name: &str) -> io::Result<()> {
+/// Returns the old one when it couldn't be taken out, with why: the new one is in place then.
+fn install_bundle(source: &Path, folder: &Path, name: &str) -> io::Result<Option<(PathBuf, String)>> {
     let files = listing(source)?;
     fs::create_dir_all(folder)?;
     let target = folder.join(name);
@@ -689,21 +729,20 @@ fn install_bundle(source: &Path, folder: &Path, name: &str) -> io::Result<()> {
         let _ = clear_own(&part);
         return Err(e);
     }
-    // The new one is in place; an old one that can't be taken out now is cleared by the next install.
-    let _ = clear_own(&old);
-    Ok(())
+    // The new one is in place; an old one that can't be taken out now is cleared by the next look or install.
+    Ok(clear_own(&old).err().map(|e| (old, e.to_string())))
 }
 
-/// Takes out `path` if it's there: only a real folder shaped like a plugin bundle (nothing in it but `Contents`), as
-/// the app's own copies are. A link, a file, or a folder holding anything else is an error, never followed or
-/// removed: it isn't the app's.
+/// Takes out `path` if it's there: only a real folder shaped like a plugin bundle (nothing in it but `Contents`, and
+/// what a Mac puts there by itself: [`macs_own`]), as the app's own copies are. A link, a file, or a folder holding
+/// anything else is an error, never followed or removed: it isn't the app's.
 fn clear_own(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
         Ok(m) if m.is_dir() => {
             let mut names = fs::read_dir(path)?.map(|e| e.map(|e| e.file_name()));
-            if let Some(other) = names.find(|n| n.as_ref().map_or(true, |n| n != "Contents")) {
+            if let Some(other) = names.find(|n| n.as_ref().map_or(true, |n| n != "Contents" && !macs_own(n))) {
                 let other = other.map_or_else(|e| e.to_string(), |n| n.to_string_lossy().into_owned());
                 return Err(io::Error::other(format!("{} holds {other}, so it isn't left by the app", path.display())));
             }
@@ -715,9 +754,16 @@ fn clear_own(path: &Path) -> io::Result<()> {
 
 /// Takes the app's own plugin bundle (a Mac's `DAWmate.clap` folder, shaped as the app makes it: see [`clear_own`])
 /// out of the CLAP folder `folder`, with what a cut-off copy left beside it. A link under its name is never followed
-/// (rule 28) and is left, as is a plain file (that one is [`clap_installed_files`]'s, for [`take_out`]).
+/// (rule 28) and is left, as is a plain file (that one is [`clap_installed_files`]'s, for [`take_out`]). An error, and
+/// nothing taken out, when the folder itself is reached through a link ([`through_a_link`]).
 pub fn take_out_clap_bundle(folder: &Path) -> io::Result<()> {
     let bundle = folder.join(CLAP_PLUGIN_NAME);
+    if through_a_link(&bundle) {
+        return Err(io::Error::other(format!(
+            "{} is a link, or in one, and the app never takes anything out through a link",
+            folder.display()
+        )));
+    }
     if real_folder(&bundle) {
         clear_own(&bundle)?;
     }
@@ -729,8 +775,13 @@ pub fn take_out_clap_bundle(folder: &Path) -> io::Result<()> {
 
 /// Takes out what a cut-off copy of the plugin bundle left in the CLAP folder `folder` (its `.mo-part` and `.mo-old`
 /// folders, each only when it's shaped like the app's own: see [`clear_own`]). Returns the ones that couldn't go,
-/// with why. Called at every look, so a copy cut off after the swap doesn't stay until the next update (rule 28).
+/// with why. Called at every look, so a copy cut off after the swap doesn't stay until the next update (rule 28). None
+/// are looked for in a folder reached through a link ([`through_a_link`]): the next install clears those, as it writes
+/// there.
 pub fn clear_clap_leftovers(folder: &Path) -> Vec<(PathBuf, String)> {
+    if through_a_link(&folder.join(CLAP_PLUGIN_NAME)) {
+        return Vec::new();
+    }
     ["mo-part", "mo-old"]
         .iter()
         .map(|end| folder.join(format!("{CLAP_PLUGIN_NAME}.{end}")))
@@ -830,13 +881,21 @@ const OWN_FILES: [&str; 10] = [
     "DAWmate.clap.mo-part",
 ];
 
-/// Whether `file` is one [`take_out`] may take out: a plain file of one of the app's own names, in a folder that isn't
-/// a link and isn't in one (two folders up: the app's own folder or a DAW's Extensions, and the one it's in), so
-/// nothing is ever removed through a link (rule 28).
+/// Whether `file` is one [`take_out`] may take out: a plain file of one of the app's own names, not reached through a
+/// link, so nothing is ever removed through one (rule 28).
 fn may_take_out(file: &Path) -> bool {
     let own = file.file_name().is_some_and(|n| OWN_FILES.contains(&&*n.to_string_lossy()));
-    let not_link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
-    own && plain_file(file) && file.ancestors().skip(1).take(2).all(not_link)
+    own && plain_file(file) && !through_a_link(file)
+}
+
+/// Whether the folder `path` is in is a link, or is in one (two folders up: the app's own folder, a DAW's Extensions or
+/// the CLAP folder, and the one it's in). One that's there and can't be looked at counts as one. Not whether `path`
+/// itself is a link.
+pub fn through_a_link(path: &Path) -> bool {
+    path.ancestors().skip(1).take(2).any(|p| match fs::symlink_metadata(p) {
+        Ok(m) => m.file_type().is_symlink(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    })
 }
 
 /// What taking a DAW's link out did: the files taken out, and those that couldn't be with the system's words.

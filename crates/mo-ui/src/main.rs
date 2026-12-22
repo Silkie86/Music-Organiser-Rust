@@ -51,6 +51,8 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     mo_ui::startup::begin();
+    // Started by the app itself, because the graphics card was lost.
+    let opened_again = args.iter().any(|a| a == mo_ui::startup::OPENED_AGAIN);
     // Before the log starts, so a crash while it starts still gets its crash file.
     log_crashes();
     // One copy at a time (DF-1): a copy of this build that's open already is asked to show its window, and this one
@@ -93,6 +95,9 @@ fn main() -> Result<(), slint::PlatformError> {
     mo_app::shell::get_ready();
     mo_ui::startup::step("log");
     let feed = Feed::default();
+    if opened_again {
+        mo_ui::startup::say_opened_again(&feed);
+    }
     // Using the old copy of the data this run: a card says so until it's put away (Settings says so too).
     if let Some(problem) = mo_app::paths::problem() {
         feed.notice("Using the old copy of your data", &problem);
@@ -165,6 +170,11 @@ fn main() -> Result<(), slint::PlatformError> {
             // Rule 17: the reason the window couldn't open reaches the log too.
             log::error("App", &format!("The window couldn't open: {e}"));
             session.close();
+            // Another copy may be tried while the box is up.
+            if let mo_app::one_copy::Claim::Ours { held, .. } = &one_copy {
+                held.let_go();
+            }
+            mo_ui::startup::after_error(&e.to_string(), opened_again).go();
             return Err(e);
         }
     };
@@ -310,7 +320,20 @@ fn main() -> Result<(), slint::PlatformError> {
     // The window's thread answers no more knocks from here: what it does while closing isn't a freeze. (Said already
     // when the window was asked to close; this is for an end that came another way.)
     mo_ui::watchdog::stop();
+    let after = ran.as_ref().err().map(|e| mo_ui::startup::after_error(&e.to_string(), opened_again));
+    if after.is_some() {
+        // Slint takes the window off the screen only after a close: this one would stand there, dead, until the end.
+        // (Only hidden: taking it apart can wait on the graphics card, see `end_now`.)
+        use slint::winit_030::WinitWindowAccessor;
+        app.window().with_winit_window(|window| window.set_visible(false));
+    }
     finish(held.as_deref(), session, ran.as_ref().err().map(ToString::to_string));
+    if let Some(after) = after {
+        // Everything is written: if Windows ends the session while the box is up, there's nothing left to do for it.
+        #[cfg(windows)]
+        mo_ui::close_ask::on_session_end(|| {});
+        after.go();
+    }
     // Off Windows the usual way out stays: the window is taken apart first, which an exit on the spot there
     // wouldn't wait for.
     #[cfg(windows)]

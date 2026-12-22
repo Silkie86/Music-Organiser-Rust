@@ -67,7 +67,6 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -138,6 +137,19 @@ final class Link {
     static final long DEVICE_WAIT = 2000;
     /** How long to wait for Bitwig to make a change the app asked for (a track, a device, a clip). */
     static final long CHANGE_WAIT = 5000;
+    /**
+     * How long after the app asked for it a kit may go on waiting for pads that keep arriving, one after another, in
+     * milliseconds (extension 3.34; before, all the pads together had CHANGE_WAIT): the app gives up on its answer after 30
+     * seconds, and what comes after this wait has to fit in the rest.
+     */
+    static final long PADS_WAIT = 20000;
+    /** How long to wait for a Drum Machine selected again, or its pads shown from the lowest note, in milliseconds. */
+    static final long BACK_WAIT = 2000;
+    /** How many times a kit goes back to its Drum Machine when something else is selected in Bitwig meanwhile. */
+    static final int BACK_TRIES = 3;
+    /** Why a kit's samples weren't put on any pad: something else was selected by then. */
+    static final String OTHER_DEVICE = "Another device was selected in Bitwig before the samples were on their way, so nothing was put on "
+                                       + "any pad. Select the Drum Machine and send the kit again.";
     /**
      * How long a replaced clip gets to be swapped (its name changing) before it's launched anyway (extension 3.16; from
      * 3.17 it's launched as soon as the new one is seen).
@@ -243,14 +255,6 @@ final class Link {
                                       + "in Bitwig: Settings > Controllers > DAWmate.";
     /** Why a change that waited behind others wasn't made: the app that asked had closed its connection (extension 3.18). */
     static final String APP_GONE = "The app stopped waiting for this change, so the link didn't make it.";
-    /**
-     * The note grid `notes` reads a clip through: steps of a 16th note (in beats), 1024 of them (256 beats, 64 bars of 4/4),
-     * on all 128 keys. A note that starts past the grid isn't read.
-     */
-    static final double NOTE_STEP = 0.25;
-    static final int NOTE_STEPS = 1024;
-    static final int NOTE_KEYS = 128;
-    static final String NO_CLIP = "No clip is selected in Bitwig. Click your chord clip in the arranger or the clip launcher, then try again.";
 
     private static final Pattern COLOUR = Pattern.compile("^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})$");
 
@@ -327,11 +331,6 @@ final class Link {
     private Arranger arranger;
     private Clip arrangerClip;
     private Track arrangerClipTrack;
-    /**
-     * The clips selected in the arranger and in the clip launcher (in that order), each with the notes its grid shows, for
-     * `notes` (null when Bitwig wouldn't make them).
-     */
-    private List<NoteClip> noteClips;
     /** Where a file dropped after each track goes, for the filetrack experiment (null when Bitwig wouldn't make them). */
     private InsertionPoint[] trackAfter;
     /**
@@ -446,9 +445,6 @@ final class Link {
         commands.put("record", Command.job(this::record));
         commands.put("recordabort", Command.answer(false, this::abortRecording));
         commands.put("probe", Command.job(this::probe));
-        // Extension 3.15: the notes of the clips selected in the arranger and the clip launcher, for the Playground's Get
-        // chords from Bitwig. It only reads, so it doesn't need changes allowed.
-        commands.put("notes", Command.answer(false, this::notes));
         // Extension 3.16: for the Playground playing along with Bitwig. transport says whether Bitwig is playing, where and
         // how fast (it only reads, and the app asks many times a second); stoptracks stops the clips the Playground launched
         // on its tracks. clip takes "replace" and "launch" from 3.16 too (from 3.17 launched in step with the song).
@@ -750,25 +746,6 @@ final class Link {
                                                 : "no clip is selected in the arranger")
                  + ", and the play start is at beat " + Json.number(transport.playStartPosition().get()) + ".");
 
-        // For notes (extension 3.15): the clips selected in the arranger and in the clip launcher, each with a note grid of
-        // its own (the arranger feature's clip has a grid of one step, which shows no notes), the track each is on, and
-        // whether that's the selected track.
-        feature("clip notes", () -> {
-            NoteClip arranged = noteClip("arranger", host.createArrangerCursorClip(NOTE_STEPS, NOTE_KEYS));
-            NoteClip launched = noteClip("launcher", host.createLauncherCursorClip(NOTE_STEPS, NOTE_KEYS));
-            noteClips = List.of(arranged, launched);
-        }, () -> {
-            List<String> parts = new ArrayList<>();
-            for (NoteClip c : noteClips) {
-                String where = "arranger".equals(c.from) ? "the arranger" : "the clip launcher";
-                parts.add(c.clip.exists().get() ? "a clip on \"" + str(c.track.name().get()) + "\" is selected in " + where + ", with "
-                                                  + c.notes.size() + " notes starting in its grid"
-                                                : "no clip is selected in " + where);
-            }
-            String said = String.join("; ", parts) + ".";
-            return Character.toUpperCase(said.charAt(0)) + said.substring(1);
-        });
-
         // For the filetrack experiment (extension 3.8): where a file goes when it's dropped after each track.
         feature("files as tracks", () -> {
             InsertionPoint[] made = new InsertionPoint[MAX_TRACKS];
@@ -1069,6 +1046,7 @@ final class Link {
         try {
             Command command = cmd instanceof String ? commands.get(cmd) : null;
             if (map == null || command == null) throw new LinkError("Unknown command: " + Json.js(cmd));
+            followNewName(map);
             checkAllowed(map, command.changes());
             if (command.job() != null) {
                 jobs.add(new Job(ask, map, command.job(), command.changes()));
@@ -1097,6 +1075,52 @@ final class Link {
                 throw new LinkError("Bitwig has \"" + open + "\" open, not \"" + only + "\", so the link stopped before changing anything there.");
         }
         if (changes && !changesSetting.get()) throw new LinkError(CHANGES_OFF);
+    }
+
+    /**
+     * A stop or take-out of what the app put in for an audition, kept to a project (`onlyIn`) that you have saved under
+     * another name since (Save As): it keeps to the new name from here on, so Stop, Keep and closing the app still work
+     * (extension 3.34). It's the same project when the clip or track the app put in is in the one in front, by its ID
+     * and with the name it came in with. In any other project, an earlier save of the same song too, that isn't there:
+     * the request is then refused as every other is.
+     */
+    private void followNewName(Map<String, Object> request) {
+        Object only = field(request, "onlyIn");
+        if (!(only instanceof String) || !STOPS_AFTER_CLOSE.contains(field(request, "cmd"))) return;
+        String open = frontProject();
+        if (open == null || open.equals(only) || !ofAnAuditionHere(request)) return;
+        request.put("onlyIn", open);
+        // The song's bars looped for it are that project's too, to be put back as it stops.
+        if (songLoop != null && songLoop.project.equals(only)) songLoop.project = open;
+    }
+
+    /** Whether what a stop or take-out names is there now, and the app's: its audition clip, or its audition tracks. */
+    private boolean ofAnAuditionHere(Map<String, Object> request) {
+        Object cmd = field(request, "cmd");
+        Object id = field(request, "trackId");
+        if ("deleteclip".equals(cmd)) {
+            Object slot = field(request, "slot");
+            return id instanceof String && isIndex(slot, SCENES) && auditionClipHere((String) id, index(slot));
+        }
+        if ("deletetrack".equals(cmd)) return auditionTrackHere(id);
+        Object ids = field(request, "trackIds");
+        return ids instanceof List && !((List<?>) ids).isEmpty() && ((List<?>) ids).stream().allMatch(this::auditionTrackHere);
+    }
+
+    /** Whether the clip in slot `slot` of the track with ID `id` is one the app put in for an audition, by its name still. */
+    private boolean auditionClipHere(String id, int slot) {
+        String noted = auditionClips.get(id + "#" + slot);
+        int t = indexOf(id);
+        return noted != null && t >= 0 && trackSlots[t][slot].hasContent().get()
+               && noted.equals(str(trackSlots[t][slot].name().get()));
+    }
+
+    /** Whether the track with ID `id` is one the app made for an audition, by its name still. */
+    private boolean auditionTrackHere(Object id) {
+        if (!(id instanceof String)) return false;
+        String noted = auditionTracks.get(id);
+        int t = indexOf((String) id);
+        return noted != null && t >= 0 && noted.equals(str(trackItems[t].name().get()));
     }
 
     /**
@@ -1129,6 +1153,7 @@ final class Link {
             }
         };
         attempt(() -> {
+            followNewName(job.request());
             checkAllowed(job.request(), job.changes());
             if (job.changes()) notPuttingBack();
             job.run().run(job.request(), finish);
@@ -1846,83 +1871,6 @@ final class Link {
         reply(ask, m, null);
     }
 
-    /**
-     * Sets up a cursor clip for notes: its grid from the first step and the lowest key, what's read of it marked as
-     * interesting, and the notes Bitwig shows in its grid kept as they come.
-     */
-    private NoteClip noteClip(String from, Clip clip) {
-        clip.exists().markInterested();
-        clip.getLoopStart().markInterested();
-        clip.getLoopLength().markInterested();
-        Track on = clip.getTrack();
-        on.name().markInterested();
-        BooleanValue selected = null;
-        if (cursorTrack != null) {
-            // Only for onSelectedTrack, so notes still works when Bitwig won't compare the clip's track.
-            try {
-                selected = on.createEqualsValue(cursorTrack);
-                selected.markInterested();
-            } catch (RuntimeException | LinkageError e) {
-                selected = null;
-            }
-        }
-        NoteClip made = new NoteClip(from, clip, on, selected);
-        clip.setStepSize(NOTE_STEP);
-        clip.scrollToKey(0);
-        clip.scrollToStep(0);
-        // Bitwig tells each step of the grid that changes, for each channel: where a note starts (NoteOn), where one goes
-        // on (NoteSustain), and where there's none (Empty). Only the starts are kept.
-        clip.addNoteStepObserver(step -> {
-            List<Integer> at = List.of(step.channel(), step.x(), step.y());
-            switch (step.state()) {
-                case NoteOn -> made.notes.put(at, new GridNote(step.x(), step.y(), step.duration(), step.velocity()));
-                default -> made.notes.remove(at);
-            }
-        });
-        return made;
-    }
-
-    /**
-     * The notes of the clip selected in the arranger and of the one selected in the clip launcher (extension 3.15), for
-     * the Playground's Get chords from Bitwig: for each clip there is (the arranger's first), where it's `from`, its
-     * `track` and whether that's the selected one, its loop `start` and `length` in beats, whether it's longer than the
-     * grid the link reads it through (`cut`), and its `notes` (`start` in beats from the clip's start, `length` in beats,
-     * `key` and `velocity`, 0 to 127), by start, then key.
-     */
-    private void notes(Ask ask, Map<String, Object> request) {
-        if (noteClips == null) throw new LinkError("This Bitwig didn't let the link read its clips' notes." + SELF_CHECK_SAYS);
-        List<Object> clips = new ArrayList<>();
-        for (NoteClip c : noteClips) {
-            if (!c.clip.exists().get()) continue;
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("from", c.from);
-            m.put("track", str(c.track.name().get()));
-            m.put("onSelectedTrack", c.selected != null && c.selected.get());
-            double start = c.clip.getLoopStart().get();
-            double length = c.clip.getLoopLength().get();
-            m.put("start", start);
-            m.put("length", length);
-            m.put("cut", start + length > NOTE_STEPS * NOTE_STEP + 1e-9);
-            List<GridNote> sorted = new ArrayList<>(c.notes.values());
-            sorted.sort(Comparator.comparingInt(GridNote::step).thenComparingInt(GridNote::key));
-            List<Object> notes = new ArrayList<>();
-            for (GridNote n : sorted) {
-                Map<String, Object> note = new LinkedHashMap<>();
-                note.put("start", n.step() * NOTE_STEP);
-                note.put("length", n.length());
-                note.put("key", n.key());
-                note.put("velocity", (int) Math.max(0, Math.min(127, Math.round(n.velocity() * 127))));
-                notes.add(note);
-            }
-            m.put("notes", notes);
-            clips.add(m);
-        }
-        if (clips.isEmpty()) throw new LinkError(NO_CLIP);
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("clips", clips);
-        reply(ask, m, null);
-    }
-
     /** Runs a self-check, writes it to the reports folder and returns it, with the file it went in. */
     private Map<String, Object> selfTest(String why) {
         Map<String, Object> report = selfCheck(why);
@@ -2601,7 +2549,6 @@ final class Link {
     /** deleteClip's work, on the clip in slot `index` of the track with ID `id`; `loop` when the song's bars go round for it. */
     private void takeClipOut(Map<String, Object> request, String id, int index, SongLoop loop, Finish finish) {
         String key = id + "#" + index;
-        String noted = auditionClips.get(key);
         int t = indexOf(id);
         // Stopping goes ahead whether or not the clip is the app's to take out: Stop in the app always stops the sound.
         if (t >= 0 && flag(request, "stop", false)) {
@@ -2613,8 +2560,7 @@ final class Link {
         // only stopped while it plays (any part from extension 3.28; before, only one with its song's bars).
         boolean stopping = stopIfPlaying(request);
         Map<String, Object> m = new LinkedHashMap<>();
-        if (t < 0 || noted == null || !trackSlots[t][index].hasContent().get()
-            || !noted.equals(str(trackSlots[t][index].name().get()))) {
+        if (!auditionClipHere(id, index)) {
             auditionClips.remove(key);
             m.put("deleted", false);
             loopBack(key, stopping, m, finish);
@@ -2946,6 +2892,10 @@ final class Link {
      * leaving pads that have something on them alone. A pad that holds only what a Drum Machine preset put there,
      * a Sampler with no sample, is free too: the sample goes in that Sampler's place, keeping what comes after it.
      * The Drum Machine is `device` on `track` (which this selects), or the selected device.
+     *
+     * The link only sees the pads of the device selected in Bitwig, so a click elsewhere while this waits would show it
+     * another Drum Machine's pads, or none. From extension 3.34 each step looks whether the kit's own is still selected
+     * (see onMachine), and goes back to it when it isn't (see backTo).
      */
     private void fillPads(Map<String, Object> request, Finish finish) {
         Object given = field(request, "pads");
@@ -2979,18 +2929,60 @@ final class Link {
             throw new LinkError("No device is selected in Bitwig. Select a Drum Machine and send the kit again.");
         }
         int ti = track;
-        int di = position;
-        waitFor(() -> cursorDevice.exists().get() && cursorDevice.hasDrumPads().get()
-                      && (!onTrack || (trackSelected[ti].get() && cursorDevice.position().get() == di)),
-                onTrack ? CHANGE_WAIT : 500, ready -> {
+        int di = onTrack ? position : cursorDevice.position().get();
+        // The Drum Machine the kit goes on, from here on: the one the app named, or the device selected as its turn comes.
+        Filling filling = new Filling(onTrack ? idOf(track) : selectedTrackId(), ti, di, currentJob.ask().started());
+        waitFor(() -> onMachine(filling), onTrack ? CHANGE_WAIT : 500, ready -> {
+            if (!ready && !onTrack && !sameDevice(filling)) throw new LinkError(OTHER_DEVICE);
             if (!ready)
                 throw new LinkError(onTrack ? "Device " + di + " on track " + ti + " isn't a Drum Machine."
                                             : "The selected device isn't a Drum Machine. Select one and send the kit again.");
             drumPads.scrollPosition().set(0);
-            waitFor(() -> drumPads.scrollPosition().get() == 0, 2000, scrolled -> {
+            waitFor(() -> drumPads.scrollPosition().get() == 0, BACK_WAIT, scrolled -> {
                 if (!scrolled) throw new LinkError("Bitwig didn't show the Drum Machine's pads from the lowest note.");
                 // The pads catch up with the selection a moment after it changes.
-                settle(this::padList, pads -> fill(list, finish), finish);
+                settle(this::padList, pads -> fill(filling, list, finish), finish);
+            }, finish);
+        }, finish);
+    }
+
+    /** Whether the link sees the pads of the Drum Machine a kit goes on: they're those of the device selected in Bitwig. */
+    private boolean onMachine(Filling f) {
+        return sameDevice(f) && cursorDevice.hasDrumPads().get();
+    }
+
+    /** Whether the device a kit goes on is the one selected in Bitwig: the same place in the chain, on the same track. */
+    private boolean sameDevice(Filling f) {
+        if (!cursorDevice.exists().get() || cursorDevice.position().get() != f.position) return false;
+        // Without IDs (Bitwig wouldn't say them), by the track's place in the listing, when the app gave one.
+        return f.trackId.isEmpty() ? f.track < 0 || trackSelected[f.track].get() : f.trackId.equals(selectedTrackId());
+    }
+
+    /**
+     * Selects a kit's Drum Machine again, after something else was selected in Bitwig, and waits until the link sees its pads
+     * from the lowest note: `then` gets whether it does (`fill` and `watchPads` look again whether it's still selected).
+     * Only one the app gave the track of: the link knows the place in its chain of one that was just the selected device,
+     * but not whether that chain is the track's own, so it might select another.
+     */
+    private void backTo(Filling f, Then then, Finish finish) {
+        int t = f.track < 0 ? -1 : f.trackId.isEmpty() ? f.track : indexOf(f.trackId);
+        Device device = t < 0 ? null : (Device) trackDevices[t].getItemAt(f.position);
+        if (device == null || f.tries <= 0 || clock.millis() - f.asked >= PADS_WAIT || !device.exists().get()) {
+            then.run(false);
+            return;
+        }
+        f.tries--;
+        cursorTrack.selectChannel(trackItems[t]);
+        cursorDevice.selectDevice(device);
+        waitFor(() -> onMachine(f), BACK_WAIT, back -> {
+            if (!back) {
+                then.run(false);
+                return;
+            }
+            drumPads.scrollPosition().set(0);
+            waitFor(() -> drumPads.scrollPosition().get() == 0, BACK_WAIT, scrolled -> {
+                if (scrolled) settle(this::padList, pads -> then.run(true), finish);
+                else then.run(false);
             }, finish);
         }, finish);
     }
@@ -3000,47 +2992,84 @@ final class Link {
      * them and names them. The answer says which samples went in place of an empty Sampler, and what's on each
      * pad it leaves alone.
      */
-    private void fill(List<Pad> list, Finish finish) {
-        List<Pad> filled = new ArrayList<>();
-        Map<Integer, String> replaced = new LinkedHashMap<>();   // note -> the pad's name before
-        List<Integer> skipped = new ArrayList<>();
-        List<Map<String, Object>> taken = new ArrayList<>();
+    private void fill(Filling f, List<Pad> list, Finish finish) {
+        if (!onMachine(f)) {
+            backTo(f, back -> {
+                if (!back) throw new LinkError(OTHER_DEVICE);
+                fill(f, list, finish);
+            }, finish);
+            return;
+        }
         for (Pad pad : list) {
             int n = pad.note();
             if (!padTaken(n)) {
                 padInserts[n].insertFile(pad.path());
             } else if (emptySampler(n)) {
-                replaced.put(n, str(padItems[n].name().get()));
+                f.replaced.put(n, str(padItems[n].name().get()));
                 padReplace[n].insertFile(pad.path());
             } else {
-                skipped.add(n);
-                taken.add(padContents(n));
+                f.skipped.add(n);
+                f.taken.add(padContents(n));
                 continue;
             }
-            filled.add(pad);
+            f.filled.add(pad);
         }
-        Predicate<Pad> took = pad -> replaced.containsKey(pad.note())
-            ? !str(padFirst[pad.note()].sampleName().get()).isEmpty() || !str(padItems[pad.note()].name().get()).equals(replaced.get(pad.note()))
-            : padTaken(pad.note());
-        waitFor(() -> filled.stream().allMatch(took), CHANGE_WAIT, all -> {
+        watchPads(f, -1, finish);
+    }
+
+    /** Whether a pad a sample was dropped on shows it. */
+    private boolean took(Filling f, Pad pad) {
+        int n = pad.note();
+        return f.replaced.containsKey(n)
+            ? !str(padFirst[n].sampleName().get()).isEmpty() || !str(padItems[n].name().get()).equals(f.replaced.get(n))
+            : padTaken(n);
+    }
+
+    /**
+     * Waits until every pad shows its sample (`seen` did at the last look), then names them. Bitwig may take its time over a
+     * big kit, so this goes on for as long as another pad arrives within CHANGE_WAIT of the last one, up to PADS_WAIT.
+     * What it sees only counts while the kit's own Drum Machine is the selected device: when it isn't, the link goes back to
+     * it, and when it can't, the answer has the pads as `unsure`: the samples are on them as far as the link knows, but it
+     * didn't see them there, and named none.
+     */
+    private void watchPads(Filling f, long seen, Finish finish) {
+        waitFor(() -> !onMachine(f) || f.filled.stream().filter(pad -> took(f, pad)).count() > seen, CHANGE_WAIT, more -> {
+            if (!onMachine(f)) {
+                backTo(f, back -> {
+                    if (back) watchPads(f, -1, finish);
+                    else finish.ok(filled(f, List.of(), List.of(), f.filled.stream().map(Pad::note).collect(Collectors.toList())));
+                }, finish);
+                return;
+            }
+            long now = f.filled.stream().filter(pad -> took(f, pad)).count();
+            if (more && now < f.filled.size() && clock.millis() - f.asked < PADS_WAIT) {
+                watchPads(f, now, finish);
+                return;
+            }
             List<Integer> done = new ArrayList<>();
             List<Integer> failed = new ArrayList<>();
-            for (Pad pad : filled) {
-                if (!took.test(pad)) {
+            for (Pad pad : f.filled) {
+                if (!took(f, pad)) {
                     failed.add(pad.note());
                     continue;
                 }
                 if (!pad.name().isEmpty()) padItems[pad.note()].name().set(pad.name());
                 done.add(pad.note());
             }
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("filled", done);
-            m.put("replaced", done.stream().filter(replaced::containsKey).collect(Collectors.toList()));
-            m.put("skipped", skipped);
-            m.put("failed", failed);
-            m.put("taken", taken);
-            finish.ok(m);
+            finish.ok(filled(f, done, failed, List.of()));
         }, finish);
+    }
+
+    /** What `pads` answers: how each pad went, by note. `unsure` only when there are any (extension 3.34). */
+    private static Map<String, Object> filled(Filling f, List<Integer> done, List<Integer> failed, List<Integer> unsure) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("filled", done);
+        m.put("replaced", done.stream().filter(f.replaced::containsKey).collect(Collectors.toList()));
+        m.put("skipped", f.skipped);
+        m.put("failed", failed);
+        m.put("taken", f.taken);
+        if (!unsure.isEmpty()) m.put("unsure", unsure);
+        return m;
     }
 
     /** Whether a pad has a device on it: the pad, its device count and its first device all show it. */
@@ -5310,7 +5339,8 @@ final class Link {
      * goes back to what was found; one changed since is left alone.
      */
     private static final class SongLoop {
-        final String project;
+        /** The project's name: its new one once it's saved under another (followNewName). */
+        String project;
         /** What the link found, by setting name. */
         final Map<String, Object> before = new LinkedHashMap<>();
         /** What it set (each setting's `wanted`), in the order it sets them and puts them back. */
@@ -5327,29 +5357,34 @@ final class Link {
 
     record Pad(int note, String path, String name) {}
 
-    record Feature(String name, String error, long ms, Supplier<String> probe) {}
-
     /**
-     * A cursor clip `notes` reads: where it's selected ("arranger" or "launcher"), the track it's on, whether that's the
-     * selected track (null when Bitwig wouldn't say), and the notes starting in its grid, by channel, step and key.
+     * A kit on its way onto a Drum Machine's pads (extension 3.34): which Drum Machine (its track's ID, "" when Bitwig doesn't
+     * say IDs, the track's place in the listing, -1 when the app gave none, and its own place in its chain), when the app
+     * asked, how many more times the link goes back to it, and what became of the pads so far.
      */
-    static final class NoteClip {
-        final String from;
-        final Clip clip;
-        final Track track;
-        final BooleanValue selected;
-        final Map<List<Integer>, GridNote> notes = new HashMap<>();
+    private static final class Filling {
+        final String trackId;
+        final int track;
+        final int position;
+        final long asked;
+        int tries = BACK_TRIES;
+        /** The pads a sample was dropped on. */
+        final List<Pad> filled = new ArrayList<>();
+        /** Those of them that had an empty Sampler: the pad's name before, by note. */
+        final Map<Integer, String> replaced = new LinkedHashMap<>();
+        /** The pads left alone, and what's on each. */
+        final List<Integer> skipped = new ArrayList<>();
+        final List<Map<String, Object>> taken = new ArrayList<>();
 
-        NoteClip(String from, Clip clip, Track track, BooleanValue selected) {
-            this.from = from;
-            this.clip = clip;
+        Filling(String trackId, int track, int position, long asked) {
+            this.trackId = trackId;
             this.track = track;
-            this.selected = selected;
+            this.position = position;
+            this.asked = asked;
         }
     }
 
-    /** A note starting in a clip's grid: its step and key, its length in beats, and its velocity (0 to 1), as Bitwig said. */
-    record GridNote(int step, int key, double length, double velocity) {}
+    record Feature(String name, String error, long ms, Supplier<String> probe) {}
 
     static final class Params {
         List<String> ids = List.of();

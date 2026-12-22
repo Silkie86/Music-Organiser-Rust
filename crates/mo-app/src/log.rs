@@ -80,7 +80,8 @@ pub const CRASH_FILES_PER_RUN: usize = 10;
 /// writing it.
 pub const WRITER_THREAD: &str = "Session log";
 /// How long the app waits as it closes for the logs folder to be kept in bounds, and then for the last lines to be
-/// written: a folder on a drive that's asleep mustn't hold it open (the launcher stops it after 10 seconds).
+/// written: a folder on a drive that's asleep mustn't hold it open (a copy started meanwhile, the
+/// launcher and the uninstaller wait for it: [`crate::one_copy::CLOSE_WAIT`]).
 const PRUNE_WAIT: Duration = Duration::from_secs(2);
 const WRITER_WAIT: Duration = Duration::from_secs(5);
 /// What std says of a crash it can't recover from: it ends the app straight after, on whichever thread it was

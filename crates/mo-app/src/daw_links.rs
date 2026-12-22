@@ -11,7 +11,9 @@
 //!   of the app updates the links, and a newer link put in by hand isn't swapped back for an older one. Only the link's
 //!   own files are written (`mo_dawlink::scripts`), and FL's "Let the app make changes" line stays as the user set it.
 //! - A link that isn't there goes in only at the first look ([`FIRST_LOOK_KEY`]), and only into a DAW whose user
-//!   folder is there. After that it's the user's choice: one taken out with Take out stays out.
+//!   folder is there. After that it's the user's choice: one taken out with Take out stays out. One the first look
+//!   couldn't write (Windows kept the app out of Documents, a full drive) is said on a card, kept as still to go in
+//!   ([`STILL_TO_PUT_IN_KEY`]) and tried again at each start until it's in, or taken out by hand.
 //! - The CLAP plugin the installer put beside the app goes into `Common Files\CLAP` the same way (Solomon picked that
 //!   folder, with Windows' Yes): put in whenever it isn't there and no version has put it in yet ([`plugin_step`]),
 //!   updated as the links are. Windows asks once for each version, never while a DAW has the plugin loaded, not again
@@ -39,6 +41,10 @@ use crate::update::Version;
 
 /// The app's own setting kept once the first look at the DAWs has been made (so links only go in by themselves once).
 pub const FIRST_LOOK_KEY: &str = "daw_links_first_look";
+
+/// The app's own setting with the links the first look couldn't put in everywhere ([`StillToPutIn`]): the next start
+/// tries them again. Blank or none: nothing is.
+pub const STILL_TO_PUT_IN_KEY: &str = "daw_links_still_to_put_in";
 
 /// The app's own settings with the version of the app that last put each link in (FL Studio's script, Bitwig's
 /// extension, the CLAP plugin): kept for each one only when it went in, by the look or by Settings › DAWs' Install.
@@ -82,23 +88,62 @@ pub fn went_everywhere(done: &Installed) -> bool {
     !done.went.is_empty() && done.failed.is_empty()
 }
 
+/// The DAWs whose link the first look couldn't put in ([`STILL_TO_PUT_IN_KEY`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StillToPutIn {
+    pub fl: bool,
+    pub bitwig: bool,
+}
+
+impl StillToPutIn {
+    /// From the setting's value: the DAWs' names, with a space between.
+    pub fn from_setting(value: Option<&str>) -> StillToPutIn {
+        let named = |name: &str| value.is_some_and(|v| v.split_whitespace().any(|w| w == name));
+        StillToPutIn { fl: named("fl"), bitwig: named("bitwig") }
+    }
+
+    /// As the setting keeps it: "" for none.
+    pub fn setting(self) -> String {
+        [(self.fl, "fl"), (self.bitwig, "bitwig")]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Whether a link is still to be put in after a look that did `step` with it (`done`: what came of that), so the next
+/// start tries again. `was`: it was to be before this look. One that was and isn't there stays so while its DAW's
+/// folder can't be found (a drive that isn't plugged in).
+pub fn still_to_put_in(was: bool, state: ScriptState, step: Step, done: Option<&Installed>) -> bool {
+    match step {
+        Step::PutIn => !done.is_some_and(went_everywhere),
+        Step::Update => was && !done.is_some_and(went_everywhere),
+        Step::Leave => was && matches!(state, ScriptState::NotInstalled | ScriptState::SomeWithout),
+    }
+}
+
 /// What to do with one DAW's link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Leave,
     /// It's there, but older: the app's own copy goes in.
     Update,
-    /// It isn't there, and this is the first look: it goes in.
+    /// It isn't there (or not in every folder), and this is the first look, or one after a first look that couldn't
+    /// write it: it goes in.
     PutIn,
 }
 
-/// What to do with a DAW's link, from how it stands, whether this is the first look, whether the DAW's user folder
-/// is there (an FL Studio user data folder, a `Bitwig Studio` folder), and whether this app is newer than the one that
-/// last wrote the links ([`newer_than_writer`]).
+/// What to do with a DAW's link, from how it stands, whether this is the first look for it (a look after one that
+/// couldn't write it too: [`StillToPutIn`]), whether the DAW's user folder is there (an FL Studio user data folder, a
+/// `Bitwig Studio` folder), and whether this app is newer than the one that last wrote the links
+/// ([`newer_than_writer`]). After the first look, a folder without a copy beside one that has it is left for Settings ›
+/// DAWs' Install: it may be one a Take out took it from.
 pub fn step(state: ScriptState, first_look: bool, daw_there: bool, newer: bool) -> Step {
     match state {
         ScriptState::Outdated if newer => Step::Update,
-        ScriptState::NotInstalled if first_look && daw_there => Step::PutIn,
+        ScriptState::NotInstalled | ScriptState::SomeWithout if first_look && daw_there => Step::PutIn,
         _ => Step::Leave,
     }
 }
@@ -211,9 +256,45 @@ fn folders(failed: &[(PathBuf, String)]) -> String {
     listed(&names.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// The card's title and words, when a link went in or was updated. None when nothing went in: a copy that couldn't be
-/// written (the DAW has it open) is only logged then, as it's tried again at the next start and Settings › DAWs shows
-/// it. When it went into some folders and not others, the card says so and names the ones it didn't (DK-1).
+/// How to set FL Studio up for the MIDI page's Play in FL Studio, once the script is in: the port is made outside FL.
+pub const FL_SET_UP: &str = "To play parts in it from the MIDI page: make a MIDI port called DAWmate (on Windows, in \
+     loopMIDI), then pick DAWmate as its controller type in FL Studio's Options \u{203a} MIDI settings.";
+
+/// How the extension is added in Bitwig the first time: Bitwig only offers it by itself when a loopMIDI port called
+/// DAWmate Bitwig is there, which a new PC hasn't.
+pub const BITWIG_ADD: &str = "In Bitwig, add it if it isn't there yet: Settings \u{203a} Controllers \u{203a} Add controller \u{203a} \
+     DAWmate \u{203a} DAW link (restart Bitwig if DAWmate isn't listed).";
+
+/// The card's title and words when a link couldn't be put in at all at the first look: the DAWs, the folders, and that
+/// it's tried again. None when none failed so. One that went into some folders is on [`card`], and an update that
+/// couldn't be written is only logged: the older copy still works, and Settings › DAWs shows it.
+pub fn couldnt_card(done: &Done) -> Option<(String, String)> {
+    let links = [
+        ("FL Studio", "script", done.fl.as_ref().map(|(step, d)| (*step, d))),
+        ("Bitwig", "extension", done.bitwig.as_ref().map(|(step, d)| (*step, &d.installed))),
+    ];
+    let mut daws: Vec<&str> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    for (daw, what, link) in links {
+        let Some((Step::PutIn, link)) = link else { continue };
+        if !link.went.is_empty() {
+            continue;
+        }
+        let Some((_, why)) = link.failed.first() else { continue };
+        daws.push(daw);
+        words.push(format!("The {what} couldn't go into {} ({}).", folders(&link.failed), why.trim_end_matches('.')));
+    }
+    if daws.is_empty() {
+        return None;
+    }
+    words.push("The app tries again at each start; Settings \u{203a} DAWs can put it in now.".to_owned());
+    Some((format!("Couldn't put DAWmate in {}", listed(&daws)), words.join(" ")))
+}
+
+/// The card's title and words, when a link went in or was updated. None when nothing went in: a first put-in that
+/// failed has a card of its own ([`couldnt_card`]), and an update that couldn't be written (the DAW has it open) is
+/// only logged, as it's tried again at the next start and Settings › DAWs shows it. When it went into some folders and
+/// not others, the card says so and names the ones it didn't (DK-1).
 pub fn card(done: &Done) -> Option<(String, String)> {
     let mut put_in: Vec<&str> = Vec::new();
     let mut updated: Vec<&str> = Vec::new();
@@ -232,11 +313,7 @@ pub fn card(done: &Done) -> Option<(String, String)> {
     {
         sort("FL Studio", *step, fl.failed.is_empty());
         if *step == Step::PutIn {
-            words.push(
-                "Restart FL Studio, then in Options \u{203a} MIDI settings pick DAWmate as the controller type of its \
-                 port."
-                    .to_owned(),
-            );
+            words.push(format!("Restart FL Studio. {FL_SET_UP}"));
         } else if !fl.removed.is_empty() {
             // The copy from before the rename went: FL's port still names that script, which is gone (DK-6).
             words.push(
@@ -267,7 +344,7 @@ pub fn card(done: &Done) -> Option<(String, String)> {
         sort("Bitwig", *step, bw.installed.failed.is_empty());
         if bw.installed.failed.is_empty() {
             words.push(if *step == Step::PutIn {
-                "Bitwig picks up the extension by itself (restart Bitwig if it doesn't).".to_owned()
+                BITWIG_ADD.to_owned()
             } else {
                 "Bitwig picks up the new extension by itself (restart Bitwig if it doesn't).".to_owned()
             });
@@ -350,6 +427,57 @@ mod tests {
         assert_eq!(step(ScriptState::NotInstalled, false, true, true), Step::Leave);
         // No FL Studio or Bitwig folder on this computer.
         assert_eq!(step(ScriptState::NotInstalled, true, false, true), Step::Leave);
+        // In one folder and not in another: put in at the first look, then left for Install (Take out may have taken it).
+        assert_eq!(step(ScriptState::SomeWithout, true, true, false), Step::PutIn);
+        assert_eq!(step(ScriptState::SomeWithout, false, true, true), Step::Leave);
+    }
+
+    /// ZR-0 of the 21 Dec review: a first put-in that couldn't be written was never tried again.
+    #[test]
+    fn a_first_put_in_that_failed_is_tried_again_until_its_in() {
+        let refused = Installed { failed: vec![failed("D")], ..Installed::default() };
+        let half = Installed { failed: vec![failed("D")], ..went("K") };
+        for (was, done) in [(false, &refused), (true, &refused), (false, &half)] {
+            assert!(still_to_put_in(was, ScriptState::NotInstalled, Step::PutIn, Some(done)));
+        }
+        assert!(!still_to_put_in(true, ScriptState::NotInstalled, Step::PutIn, Some(&went("K"))));
+        // Its folder isn't there at this start (a drive that isn't plugged in): still to go in. One put in meanwhile
+        // (Install) isn't, nor is a link nobody owes (Take out, or no DAW at the first look).
+        assert!(still_to_put_in(true, ScriptState::NotInstalled, Step::Leave, None));
+        assert!(!still_to_put_in(true, ScriptState::Installed, Step::Leave, None));
+        assert!(!still_to_put_in(false, ScriptState::NotInstalled, Step::Leave, None));
+        // An app update in between: the older copies are updated and the missing one goes in with them, or not yet.
+        assert!(still_to_put_in(true, ScriptState::Outdated, Step::Update, Some(&half)));
+        assert!(!still_to_put_in(true, ScriptState::Outdated, Step::Update, Some(&went("K"))));
+        assert!(!still_to_put_in(false, ScriptState::Outdated, Step::Update, Some(&half)));
+
+        for still in [(false, false), (true, false), (false, true), (true, true)] {
+            let still = StillToPutIn { fl: still.0, bitwig: still.1 };
+            assert_eq!(StillToPutIn::from_setting(Some(&still.setting())), still);
+        }
+        assert_eq!(StillToPutIn::default().setting(), "");
+        assert_eq!(StillToPutIn::from_setting(None), StillToPutIn::default());
+    }
+
+    #[test]
+    fn a_first_put_in_that_failed_says_so_and_that_its_tried_again() {
+        let refused = |folder: &str| Installed {
+            failed: vec![(PathBuf::from(folder), "Access is denied. (os error 5)".into())],
+            ..Installed::default()
+        };
+        let mut done = Done { fl: Some((Step::PutIn, refused("F"))), ..Done::default() };
+        let (title, detail) = couldnt_card(&done).unwrap();
+        assert_eq!(title, "Couldn't put DAWmate in FL Studio");
+        assert!(detail.starts_with("The script couldn't go into F (Access is denied. (os error 5))."), "{detail}");
+        assert!(detail.contains("tries again at each start"), "{detail}");
+        done.bitwig = Some((Step::PutIn, BitwigInstalled { installed: refused("B"), ..BitwigInstalled::default() }));
+        assert_eq!(couldnt_card(&done).unwrap().0, "Couldn't put DAWmate in FL Studio and Bitwig");
+        assert!(card(&done).is_none());
+        // One that went in has the other card, and an update that failed has none.
+        done = Done { fl: Some((Step::PutIn, went("F"))), bitwig: None, plugin: None };
+        assert!(couldnt_card(&done).is_none());
+        done.fl = Some((Step::Update, refused("F")));
+        assert!(couldnt_card(&done).is_none());
     }
 
     #[test]
@@ -448,10 +576,23 @@ mod tests {
         };
         let (title, detail) = card(&done).unwrap();
         assert_eq!(title, "DAWmate is now in FL Studio and your CLAP plug-ins, and updated in Bitwig");
-        assert!(detail.contains("pick DAWmate as the controller type"), "{detail}");
+        assert!(detail.contains("make a MIDI port called DAWmate"), "{detail}");
         assert!(detail.contains("new extension"), "{detail}");
         assert!(detail.contains("rescan the plug-ins"), "{detail}");
         assert!(detail.ends_with("Settings \u{203a} DAWs can take the links out again."), "{detail}");
+    }
+
+    /// ZX-5 of the 21 Dec review: a new PC's Bitwig doesn't list the extension until it's added once by hand.
+    #[test]
+    fn a_first_extension_says_to_add_it_in_bitwig_and_an_update_that_bitwig_picks_it_up() {
+        let extension = |step| {
+            let bitwig = Some((step, BitwigInstalled { installed: went("B"), ..BitwigInstalled::default() }));
+            card(&Done { bitwig, ..Done::default() }).unwrap().1
+        };
+        let first = extension(Step::PutIn);
+        assert!(first.contains("Add controller") && !first.contains("by itself"), "{first}");
+        let update = extension(Step::Update);
+        assert!(update.contains("by itself") && !update.contains("Add controller"), "{update}");
     }
 
     #[test]

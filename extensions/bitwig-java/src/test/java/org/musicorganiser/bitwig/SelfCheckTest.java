@@ -33,7 +33,7 @@ class SelfCheckTest {
         "API version", "application", "project", "transport", "following", "arranger loop", "cursor track", "cursor device", "cursor device's sample", "drum pads",
         "track bank",
         "Sampler and Note Transpose pitch", "track IDs", "popup browser", "settings", "remote controls", "last clicked parameter",
-        "parameter steps, origins and automation", "master recorder", "arranger", "clip notes", "files as tracks", "recording into the arranger", "watch: notes playing", "watch: level meters", "watch: cue markers", "watch: groove", "command routes", "remote connection", "actions",
+        "parameter steps, origins and automation", "master recorder", "arranger", "files as tracks", "recording into the arranger", "watch: notes playing", "watch: level meters", "watch: cue markers", "watch: groove", "command routes", "remote connection", "actions",
         "reports folder");
 
     @TempDir
@@ -70,7 +70,6 @@ class SelfCheckTest {
         assertEquals("Bitwig shows its ARRANGE layout, with the arranger timeline shown and the Arrange layout's clip launcher shown; "
                      + "no clip is selected in the arranger, and the play start is at beat 0.",
                      detail(result, "arranger"));
-        assertEquals("No clip is selected in the arranger; no clip is selected in the clip launcher.", detail(result, "clip notes"));
 
         assertJson(obj("why", "asked", "ok", true, "extension", MusicOrganiserExtensionDefinition.VERSION, "link", 3, "product", "Bitwig Studio", "bitwig", "6.1.2", "api", 25,
                        "apiUsed", 23, "java", System.getProperty("java.version"), "platform", "WINDOWS", "changes", true, "port", 19791,

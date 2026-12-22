@@ -283,6 +283,43 @@ fn a_stop_stopped_part_way_puts_the_loop_back_at_the_next_try() {
     assert_eq!((world.transport, &world.song_loop), (before, &None));
 }
 
+/// ZR-3 of the 21 Dec review: the stop was refused by the project's old name, so the part looped on.
+#[test]
+fn stop_and_keep_still_work_in_a_project_saved_under_another_name() {
+    let bitwig = FakeBitwig::start().unwrap();
+    let before = bitwig.world().transport;
+    let playing = bitwig.bitwig().play_with_song(part("MO Play 40"), Some(&bars_9_to_16()), &turn(), &|| true).unwrap();
+    bitwig.world().project = "Night Drive 2".into();
+    assert_eq!(bitwig.bitwig().stop_playing(&playing, &turn()), Ok(TakenOut { deleted: true, loop_back: Some(true) }));
+    let now = bitwig.world().clone();
+    assert_eq!((now.transport, now.playing), (before, false));
+    let audition = |name: &str| {
+        bitwig.world().project = "Night Drive".into();
+        let file = part(&format!("MO Play {name}"));
+        let made = bitwig.bitwig().audition_preset(preset(name), file, name, &turn(), &|| true).unwrap();
+        bitwig.world().project = "Night Drive 2".into();
+        made
+    };
+    let tracks = bitwig.world().tracks.len();
+    assert!(bitwig.bitwig().stop_audition(&audition("Out"), &turn()).unwrap());
+    assert_eq!(bitwig.world().tracks.len(), tracks);
+    bitwig.bitwig().keep_audition(audition("Kept"), &turn()).unwrap();
+    let now = bitwig.world().clone();
+    assert!(!now.playing && now.tracks.iter().any(|t| t.name == "Kept"));
+
+    // Another project in front (an earlier save, say) hasn't the app's clip: refused, with nothing touched there.
+    let playing = bitwig.bitwig().play_on_selected(part("MO Play 41"), &turn(), &|| true).unwrap();
+    let at = bitwig.world().selected_track.unwrap();
+    let clips = std::mem::take(&mut bitwig.world().tracks[at].clips);
+    bitwig.world().project = "Night Drive 1".into();
+    assert!(bitwig.bitwig().stop_playing(&playing, &turn()).unwrap_err().is_elsewhere());
+    assert!(bitwig.world().playing);
+    // The song back in front: the stop still works.
+    bitwig.world().tracks[at].clips = clips;
+    bitwig.world().project = "Night Drive 2".into();
+    assert!(bitwig.bitwig().stop_playing(&playing, &turn()).unwrap().deleted);
+}
+
 #[test]
 fn says_when_bitwig_doesnt_show_the_loop_back() {
     let bitwig = with(|w| w.loop_stays = true);

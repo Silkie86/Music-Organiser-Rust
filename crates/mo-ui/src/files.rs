@@ -31,6 +31,19 @@ pub fn open_folder(feed: &Feed, folder: &str) {
     launch(feed, "Open folder", "Couldn't open the folder", named, move || shell::open(&folder, None, shell::Os::THIS));
 }
 
+/// Opens one of the app's own folders, made first if it isn't there yet. All off the window's thread: the folder may be
+/// on a drive that's asleep, and making it waits for that.
+pub fn open_own_folder(feed: &Feed, folder: &Path) {
+    let folder = folder.to_owned();
+    let named = folder.display().to_string();
+    launch(feed, "Open folder", "Couldn't open the folder", named.clone(), move || {
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            log::warning("Open folder", &format!("Couldn't make {named}: {e}"));
+        }
+        shell::open(&named, None, shell::Os::THIS)
+    });
+}
+
 /// Opens the Recycle Bin, where everything the app removes goes first. Off the window's thread.
 pub fn open_recycle_bin(feed: &Feed) {
     launch(feed, "Recycle Bin", "Couldn't open the Recycle Bin", "the Recycle Bin".to_owned(), || {
