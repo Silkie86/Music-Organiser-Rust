@@ -1422,9 +1422,13 @@ fn change(weak: &slint::Weak<AppWindow>, f: impl FnOnce(&mut Filters)) {
     refresh(&app);
 }
 
-/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`. The other
-/// filters go, archived songs included, so every song counted on the plugin's card is there.
+/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`: in the
+/// list, as Next up only has those with a to-do and the board folds older ideas away (the whole-app review of 22 Dec,
+/// ZE-0). The other filters go, except Hide archived.
 pub fn show_only(app: &AppWindow, label: &str, saves: HashSet<i64>) {
+    let data = app.global::<SongsData>();
+    data.set_next_up(false);
+    data.set_board(false);
     // Every other filter goes, but "hide archived" is a choice the user keeps.
     PAGE.with(|p| {
         let mut p = p.borrow_mut();
