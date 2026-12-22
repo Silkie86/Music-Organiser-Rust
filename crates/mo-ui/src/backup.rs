@@ -6,7 +6,7 @@
 //! after a run that kept some, or a removal.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -401,8 +401,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
             });
             // Nor are the files the old drive keeps.
             put_gone(&weak, None);
-            change(&weak, |s| s.drive = Some(path));
-            reread_older();
+            use_place(&weak, path);
         });
     });
     let weak = app.as_weak();
@@ -651,7 +650,9 @@ fn start_run(weak: &Weak<AppWindow>) {
         // with Run and Stop doing nothing (the panic hook has logged what broke).
         let ran = mo_catch::catch_crash(std::panic::AssertUnwindSafe(|| {
             let prints = prints();
-            let prepared = background::on_bulk_pool(|| {
+            // On the copying pool, as the copying is: the shared one can be busy for minutes with a scan, and a
+            // backup you asked for would sit there looking (ZA#8).
+            let prepared = background::on_copy_pool(|| {
                 let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
                 backup::prepare(&lib, &settings, Some(&prints), &stop)
             });
@@ -931,12 +932,31 @@ pub fn show_gone(app: &AppWindow, warning: &Warning) {
     data.set_gone(ModelRc::new(VecModel::from(lines)));
 }
 
+/// Takes a picked folder as the backup's place: a whole drive gets a folder of the app's own on it
+/// ([`backup::place_for`]), made off the window's thread, as a sleeping drive takes seconds to answer.
+fn use_place(weak: &Weak<AppWindow>, picked: PathBuf) {
+    let weak = weak.clone();
+    let started = background::spawn("Backup place", move || {
+        let place = backup::make_place(&picked).unwrap_or_else(|e| {
+            log::warning("Backup", &format!("Couldn't make a folder for the backup on {}: {e}", picked.display()));
+            picked
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            change(&weak, |s| s.drive = Some(place));
+            reread_older();
+        });
+    });
+    if let Err(e) = started {
+        log::error("Backup", &format!("Couldn't start looking at the backup drive: {e}"));
+    }
+}
+
 /// The song panel's "Backed up" line for a song (empty until a backup drive is picked).
 pub fn song_line(song: &mo_library::songs::Song, newest: chrono::NaiveDateTime) -> String {
     SECTION.with(|s| {
         let s = s.borrow();
         let id = backup::song_id(song);
-        if s.settings.drive.is_some() && !s.settings.song_on(id) {
+        if s.settings.drive.is_some() && !backup::song_goes(&s.settings, id, Path::new(&song.latest.path)) {
             return backup::SONG_OFF_LINE.to_owned();
         }
         s.backed.song_line(s.settings.drive.as_deref(), id, newest, Local::now().naive_local())
@@ -1081,7 +1101,14 @@ fn sample() -> (Settings, Prepared) {
         let bytes = kb << 10;
         copy.push(file(bytes));
         owned.push(Owned { songs: vec![id], files: vec![copy.len() - 1], bytes });
-        picks.push(SongPick { id, title: title.to_owned(), newest: Some(now - chrono::Duration::days(days)), bytes });
+        picks.push(SongPick {
+            id,
+            title: title.to_owned(),
+            newest: Some(now - chrono::Duration::days(days)),
+            newest_at: Some(copy.len() - 1),
+            bytes,
+            always: false,
+        });
     }
     picks.sort_by(|a, b| a.title.cmp(&b.title));
     let prepared = Prepared {

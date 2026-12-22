@@ -4,12 +4,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use mo_backup::copy::{CantStart, OLDER_VERSIONS, Options, Outcome, run};
+use mo_backup::copy::{CantStart, OLDER_VERSIONS, Options, Outcome, Step, run, run_telling};
 use mo_backup::plan::place_on_backup;
-use mo_space::size::files;
+use mo_space::size::{FileEntry, files};
+
+mod small_drive;
+use small_drive::SmallDrive;
 
 fn fixtures(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -54,7 +58,7 @@ fn copies_checks_and_keeps_small_older_versions() {
     write(&music.join("Song/Song.flp"), b"first", 100);
     write(&music.join("Song/Big.wav"), &[1u8; 64], 100);
     let stop = AtomicBool::new(false);
-    let options = Options { keep_older_below: 32, stamp: "2026-10-31 22.40".into() };
+    let options = Options { keep_older_below: 32, ..Options::new("2026-10-31 22.40") };
 
     fs::create_dir_all(&backup).unwrap();
     let lines = run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap().lines;
@@ -117,7 +121,7 @@ fn a_new_copy_is_checked_from_the_drive_itself() {
     write(&music.join("Song/Big.wav"), &sound, 100);
     fs::create_dir_all(&backup).unwrap();
     let stop = AtomicBool::new(false);
-    let options = Options { keep_older_below: 0, stamp: "2026-11-21 10.00".into() };
+    let options = Options { keep_older_below: 0, ..Options::new("2026-11-21 10.00") };
     let list = files(&music, &stop).unwrap();
     let before = fetched();
     let report = run(&list, &backup, &options, &stop).unwrap();
@@ -318,7 +322,7 @@ fn a_big_copy_is_kept_when_an_empty_or_cut_short_save_replaces_it() {
     let backup = root.join("backup");
     fs::create_dir_all(&backup).unwrap();
     let stop = AtomicBool::new(false);
-    let options = Options { keep_older_below: 32, stamp: "2026-11-04 01.00".into() };
+    let options = Options { keep_older_below: 32, ..Options::new("2026-11-04 01.00") };
     write(&music.join("Big.bwproject"), &[1u8; 100], 300);
     write(&music.join("Bigger.bwproject"), &[1u8; 100], 300);
     run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
@@ -383,11 +387,202 @@ fn half_copies_a_cut_off_run_left_are_cleared_by_the_next_run() {
     write(&busy, b"part\tI/Recent.wav.mo-part\n", 10);
 
     let stop = AtomicBool::new(false);
-    run(&[], &backup, &Options::new("x"), &stop).unwrap();
+    run::<FileEntry>(&[], &backup, &Options::new("x"), &stop).unwrap();
     assert!(!left.exists() && !placeholder.exists() && !list.exists(), "cleared");
     assert_eq!(fs::read(&kept).unwrap(), b"old save", "an older version that took its place stays");
     assert!(not_named.exists(), "only what a list names is removed");
     assert!(recent.exists() && busy.exists(), "a list written to in the last hours may be another run's");
     let lists: Vec<String> = tree(&backup.join(".mo-backup")).into_iter().filter(|p| p.starts_with("parts-")).collect();
     assert_eq!(lists, vec!["parts-2-2.txt"], "this run's own list is removed when it ends");
+}
+
+/// ZA#3: a crash can leave a save at its full size with nothing but zeros in it. The copy on the backup is then the only
+/// good one, so it's kept however big it is, and the run says which save it was.
+#[test]
+fn a_big_save_that_turns_to_zeros_keeps_its_good_copy() {
+    let root = fixtures("backup-copy-spoilt");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let save = music.join("Song/Song.bwproject");
+    let mut good = b"BtWg0003".to_vec();
+    good.resize(9000, 7);
+    write(&save, &good, 100);
+    let stop = AtomicBool::new(false);
+    let options = Options { keep_older_below: 1000, ..Options::new("2026-12-22 10.00") };
+    run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    // As big as before, and all zeros.
+    write(&save, &[0u8; 9000], 50);
+    let report = run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    assert_eq!(report.lines[0].outcome, Outcome::Updated { kept_older: true });
+    assert_eq!(report.doubtful, vec![save.clone()]);
+    let there = place_on_backup(&backup, &save).unwrap();
+    let kept = backup.join(OLDER_VERSIONS).join("2026-12-22 10.00").join(there.strip_prefix(&backup).unwrap());
+    assert_eq!(fs::read(&kept).unwrap(), good);
+    // A big one that's still a project goes by its size: not kept.
+    good[100] = 8;
+    write(&save, &good, 20);
+    let options = Options { keep_older_below: 1000, ..Options::new("2026-12-22 11.00") };
+    let report = run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    assert_eq!(report.lines[0].outcome, Outcome::Updated { kept_older: false });
+    assert!(report.doubtful.is_empty());
+}
+
+/// ZA#10: a name so long that ".mo-part" or " (2)" doesn't fit after it is backed up all the same.
+#[test]
+fn a_very_long_name_is_backed_up_and_keeps_its_older_versions() {
+    let root = fixtures("backup-copy-long-name");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let one = music.join(format!("{}1.flp", "a".repeat(250)));
+    let two = music.join(format!("{}2.flp", "a".repeat(250)));
+    let stop = AtomicBool::new(false);
+    let options = Options::new("2026-12-22 10.00");
+    for n in 0..4u64 {
+        write(&one, format!("one {n}").as_bytes(), 400 - n * 60);
+        write(&two, format!("two {n}").as_bytes(), 400 - n * 60);
+        let report = run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+        assert!(report.lines.iter().all(|l| !matches!(l.outcome, Outcome::Failed(_))), "{:?}", report.lines);
+    }
+    assert_eq!(fs::read(place_on_backup(&backup, &one).unwrap()).unwrap(), b"one 3");
+    // Each older version of both, none written over another.
+    let mut kept: Vec<Vec<u8>> =
+        files(&backup.join(OLDER_VERSIONS), &stop).unwrap().iter().map(|f| fs::read(&f.path).unwrap()).collect();
+    kept.sort();
+    let want: Vec<Vec<u8>> =
+        ["one 0", "one 1", "one 2", "two 0", "two 1", "two 2"].iter().map(|t| t.as_bytes().to_vec()).collect();
+    assert_eq!(kept, want);
+}
+
+/// ZA#6: the record is written as the run goes, so a run cut off after hours still knows what it copied.
+#[test]
+fn the_record_is_saved_while_a_long_run_goes_on() {
+    let root = fixtures("backup-copy-record-midway");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    for i in 0..3 {
+        write(&music.join(format!("{i}.mid")), &[i as u8; 100], 100);
+    }
+    let stop = AtomicBool::new(false);
+    let options = Options { save_record_every: Duration::ZERO, ..Options::new("2026-12-22 10.00") };
+    let seen = Mutex::new(0);
+    let record = backup.join(".mo-backup/record.tsv");
+    let one_at_a_time = rayon_one();
+    one_at_a_time.install(|| {
+        run_telling(
+            &files(&music, &stop).unwrap(),
+            &backup,
+            &options,
+            &|_, step| {
+                if matches!(step, Step::Done(_)) {
+                    let lines = fs::read_to_string(&record).map_or(0, |t| t.lines().count());
+                    let mut most = seen.lock().unwrap();
+                    *most = lines.max(*most);
+                }
+            },
+            &stop,
+        )
+        .unwrap()
+    });
+    assert_eq!(*seen.lock().unwrap(), 2, "the first two were on the record before the third was done");
+}
+
+fn rayon_one() -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()
+}
+
+/// Part 4: a run tells each file's bytes as they're written and read back, and nothing but its end for one that's
+/// already there.
+#[test]
+fn a_run_tells_how_each_file_gets_on() {
+    let root = fixtures("backup-copy-telling");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    write(&music.join("Old.mid"), b"there", 100);
+    let stop = AtomicBool::new(false);
+    let options = Options::new("2026-12-22 10.00");
+    run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    write(&music.join("New.wav"), &vec![3u8; 2_500_000], 100);
+    let list = files(&music, &stop).unwrap();
+    let told = Mutex::new(vec![(0u32, 0u64, 0u64, 0u32); list.len()]);
+    let report = run_telling(
+        &list,
+        &backup,
+        &options,
+        &|i, step| {
+            let t = &mut told.lock().unwrap()[i];
+            match step {
+                Step::Started => t.0 += 1,
+                Step::Wrote(n) => t.1 += n,
+                Step::Checked(n) => t.2 += n,
+                Step::Done(line) => {
+                    assert_eq!(line.source, list[i].path);
+                    t.3 += 1;
+                }
+            }
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(!report.full);
+    let told = told.into_inner().unwrap();
+    for (f, t) in list.iter().zip(told) {
+        let want = if f.path.ends_with("New.wav") { (1, 2_500_000, 2_500_000, 1) } else { (0, 0, 0, 1) };
+        assert_eq!(t, want, "{}", f.path.display());
+    }
+}
+
+/// A backup drive that fills up part way: what's there is whole, nothing half-done is left, and the rest goes once
+/// there's room.
+#[test]
+fn a_full_drive_stops_the_run_and_leaves_nothing_half_done() {
+    let root = fixtures("backup-copy-full");
+    let music = root.join("music");
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 1024) else { return };
+    let backup = drive.at.join("Backup");
+    fs::create_dir_all(&backup).unwrap();
+    for i in 0..8u8 {
+        write(&music.join(format!("{i}.wav")), &vec![i + 1; 200 << 10], 100);
+    }
+    let stop = AtomicBool::new(false);
+    let options = Options::new("2026-12-22 10.00");
+    let report = run(&files(&music, &stop).unwrap(), &backup, &options, &stop).unwrap();
+    assert!(report.full);
+    let there = files(&backup, &stop).unwrap();
+    assert!(!there.iter().any(|f| f.path.to_string_lossy().ends_with(".mo-part")), "{there:?}");
+    for l in report.lines.iter().filter(|l| l.outcome == Outcome::New) {
+        assert_eq!(fs::read(&l.source).unwrap(), fs::read(place_on_backup(&backup, &l.source).unwrap()).unwrap());
+    }
+    assert!(report.lines.iter().any(|l| l.outcome == Outcome::New));
+}
+
+/// A backup drive pulled out part way: the run says so, and never writes to the folder left where it was.
+#[test]
+fn a_drive_pulled_out_part_way_ends_the_run() {
+    let root = fixtures("backup-copy-pulled");
+    let music = root.join("music");
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 4096) else { return };
+    let backup = &drive.at;
+    for i in 0..6u8 {
+        write(&music.join(format!("{i}.wav")), &vec![i + 1; 100 << 10], 100);
+    }
+    let stop = AtomicBool::new(false);
+    let pulled = AtomicBool::new(false);
+    let report = rayon_one().install(|| {
+        run_telling(
+            &files(&music, &stop).unwrap(),
+            backup,
+            &Options::new("2026-12-22 10.00"),
+            &|_, step| {
+                if matches!(step, Step::Done(_)) && !pulled.swap(true, Ordering::Relaxed) {
+                    drive.pull_out();
+                }
+            },
+            &stop,
+        )
+        .unwrap()
+    });
+    assert!(report.gone, "{report:?}");
+    assert!(report.record_not_saved.is_some());
+    assert_eq!(report.lines.iter().filter(|l| l.outcome == Outcome::New).count(), 1);
+    assert_eq!(fs::read_dir(backup).unwrap().count(), 0, "nothing was written where the drive was");
 }

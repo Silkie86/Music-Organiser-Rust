@@ -7,11 +7,13 @@
 //!   databases stay read-only).
 //! - [`prepare`]: walks the folders, reads which songs and samples are in them from the library, and makes the plan.
 //!   Slow: run it on the app's low-priority pool.
-//! - [`run`]: copies the plan (or packs each song), then [`view`] turns it all into the lines the page shows.
+//! - [`run`]: copies the plan (or packs each song), then [`page_lines`] turns it all into the lines the page shows.
 //!
 //! Your music folders are only ever read; the backup drive is only written to by `mo-backup`, with its checks.
 
-use std::borrow::Cow;
+mod choices;
+mod run;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -19,20 +21,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chrono::{Local, NaiveDateTime};
-use mo_backup::copy::{self, Outcome};
 use mo_backup::folders::{self, Folder, Mode};
-use mo_backup::pack::{Packed, Packer, lists, owners, pack_names};
 use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, Skipped, SongInfo, Used};
 use mo_formats::case;
-use mo_formats::textscan::is_audio_path;
 use mo_library::Library;
 use mo_library::songs::{Song, file_id, group_songs, marked};
 use mo_space::prints::Prints;
-use mo_space::size::{FileEntry, size_text};
+use mo_space::size::{FileEntry, is_online_only, size_text};
 use mo_space::song::{CompactSettings, Compare, DEFAULT_KEEP_BACKUPS, SongSave, SongSpaceReport};
 use rayon::prelude::*;
 
 use crate::song_room::{Others, keep_prints, song_saves};
+pub use choices::{Choices, listed, song_goes};
+pub use run::{Progress, Ran, run};
 
 /// The settings file's name, in the app's folder.
 pub const SETTINGS_FILE: &str = "backup.txt";
@@ -219,6 +220,26 @@ impl Settings {
     }
 }
 
+/// Where a backup goes when you pick `picked` for it: that folder, or for a whole drive, a folder of the app's own on it
+/// (BK-17: the backup never copies what's inside itself, so with a drive's top as its place, a sample folder on that
+/// drive was quietly left out). A drive that already holds a backup at its top keeps it.
+pub fn place_for(picked: &Path) -> PathBuf {
+    if mo_backup::gone::is_drive_top(picked) && !picked.join(mo_backup::record::FOLDER).is_dir() {
+        picked.join(format!("{} backup", crate::product::NAME))
+    } else {
+        picked.to_path_buf()
+    }
+}
+
+/// [`place_for`], making the app's own folder when it isn't there. Asks the drive: never on the window's thread.
+pub fn make_place(picked: &Path) -> io::Result<PathBuf> {
+    let place = place_for(picked);
+    if place != picked {
+        fs::create_dir_all(&place)?;
+    }
+    Ok(place)
+}
+
 /// Writes a file whole or not at all: the text goes to a temporary name of this save's own beside it (two copies of
 /// the app saving at once never share one), is flushed to the disk, then renamed over the old file. A crash or power
 /// cut part way leaves the old file whole, and the temporary one never stays behind on an error.
@@ -398,7 +419,8 @@ impl BackedUp {
 pub struct SongFiles {
     pub title: String,
     pub id: u64,
-    pub files: Vec<PathBuf>,
+    /// Where they are in the plan's [`Plan::copy`].
+    pub files: Vec<usize>,
 }
 
 /// What [`prepare`] found.
@@ -411,14 +433,18 @@ pub struct Prepared {
     pub missing: Vec<PathBuf>,
     /// Folders on the list that are turned off: not walked, and nothing of them the backup keeps is called gone.
     pub off: Vec<PathBuf>,
+    /// Folders on the list that lie inside the backup's own place, so nothing of them is backed up
+    /// ([`folders::Gathered::in_backup`]).
+    pub in_backup: Vec<PathBuf>,
+    /// How many folders (or files) in them couldn't be opened: they're among [`Plan::left_out`], as
+    /// [`LeftOut::Unread`].
+    pub unread: usize,
     /// Everything in the folders (and the samples outside them the songs use), before anything is left out.
     pub all_bytes: u64,
     /// Each folder on the list's size, in the list's order; `None` for one that isn't there.
     pub folder_bytes: Vec<Option<u64>>,
     /// The folder list and level it was made for: a plan for other choices isn't shown.
     pub made_for: (Vec<Folder>, Level),
-    /// Each song's id and newest save (its place and time), for the song panel's "Backed up" line.
-    pub newest: Vec<(u64, PathBuf, NaiveDateTime)>,
     /// How many songs' folders were measured from the walk of the folders on the list, not walked again (the whole-app
     /// review of 19 Nov, SB-3).
     pub from_walk: usize,
@@ -426,7 +452,7 @@ pub struct Prepared {
     pub picks: Vec<SongPick>,
     /// The files that go that are songs' own (their saves, what's in a folder of their own, and samples outside your
     /// folders that only songs use), by the songs that have them. A file goes out only when every song that has it
-    /// is unticked ([`with_songs_left_out`]), so a sample two songs use stays while either is ticked.
+    /// is unticked ([`Choices`]), so a sample two songs use stays while either is ticked.
     pub owned: Vec<Owned>,
 }
 
@@ -437,8 +463,20 @@ pub struct SongPick {
     pub title: String,
     /// When its newest save was written.
     pub newest: Option<NaiveDateTime>,
+    /// Where its newest save is in the plan's [`Plan::copy`], when it goes.
+    pub newest_at: Option<usize>,
     /// The room unticking it saves: the files only it has.
     pub bytes: u64,
+    /// Every save of it that goes lies in a Whole folder, all of which always goes: its tick changes nothing, so the
+    /// list shows it as going whatever the tick says (BK-15).
+    pub always: bool,
+}
+
+impl SongPick {
+    /// Whether it goes: ticked, or in a Whole folder.
+    pub fn goes(&self, settings: &Settings) -> bool {
+        self.always || settings.song_on(self.id)
+    }
 }
 
 /// Files that go only because of some songs: they stay out once all those songs are unticked.
@@ -449,62 +487,6 @@ pub struct Owned {
     /// Where they are in the plan's [`Plan::copy`].
     pub files: Vec<usize>,
     pub bytes: u64,
-}
-
-impl Owned {
-    /// Whether these files stay out: every song that has them is unticked.
-    fn out(&self, skip: &BTreeSet<u64>) -> bool {
-        self.songs.iter().all(|id| skip.contains(id))
-    }
-}
-
-/// How many files, and how much room, the songs you unticked leave out of a plan.
-pub fn songs_left_out(prepared: &Prepared, skip: &BTreeSet<u64>) -> (usize, u64) {
-    if skip.is_empty() {
-        return (0, 0);
-    }
-    prepared
-        .owned
-        .iter()
-        .filter(|g| g.out(skip))
-        .fold((0, 0), |(n, b), g| (n + g.files.len(), b.saturating_add(g.bytes)))
-}
-
-/// The plan with the songs you unticked left out: what only they have moves to the files left out (as
-/// [`LeftOut::SongOff`]), they get no zip, and they don't count as backed up. Only borrowed when no song is unticked.
-/// Slow on a big plan (it's copied): on the run's thread, never the window's.
-pub fn with_songs_left_out<'a>(prepared: &'a Prepared, skip: &BTreeSet<u64>) -> Cow<'a, Prepared> {
-    let off = |id: &u64| skip.contains(id);
-    if !prepared.picks.iter().any(|p| off(&p.id)) {
-        return Cow::Borrowed(prepared);
-    }
-    let out: HashSet<usize> =
-        prepared.owned.iter().filter(|g| g.out(skip)).flat_map(|g| g.files.iter().copied()).collect();
-    let mut copy = Vec::with_capacity(prepared.plan.copy.len().saturating_sub(out.len()));
-    let mut left_out = prepared.plan.left_out.clone();
-    for (i, f) in prepared.plan.copy.iter().enumerate() {
-        if out.contains(&i) {
-            left_out.push(Skipped { file: f.clone(), why: LeftOut::SongOff });
-        } else {
-            copy.push(f.clone());
-        }
-    }
-    // Biggest first, as the plan has them.
-    left_out.sort_by(|a, b| b.file.size.cmp(&a.file.size).then_with(|| a.file.path.cmp(&b.file.path)));
-    Cow::Owned(Prepared {
-        plan: Plan { copy, left_out },
-        songs: prepared.songs.iter().filter(|s| !off(&s.id)).cloned().collect(),
-        missing: prepared.missing.clone(),
-        off: prepared.off.clone(),
-        all_bytes: prepared.all_bytes,
-        folder_bytes: prepared.folder_bytes.clone(),
-        made_for: prepared.made_for.clone(),
-        newest: prepared.newest.iter().filter(|(id, _, _)| !off(id)).cloned().collect(),
-        from_walk: prepared.from_walk,
-        picks: prepared.picks.clone(),
-        // Already left out: the files they point to have moved.
-        owned: Vec::new(),
-    })
 }
 
 /// A sample path as a project stores it, made whole: a full path as it is, a relative one from the save's folder.
@@ -559,6 +541,7 @@ pub fn prepare(
     prints: Option<&Prints>,
     stop: &AtomicBool,
 ) -> Result<Prepared, String> {
+    let when = Local::now().naive_local();
     let backup = settings.drive.clone().ok_or("Pick a backup drive first")?;
     let gathered = folders::gather(&settings.folders, &backup, stop).map_err(|_| "Stopped".to_owned())?;
     let saves = library.saves().map_err(|e| e.to_string())?;
@@ -702,7 +685,20 @@ pub fn prepare(
             || real.and_then(as_listed).is_some_and(|l| listed.off(Path::new(&l)))
     };
     let mut off_samples: HashSet<String> = HashSet::new();
-    let mut off_entries: Vec<FileEntry> = Vec::new();
+    // What isn't in the plan but has to be seen as left out: samples in folders that are off or only online, and what
+    // the walk couldn't open or follow.
+    let mut also_out: Vec<Skipped> = Vec::new();
+    let nothing_of = |path: PathBuf, why| Skipped { file: FileEntry { path, size: 0, modified: when }, why };
+    also_out.extend(gathered.unread.iter().map(|p| nothing_of(p.clone(), LeftOut::Unread)));
+    also_out.extend(gathered.links.iter().map(|l| nothing_of(l.at.clone(), LeftOut::Link)));
+    also_out.extend(gathered.online_only.iter().map(|p| {
+        let size = fs::symlink_metadata(p).map_or(0, |m| m.len());
+        let modified = when;
+        Skipped { file: FileEntry { path: p.clone(), size, modified }, why: LeftOut::OnlineOnly }
+    }));
+    log_passed(&gathered.unread, &gathered.links);
+    let mut online: HashSet<String> =
+        gathered.online_only.iter().map(|p| mo_space::key(&p.to_string_lossy())).collect();
     for m in &mut measured {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Stopped".to_owned());
@@ -716,7 +712,7 @@ pub fn prepare(
                 *p = files[i].path.clone();
                 continue;
             }
-            if not_there.contains(&k) || off_samples.contains(&k) {
+            if not_there.contains(&k) || off_samples.contains(&k) || online.contains(&k) {
                 continue;
             }
             let Some(meta) = fs::metadata(&*p).ok().filter(fs::Metadata::is_file) else {
@@ -742,9 +738,17 @@ pub fn prepare(
             // Shown as left out, so you can see it stayed out (nothing hidden); once, by whatever spelling.
             if is_off(&k, real.as_deref()) {
                 if real.as_ref().is_none_or(|r| off_samples.insert(r.clone())) {
-                    off_entries.push(entry(p));
+                    also_out.push(Skipped { file: entry(p), why: LeftOut::FolderOff });
                 }
                 off_samples.insert(k);
+                continue;
+            }
+            // Copying it would download it (RA#1).
+            if is_online_only(&meta) {
+                if real.as_ref().is_none_or(|r| online.insert(r.clone())) {
+                    also_out.push(Skipped { file: entry(p), why: LeftOut::OnlineOnly });
+                }
+                online.insert(k);
                 continue;
             }
             // Known by where it really is too, so another save naming that place finds this one.
@@ -762,16 +766,14 @@ pub fn prepare(
     // The plan reads dates as the songs were measured: a save is real, or not, the same in both.
     let rules = Rules { level: settings.level, dates: compact.dates, ..Rules::default() };
     let mut plan = plan::plan(files, &infos, &used, Folders { backup: &backup, listed: &listed }, rules);
-    if !off_entries.is_empty() {
-        plan.left_out.extend(off_entries.into_iter().map(|file| plan::Skipped { file, why: LeftOut::FolderOff }));
+    if !also_out.is_empty() {
+        plan.left_out.extend(also_out);
         plan.left_out.sort_by(|a, b| b.file.size.cmp(&a.file.size).then_with(|| a.file.path.cmp(&b.file.path)));
     }
 
     // Each song's files that go: its saves, the samples it uses, and (when it has a folder to itself) the rest of it.
     // Files in whole folders, and sounds (stored once, shared by every song), stay out of the zips: they go as plain
     // folders.
-    let going: HashMap<String, &FileEntry> =
-        plan.copy.iter().map(|f| (case::key(&f.path.to_string_lossy()), f)).collect();
     // The files in each song's own folder, found in one pass over the plan: each file's folders, looked up.
     let own_folders: HashMap<String, usize> = measured
         .iter()
@@ -789,10 +791,11 @@ pub fn prepare(
         }
     }
     // Whose each file that goes is, for the song list. A song has its saves, what's in a folder of its own, and the
-    // samples it uses. Only some are a song's own, to leave out when it's unticked: its saves, the audio and DAW files
-    // in its own folder (bounces, stems, recordings, its DAW's own files; not a pack's presets or MIDI beside a demo
-    // song), and the samples outside your folders (added for the songs). A sample in your folders goes as the rest
-    // of the folder does, and everything in a Whole folder always goes, whichever songs are ticked.
+    // samples it uses. Only some are a song's own, to leave out when it's unticked: its saves, the sounds and DAW files
+    // in its own folder (bounces, stems, recordings, multisamples, wavetables, its DAW's own files; not a pack's
+    // presets or MIDI beside a demo song), and the samples outside your folders (added for the songs). A sample in your
+    // folders goes as the rest of the folder does, and everything in a Whole folder always goes, whichever songs are
+    // ticked.
     let at: HashMap<String, usize> =
         plan.copy.iter().enumerate().map(|(i, f)| (case::key(&f.path.to_string_lossy()), i)).collect();
     // The songs that name a sample of each file name: a project keeps paths as they were on the PC that saved it (a
@@ -823,7 +826,7 @@ pub fn prepare(
         }
         for p in own {
             let text = p.to_string_lossy();
-            claim(p, is_audio_path(&text) || mo_library::scan::daw_of(&text).is_some());
+            claim(p, plan::goes_plain(p) || mo_library::scan::daw_of(&text).is_some());
             // Every song that names it by its name has it too.
             if let (Some(&i), Some(name)) = (at.get(&case::key(&text)), p.file_name())
                 && let Some(ids) = by_name.get(&case::key(&name.to_string_lossy()))
@@ -861,39 +864,41 @@ pub fn prepare(
             _ => None,
         })
         .collect();
+    let place = |p: &Path| at.get(&case::key(&p.to_string_lossy())).copied();
     let mut picks: Vec<SongPick> = songs
         .iter()
         .zip(&measured)
-        .map(|(song, m)| SongPick {
-            id: m.id,
-            title: song.name.clone(),
-            newest: plan::newest_save(&m.saves, &rules.dates).map(|s| s.modified),
-            bytes: alone.get(&m.id).copied().unwrap_or(0),
+        .map(|(song, m)| {
+            // Picked as the plan picks it (by real dates, the first of two saved at the same moment), so the song's
+            // line follows the plan.
+            let newest = plan::newest_save(&m.saves, &rules.dates);
+            let mut going = m.saves.iter().map(|s| Path::new(&s.path)).filter(|p| place(p).is_some()).peekable();
+            SongPick {
+                id: m.id,
+                title: song.name.clone(),
+                newest: newest.map(|s| s.modified),
+                newest_at: newest.and_then(|s| place(Path::new(&s.path))),
+                bytes: alone.get(&m.id).copied().unwrap_or(0),
+                always: going.peek().is_some() && going.all(|p| listed.whole(p)),
+            }
         })
         .collect();
     picks.sort_by(|a, b| case::key(&a.title).cmp(&case::key(&b.title)).then(a.id.cmp(&b.id)));
-    // Picked as the plan picks it (by real dates, the first of two saved at the same moment), so the song's line
-    // follows the plan.
-    let newest = measured
-        .iter()
-        .filter_map(|m| plan::newest_save(&m.saves, &rules.dates).map(|s| (m.id, PathBuf::from(&s.path), s.modified)))
-        .collect();
     let song_files = songs
         .iter()
         .zip(&measured)
         .zip(&in_own)
         .map(|((song, m), own)| {
-            let mut list: Vec<PathBuf> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
+            let mut list: Vec<usize> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
             // A save always goes in the zip; a sound the song uses or keeps in its folder goes plain.
             let mut take = |p: &Path, save: bool| {
-                let k = case::key(&p.to_string_lossy());
-                if let Some(f) = going.get(&k)
-                    && seen.insert(k)
-                    && !listed.whole(&f.path)
-                    && (save || !plan::goes_plain(&f.path))
+                if let Some(i) = place(p)
+                    && seen.insert(i)
+                    && !listed.whole(&plan.copy[i].path)
+                    && (save || !plan::goes_plain(&plan.copy[i].path))
                 {
-                    list.push(f.path.clone());
+                    list.push(i);
                 }
             };
             for s in &m.saves {
@@ -914,362 +919,42 @@ pub fn prepare(
         songs: song_files,
         missing: gathered.missing,
         off: gathered.off,
+        in_backup: gathered.in_backup,
+        unread: gathered.unread.len(),
         all_bytes,
         folder_bytes,
         made_for: (settings.folders.clone(), settings.level),
-        newest,
         from_walk: from_walk.into_inner(),
         picks,
         owned,
     })
 }
 
-/// Where a run is, for the page's progress line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Progress {
-    Looking,
-    Copying { files: usize, bytes: u64 },
-    Packing { done: usize, of: usize },
-}
+/// The most of a walk's findings, or a run's problems, the log names one by one.
+const LOGGED: usize = 50;
 
-impl Progress {
-    /// How far along, 0 to 1, when that's known.
-    pub fn done(&self) -> f32 {
-        match self {
-            Progress::Packing { done, of } if *of > 0 => (*done as f64 / *of as f64) as f32,
-            _ => 0.0,
-        }
+/// Writes up to [`LOGGED`] lines to the log, and how many more there were.
+fn log_some(lines: impl ExactSizeIterator<Item = String>) {
+    let of = lines.len();
+    for line in lines.take(LOGGED) {
+        crate::log::warning("Backup", &line);
     }
-
-    pub fn line(&self) -> String {
-        match self {
-            Progress::Looking => "Looking through your folders and songs…".to_owned(),
-            Progress::Copying { files, bytes } => {
-                format!(
-                    "Backing up {} files ({}) · each new copy is read back from the drive · you can keep working",
-                    thousands(*files),
-                    size_text(*bytes)
-                )
-            }
-            Progress::Packing { done, of } => format!("Packing songs: {} of {}", thousands(*done), thousands(*of)),
-        }
+    if of > LOGGED {
+        crate::log::warning("Backup", &format!("…and {} more", of - LOGGED));
     }
 }
 
-/// How a run went, and the songs whose newest save reached the drive in it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ran {
-    pub last: LastRun,
-    /// Each song's id and the time of its newest save that went (or was already there and checked).
-    pub went: Vec<(u64, NaiveDateTime)>,
-    /// How many replaced files were kept in Older versions (the Older versions card is read again only when some were).
-    pub kept_older: usize,
-}
-
-impl Ran {
-    /// A run that couldn't work out what goes (the library couldn't be read, it was stopped while looking): nothing
-    /// went.
-    pub fn not_looked(when: NaiveDateTime, why: &str) -> Ran {
-        let line = if why == "Stopped" { "Stopped before anything was copied".to_owned() } else { why.to_owned() };
-        Ran { last: LastRun { when, ok: false, line }, went: Vec::new(), kept_older: 0 }
-    }
-
-    /// A run that broke part way, at `when`: nothing counts as gone, so the next run checks everything again.
-    pub fn broke(when: NaiveDateTime) -> Ran {
-        let line = "The backup stopped part way on something it didn't expect (the log says what). The next run checks it all again."
-            .to_owned();
-        Ran { last: LastRun { when, ok: false, line }, went: Vec::new(), kept_older: 0 }
-    }
-}
-
-/// Copies the plan to the drive (or, for the zip format, packs each song and copies the whole folders), and says how
-/// it went. Never on the window's thread. A run that stops part way still says which songs went before it stopped.
-pub fn run(prepared: &Prepared, settings: &Settings, stop: &AtomicBool, progress: &dyn Fn(Progress)) -> Ran {
-    // The songs you unticked stay out.
-    let prepared = &*with_songs_left_out(prepared, &settings.skip_songs);
-    let mut there: HashSet<String> = HashSet::new();
-    let mut kept_older = 0;
-    let last = run_on(prepared, settings, stop, progress, &mut there, &mut kept_older);
-    let went = prepared
-        .newest
-        .iter()
-        .filter(|(_, path, _)| there.contains(&case::key(&path.to_string_lossy())))
-        .map(|(id, _, time)| (*id, *time))
-        .collect();
-    Ran { last, went, kept_older }
-}
-
-/// The most of a run's problems the log names one by one.
-const LOGGED_PROBLEMS: usize = 50;
-
-/// The run itself; `there` gathers the files now safely on the drive, and `kept_older` counts the replaced files kept
-/// in Older versions.
-fn run_on(
-    prepared: &Prepared,
-    settings: &Settings,
-    stop: &AtomicBool,
-    progress: &dyn Fn(Progress),
-    there: &mut HashSet<String>,
-    kept_older: &mut usize,
-) -> LastRun {
-    let when = Local::now().naive_local();
-    let Some(backup) = settings.drive.as_deref() else {
-        return LastRun { when, ok: false, line: "No backup drive picked".to_owned() };
-    };
-    // This run's older versions go in a folder named after the minute it began, as the Older versions card reads them.
-    let options = copy::Options::new(mo_backup::older::stamp(when));
-    // Borrowed for plain folders (rule 24: borrow, don't copy); only the zip format's shorter list is its own.
-    let copy_list: std::borrow::Cow<'_, [FileEntry]> = match settings.format {
-        Format::Folders => std::borrow::Cow::Borrowed(&prepared.plan.copy),
-        // Everything that isn't in a song's zip still goes, as plain folders: whole folders, files no song owns
-        // (presets, MIDI packs), and sounds (samples, multisamples, wavetables: `plan::goes_plain`), stored once.
-        Format::Zips => {
-            let zipped: HashSet<String> =
-                prepared.songs.iter().flat_map(|s| &s.files).map(|p| case::key(&p.to_string_lossy())).collect();
-            std::borrow::Cow::Owned(
-                prepared
-                    .plan
-                    .copy
-                    .iter()
-                    .filter(|f| !zipped.contains(&case::key(&f.path.to_string_lossy())))
-                    .cloned()
-                    .collect(),
-            )
-        }
-    };
-    let mut tally = Tally {
-        there,
-        kept_older,
-        checked: 0,
-        new_or_changed: 0,
-        problems: Vec::new(),
-        record_note: None,
-        from_memory: false,
-    };
-    // Files gone from your folders that are damaged in a song's zip.
-    let mut damaged = 0usize;
-    let mut plain_songs = 0usize;
-    if !copy_list.is_empty()
-        && let Some(end) = tally.copy(&copy_list, backup, &options, stop, progress)
-    {
-        return LastRun { when, ok: false, line: end };
-    }
-    if settings.format == Format::Zips {
-        let Ok(packer) = Packer::new(backup) else {
-            return LastRun { when, ok: false, line: "The backup drive isn't there".to_owned() };
-        };
-        // What a song's zip holds from a folder turned off stays in it.
-        let packer = packer.keeping_off(plan::Listed::new(&settings.folders));
-        // The zips already there, so no song takes the name of another's (one gone from your folders, say).
-        let on_backup = match lists(backup, stop) {
-            Ok(found) => {
-                for zip in found.iter().filter(|l| l.song.is_none()) {
-                    crate::log::warning(
-                        "Backup",
-                        &format!(
-                            "{} isn't one of the app's song zips, or is damaged: it's left as it is, and no song is \
-                             packed in its place",
-                            zip.zip.display()
-                        ),
-                    );
-                }
-                owners(&found)
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                return LastRun { when, ok: false, line: format!("Stopped · {} checked", thousands(tally.checked)) };
-            }
-            Err(e) => {
-                // Each zip is still only packed over when it's the song's own.
-                crate::log::warning("Backup", &format!("Couldn't read the song zips already on the backup: {e}"));
-                HashMap::new()
-            }
-        };
-        // Songs whose zip couldn't be made: their files go as plain folders instead, so none is left out of the run.
-        let mut unzipped: Vec<&SongFiles> = Vec::new();
-        // A sound a song's zip held before (when zips held their sounds) stays in it until its plain copy is safely on
-        // the drive: one whose copy failed this run isn't lost.
-        let packer = packer.keeping_sounds_not_placed(tally.there.clone());
-        let titles: Vec<(&str, u64)> = prepared.songs.iter().map(|s| (s.title.as_str(), s.id)).collect();
-        let names = pack_names(&titles, &on_backup);
-        for (i, (song, name)) in prepared.songs.iter().zip(&names).enumerate() {
-            progress(Progress::Packing { done: i, of: prepared.songs.len() });
-            let packed = packer.pack_song(&song.files, name, song.id, stop);
-            if packed.is_ok() {
-                tally.there.extend(song.files.iter().map(|p| case::key(&p.to_string_lossy())));
-            }
-            match packed {
-                Ok(Packed::Written { damaged: found, .. }) => {
-                    tally.new_or_changed += 1;
-                    tally.checked += 1;
-                    for d in &found {
-                        let what = match d.kept {
-                            true => "is damaged in the song's zip: it's kept as it was, but may not open",
-                            false => "was on the song's zip's list but isn't in the zip, so there's nothing to keep",
-                        };
-                        crate::log::warning(
-                            "Backup",
-                            &format!("{}: {}, gone from your folders, {what}", song.title, d.inside),
-                        );
-                    }
-                    damaged += found.len();
-                }
-                Ok(Packed::UpToDate { .. }) => tally.checked += 1,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    return LastRun {
-                        when,
-                        ok: false,
-                        line: format!("Stopped · {} checked", thousands(tally.checked)),
-                    };
-                }
-                Err(e) if e.kind() == io::ErrorKind::StorageFull => {
-                    return LastRun { when, ok: false, line: "The backup drive is full".to_owned() };
-                }
-                Err(_) if !backup.is_dir() => {
-                    return LastRun { when, ok: false, line: "The backup drive went away part way".to_owned() };
-                }
-                Err(e) => {
-                    crate::log::warning(
-                        "Backup",
-                        &format!("{}: its zip couldn't be made ({e}), so its files go as plain folders", song.title),
-                    );
-                    unzipped.push(song);
-                }
-            }
-        }
-        tally.from_memory |= packer.checked_from_memory();
-        if !unzipped.is_empty() {
-            // Each file of theirs still in your folders, as the plan has it; one renamed or deleted since the plan
-            // was made can't go, and says so.
-            let wanted: HashSet<String> =
-                unzipped.iter().flat_map(|s| &s.files).map(|p| case::key(&p.to_string_lossy())).collect();
-            let (list, vanished): (Vec<FileEntry>, Vec<FileEntry>) = prepared
-                .plan
-                .copy
-                .iter()
-                .filter(|f| wanted.contains(&case::key(&f.path.to_string_lossy())))
-                .cloned()
-                .partition(|f| f.path.is_file());
-            for f in &vanished {
-                tally.problems.push(format!("{}: not there now (renamed or deleted since the plan)", f.path.display()));
-            }
-            plain_songs = unzipped.len();
-            if !list.is_empty()
-                && let Some(end) = tally.copy(&list, backup, &options, stop, progress)
-            {
-                return LastRun { when, ok: false, line: end };
-            }
-        }
-    }
-    let Tally { checked, new_or_changed, problems, record_note, from_memory, .. } = tally;
-    if from_memory {
-        // Still checked, but only against what the computer remembers writing (see mo_backup::from_drive).
-        crate::log::warning(
-            "Backup",
-            &format!(
-                "{} wouldn't let new copies be read back from the drive itself, so they were checked against the \
-                 computer's memory of what it wrote: a fault in the drive or its lead might not show",
-                backup.display()
-            ),
-        );
-    }
-    let mut line = format!("{} checked · {} new or changed", thousands(checked), thousands(new_or_changed));
-    if plain_songs > 0 {
-        line.push_str(&format!(
-            " · {} went as plain folders (their zips couldn't be made: see the log)",
-            crate::songs::plural(plain_songs, "song")
-        ));
-    }
-    if !problems.is_empty() {
-        line.push_str(&format!(" · {} couldn't go", thousands(problems.len())));
-        // Why, in the app's log.
-        for why in problems.iter().take(LOGGED_PROBLEMS) {
-            crate::log::warning("Backup", &format!("Couldn't go: {why}"));
-        }
-        if problems.len() > LOGGED_PROBLEMS {
-            crate::log::warning("Backup", &format!("…and {} more couldn't go", problems.len() - LOGGED_PROBLEMS));
-        }
-    }
-    if damaged > 0 {
-        let verb = if damaged == 1 { "is" } else { "are" };
-        line.push_str(&format!(
-            " · {} gone from your folders {verb} damaged in a song zip",
-            crate::songs::plural(damaged, "file")
-        ));
-    }
-    if !prepared.missing.is_empty() {
-        line.push_str(&format!(" · {} folders not plugged in", prepared.missing.len()));
-    }
-    if record_note.is_some() {
-        // Everything was still copied and checked; the next run just reads every file again.
-        line.push_str(" · the backup's own list couldn't be saved, so next time takes longer");
-    }
-    // A song that went as plain folders is safe, but not as you asked: the run isn't all right.
-    LastRun { when, ok: problems.is_empty() && prepared.missing.is_empty() && damaged == 0 && plain_songs == 0, line }
-}
-
-/// What a run's copying has done so far.
-struct Tally<'a> {
-    /// The files now safely on the drive.
-    there: &'a mut HashSet<String>,
-    /// Replaced files kept in Older versions.
-    kept_older: &'a mut usize,
-    checked: usize,
-    new_or_changed: usize,
-    problems: Vec<String>,
-    /// Why the backup's record couldn't be saved.
-    record_note: Option<String>,
-    /// A new copy or zip was checked against the computer's memory of it: the drive wouldn't be read past it.
-    from_memory: bool,
-}
-
-impl Tally<'_> {
-    /// Copies a list as plain folders and counts what happened. Gives the line to end the run with when it stopped,
-    /// or the drive filled up or went away.
-    fn copy(
-        &mut self,
-        list: &[FileEntry],
-        backup: &Path,
-        options: &copy::Options,
-        stop: &AtomicBool,
-        progress: &dyn Fn(Progress),
-    ) -> Option<String> {
-        let bytes = list.iter().map(|f| f.size).fold(0, u64::saturating_add);
-        progress(Progress::Copying { files: list.len(), bytes });
-        let Ok(report) = copy::run(list, backup, options, stop) else {
-            return Some("The backup drive isn't there".to_owned());
-        };
-        self.from_memory |= report.checked_from_memory;
-        for l in &report.lines {
-            if l.outcome == (Outcome::Updated { kept_older: true }) {
-                *self.kept_older += 1;
-            }
-            match &l.outcome {
-                Outcome::New | Outcome::Updated { .. } => {
-                    self.new_or_changed += 1;
-                    self.checked += 1;
-                    self.there.insert(case::key(&l.source.to_string_lossy()));
-                }
-                Outcome::UpToDate => {
-                    self.checked += 1;
-                    self.there.insert(case::key(&l.source.to_string_lossy()));
-                }
-                Outcome::Failed(why) => self.problems.push(format!("{}: {why}", l.source.display())),
-                Outcome::NotReached => {}
-            }
-        }
-        if report.stopped {
-            return Some(format!("Stopped · {} files checked", thousands(self.checked)));
-        }
-        if report.full {
-            return Some("The backup drive is full".to_owned());
-        }
-        if report.gone {
-            return Some("The backup drive went away part way".to_owned());
-        }
-        // The latest copy's word on the record is the one that counts: it holds everything before it too.
-        self.record_note = report.record_not_saved;
-        None
-    }
+/// Says in the log what the walk couldn't open or follow (the page shows how much there is of it).
+fn log_passed(unread: &[PathBuf], links: &[folders::Link]) {
+    log_some(unread.iter().map(|p| format!("Couldn't be opened, so what's in it isn't backed up: {}", p.display())));
+    log_some(links.iter().map(|l| match &l.to {
+        Some(to) => format!(
+            "{} is a link to {}, which isn't on the folder list, so what's there isn't backed up",
+            l.at.display(),
+            to.display()
+        ),
+        None => format!("{} is a link that leads nowhere now", l.at.display()),
+    }));
 }
 
 /// Your DAWs' project folders (the library's roots) and your sample folders, for "Add my DAW and sample folders".
@@ -1295,6 +980,9 @@ pub struct DriveRoom {
     pub free: u64,
     pub total: u64,
 }
+
+/// What a folder's line says when it lies inside the backup's own place, instead of its size.
+pub const IN_BACKUP: &str = "Inside the backup: not backed up";
 
 /// One folder's line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1342,7 +1030,20 @@ pub fn left_out_title(why: LeftOut) -> &'static str {
         LeftOut::NotMilestone => "Not a milestone",
         LeftOut::SongOff => "Songs you unticked",
         LeftOut::FolderOff => "Samples in folders that are off",
+        LeftOut::OnlineOnly => "Only online",
+        LeftOut::Unread => "Couldn't be opened",
+        LeftOut::Link => "Links to other folders",
     }
+}
+
+/// "3 files", in the words that fit why they're left out.
+fn left_out_count(why: LeftOut, files: usize) -> String {
+    let what = match why {
+        LeftOut::Unread => "folder",
+        LeftOut::Link => "link",
+        _ => "file",
+    };
+    crate::song_panel::count_of(files, what)
 }
 
 /// Makes the section's words from the settings, the drive's room and the plan. `prepared` is only used when it was
@@ -1367,6 +1068,7 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
             size: match ready.map(|p| p.folder_bytes[i]) {
                 // Nothing of it is walked: no size to give.
                 _ if f.mode == Mode::Off => String::new(),
+                _ if ready.is_some_and(|p| p.in_backup.contains(&f.path)) => IN_BACKUP.to_owned(),
                 Some(Some(b)) => size_text(b),
                 Some(None) => "Not plugged in".to_owned(),
                 None => String::new(),
@@ -1380,20 +1082,17 @@ pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<
         .collect();
     let (goes, of_all, goes_part, left_out) = match ready {
         Some(p) => {
-            // The songs you unticked, worked out from the plan without copying it (a tick is shown at once).
-            let (off_files, off_bytes) = songs_left_out(p, &settings.skip_songs);
-            let goes = p.plan.copy_bytes().saturating_sub(off_bytes);
+            // Your ticks, laid over the plan without copying it (a tick is shown at once).
+            let choices = Choices::of(p, settings);
+            let goes = choices.going().map(|i| p.plan.copy[i].size).fold(0, u64::saturating_add);
             let part = if p.all_bytes == 0 { 0.0 } else { (goes as f64 / p.all_bytes as f64) as f32 };
-            let mut lines = left_out_lines(&p.plan);
-            if off_files > 0 {
-                lines.push(LeftOutLine { why: LeftOut::SongOff, files: off_files, bytes: off_bytes });
-                lines.sort_by_key(|l| std::cmp::Reverse(l.bytes));
-            }
-            let lines = lines
+            let lines = left_out_lines(&p.plan, &choices)
                 .into_iter()
                 .map(|l| {
-                    let note = format!("{} · {}", l.why.note(), crate::song_panel::count_of(l.files, "file"));
-                    (left_out_title(l.why).to_owned(), note, size_text(l.bytes))
+                    let note = format!("{} · {}", l.why.note(), left_out_count(l.why, l.files));
+                    // A folder that couldn't be opened, or a link: nothing's known of how much it holds.
+                    let size = if l.bytes == 0 { String::new() } else { size_text(l.bytes) };
+                    (left_out_title(l.why).to_owned(), note, size)
                 })
                 .collect();
             (size_text(goes), size_text(p.all_bytes), part, lines)
@@ -1491,7 +1190,10 @@ pub struct SongRow {
     pub saved: String,
     /// The room it takes on its own ("" for none).
     pub size: String,
+    /// It goes: ticked, or in a Whole folder.
     pub on: bool,
+    /// It lies in a Whole folder, so it always goes: there's nothing to tick.
+    pub always: bool,
 }
 
 /// The song list, as shown.
@@ -1516,7 +1218,7 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
     let mut picks: Vec<&SongPick> = ready
         .picks
         .iter()
-        .filter(|p| !view.only_off || !settings.song_on(p.id))
+        .filter(|p| !view.only_off || !p.goes(settings))
         .filter(|p| {
             let title = case::key(&p.title);
             words.iter().all(|w| title.contains(w.as_str()))
@@ -1542,10 +1244,11 @@ pub fn song_list(settings: &Settings, plan: PlanState<'_>, view: &SongView, now:
             title: p.title.clone(),
             saved: p.newest.map(date).unwrap_or_default(),
             size: if p.bytes == 0 { String::new() } else { size_text(p.bytes) },
-            on: settings.song_on(p.id),
+            on: p.goes(settings),
+            always: p.always,
         })
         .collect();
-    let on = ready.picks.iter().filter(|p| settings.song_on(p.id)).count();
+    let on = ready.picks.iter().filter(|p| p.goes(settings)).count();
     let line = match ready.picks.len() {
         0 => "No songs in these folders".to_owned(),
         1 if on == 1 => "The 1 song goes".to_owned(),
@@ -1575,16 +1278,17 @@ pub struct LeftOutLine {
     pub bytes: u64,
 }
 
-/// The plan's left-out files by reason, biggest first.
-pub fn left_out_lines(plan: &Plan) -> Vec<LeftOutLine> {
+/// The plan's left-out files by reason, with those your ticks leave out, biggest first.
+pub fn left_out_lines(plan: &Plan, choices: &Choices) -> Vec<LeftOutLine> {
     let mut by: Vec<LeftOutLine> = Vec::new();
-    for s in &plan.left_out {
-        match by.iter_mut().find(|l| l.why == s.why) {
+    let ticked = choices.left_out().map(|(i, why)| (why, plan.copy[i].size));
+    for (why, size) in plan.left_out.iter().map(|s| (s.why, s.file.size)).chain(ticked) {
+        match by.iter_mut().find(|l| l.why == why) {
             Some(l) => {
                 l.files += 1;
-                l.bytes = l.bytes.saturating_add(s.file.size);
+                l.bytes = l.bytes.saturating_add(size);
             }
-            None => by.push(LeftOutLine { why: s.why, files: 1, bytes: s.file.size }),
+            None => by.push(LeftOutLine { why, files: 1, bytes: size }),
         }
     }
     by.sort_by_key(|l| std::cmp::Reverse(l.bytes));

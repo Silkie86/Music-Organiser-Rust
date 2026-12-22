@@ -12,18 +12,20 @@
 //! of each file's bytes; [`FromDrive`]: not from the system's memory of what it just wrote), and only then does it take
 //! its real name. Your music folders are only ever read.
 //!
-//! A zip holds one version of each file it lists: a save you break by mistake replaces the good one in the zip on the
-//! next run. The song's milestones (the last save of each day, big changes, saves you mark) are separate saves, so
-//! they stay in it; the folder backup's "Older versions" is the format for keeping every replaced file.
+//! A zip holds one version of each file it lists. A save you saved over goes to "Older versions" as a plain file, at the
+//! place a plain folder backup would keep it, by the same rule ([`Packer::keeping_older`]: small ones, and any that what
+//! replaced it is empty, under half its size or looks spoilt), and so does a file the zip no longer lists that isn't on
+//! the backup as a plain file (a save the level leaves out now).
 //!
 //! A file the zip holds that's gone from your folders (deleted, moved, or on a drive that isn't plugged in) stays in
 //! it when the song is packed again (Solomon, 3 Nov 2026: deleted from your music isn't deleted from the backup;
 //! [`crate::gone`] finds them for the page's warning). Its bytes are copied over exactly as they are, never unpacked
 //! and packed again, so one damaged in the zip stays as it was (and is named), never dropped. One that's still in your
 //! folders but no longer the song's (a sample swapped for another, an autosave the level leaves out) goes from the
-//! zip: you still have it. A sound a zip held from before sounds went plain stays until its plain copy is on the backup
-//! ([`Packer::keeping_sounds_not_placed`]). So a zip on the backup is only ever packed over when its list can be read and names this
-//! song: one that can't be read may keep files gone from your folders, and stays as it is.
+//! zip: you still have it. One that goes as a plain file now (a sound a zip held from before sounds went plain, a save
+//! in a folder you turned to Whole) stays until its plain copy is on the backup ([`Packer::keeping_until_placed`]). So
+//! a zip on the backup is only ever packed over when its list can be read and names this song: one that can't be read
+//! may keep files gone from your folders, and stays as it is.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -32,7 +34,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
-use mo_formats::case;
 use mo_formats::paths::has_extension;
 use mo_formats::textscan::{safe_file_name, unsafe_in_file_name};
 use mo_space::size::is_sound;
@@ -42,12 +43,16 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
-use crate::copy::{BUFFER, CantStart, Drive, FAT32_LARGEST, PART, put_in_place, read_some, remove_part};
+use crate::broken;
+use crate::copy::{
+    BUFFER, CantStart, Drive, FAT32_LARGEST, Options, PART, buffer_for, hash_from_drive, keep_time, move_to_older,
+    older_place, part_name, put_in_place, read_some, remove_part,
+};
 use crate::from_drive::FromDrive;
 use crate::gone::{Places, Stamp, stamp};
 use crate::parts::Parts;
 use crate::plan::{Listed, from_backup, goes_plain, place_on_backup};
-use crate::record::{nanos, safe_rel};
+use crate::record::{nanos, safe_rel, time_of};
 use crate::stopped;
 
 /// The folder on the backup that holds the song zips.
@@ -100,7 +105,15 @@ pub fn pack_names(songs: &[(&str, u64)], on_backup: &HashMap<String, Option<u64>
     let mut names = vec![String::new(); songs.len()];
     for i in order {
         let (title, song) = songs[i];
-        let base: String = safe_file_name(title).chars().take(LONGEST_TITLE).collect();
+        // Cut as the system counts: letters on Windows, bytes elsewhere.
+        let mut used = 0;
+        let base: String = safe_file_name(title)
+            .chars()
+            .take_while(|c| {
+                used += if cfg!(windows) { c.len_utf16() } else { c.len_utf8() };
+                used <= LONGEST_TITLE
+            })
+            .collect();
         let base = base.trim_end_matches([' ', '.']).to_owned();
         let free = |name: &str| on_backup.get(&name.to_lowercase()).is_none_or(|owner| *owner == Some(song));
         let mut name = format!("{base}.zip");
@@ -118,6 +131,28 @@ pub fn pack_names(songs: &[(&str, u64)], on_backup: &HashMap<String, Option<u64>
 /// app's, or is damaged, so whose it is can't be told), for [`pack_names`].
 pub fn owners(lists: &[ZipList]) -> HashMap<String, Option<u64>> {
     lists.iter().filter_map(|l| Some((l.zip.file_name()?.to_string_lossy().to_lowercase(), l.song))).collect()
+}
+
+/// The name each song's zip goes by in this run ([`pack_names`]). A song whose title changed keeps the zip it has, under
+/// the new title: it's renamed, so what it keeps (files gone from your folders) stays with the song, and no second zip of
+/// the same saves is made beside it. One that can't be renamed now is packed under its old name.
+pub fn settle_names(songs: &[(&str, u64)], lists: &[ZipList]) -> Vec<String> {
+    let on_backup = owners(lists);
+    let mut names = pack_names(songs, &on_backup);
+    for ((_, song), name) in songs.iter().zip(&mut names) {
+        if on_backup.contains_key(&name.to_lowercase()) {
+            continue;
+        }
+        // The fullest, should it have more than one (from before zips were renamed).
+        let Some(has) = lists.iter().filter(|l| l.song == Some(*song)).max_by_key(|l| l.files.len()) else { continue };
+        let Some(old) = has.zip.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let to = has.zip.with_file_name(&*name);
+        let free = fs::symlink_metadata(&to).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if !(free && fs::rename(&has.zip, &to).is_ok()) {
+            *name = old;
+        }
+    }
+    names
 }
 
 /// Whether a zip name is one plain, safe file name (as [`pack_names`] makes them).
@@ -173,9 +208,74 @@ pub struct Packer<'a> {
     from_memory: AtomicBool,
     /// The folder list: what a zip holds from a folder that's turned off stays in it.
     listed: Listed,
-    /// The files safely on the backup as plain files this run (keyed by `case::key`): a sound a zip held before stays
-    /// in it until it's among them ([`Packer::keeping_sounds_not_placed`]). `None`: no such rule.
-    placed: Option<HashSet<String>>,
+    /// Whether a file is on the backup as a plain file ([`Packer::keeping_until_placed`]). `None`: no such rule.
+    plain: Option<PlainRule<'a>>,
+    /// How the versions a zip loses are kept ([`Packer::keeping_older`]). `None`: they aren't.
+    older: Option<Options>,
+}
+
+/// Whether a file a song's zip no longer lists is on the backup as a plain file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plain {
+    /// It is, as it is now.
+    Placed,
+    /// It goes as one in this run, and isn't there yet.
+    Waiting,
+    /// It doesn't go as one.
+    No,
+}
+
+/// Says of a file whether it's on the backup as a plain file.
+type PlainRule<'a> = Box<dyn Fn(&Path) -> Plain + Sync + 'a>;
+
+/// What packing one song did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSong {
+    pub packed: Packed,
+    /// Files its zip keeps only until their plain copy is on the backup: pack it again once they are.
+    pub waiting: usize,
+    /// Files of the zip before that went to Older versions.
+    pub older: usize,
+    /// Saves that look spoilt now (all zeros, or not what their DAW writes), whose version from before was kept.
+    pub doubtful: Vec<PathBuf>,
+}
+
+/// Told how far a song's packing is: the bytes done and the bytes there are to do (each file counts twice: written,
+/// then read back).
+pub type TellPacking<'a> = &'a dyn Fn(u64, u64);
+
+/// Bytes done of a song's packing, telling as they grow.
+struct Meter<'a> {
+    done: u64,
+    of: u64,
+    tell: TellPacking<'a>,
+}
+
+impl Meter<'_> {
+    fn add(&mut self, bytes: u64) {
+        self.done = self.done.saturating_add(bytes).min(self.of);
+        (self.tell)(self.done, self.of);
+    }
+}
+
+/// What a zip's new version did with the one before.
+#[derive(Default)]
+struct Olds {
+    /// Where the older versions went.
+    made: Vec<PathBuf>,
+    /// The zip before went to Older versions whole: something in it that had to be kept doesn't read back.
+    whole: Option<PathBuf>,
+    doubtful: Vec<PathBuf>,
+}
+
+/// What [`Packer::write`] gives back.
+struct Wrote {
+    bytes: u64,
+    /// The kept files the zip before doesn't have.
+    missing: Vec<String>,
+    /// The kept files damaged in it.
+    bad: Vec<String>,
+    olds: Olds,
 }
 
 impl<'a> Packer<'a> {
@@ -192,15 +292,24 @@ impl<'a> Packer<'a> {
             parts: Parts::start(backup),
             from_memory: AtomicBool::new(false),
             listed: Listed::default(),
-            placed: None,
+            plain: None,
+            older: None,
         })
     }
 
-    /// Keeps a sound (`plan::goes_plain`) a zip held before, while it isn't among `placed`, the files safely on the
-    /// backup as plain files (by `case::key` of their path): since sounds go plain, a song's zip no longer lists them,
-    /// and one whose plain copy failed would otherwise leave the backup altogether.
-    pub fn keeping_sounds_not_placed(mut self, placed: HashSet<String>) -> Self {
-        self.placed = Some(placed);
+    /// Keeps a file a zip held before that goes as a plain file now until it's on the backup as one: `plain` says
+    /// whether it is. A sound (`plan::goes_plain`) stays unless it's there, even when it doesn't go this run (a song's
+    /// zip no longer lists it, and it would otherwise leave the backup altogether).
+    pub fn keeping_until_placed(mut self, plain: impl Fn(&Path) -> Plain + Sync + 'a) -> Self {
+        self.plain = Some(Box::new(plain));
+        self
+    }
+
+    /// Keeps the versions a zip loses in [`crate::copy::OLDER_VERSIONS`], by the same rule as [`crate::copy::run`]'s:
+    /// one saved over when it's small, or when what replaced it is empty, under half its size or looks spoilt; and one
+    /// the zip no longer lists that isn't on the backup as a plain file.
+    pub fn keeping_older(mut self, options: Options) -> Self {
+        self.older = Some(options);
         self
     }
 
@@ -233,6 +342,19 @@ impl<'a> Packer<'a> {
     /// read or placed fails the whole zip (a song pack missing a file would look whole and not be), and so does a zip
     /// of that name that belongs to another song, or whose list can't be read; the zip already there stays as it was.
     pub fn pack_song(&self, files: &[PathBuf], name: &str, song: u64, stop: &AtomicBool) -> io::Result<Packed> {
+        self.pack_telling(files, name, song, &|_, _| {}, stop).map(|done| done.packed)
+    }
+
+    /// As [`Packer::pack_song`], telling `tell` how far it is as it goes, and saying what became of the versions the
+    /// zip lost.
+    pub fn pack_telling(
+        &self,
+        files: &[PathBuf],
+        name: &str,
+        song: u64,
+        tell: TellPacking<'_>,
+        stop: &AtomicBool,
+    ) -> io::Result<PackedSong> {
         if !good_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\"{name}\" isn't a zip name")));
         }
@@ -265,24 +387,25 @@ impl<'a> Packer<'a> {
         // What the zip before holds that isn't in the list now stays, while it isn't in your folders (the system is
         // only asked about those). One it can't tell about (a drive that isn't plugged in) stays too.
         let mut kept = 0;
+        let mut waiting = 0;
         for (size, time, inside) in old.iter().flat_map(|o| &o.lines) {
             let key = self.fold(inside);
             if seen.contains(&key) {
                 continue;
             }
-            let gone_or_kept = |p: &PathBuf| {
-                !self.places.there(p)
-                    || self.listed.off(p)
-                    || (goes_plain(p)
-                        && self
-                            .placed
-                            .as_ref()
-                            .is_some_and(|placed| !placed.contains(&case::key(&p.to_string_lossy()))))
-            };
-            if from_backup(inside).is_none_or(|p| gone_or_kept(&p)) {
+            let path = from_backup(inside);
+            let gone_or_off = path.as_ref().is_none_or(|p| !self.places.there(p) || self.listed.off(p));
+            let waits = !gone_or_off
+                && path.as_ref().is_some_and(|p| match self.plain.as_ref().map(|plain| plain(p)) {
+                    Some(Plain::Waiting) => true,
+                    Some(Plain::No) => goes_plain(p),
+                    Some(Plain::Placed) | None => false,
+                });
+            if gone_or_off || waits {
                 seen.insert(key);
                 items.push(Item { source: Source::Kept, inside: inside.clone(), size: *size, time: *time });
                 kept += 1;
+                waiting += usize::from(waits);
             }
         }
         items.sort_by(|a, b| a.inside.cmp(&b.inside));
@@ -290,8 +413,9 @@ impl<'a> Packer<'a> {
             Some(old) => same(old, &dest, &list_text(song, items.iter()), &items, stop)?,
             None => Match::No,
         };
+        let up_to_date = PackedSong { packed: Packed::UpToDate { kept }, waiting, older: 0, doubtful: Vec::new() };
         match match_before {
-            Match::List => return Ok(Packed::UpToDate { kept }),
+            Match::List => return Ok(up_to_date),
             Match::Bytes => {
                 // Only times moved (a FAT or exFAT drive after the clocks change, a tool that set new times): the zip
                 // is made again from its own bytes, not your files, so its list carries the new times and the next run
@@ -310,11 +434,11 @@ impl<'a> Packer<'a> {
                         time: i.time,
                     })
                     .collect();
-                match self.write(&quick, name, song, &dest, stop) {
-                    Ok((_, missing, bad)) if missing.is_empty() && bad.is_empty() => {
-                        return Ok(Packed::UpToDate { kept });
+                match self.write(&quick, None, name, song, &dest, tell, stop) {
+                    Ok(w) if w.missing.is_empty() && w.bad.is_empty() => {
+                        return Ok(up_to_date);
                     }
-                    Ok((bytes, missing, bad)) => return Ok(written(bytes, kept, missing, bad)),
+                    Ok(w) => return Ok(written(w, kept, waiting)),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
                     Err(e)
                         if matches!(
@@ -325,7 +449,7 @@ impl<'a> Packer<'a> {
                         ) =>
                     {
                         self.drive_there()?;
-                        return Ok(Packed::UpToDate { kept });
+                        return Ok(up_to_date);
                     }
                     Err(_) => self.drive_there()?,
                 }
@@ -334,8 +458,8 @@ impl<'a> Packer<'a> {
         }
         // A damaged drive can report any size: saturating, never a panic.
         let total = items.iter().map(|i| i.size).fold(0, u64::saturating_add);
-        match self.write(&items, name, song, &dest, stop) {
-            Ok((bytes, missing, bad)) => Ok(written(bytes, kept, missing, bad)),
+        match self.write(&items, old.as_ref(), name, song, &dest, tell, stop) {
+            Ok(w) => Ok(written(w, kept, waiting)),
             Err(e) if e.kind() == io::ErrorKind::StorageFull && total > FAT32_LARGEST => {
                 // On a FAT32 drive a file can't pass 4 GB, and the system calls that a full drive.
                 Err(io::Error::other(
@@ -346,17 +470,20 @@ impl<'a> Packer<'a> {
         }
     }
 
-    /// Writes `items` into the song's zip under its temporary name, reads it back and puts it in place of the zip
-    /// before (`dest`). Gives its size, the kept files the zip before doesn't have, and the kept files damaged in it.
-    /// On any error the half-made zip is removed and the zip before stays.
+    /// Writes `items` into the song's zip under its temporary name, reads it back, keeps what the zip before (`old` is
+    /// its list) loses in Older versions, and puts the new one in its place (`dest`). On any error the half-made zip is
+    /// removed and the zip before stays.
+    #[allow(clippy::too_many_arguments)]
     fn write(
         &self,
         items: &[Item],
+        old: Option<&Old>,
         name: &str,
         song: u64,
         dest: &Path,
+        tell: TellPacking<'_>,
         stop: &AtomicBool,
-    ) -> io::Result<(u64, Vec<String>, Vec<String>)> {
+    ) -> io::Result<Wrote> {
         let folder = self.backup.join(SONGS);
         fs::create_dir_all(&folder)?;
         let part = folder.join(format!("{name}{PART}"));
@@ -366,34 +493,234 @@ impl<'a> Packer<'a> {
             Err(_) => {}
         }
         self.parts.part(&part);
-        write_zip(items, song, dest, &part, stop)
+        let of = items.iter().map(|i| i.size).fold(0, u64::saturating_add).saturating_mul(2);
+        let mut meter = Meter { done: 0, of, tell };
+        let done = write_zip(items, song, dest, &part, &mut meter, stop)
             .and_then(|missing| {
-                check_zip(&part, items, song, dest, &missing, &self.from_memory, stop)
+                check_zip(&part, items, song, dest, &missing, &self.from_memory, &mut meter, stop)
                     .map(|(bytes, bad)| (bytes, missing, bad))
             })
             .and_then(|done| self.drive_there().map(|()| done))
-            .and_then(|done| put_in_place(&part, dest).map(|()| done))
+            .and_then(|(bytes, missing, bad)| {
+                let olds = match (old, &self.older) {
+                    (Some(old), Some(options)) => self.keep_olds(old, items, &part, dest, options, stop)?,
+                    _ => Olds::default(),
+                };
+                if let Err(e) = put_in_place(&part, dest) {
+                    self.undo_olds(&olds, dest);
+                    return Err(e);
+                }
+                Ok(Wrote { bytes, missing, bad, olds })
+            })
             // Reading the zip before notices Stop as some other error.
             .map_err(|e| if stop.load(Ordering::Relaxed) { stopped() } else { e })
-            .inspect_err(|_| remove_part(&part))
+            .inspect_err(|_| remove_part(&part));
+        self.parts.settled(&part);
+        done
+    }
+
+    /// Puts the zip before back, and removes the copies just taken out of it.
+    fn undo_olds(&self, olds: &Olds, dest: &Path) {
+        for made in &olds.made {
+            remove_part(made);
+        }
+        if let Some(whole) = &olds.whole {
+            let _ = fs::rename(whole, dest);
+        }
+    }
+
+    /// Keeps what the zip before (`dest`, with the list `old`) loses to its new version (`part`, holding `items`) in
+    /// Older versions, each a plain file at the place a plain folder backup would keep it, checked, with its own time.
+    /// When something that has to be kept doesn't read back from it, the whole zip goes there instead, so nothing in
+    /// it is lost. On an error, what it made is removed again.
+    fn keep_olds(
+        &self,
+        old: &Old,
+        items: &[Item],
+        part: &Path,
+        dest: &Path,
+        options: &Options,
+        stop: &AtomicBool,
+    ) -> io::Result<Olds> {
+        let now: HashMap<String, &Item> = items.iter().map(|i| (self.fold(&i.inside), i)).collect();
+        let mut before = ZipArchive::new(File::open(dest)?)?;
+        let mut after = ZipArchive::new(File::open(part)?)?;
+        let mut olds = Olds::default();
+        for (size, time, inside) in &old.lines {
+            let item = now.get(&self.fold(inside)).copied();
+            let keep = match item.map(|i| (&i.source, i)) {
+                Some((Source::Kept | Source::Same, _)) => false,
+                Some((Source::File(source), item)) => {
+                    let Ok(entry) = before.by_name(inside) else { continue };
+                    let was = (entry.crc32(), entry.size());
+                    // Its beginning, to see whether the new one looks spoilt; damaged there: only the sizes tell.
+                    let head = broken::head(entry).ok();
+                    let is = after.by_name(&item.inside).map(|e| (e.crc32(), e.size())).ok();
+                    if is == Some(was) {
+                        continue;
+                    }
+                    let spoilt = match (head, broken::head_of(source)) {
+                        (Some(old), Ok(new)) => broken::looks_spoilt(source, &new, &old),
+                        _ => false,
+                    };
+                    if spoilt {
+                        olds.doubtful.push(source.clone());
+                    }
+                    *size < options.keep_older_below || item.size < size / 2 || spoilt
+                }
+                None => {
+                    if before.index_for_name(inside).is_none() {
+                        continue;
+                    }
+                    let path = from_backup(inside);
+                    let placed = path
+                        .as_ref()
+                        .is_some_and(|p| self.plain.as_ref().is_some_and(|plain| plain(p) == Plain::Placed));
+                    // On the backup as a plain file, and still the version the zip has: nothing is lost.
+                    let same_there = placed
+                        && path.and_then(|p| fs::metadata(p).ok()).is_some_and(|m| {
+                            m.len() == *size && m.modified().is_ok_and(|t| (nanos(t) - time).abs() < 2_000_000_000)
+                        });
+                    !same_there && (!placed || *size < options.keep_older_below)
+                }
+            };
+            if !keep {
+                continue;
+            }
+            match self.take_out(&mut before, inside, *size, *time, options, stop) {
+                Ok(at) => olds.made.push(at),
+                Err(TakeOut::Damaged) => {
+                    self.undo_olds(&olds, dest);
+                    olds.made.clear();
+                    drop(before);
+                    let len = fs::metadata(dest)?.len();
+                    olds.whole = Some(move_to_older(self.backup, dest, len, &options.stamp, &self.parts)?);
+                    return Ok(olds);
+                }
+                Err(TakeOut::Failed(e)) => {
+                    self.undo_olds(&olds, dest);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(olds)
+    }
+
+    /// Takes one file out of a song's zip into Older versions.
+    fn take_out(
+        &self,
+        zip: &mut ZipArchive<File>,
+        inside: &str,
+        size: u64,
+        time: i128,
+        options: &Options,
+        stop: &AtomicBool,
+    ) -> Result<PathBuf, TakeOut> {
+        let at = older_place(self.backup, Path::new(inside), size, &options.stamp, &self.parts)?;
+        let part = part_name(&at);
+        self.parts.part(&part);
+        let done = extract(zip, inside, size, &part, &mut |_| {}, stop).and_then(|_| {
+            // Only a help: a drive that won't take the time still has the file.
+            let _ = keep_time(&part, time_of(time));
+            Ok(put_in_place(&part, &at)?)
+        });
+        if done.is_err() {
+            remove_part(&part);
+            // The empty placeholder.
+            let _ = fs::remove_file(&at);
+        }
+        self.parts.settled(&part);
+        self.parts.settled(&at);
+        done.map(|()| at)
     }
 }
 
-/// What a zip packed again says: the kept files it lost (the zip before didn't have them) and found damaged.
+/// Why a file couldn't be taken out of a zip.
+#[derive(Debug)]
+pub(crate) enum TakeOut {
+    /// It isn't there, or doesn't read back as the zip says it should.
+    Damaged,
+    /// Anything else (a full drive, stopped).
+    Failed(io::Error),
+}
+
+impl From<io::Error> for TakeOut {
+    fn from(e: io::Error) -> TakeOut {
+        TakeOut::Failed(e)
+    }
+}
+
+/// Copies one file out of a zip to `to`, a new file, and reads it back from the drive to check it. The zip's own check
+/// of the bytes must pass, and there must be `size` of them. `done` is told the bytes written, then the bytes read
+/// back. Gives their SHA-256. The caller clears `to` away when this fails.
+pub(crate) fn extract<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    inside: &str,
+    size: u64,
+    to: &Path,
+    done: &mut dyn FnMut(u64),
+    stop: &AtomicBool,
+) -> Result<[u8; 32], TakeOut> {
+    let mut entry = zip.by_name(inside).map_err(|_| TakeOut::Damaged)?;
+    let mut out = File::create_new(to)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; buffer_for(size)];
+    let mut total: u64 = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(TakeOut::Failed(stopped()));
+        }
+        match entry.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                // A damaged entry can unpack to far more than it should.
+                if total > size {
+                    return Err(TakeOut::Damaged);
+                }
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                done(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(TakeOut::Damaged),
+        }
+    }
+    if total != size {
+        return Err(TakeOut::Damaged);
+    }
+    out.sync_all()?;
+    drop(out);
+    let wrote: [u8; 32] = hash.finalize().into();
+    let read = std::cell::RefCell::new(done);
+    let (there, _) = hash_from_drive(to, &|n| (read.borrow_mut())(n), stop)?;
+    if there != wrote {
+        return Err(TakeOut::Failed(io::Error::other("The copy read back differently: the drive may be failing")));
+    }
+    Ok(wrote)
+}
+
 /// Whether a file is a Bitwig or FL save: mostly an uncompressed document, so it shrinks a lot even when it's big (a
 /// 10.5 MB Bitwig save holds 8.5 MB of it, which deflates to 0.6 MB), though a big file otherwise counts as a sound.
 fn is_daw_save(inside: &str) -> bool {
     has_extension(inside, &mo_formats::bitwig::EXTENSIONS) || has_extension(inside, &mo_formats::fl::EXTENSIONS)
 }
 
-fn written(bytes: u64, kept: usize, missing: Vec<String>, bad: Vec<String>) -> Packed {
+/// What a zip packed again says: the kept files it lost (the zip before didn't have them) and found damaged.
+fn written(wrote: Wrote, kept: usize, waiting: usize) -> PackedSong {
+    let Wrote { bytes, missing, bad, olds } = wrote;
     let kept = kept.saturating_sub(missing.len());
     let damaged = bad
         .into_iter()
         .map(|inside| Damaged { inside, kept: true })
         .chain(missing.into_iter().map(|inside| Damaged { inside, kept: false }))
         .collect();
-    Packed::Written { bytes, kept, damaged }
+    PackedSong {
+        packed: Packed::Written { bytes, kept, damaged },
+        waiting,
+        older: olds.made.len() + usize::from(olds.whole.is_some()),
+        doubtful: olds.doubtful,
+    }
 }
 
 impl Packer<'_> {
@@ -547,6 +874,13 @@ pub struct ZipList {
     stamp: Option<Stamp>,
 }
 
+impl ZipList {
+    /// The zip's own size when its list was read.
+    pub fn zip_bytes(&self) -> u64 {
+        self.stamp.map_or(0, |(size, _)| size)
+    }
+}
+
 /// The lists of every song zip on the backup, in order of the zips, several read at a time on the current rayon pool.
 /// A zip that can't be read now is left out; no Songs folder, none. Stopped, an `Interrupted` error.
 pub fn lists(backup: &Path, stop: &AtomicBool) -> io::Result<Vec<ZipList>> {
@@ -641,7 +975,14 @@ impl Seek for Stoppable<'_> {
 /// then the list. A kept file's bytes are copied as they are in the zip before (not unpacked and packed again), so
 /// nothing about them changes, damaged or not. Gives the kept files the zip before's list names but that aren't in it
 /// at all, which are left out of the new list; anything else that goes wrong fails the zip, and the zip before stays.
-fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBool) -> io::Result<Vec<String>> {
+fn write_zip(
+    items: &[Item],
+    song: u64,
+    old: &Path,
+    part: &Path,
+    meter: &mut Meter<'_>,
+    stop: &AtomicBool,
+) -> io::Result<Vec<String>> {
     let file = File::create_new(part)?;
     let mut zip = ZipWriter::new(io::BufWriter::new(file));
     let mut buf = vec![0u8; BUFFER];
@@ -666,7 +1007,7 @@ fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBo
                     options = options.last_modified_time(when);
                 }
                 zip.start_file(item.inside.as_str(), options)?;
-                copy_file(source, item, &mut zip, &mut buf, stop)?;
+                copy_file(source, item, &mut zip, &mut buf, meter, stop)?;
             }
             Source::Same => {
                 // Its bytes as they are in the zip before (same() matched them), with its new time.
@@ -679,6 +1020,7 @@ fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBo
                     Some(when) => zip.raw_copy_file_touch(entry, when, None)?,
                     None => zip.raw_copy_file(entry)?,
                 }
+                meter.add(item.size);
             }
             Source::Kept => {
                 let Some(archive) = before.as_mut() else {
@@ -703,6 +1045,7 @@ fn write_zip(items: &[Item], song: u64, old: &Path, part: &Path, stop: &AtomicBo
                     ),
                 })?;
                 zip.raw_copy_file(entry)?;
+                meter.add(item.size);
             }
         }
     }
@@ -719,6 +1062,7 @@ fn copy_file(
     item: &Item,
     zip: &mut ZipWriter<io::BufWriter<File>>,
     buf: &mut [u8],
+    meter: &mut Meter<'_>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut src = File::open(source).map_err(|e| about(source, e))?;
@@ -726,6 +1070,7 @@ fn copy_file(
     while let Some(n) = read_some(&mut src, buf, stop).map_err(|e| about(source, e))? {
         zip.write_all(&buf[..n])?;
         total = total.saturating_add(n as u64);
+        meter.add(n as u64);
     }
     let after = fs::metadata(source).map_err(|e| about(source, e))?;
     if total != item.size || after.len() != item.size || after.modified().map(nanos).ok() != Some(item.time) {
@@ -743,6 +1088,7 @@ fn copy_file(
 /// already, and is kept as it was. The zip's own list ([`LIST`]) must read back as the one written for song `song`.
 /// Gives the zip's size and those files' places. `missing` is the kept files left out because the zip before doesn't
 /// have them. `from_memory` is set when the system wouldn't read past its memory.
+#[allow(clippy::too_many_arguments)]
 fn check_zip(
     part: &Path,
     items: &[Item],
@@ -750,6 +1096,7 @@ fn check_zip(
     old: &Path,
     missing: &[String],
     from_memory: &AtomicBool,
+    meter: &mut Meter<'_>,
     stop: &AtomicBool,
 ) -> io::Result<(u64, Vec<String>)> {
     let mut archive = ZipArchive::new(FromDrive::open(part)?)?;
@@ -773,7 +1120,9 @@ fn check_zip(
     let mut before: Option<ZipArchive<File>> = None;
     let mut damaged = Vec::new();
     for item in items {
-        let Err(e) = read_back(&mut archive, item, &mut buf, stop) else { continue };
+        let read = read_back(&mut archive, item, &mut buf, stop);
+        meter.add(item.size);
+        let Err(e) = read else { continue };
         if e.kind() == io::ErrorKind::Interrupted {
             return Err(e);
         }
@@ -865,9 +1214,12 @@ mod tests {
         let time = fs::metadata(&save).unwrap().modified().map(nanos).unwrap();
         let items = [Item { source: Source::File(save), inside: "Song/Song.flp".into(), size: 500, time }];
         let (stop, from_memory, none) = (AtomicBool::new(false), AtomicBool::new(false), dir.join("none.zip"));
-        let check = |part: &Path, song: u64| check_zip(part, &items, song, &none, &[], &from_memory, &stop);
+        let mut meter = Meter { done: 0, of: 0, tell: &|_, _| {} };
+        let mut check =
+            |part: &Path, song: u64| check_zip(part, &items, song, &none, &[], &from_memory, &mut meter, &stop);
         let good = dir.join("good.zip.part");
-        assert!(write_zip(&items, 7, &none, &good, &stop).unwrap().is_empty());
+        let mut quiet = Meter { done: 0, of: 0, tell: &|_, _| {} };
+        assert!(write_zip(&items, 7, &none, &good, &mut quiet, &stop).unwrap().is_empty());
         assert!(check(&good, 7).is_ok());
         // Not the list written: another song's.
         assert!(check(&good, 8).unwrap_err().to_string().contains("list read back wrongly"));

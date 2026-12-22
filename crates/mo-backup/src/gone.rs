@@ -32,7 +32,7 @@ use rayon::prelude::*;
 
 use crate::pack::{self, Line, ZipList};
 use crate::plan::{Listed, from_backup, place_on_backup};
-use crate::record::{self, Record};
+use crate::record;
 use crate::stopped;
 
 /// A file the backup keeps that's gone from your folders.
@@ -75,32 +75,51 @@ pub(crate) fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
 pub struct Holdings {
     backup: PathBuf,
     /// The record's stamp when it was read (`None`: read again next time), and its places as lines (size, time,
-    /// place).
-    record: (Option<Stamp>, Vec<Line>),
+    /// place) with the room they take.
+    record: (Option<Stamp>, record::Lines),
     /// Every song zip's list, in order of the zips.
     zips: Vec<ZipList>,
 }
 
 impl Holdings {
-    /// Brings what's held up to date with the backup at `backup`.
-    fn refresh(&mut self, backup: &Path, ignores_case: bool, stop: &AtomicBool) -> io::Result<()> {
+    /// Brings what's held up to date with the backup at `backup`: reads its record and song zips again where they
+    /// changed. Stopped, the song zips not read yet are missing.
+    pub fn refresh(&mut self, backup: &Path, stop: &AtomicBool) -> io::Result<()> {
         if self.backup != backup {
             *self = Holdings { backup: backup.to_path_buf(), ..Holdings::default() };
         }
         match fs::metadata(record::file_on(backup)) {
             // Nothing backed up in folders yet.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.record = (None, Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.record = (None, record::Lines::default()),
             Err(e) => return Err(e),
             Ok(meta) => {
                 let now = stamp(&meta);
                 if now.is_none() || self.record.0 != now {
-                    let read = Record::load(backup, ignores_case)?;
-                    self.record = (now, read.entries().map(|(_, e)| (e.size, e.time, e.path.clone())).collect());
+                    // The one before goes first, so the two are never held at once.
+                    self.record = (None, record::Lines::default());
+                    self.record = (now, record::lines(backup)?);
                 }
             }
         }
         self.zips = pack::lists_reusing(backup, std::mem::take(&mut self.zips), stop)?;
         Ok(())
+    }
+
+    /// Every file the record names: its size, its time and its place on the backup.
+    pub(crate) fn plain(&self) -> &[Line] {
+        &self.record.1.lines
+    }
+
+    /// Every song zip on the backup.
+    pub fn zips(&self) -> &[ZipList] {
+        &self.zips
+    }
+
+    /// The room the backup takes, without its older versions: its plain files, those with the same bytes counted once
+    /// when the drive shares them (`shares`), and its song zips.
+    pub fn bytes(&self, shares: bool) -> u64 {
+        let plain = if shares { self.record.1.shared_bytes } else { self.record.1.bytes };
+        self.zips.iter().filter(|z| z.song.is_some()).map(ZipList::zip_bytes).fold(plain, u64::saturating_add)
     }
 }
 
@@ -124,7 +143,7 @@ pub fn find(
     stop: &AtomicBool,
 ) -> io::Result<Vec<Gone>> {
     let ignores_case = cfg!(any(windows, target_os = "macos"));
-    holdings.refresh(backup, ignores_case, stop)?;
+    holdings.refresh(backup, stop)?;
     if stop.load(Ordering::Relaxed) {
         return Err(stopped());
     }
@@ -158,7 +177,7 @@ pub fn find(
         }
         maybe.entry(key).or_insert_with(|| (was, Vec::new())).1.push(version);
     };
-    for (size, time, rel) in &holdings.record.1 {
+    for (size, time, rel) in holdings.plain() {
         if let Some(copy) = record::place(backup, rel) {
             note(record::fold(rel, ignores_case), rel, (Kept::Copy(copy), *size, *time));
         }
@@ -245,6 +264,12 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
     let mut root = PathBuf::from("/");
     root.extend(&names[..mount_depth(&names).min(names.len())]);
     Some(root)
+}
+
+/// Whether a folder is the top of a drive: `E:\`, a network share's own folder, or away from Windows a mounted drive's
+/// (`/Volumes/<drive>`) or the system's (`/`).
+pub fn is_drive_top(folder: &Path) -> bool {
+    if cfg!(windows) { folder.parent().is_none() } else { drive_root(folder).is_some_and(|top| top == folder) }
 }
 
 /// What's at a folder, for telling whether a file in it is gone.

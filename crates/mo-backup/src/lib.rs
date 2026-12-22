@@ -19,12 +19,17 @@
 //!   wrote, so the check finds what the drive keeps.
 //! - [`pack`]: the other format, one zip per song.
 //! - [`folders`]: backing up a list of folders in one go, each whole or slimmed.
+//! - [`index`]: finding a file in a long list without keeping every path twice.
+//! - [`outside`]: the folders outside the list your songs use samples from, each a row of its own.
 
+mod broken;
 pub mod copy;
 pub mod folders;
 pub mod from_drive;
 pub mod gone;
+pub mod index;
 pub mod older;
+pub mod outside;
 pub mod pack;
 pub(crate) mod parts;
 pub mod plan;

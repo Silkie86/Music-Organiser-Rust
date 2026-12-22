@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
-use mo_backup::pack::{Damaged, Packed, Packer, SONGS, lists, owners, pack_names};
+use mo_backup::copy::{OLDER_VERSIONS, Options};
+use mo_backup::pack::{Damaged, Packed, Packer, Plain, SONGS, lists, owners, pack_names, settle_names};
+
+mod small_drive;
+use small_drive::SmallDrive;
 
 fn fixtures(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -457,7 +461,6 @@ fn a_zip_keeps_what_it_holds_from_a_folder_turned_off() {
 
 #[test]
 fn a_sound_a_zip_held_stays_until_its_plain_copy_is_on_the_backup() {
-    use std::collections::HashSet;
     let root = fixtures("backup-pack-sounds-plain");
     let music = root.join("music");
     let backup = root.join("backup");
@@ -472,15 +475,203 @@ fn a_sound_a_zip_held_stays_until_its_plain_copy_is_on_the_backup() {
     // Packed the old way, with its sample.
     Packer::new(&backup).unwrap().pack_song(&[save.clone(), kick.clone()], name, 1, &stop).unwrap();
     // Now sounds go plain: the zip lists only the save. The sample's plain copy failed: it stays in the zip.
-    let none = Packer::new(&backup).unwrap().keeping_sounds_not_placed(HashSet::new());
+    let none = Packer::new(&backup).unwrap().keeping_until_placed(|_| Plain::No);
     none.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
     assert!(names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
     // Once it's safely on the backup as a plain file, it goes from the zip.
-    // Keyed as a run keys the files it copied: their paths as walked (a test folder's `\\?\` aside on Windows, as the
-    // zip's own list names them).
-    let walked = kick.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    let placed: HashSet<String> = [mo_formats::case::key(&walked)].into();
-    let packer = Packer::new(&backup).unwrap().keeping_sounds_not_placed(placed);
+    let packer = Packer::new(&backup).unwrap().keeping_until_placed(|_| Plain::Placed);
     packer.pack_song(std::slice::from_ref(&save), name, 1, &stop).unwrap();
     assert!(!names_in(&zip).iter().any(|n| n.ends_with("Kick.wav")));
+}
+
+/// Bytes that don't shrink in a zip.
+fn noise(seed: u32, len: usize) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as u8
+        })
+        .collect()
+}
+
+/// The place of a file under its drive on the backup, as Older versions keeps it.
+fn older(backup: &Path, stamp: &str, path: &Path) -> PathBuf {
+    let place = mo_backup::plan::place_on_backup(backup, path).unwrap();
+    backup.join(OLDER_VERSIONS).join(stamp).join(place.strip_prefix(backup).unwrap())
+}
+
+/// BK-6: with a zip per song, a save you saved over goes to Older versions, as with plain folders.
+#[test]
+fn a_save_saved_over_goes_from_its_zip_to_older_versions() {
+    let root = fixtures("backup-pack-older");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let (save, notes) = (music.join("Song/Song.flp"), music.join("Song/Notes.txt"));
+    write(&save, b"FLhd the good one", 1000);
+    write(&notes, b"notes", 1000);
+    let before = fs::metadata(&save).unwrap().modified().unwrap();
+    let list = [save.clone(), notes.clone()];
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 10.00"));
+    let first = packer.pack_telling(&list, "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+    assert_eq!(first.older, 0);
+    write(&save, b"FLhd saved over it", 500);
+    let mut told = Vec::new();
+    let tell = std::cell::RefCell::new(&mut told);
+    let again =
+        packer.pack_telling(&list, "Song.zip", 1, &|done, of| tell.borrow_mut().push((done, of)), &stop).unwrap();
+    assert_eq!((again.older, again.waiting), (1, 0));
+    assert!(told.is_sorted() && told.last().is_some_and(|(done, of)| done == of && *of == 46), "{told:?}");
+    let kept = older(&backup, "2026-12-22 10.00", &save);
+    assert_eq!(fs::read(&kept).unwrap(), b"FLhd the good one");
+    let time = fs::metadata(&kept).unwrap().modified().unwrap();
+    assert!(time.duration_since(before).unwrap_or_else(|e| e.duration()) < Duration::from_millis(1));
+    // Only the save: what didn't change isn't kept twice, and neither is one whose time alone moved.
+    assert!(!older(&backup, "2026-12-22 10.00", &notes).exists());
+    set_time(&save, 100);
+    let third = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 11.00"));
+    assert_eq!(third.pack_telling(&list, "Song.zip", 1, &|_, _| {}, &stop).unwrap().older, 0);
+    assert!(!backup.join(OLDER_VERSIONS).join("2026-12-22 11.00").exists());
+}
+
+/// Big ones by the plain folders' rule: not kept, unless what replaces it is far smaller or looks spoilt (ZA#3).
+#[test]
+fn a_big_save_in_a_zip_is_kept_only_when_what_replaces_it_looks_wrong() {
+    let root = fixtures("backup-pack-older-big");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let save = music.join("Song/Song.bwproject");
+    let project = |fill: u8| {
+        let mut bytes = b"BtWg0003".to_vec();
+        bytes.resize(9000, fill);
+        bytes
+    };
+    let stop = AtomicBool::new(false);
+    let pack = |stamp: &str| {
+        let options = Options { keep_older_below: 1000, ..Options::new(stamp) };
+        let packer = Packer::new(&backup).unwrap().keeping_older(options);
+        packer.pack_telling(std::slice::from_ref(&save), "Song.zip", 1, &|_, _| {}, &stop).unwrap()
+    };
+    write(&save, &project(1), 1000);
+    pack("2026-12-22 10.00");
+    write(&save, &project(2), 900);
+    assert_eq!(pack("2026-12-22 11.00").older, 0);
+    write(&save, &[0u8; 9000], 800);
+    let spoilt = pack("2026-12-22 12.00");
+    assert_eq!((spoilt.older, spoilt.doubtful), (1, vec![save.clone()]));
+    assert_eq!(fs::read(older(&backup, "2026-12-22 12.00", &save)).unwrap(), project(2));
+    write(&save, &project(3), 700);
+    pack("2026-12-22 13.00");
+    write(&save, b"BtWg", 600);
+    let short = pack("2026-12-22 14.00");
+    assert_eq!(short.older, 1);
+    assert_eq!(fs::read(older(&backup, "2026-12-22 14.00", &save)).unwrap(), project(3));
+}
+
+/// A save the level leaves out now goes from the zip to Older versions: a run never makes a copy disappear.
+#[test]
+fn a_file_the_zip_no_longer_lists_goes_to_older_versions() {
+    let root = fixtures("backup-pack-dropped");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let (new, old) = (music.join("Song/Song_2.flp"), music.join("Song/Song_1.flp"));
+    write(&new, b"FLhd two", 100);
+    write(&old, b"FLhd one", 200);
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 10.00"));
+    packer.pack_song(&[new.clone(), old.clone()], "Song.zip", 1, &stop).unwrap();
+    let again = packer.pack_telling(std::slice::from_ref(&new), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+    assert_eq!(again.older, 1);
+    assert_eq!(fs::read(older(&backup, "2026-12-22 10.00", &old)).unwrap(), b"FLhd one");
+    // One that goes as a plain file now stays in the zip until it's there, then leaves no second copy.
+    packer.pack_song(&[new.clone(), old.clone()], "Song.zip", 1, &stop).unwrap();
+    let options = Options::new("2026-12-22 11.00");
+    let waits = Packer::new(&backup).unwrap().keeping_older(options.clone()).keeping_until_placed(|_| Plain::Waiting);
+    let waiting = waits.pack_telling(std::slice::from_ref(&new), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+    assert_eq!((waiting.waiting, waiting.older, waiting.packed), (1, 0, Packed::UpToDate { kept: 1 }));
+    let there = Packer::new(&backup).unwrap().keeping_older(options).keeping_until_placed(|_| Plain::Placed);
+    let placed = there.pack_telling(std::slice::from_ref(&new), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+    assert_eq!((placed.waiting, placed.older), (0, 0));
+    assert!(!names_in(&backup.join("Songs/Song.zip")).iter().any(|n| n.ends_with("Song_1.flp")));
+}
+
+/// A save that has to be kept but is damaged in the zip: the whole zip goes to Older versions, nothing in it lost.
+#[test]
+fn a_zip_whose_old_save_is_damaged_is_kept_whole() {
+    let root = fixtures("backup-pack-older-damaged");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let save = music.join("Song/Song.wav.txt");
+    // Bytes that don't shrink, so one can be found in the zip and spoilt.
+    let old = noise(1, 4000);
+    write(&save, &old, 1000);
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 10.00"));
+    packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap();
+    let zip = backup.join("Songs/Song.zip");
+    let mut bytes = fs::read(&zip).unwrap();
+    bytes[2000] ^= 0x5a;
+    fs::write(&zip, &bytes).unwrap();
+    write(&save, b"new", 500);
+    let done = packer.pack_telling(std::slice::from_ref(&save), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+    assert_eq!(done.older, 1);
+    assert_eq!(fs::read(backup.join(OLDER_VERSIONS).join("2026-12-22 10.00/Songs/Song.zip")).unwrap(), bytes);
+    let inside = names_in(&zip).into_iter().find(|n| n.ends_with(".txt") && n != "pack.txt").unwrap();
+    assert_eq!(read_in(&zip, &inside), b"new");
+}
+
+/// A drive that fills up while a song is packed again: the zip before stays as it was, and nothing half-done is left.
+#[test]
+fn a_full_drive_leaves_the_zip_before_as_it_was() {
+    let root = fixtures("backup-pack-full");
+    let music = root.join("music");
+    let Some(drive) = SmallDrive::mount(&root.join("drive"), 1024) else { return };
+    let backup = &drive.at;
+    let save = music.join("Song/Song.dat");
+    write(&save, &noise(1, 300 << 10), 1000);
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(backup).unwrap().keeping_older(Options::new("2026-12-22 10.00"));
+    packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap();
+    let zip = backup.join("Songs/Song.zip");
+    let before = fs::read(&zip).unwrap();
+    // Too big for the zip itself, then small enough for it but not for the older version beside it.
+    for (len, secs) in [(900 << 10, 500), (450 << 10, 400)] {
+        write(&save, &noise(2, len), secs);
+        let e = packer.pack_song(std::slice::from_ref(&save), "Song.zip", 1, &stop).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        let left = mo_space::size::files(backup, &stop).unwrap();
+        assert!(left.iter().all(|f| f.path == zip || f.path.starts_with(backup.join(".mo-backup"))), "{left:?}");
+    }
+}
+
+/// ZA#5: a song whose title changed keeps its zip, renamed, with what only it holds.
+#[test]
+fn a_song_with_a_new_title_keeps_its_zip_under_the_new_name() {
+    let root = fixtures("backup-pack-renamed");
+    let (music, backup) = (root.join("music"), root.join("backup"));
+    fs::create_dir_all(&backup).unwrap();
+    let (save, gone) = (music.join("Song/Song.flp"), music.join("Song/Gone.flp"));
+    write(&save, b"FLhd one", 100);
+    write(&gone, b"FLhd gone", 100);
+    let stop = AtomicBool::new(false);
+    let packer = Packer::new(&backup).unwrap();
+    let names = settle_names(&[("Old title", 1)], &lists(&backup, &stop).unwrap());
+    packer.pack_song(&[save.clone(), gone.clone()], &names[0], 1, &stop).unwrap();
+    fs::remove_file(&gone).unwrap();
+    let names = settle_names(&[("New title", 1)], &lists(&backup, &stop).unwrap());
+    assert_eq!(names, vec!["New title.zip"]);
+    let packed = packer.pack_song(std::slice::from_ref(&save), &names[0], 1, &stop).unwrap();
+    assert_eq!(packed, Packed::UpToDate { kept: 1 });
+    let zips: Vec<_> = fs::read_dir(backup.join(SONGS)).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(zips, vec!["New title.zip"]);
+    // A name another song's zip has is never taken.
+    write(&music.join("Other.flp"), b"FLhd", 100);
+    packer.pack_song(&[music.join("Other.flp")], "Taken.zip", 2, &stop).unwrap();
+    let names = settle_names(&[("Taken", 1)], &lists(&backup, &stop).unwrap());
+    assert_eq!(names, vec!["Taken (2).zip"]);
+    assert!(backup.join(SONGS).join("Taken.zip").exists());
 }

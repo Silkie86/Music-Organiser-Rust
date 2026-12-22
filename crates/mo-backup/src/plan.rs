@@ -125,6 +125,14 @@ pub enum LeftOut {
     SongOff,
     /// A file in a folder you turned off (Solomon, 19 Dec 2026: Off means off), a sample a song elsewhere uses too.
     FolderOff,
+    /// A OneDrive file that's only online: copying it would download it (slow, and it would fill the drive OneDrive is
+    /// on), so it's left out and shown.
+    OnlineOnly,
+    /// A folder that couldn't be opened, or a file that couldn't be looked at ([`crate::folders::Gathered::unread`]).
+    /// Not a file of the plan's: the app shows it among what's left out, so it's never missing without a word.
+    Unread,
+    /// A link to a place no folder on the list covers ([`crate::folders::Gathered::links`]), shown the same way.
+    Link,
 }
 
 impl LeftOut {
@@ -140,6 +148,9 @@ impl LeftOut {
             LeftOut::FolderOff => "In a folder that's off",
             LeftOut::NotMilestone => "Not one of the song's milestones",
             LeftOut::SongOff => "A song you unticked",
+            LeftOut::OnlineOnly => "Only online (OneDrive), not on this PC",
+            LeftOut::Unread => "Couldn't be opened, so what's in it isn't backed up",
+            LeftOut::Link => "Leads to a folder that isn't on the list: add that folder",
         }
     }
 }
@@ -330,16 +341,36 @@ pub struct Folders<'a> {
 /// inside a Whole one keeps its own choice (and a Whole one inside a Slimmed one, or one that's on inside one that's
 /// off, too).
 #[derive(Clone, Debug, Default)]
-pub struct Listed(HashMap<String, Mode>);
+pub struct Listed {
+    folders: HashMap<String, Mode>,
+    /// The folders outside the list your songs use samples from ([`crate::outside`]): whether each is off, and whether
+    /// it only speaks for the files straight in it. They only count for a file no folder on the list has a say in.
+    outside: HashMap<String, (bool, bool)>,
+}
 
 impl Listed {
     /// From the folder list. Of a folder listed twice, the first line counts (as [`crate::folders::gather`] walks it).
     pub fn new(list: &[Folder]) -> Listed {
-        let mut map = HashMap::new();
+        let mut folders = HashMap::new();
         for f in list {
-            map.entry(key(&f.path.to_string_lossy())).or_insert(f.mode);
+            folders.entry(key(&f.path.to_string_lossy())).or_insert(f.mode);
         }
-        Listed(map)
+        Listed { folders, outside: HashMap::new() }
+    }
+
+    /// With the folders outside the list your songs use samples from, each on or not: nothing goes from one that's off
+    /// either, and what the backup keeps of it stays.
+    pub fn with_outside<'a>(mut self, folders: impl IntoIterator<Item = (&'a Path, bool)>) -> Listed {
+        self.outside = folders
+            .into_iter()
+            .map(|(p, on)| (key(&p.to_string_lossy()), (!on, crate::outside::only_straight_in(p))))
+            .collect();
+        self
+    }
+
+    /// The nearest listed folder's choice for a path key.
+    fn mode_of(&self, k: &str) -> Option<Mode> {
+        folders_above(k).find_map(|f| self.folders.get(f)).copied()
     }
 
     /// Whether everything at this path goes: the nearest listed folder it's in is Whole.
@@ -349,23 +380,29 @@ impl Listed {
 
     /// The same for a path key (from [`mo_space::key`]).
     fn whole_key(&self, k: &str) -> bool {
-        folders_above(k).find_map(|f| self.0.get(f)) == Some(&Mode::Whole)
+        self.mode_of(k) == Some(Mode::Whole)
     }
 
-    /// Whether this path is turned off: the nearest listed folder it's in is Off (what the backup keeps of it stays,
-    /// and isn't called gone).
+    /// Whether this path is turned off: the nearest listed folder it's in is Off, or no listed folder has it and it's in
+    /// an outside folder that's off (what the backup keeps of it stays, and isn't called gone).
     pub fn off(&self, path: &Path) -> bool {
         self.off_key(&key(&path.to_string_lossy()))
     }
 
     /// The same for a path key (from [`mo_space::key`]).
     fn off_key(&self, k: &str) -> bool {
-        folders_above(k).find_map(|f| self.0.get(f)) == Some(&Mode::Off)
+        match self.mode_of(k) {
+            Some(mode) => mode == Mode::Off,
+            None => folders_above(k)
+                .enumerate()
+                .find_map(|(up, f)| self.outside.get(f).filter(|(_, straight)| up == 0 || !straight))
+                .is_some_and(|(off, _)| *off),
+        }
     }
 
     /// Whether any folder on the list is on (Whole or Slimmed): with none, there's nothing to back up.
     pub fn any_on(&self) -> bool {
-        self.0.values().any(|m| *m != Mode::Off)
+        self.folders.values().any(|m| *m != Mode::Off)
     }
 }
 
@@ -519,7 +556,7 @@ impl Context<'_> {
 }
 
 /// Every folder a path key is in, nearest first, as keys.
-fn folders_above(k: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn folders_above(k: &str) -> impl Iterator<Item = &str> {
     k.char_indices().rev().filter(|&(_, c)| c == '/').map(move |(i, _)| if i == 0 { "/" } else { &k[..i] })
 }
 
