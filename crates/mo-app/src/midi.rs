@@ -1306,6 +1306,23 @@ pub fn read_done_text(s: &mo_midi::indexer::Summary) -> (String, String) {
     ("MIDI read".to_owned(), detail)
 }
 
+/// The card's title when the MIDI index was found damaged and put aside ([`made_again_text`]).
+pub const MADE_AGAIN: &str = "The MIDI index was damaged";
+
+/// The card's words for a damaged MIDI index put aside, a new one made (`made`) and all your MIDI being read into it.
+pub fn made_again_text(made: &mo_midi::store::MadeAgain) -> String {
+    let yours = match (made.lost, made.yours) {
+        (false, _) => " The kinds and octaves you gave parts are kept.".to_owned(),
+        (true, 0) => " The kinds and octaves you gave parts couldn't be read out of it.".to_owned(),
+        (true, n) => format!(
+            " {} of the kinds and octaves you gave parts {} kept; the rest couldn't be read out of it.",
+            thousands(n),
+            if n == 1 { "is" } else { "are" }
+        ),
+    };
+    format!("So all your MIDI is being read again, and is listed once that's done.{yours}")
+}
+
 /// The progress line while reading: "Reading MIDI: 1,204 of 30,112 · Dark keys 01.mid", then "Reading keys again:
 /// 500 of 8,000" once the files are done and the index reads keys again from the notes it holds. The indexer says
 /// which by its calls: the files' stage ends with a call that names no file and has every file done (or is the first

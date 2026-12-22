@@ -68,20 +68,43 @@ pub fn file() -> PathBuf {
 /// One change at a time to the file, from any thread.
 static CHANGING: Mutex<()> = Mutex::new(());
 
-/// The moves noted in `file`. None when it isn't there; one that can't be read is said in the log and counts as none:
-/// all that's lost is finding a half copy (a move again of the same folder to the same place still finds its own).
+/// The moves noted in `file`. None when it isn't there; what can't be read is said in the log and left out: all that's
+/// not found meanwhile is a half copy (a move again of the same folder to the same place still finds its own).
 pub fn under_way(file: &Path) -> Vec<UnderWay> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            crate::log::warning("Plugins", &format!("The moves under way in {} couldn't be read: {e}", file.display()));
-            Vec::new()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            crate::log::warning("Plugins", &format!("The moves under way in {} couldn't be read: {e}", file.display()));
-            Vec::new()
-        }
+    let (moves, why) = match read(file) {
+        Ok((moves, why)) => (moves, why),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    if let Some(why) = why {
+        crate::log::warning("Plugins", &format!("The moves under way in {} couldn't be read: {why}", file.display()));
     }
+    moves
+}
+
+/// The moves noted in `file`, and why some of them couldn't be understood, if any. Err when the file is there but
+/// can't be read now (another program has it open).
+fn read(file: &Path) -> std::io::Result<(Vec<UnderWay>, Option<String>)> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(crate::app_settings::list_entries(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), None)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The moves noted in `file`, to be changed and written back. Err when it can't be read now: then it mustn't be written
+/// over, or the notes in it are lost. A damaged one is kept beside it first, and written anew with what could be read
+/// (as the list of what went to the Recycle Bin is: the whole-app review of 22 Dec, ZV-1).
+fn to_change(file: &Path) -> std::io::Result<Vec<UnderWay>> {
+    let (moves, why) = read(file)?;
+    if let Some(why) = why {
+        let aside = crate::app_settings::keep_unreadable(file)?;
+        crate::log::warning(
+            "Plugins",
+            &format!("Some of the moves under way couldn't be read ({why}): the file is kept as {}", aside.display()),
+        );
+        write(file, &moves)?;
+    }
+    Ok(moves)
 }
 
 /// Writes `moves` to `file`, or removes it when there are none.
@@ -109,7 +132,7 @@ fn same_move(a: &UnderWay, b: &UnderWay) -> bool {
 /// Notes a move about to copy `from` (`whose` it is) into `destination` (once for each folder and place).
 pub fn start(file: &Path, from: &str, destination: &str, whose: Whose) -> std::io::Result<()> {
     let _one = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut moves = under_way(file);
+    let mut moves = to_change(file)?;
     moves.retain(|m| !(same(&m.from, from) && same(&m.destination, destination)));
     moves.push(UnderWay {
         from: from.to_owned(),
@@ -125,7 +148,7 @@ pub fn start(file: &Path, from: &str, destination: &str, whose: Whose) -> std::i
 /// (or it left nothing). A note of an earlier move of it to another place stays.
 pub fn finished(file: &Path, from: &str, destination: &str) -> std::io::Result<()> {
     let _one = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut moves = under_way(file);
+    let mut moves = to_change(file)?;
     let before = moves.len();
     moves.retain(|m| !(same(&m.from, from) && same(&m.destination, destination)));
     if moves.len() == before {
@@ -265,7 +288,14 @@ pub fn cut_off(
         .collect();
     let now = now();
     let _one = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut moves = under_way(file);
+    let mut moves = match to_change(file) {
+        Ok(moves) => moves,
+        Err(e) => {
+            // Left as it is: the next look asks again.
+            crate::log::warning("Plugins", &format!("The moves under way couldn't be read again: {e}"));
+            return Ok(found);
+        }
+    };
     let before = moves.clone();
     moves.retain_mut(|m| {
         // Noted while this looked (a move started, or started again): its folder wasn't looked in for it.
@@ -391,9 +421,17 @@ mod tests {
         finished(&file, "C:/Kits", "E:/").unwrap();
         finished(&file, "C:/Other", "E:/").unwrap();
         assert!(!file.exists());
-        // A damaged file counts as no moves.
+        // A damaged file counts as no moves, and is kept beside the new one once a move is noted.
         std::fs::write(&file, "not json").unwrap();
         assert!(under_way(&file).is_empty());
+        start(&file, "C:/Kits", "E:/", kits()).unwrap();
+        assert_eq!(under_way(&file).len(), 1);
+        assert_eq!(std::fs::read_to_string(d.join(format!("{FILE_NAME}.unreadable"))).unwrap(), "not json");
+        // One that can't be read now (a folder in its place) isn't written over.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(start(&file, "C:/Other", "E:/", kits()).is_err() && finished(&file, "C:/Kits", "E:/").is_err());
+        assert!(file.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -23,17 +23,31 @@ use crate::roles::{Role, RoleWhy};
 pub enum MidiError {
     /// The file isn't there, can't be opened, or isn't a MIDI index.
     Open { path: PathBuf, why: String },
-    /// A read failed (the file is damaged, or locked for longer than the wait).
+    /// A read or a write failed (the file is damaged, or locked for longer than the wait, or a drive is full).
     Read(rusqlite::Error),
     /// Stopped part way, because what it was for isn't wanted any more.
     Stopped,
+}
+
+impl MidiError {
+    /// Whether the index is damaged: reading it again won't help ([`crate::store::MidiStore::make_again`]).
+    pub fn is_damaged(&self) -> bool {
+        match self {
+            MidiError::Open { why, .. } => mo_library::says_damage(why),
+            MidiError::Read(e) => mo_library::is_damage(e),
+            MidiError::Stopped => false,
+        }
+    }
 }
 
 impl fmt::Display for MidiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MidiError::Open { path, why } => write!(f, "Couldn't open the MIDI index {}: {why}", path.display()),
-            MidiError::Read(e) => write!(f, "Couldn't read the MIDI index: {e}"),
+            MidiError::Read(e) if mo_library::is_full(e) => {
+                write!(f, "Couldn't use the MIDI index: {}", mo_library::NO_ROOM)
+            }
+            MidiError::Read(e) => write!(f, "Couldn't use the MIDI index: {e}"),
             MidiError::Stopped => write!(f, "Stopped"),
         }
     }

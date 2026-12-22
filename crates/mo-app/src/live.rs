@@ -22,7 +22,7 @@ use mo_formats::{PluginRef, case, paths};
 use mo_library::dust_off::PutOff;
 use mo_library::read::{Installed, read_save};
 use mo_library::samples::SampleLocator;
-use mo_library::scan::{self, KnownFile};
+use mo_library::scan::{self, Found, KnownFile};
 use mo_library::song_fields::{self, Change, KeepCopy, SaveRow};
 use mo_library::song_writes::{self, Batch, Missing, Put, Written};
 use mo_library::songs;
@@ -144,6 +144,8 @@ pub struct Live {
     /// Set as the app closes ([`Live::stopper`]): a walk of the project folders, or a batch of saves being read, stops
     /// part way (review SS-3).
     stop: Arc<AtomicBool>,
+    /// The folder links in the project folders, as the walks found them ([`Live::links`]).
+    links: Vec<String>,
 }
 
 /// Where reading again the saves whose "muted" sample marks were lost is (review finding A-1): looked for once a start,
@@ -451,6 +453,7 @@ impl Live {
             shapes_asked: HashSet::new(),
             not_now: mo_library::stage::not_now(library)?,
             shapes_tried: HashSet::new(),
+            links: Vec::new(),
         })
     }
 
@@ -492,6 +495,7 @@ impl Live {
     /// [`Live::catch_up`] walks them, so a folder added is listed this run, not from the next start. A save in a folder
     /// taken off stays on the list, as at the next start.
     pub fn set_roots(&mut self, roots: Vec<String>) {
+        self.links.retain(|l| roots.iter().any(|r| scan::is_inside(l, r)));
         self.roots = roots;
     }
 
@@ -1335,7 +1339,43 @@ impl Live {
     /// Takes in what the folder watch saw: new and changed project files are read, gone ones marked missing, and
     /// folders it couldn't name each file in are walked with the scanner. Asks the disk, so never on the window's
     /// thread; the walking and reading are spread over the app's low-priority threads.
+    ///
+    /// The folders to look through just in case ([`Changes::again`]) aren't walked here: the caller looks through them
+    /// on another thread ([`Live::look`]) and brings back what was found ([`Live::looked`]).
     pub fn update(&mut self, changes: &Changes) -> Updated {
+        self.take_in(changes, None)
+    }
+
+    /// The folder links in the project folders, as the last walk of each found them, for the folder watch
+    /// ([`mo_library::watch::FolderWatch::follow`]).
+    pub fn links(&self) -> &[String] {
+        &self.links
+    }
+
+    /// A look through `folders` (project folders, or folder links in them) to be made on a thread of its own, so what
+    /// you give songs meanwhile doesn't wait for it: [`Live::looked`] takes in what it found.
+    pub fn look(&self, folders: &[String]) -> Look {
+        // Links watched on their own are looked through on their own: the drive one leads to may be asleep.
+        let pass_over = if mo_library::watch::LINKS_APART { self.links.clone() } else { Vec::new() };
+        Look { folders: folders.to_vec(), roots: self.roots.clone(), pass_over, stop: self.stop.clone() }
+    }
+
+    /// Takes in what a look through some folders found, as [`Live::update`] takes in a folder it walks: only saves that
+    /// differ from the list are read. One that changed since is looked at as it is now.
+    pub fn looked(&mut self, mut looked: Looked) -> Updated {
+        // Not in a folder taken off on Settings while it was looked through.
+        let asked = looked.folders.len();
+        looked.folders.retain(|f| self.roots.iter().any(|r| scan::is_inside(f, r)));
+        if looked.folders.is_empty() {
+            return Updated::default();
+        }
+        if looked.folders.len() < asked {
+            looked.found.files.retain(|f| looked.folders.iter().any(|folder| scan::is_inside(&f.path, folder)));
+        }
+        self.take_in(&Changes::default(), Some(&looked))
+    }
+
+    fn take_in(&mut self, changes: &Changes, looked: Option<&Looked>) -> Updated {
         // The app is closing: nothing more is read ([`Live::stopper`]). A save to mend that isn't read stays to mend.
         if self.stopping() {
             return Updated { stopped: true, ..Updated::default() };
@@ -1361,7 +1401,8 @@ impl Live {
         // missing for it, and is read again when its folder is back. Each folder is looked at once a batch, and one
         // found away not again for a minute.
         if !self.reread.is_empty() {
-            let walked = |path: &str| changes.overflowed.iter().any(|o| scan::is_inside(path, o));
+            let folders = changes.overflowed.iter().chain(looked.iter().flat_map(|l| &l.folders));
+            let walked = |path: &str| folders.clone().any(|o| scan::is_inside(path, o));
             let now = Instant::now();
             self.away.retain(|_, since| now.duration_since(*since) < AWAY_AGAIN_AFTER);
             let mut folders: HashMap<String, bool> = HashMap::new();
@@ -1405,6 +1446,9 @@ impl Live {
                 return done;
             }
         }
+        if let Some(looked) = looked {
+            self.walked(&looked.folders, &looked.found, &mut paths, &mut done);
+        }
         let mut seen = HashSet::new();
         paths.retain(|p| {
             seen.insert(case::key(p)) && scan::is_project_file(p) && followed(p, &self.roots, self.export.as_deref())
@@ -1416,15 +1460,44 @@ impl Live {
         let mut here = Vec::new();
         let mut marked = HashSet::new();
         let mut gone_from = HashSet::new();
+        let roots = self.roots.clone();
+        // Project folders found away in this batch, and whether each file's folder could be looked in.
+        let mut away: Vec<&String> = Vec::new();
+        let mut folders: HashMap<String, bool> = HashMap::new();
         for path in paths {
             // A file on a drive that's away can take seconds to answer.
             if self.stopping() {
                 break;
             }
+            if away.iter().any(|root| scan::is_inside(&path, root)) {
+                continue;
+            }
             let at = index.get(&case::key(&path)).copied();
             match std::fs::metadata(&path) {
                 Ok(meta) => here.push((path, at, meta)),
-                Err(_) => {
+                Err(e) => {
+                    // Its project folder isn't there (a drive pulled out, a network place that dropped): nothing in it
+                    // is taken for gone, as at the start. The folder watch waits for the folder, and then it's looked
+                    // through (the whole-app review of 22 Dec, ZD-4).
+                    let root_away =
+                        roots.iter().find(|r| scan::is_inside(&path, r) && !std::path::Path::new(r.as_str()).is_dir());
+                    if let Some(root) = root_away {
+                        self.retry.remove(&path);
+                        away.push(root);
+                        continue;
+                    }
+                    let not_found =
+                        matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+                    if !not_found || !*folders.entry(folder_key(&path)).or_insert_with(|| can_look_in(&path)) {
+                        // It can't be told whether it's there (its folder busy or denied, or behind a link to a drive
+                        // that's away): it stays as it was, and is asked for a few times more.
+                        let tries = self.retry.entry(path.clone()).or_insert(TRIES);
+                        *tries = tries.saturating_sub(1);
+                        if *tries == 0 {
+                            self.retry.remove(&path);
+                        }
+                        continue;
+                    }
                     self.retry.remove(&path);
                     self.as_fixed.remove(&case::key(&path));
                     gone_from.insert(folder_key(&path));
@@ -1611,18 +1684,28 @@ impl Live {
     /// back again, or gone) to `paths`. Saves the scan now leaves out (an autosave, or in a folder it skips) go, as
     /// the C# scan drops them.
     fn walk(&mut self, overflowed: &[String], paths: &mut Vec<String>, done: &mut Updated) {
-        // The watch folds a project folder inside another into the outer one: walk the inner ones too (one inside a
-        // folder the outer walk skips is only found that way), and judge what's left out by the innermost.
-        let mut walk: Vec<String> = overflowed.to_vec();
-        walk.extend(self.roots.iter().filter(|r| overflowed.iter().any(|o| scan::is_inside(r, o))).cloned());
-        // A walk waits on the disk (a cold drive takes seconds a level): on the bulk pool, so the pages' quick jobs on
-        // the shared pool (search, filters, the galaxy's pictures) don't queue behind it (F-4, 2026-11-06 review).
-        let stop = &*self.stop;
-        let found = on_bulk_pool(|| scan::find_projects_until(&walk, &|| stop.load(Ordering::Relaxed)));
+        let whole = Look { pass_over: Vec::new(), ..self.look(overflowed) };
+        let found = whole.run().found;
         // Stopped part way as the app closes: nothing is taken from a walk that didn't finish, so no save is marked
         // missing or dropped for it ([`Live::stopper`]).
         if self.stopping() {
             return;
+        }
+        self.walked(overflowed, &found, paths, done);
+    }
+
+    /// Takes in what a walk of the folders `overflowed` found ([`Live::walk`], [`Live::looked`]).
+    fn walked(&mut self, overflowed: &[String], found: &Found, paths: &mut Vec<String>, done: &mut Updated) {
+        // The links in them are those found now, but for any in a folder that couldn't be read this time.
+        // A link looked through itself isn't in what it leads to.
+        self.links.retain(|l| {
+            !overflowed.iter().any(|o| o != l && scan::is_inside(l, o))
+                || found.unreadable.iter().any(|u| scan::is_inside(l, u))
+        });
+        for link in &found.links {
+            if !self.links.contains(link) {
+                self.links.push(link.clone());
+            }
         }
         let known: Vec<KnownFile> = self
             .saves
@@ -1638,7 +1721,7 @@ impl Live {
                 reread: s.file_missing || self.mend.has(s.id) || self.reread.contains(&s.id),
             })
             .collect();
-        let plan = scan::plan(&found, &known, &self.roots, &|_| false, false);
+        let plan = scan::plan(found, &known, &self.roots, &|_| false, false);
         // A save to mend in a folder that couldn't be read (a drive that's away, a folder busy or denied) isn't read
         // this time, nor marked missing: it's owed, and mended at a later start (review finding G-1).
         for id in &plan.held {
@@ -1747,6 +1830,39 @@ impl Live {
         }
         let tagged: HashSet<String> = from.tags.iter().map(|t| case::to_lower(t)).collect();
         hardware.into_iter().filter(|h| !tagged.contains(h)).collect()
+    }
+}
+
+/// A look through some of the project folders, to be made away from the page's thread ([`Live::look`]).
+pub struct Look {
+    folders: Vec<String>,
+    roots: Vec<String>,
+    /// The folder links in them that aren't followed.
+    pass_over: Vec<String>,
+    stop: Arc<AtomicBool>,
+}
+
+/// What a [`Look`] found, for [`Live::looked`].
+pub struct Looked {
+    pub folders: Vec<String>,
+    found: Found,
+}
+
+impl Look {
+    /// Looks through the folders. Asks the disk for each folder in them (rule 12: never on the window's thread).
+    pub fn run(self) -> Looked {
+        let Look { folders, roots, pass_over, stop } = self;
+        // The watch folds a project folder inside another into the outer one: walk the inner ones too (one inside a
+        // folder the outer walk skips is only found that way), and judge what's left out by the innermost.
+        let mut walk = folders.clone();
+        walk.extend(roots.into_iter().filter(|r| folders.iter().any(|o| scan::is_inside(r, o))));
+        // Not one to be looked through itself.
+        let pass_over: Vec<String> =
+            pass_over.into_iter().filter(|l| !walk.iter().any(|w| scan::is_inside(w, l))).collect();
+        // A walk waits on the disk (a cold drive takes seconds a level): on the bulk pool, so the pages' quick jobs on
+        // the shared pool (search, filters, the galaxy's pictures) don't queue behind it (F-4, 2026-11-06 review).
+        let found = on_bulk_pool(|| scan::find_projects_until(&walk, &pass_over, &|| stop.load(Ordering::Relaxed)));
+        Looked { folders, found }
     }
 }
 
@@ -1922,6 +2038,7 @@ mod tests {
             shapes_asked: HashSet::new(),
             not_now: HashSet::new(),
             shapes_tried: HashSet::new(),
+            links: Vec::new(),
         }
     }
 
@@ -2267,6 +2384,100 @@ mod tests {
         live.away.insert(dawn_folder, a_minute_ago);
         assert_eq!(live.update(&Changes::default()).gone, 1);
         assert!(live.saves[3].file_missing);
+    }
+
+    /// ZD-4 of the 22 Dec review: anything that stopped a file being looked at was taken for the file having gone, so a
+    /// drive that dropped out as its saves were looked at had them marked missing.
+    #[test]
+    fn a_save_on_a_drive_that_dropped_out_isnt_marked_missing() {
+        let dir = std::env::temp_dir().join(format!("mo-live-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (here, dropped) = (dir.join("here"), dir.join("dropped"));
+        std::fs::create_dir_all(&here).unwrap();
+        let at = |folder: &std::path::Path, name: &str| folder.join(format!("{name}.flp")).display().to_string();
+        let paths = [at(&dropped, "Night_1"), at(&here, "Day_1")];
+        let mut saves = vec![save(1, "x", "Night_1"), save(2, "x", "Day_1")];
+        for (s, path) in saves.iter_mut().zip(&paths) {
+            s.path.clone_from(path);
+        }
+        let mut live = live(saves);
+        live.roots = vec![dropped.display().to_string(), here.display().to_string()];
+        let updated = live.update(&Changes { files: paths.to_vec(), ..Changes::default() });
+        assert_eq!(updated.gone, 1);
+        assert!(!live.saves[0].file_missing, "its project folder isn't there");
+        assert!(live.saves[1].file_missing, "its folder is there and it isn't");
+        assert!(live.retry.is_empty(), "the folder watch waits for the drive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same for a file that can't be looked at though its project folder is there: asked for a few times more, then
+    /// left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cant_be_looked_at_just_now_stays_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("mo-live-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A link that goes round in a circle: there, and it can't be looked at.
+        let night = dir.join("Night_1.flp");
+        std::os::unix::fs::symlink(&night, &night).unwrap();
+        let mut held = save(1, "x", "Night_1");
+        held.path = night.display().to_string();
+        let mut live = live(vec![held]);
+        live.roots = vec![dir.display().to_string()];
+        let mut changes = Changes { files: vec![night.display().to_string()], ..Changes::default() };
+        for _ in 0..TRIES {
+            assert_eq!(live.update(&changes).gone, 0);
+            match live.retries() {
+                Some(again) => changes = again,
+                None => break,
+            }
+        }
+        assert!(live.retry.is_empty() && !live.saves[0].file_missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ZD-3 and ZD-7 of the 22 Dec review: folders are looked through again away from the page's thread, and what that
+    /// finds is taken in as a walk's is; the folder links are kept for the watch, and one on its own is looked through
+    /// on its own.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_look_away_from_the_page_finds_is_taken_in() {
+        let dir = std::env::temp_dir().join(format!("mo-live-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (songs, other) = (dir.join("Songs"), dir.join("Other drive"));
+        std::fs::create_dir_all(&songs).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let link = songs.join("Old");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let link = link.display().to_string();
+        std::fs::write(songs.join("Day_1.flp"), tiny_flp()).unwrap();
+        std::fs::write(other.join("Night_1.flp"), tiny_flp()).unwrap();
+        let root = songs.display().to_string();
+        let mut live = live(Vec::new());
+        live.roots = vec![root.clone()];
+        assert_eq!(live.catch_up().new, 2);
+        assert_eq!(live.links(), std::slice::from_ref(&link));
+        // A burst Windows said nothing of: a new save, and one gone.
+        std::fs::write(songs.join("Dusk_1.flp"), tiny_flp()).unwrap();
+        std::fs::remove_file(songs.join("Day_1.flp")).unwrap();
+        std::fs::write(other.join("Night_2.flp"), tiny_flp()).unwrap();
+        // The link is watched on its own, so it's passed over: nothing in it is read, nor taken for gone.
+        let apart = Look { pass_over: live.links().to_vec(), ..live.look(std::slice::from_ref(&root)) };
+        let looked = live.looked(apart.run());
+        // (The one gone and the new one are the same file but for the name, so it isn't a move.)
+        assert_eq!((looked.read.as_slice(), looked.gone), (["Dusk_1".to_owned()].as_slice(), 1));
+        assert_eq!(live.links(), std::slice::from_ref(&link));
+        let behind = live.looked(live.look(std::slice::from_ref(&link)).run());
+        assert_eq!((behind.read.as_slice(), behind.gone), (["Night_2".to_owned()].as_slice(), 0));
+        assert_eq!(live.links(), std::slice::from_ref(&link), "still a link to watch");
+        // Nothing changed: nothing read. One taken off on Settings meanwhile: nothing taken in.
+        assert!(live.looked(live.look(std::slice::from_ref(&root)).run()).is_empty());
+        std::fs::write(songs.join("Dawn_1.flp"), tiny_flp()).unwrap();
+        let late = live.look(std::slice::from_ref(&root)).run();
+        live.set_roots(vec![other.display().to_string()]);
+        assert!(live.looked(late).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn save(id: i64, folder: &str, name: &str) -> Save {
