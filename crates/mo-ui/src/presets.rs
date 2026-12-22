@@ -104,6 +104,9 @@ struct Page {
     /// How many of the lines shown are songs' Serum 1 sounds (the To Serum 2 button shows when there are some).
     serum_1_shown: usize,
     message: String,
+    /// An explanation that goes behind the "i" beside a message, and the message it's for: it goes when another one is
+    /// said.
+    message_tip: (String, String),
     /// The line being auditioned in Bitwig ([`logic::audition_id`]) and how far it's got.
     hearing: Option<(String, logic::Hearing)>,
     /// The auditioned line's name, for the strip under the list that shows the audition whatever line is picked.
@@ -1186,6 +1189,8 @@ fn show_card(app: &AppWindow) {
         }
         data.set_menu(ModelRc::new(VecModel::from(menu)));
         data.set_message(p.message.as_str().into());
+        let (of, tip) = &p.message_tip;
+        data.set_message_tip(if *of == p.message { tip.as_str() } else { "" }.into());
     });
 }
 
@@ -1602,7 +1607,8 @@ fn read_all(at: &Where) -> Result<(), String> {
         });
     }
     // Your fixes win over every guess.
-    let fixes = match RoleFixes::open(&at.data_dir.join(fixes::FILE_NAME)).and_then(|f| f.all()) {
+    let fixes_db = at.data_dir.join(fixes::FILE_NAME);
+    let mut fixes = match RoleFixes::open(&fixes_db).and_then(|f| f.all()) {
         Ok(f) => f,
         Err(e) => {
             log::warning("Presets", &format!("Couldn't read your part fixes: {}", e.0));
@@ -1618,13 +1624,14 @@ fn read_all(at: &Where) -> Result<(), String> {
             None
         }
     };
-    let read_now = |paths: &[String]| background::on_pool(|| plib::read_saves(paths, &limits));
     let mut done = 0;
     let mut failed = 0;
     let mut from_files = 0;
     for batch in newest.chunks(BATCH) {
         let paths: Vec<String> = batch.iter().map(|s| s.path.clone()).collect();
-        let kept = store.as_mut().map(|st| background::on_pool(|| st.saves(&paths, |p| plib::read_saves(p, &limits))));
+        let kept = store
+            .as_mut()
+            .map(|st| background::on_pool(|| st.saves(&paths, |p| read_files(p, &limits, &fixes_db, &mut fixes))));
         let read = match kept {
             Some(Ok(batch)) => {
                 from_files += batch.read;
@@ -1640,7 +1647,7 @@ fn read_all(at: &Where) -> Result<(), String> {
                     store = None;
                 }
                 from_files += paths.len();
-                read_now(&paths)
+                background::on_pool(|| read_files(&paths, &limits, &fixes_db, &mut fixes))
             }
         };
         let mut items = Vec::new();
@@ -1706,6 +1713,24 @@ fn read_all(at: &Where) -> Result<(), String> {
     });
     add(items, 0, files, None);
     Ok(())
+}
+
+/// Reads saves' sounds from their files. A part you set for one under the fingerprint it had before goes on to the one
+/// it has now, in presets.db (`fixes_db`) and in `fixes`: done here, before what was read is kept for next time, as a
+/// save isn't read again until it changes.
+fn read_files(
+    paths: &[String],
+    limits: &Thresholds,
+    fixes_db: &Path,
+    fixes: &mut HashMap<String, Role>,
+) -> Vec<plib::SaveSounds> {
+    let read = plib::read_saves(paths, limits);
+    let sounds = || read.iter().flat_map(|s| &s.sounds);
+    match background::try_again(3, Duration::from_secs(1), || fixes::go_on(fixes_db, sounds())) {
+        Ok(took) => fixes.extend(took),
+        Err(e) => log::warning("Presets", &format!("Parts you set for these songs' sounds may be lost: {}", e.0)),
+    }
+    read
 }
 
 /// Adds lines read on another thread to the page. While reading goes on the list is shown afresh at most four times
@@ -2009,6 +2034,14 @@ fn set_exporting(on: bool, message: Option<String>) {
     });
 }
 
+/// [`set_exporting`] for one that's done: `text` is what it did, and `why` goes behind the "i" beside it
+/// ([`logic::export_why`]).
+fn exported(text: String, why: String) {
+    let of = text.clone();
+    on_window(move |_| PAGE.with(|p| p.borrow_mut().message_tip = (of, why)));
+    set_exporting(false, Some(text));
+}
+
 /// Exports one sound (and its Bitwig preset where its plugin has a template); with `send`, sends the Bitwig preset.
 fn export_one(app: &AppWindow, item: Item, send: bool) {
     let Source::Song { save, key } = item.row.source.clone() else { return };
@@ -2062,7 +2095,7 @@ fn export_one(app: &AppWindow, item: Item, send: bool) {
                     let path = path.to_string_lossy().into_owned();
                     crate::files::reveal(&feed, &path, mo_app::shell::folder_of(&path));
                 }
-                set_exporting(false, Some(text));
+                exported(text, if send { String::new() } else { logic::export_why(std::slice::from_ref(&e)) });
             }
             Err(e) => {
                 log::warning("Presets", &format!("Export of {save}: {e}"));
@@ -2218,7 +2251,7 @@ fn export_shown(app: &AppWindow) -> bool {
             let folder = folder.to_string_lossy().into_owned();
             crate::files::reveal(&feed, &folder, &folder);
         }
-        set_exporting(false, Some(text));
+        exported(text, logic::export_why(&done));
     });
     true
 }
@@ -2994,8 +3027,15 @@ pub fn after_crash() {
     }
 }
 
+/// How long the app waits, as it closes, for parts set just before to reach presets.db.
+const FIX_WAIT: Duration = Duration::from_secs(2);
+
 /// When the app closes: takes an audition's track out of Bitwig, so it doesn't loop on. Waits a moment at most.
 pub fn finish_up() {
+    // Parts set just before closing are still kept, waited for a moment, as the MIDI page's octaves are.
+    if !FIX_WRITER.wait(FIX_WAIT) {
+        log::warning("Presets", "A part you set was still on its way to presets.db when the app closed.");
+    }
     // A start still on its way sees it's no longer wanted and takes its track out inside its own turn: waited for a
     // moment (the review's D-fp4).
     let first = take_audition();

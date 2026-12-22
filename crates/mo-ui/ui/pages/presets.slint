@@ -5,7 +5,7 @@
 import { ListView, ListBox, Fit } from "../list.slint";
 import { CurveEditor } from "curve_editor.slint";
 import { Seam } from "../studio.slint";
-import { Theme, AppKeys, Type, Space, Well, Panel, SearchBox, ToggleChip, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, StudioSlider, Segmented, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, ActionKey, Icons, Widths } from "../studio.slint";
+import { Theme, AppKeys, Type, Space, Well, Panel, SearchBox, ToggleChip, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, StudioSlider, Segmented, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, ActionKey, Icons, InfoTip, Widths } from "../studio.slint";
 
 // One line of the sounds list.
 export struct PresetLine {
@@ -149,8 +149,9 @@ export global PresetsData {
     in property <[PresetFact]> facts;
     in property <[CardAction]> actions;
     in property <[PartChip]> parts;
-    // What the last export or send did.
+    // What the last export or send did, and why, behind an "i" beside it ("" for no more to say).
     in property <string> message;
+    in property <string> message-tip;
     // The audition in Bitwig, whichever line is picked: what it says ("" when there's none), whether it plays yet (so
     // it can be kept), and its buttons' keys.
     in property <string> hearing;
@@ -525,12 +526,20 @@ component PresetPanel inherits SidePanel {
         actions: PresetsData.actions;
         chosen(id) => { PresetsData.menu-chosen(id); }
     }
-    if PresetsData.message != "": Text {
-        text: PresetsData.message;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
+    if PresetsData.message != "": HorizontalLayout {
+        spacing: Space.xs;
+        Text {
+            // The room it has, so it wraps beside the "i".
+            width: root.inside - (PresetsData.message-tip == "" ? 0px : 20px + Space.xs);
+            text: PresetsData.message;
+            color: Theme.muted;
+            font-size: Type.meta;
+            wrap: word-wrap;
+        }
+        if PresetsData.message-tip != "": VerticalLayout {
+            alignment: start;
+            InfoTip { text: PresetsData.message-tip; }
+        }
     }
     VerticalLayout {
         spacing: Space.xs;

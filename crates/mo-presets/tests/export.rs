@@ -99,6 +99,102 @@ fn a_folder_from_before_the_notes_is_only_taken_when_nothing_is_lost() {
     assert_eq!(std::fs::read(old.join("Serum - Lead.fxp")).unwrap(), lead.data);
 }
 
+/// The 22 Dec review's LISTS#0: exporting a sound that wasn't in such a folder yet took it, and the next export went
+/// over the older presets in it.
+#[test]
+fn a_new_sound_doesnt_take_a_folder_with_older_presets() {
+    let root = folder("no-note-part");
+    let old = export::folder_for(&root, "Demo.flp");
+    std::fs::create_dir_all(&old).unwrap();
+    let settings = |n: u8| fxp::wrap_chunk(&[n], "Serum", i32::from_be_bytes(*b"XfsX"));
+    let sound = |name: &str, n: u8| PresetBlob { data: settings(n), ..serum(name, "") };
+    std::fs::write(old.join("Serum - Lead.fxp"), settings(1)).unwrap();
+    let pluck = export::export(&[sound("Pluck", 5)], "/a/Demo.flp", &root, None).unwrap();
+    assert_eq!(pluck.folder, root.join("Demo (2)").join("Presets"));
+    assert_eq!((pluck.song_folder().as_str(), pluck.beside.as_deref()), ("Demo (2)", Some("Demo")));
+    let both = export::export(&[sound("Lead", 2), sound("Pluck", 5)], "/a/Demo.flp", &root, None).unwrap();
+    assert_eq!(both.folder, pluck.folder);
+    assert_eq!(names(&old), ["Serum - Lead.fxp"]);
+    assert_eq!(std::fs::read(old.join("Serum - Lead.fxp")).unwrap(), settings(1));
+    assert!(!old.join(export::FROM_FILE).exists(), "and it isn't said to be this save's");
+
+    // One of a save's sounds exported on its own (Send to Bitwig): another of them has other settings there.
+    let save = concat!(env!("CARGO_MANIFEST_DIR"), "/../mo-formats/tests/fixtures/recipe/fl/MO Recipe 08 sampler.flp");
+    let sounds = mo_presets::library::read_save(save, &mo_presets::Thresholds::default()).unwrap().sounds;
+    let keys = mo_presets::list::place_keys(&sounds);
+    let none = HashMap::new();
+    let export_in = |root: &std::path::Path, only: Option<&[String]>| {
+        export::export_from_save(save, Choice::default(), only, &none, root, None).unwrap()
+    };
+    let now = export_in(&root.join("Now"), None);
+    assert_eq!((now.files.len(), now.beside.as_deref()), (2, None));
+    let root = root.join("Then");
+    let then = export::folder_for(&root, save);
+    std::fs::create_dir_all(&then).unwrap();
+    std::fs::write(then.join(&now.files[1]), b"last month's").unwrap();
+    let one = export_in(&root, Some(&keys[..1]));
+    assert_eq!((one.files.as_slice(), one.beside.as_deref()), (&now.files[..1], Some("MO Recipe 08 sampler")));
+    let all = export_in(&root, None);
+    assert_eq!((all.files.len(), &all.folder), (2, &one.folder));
+    assert_eq!(names(&then), [now.files[1].clone()]);
+    assert_eq!(std::fs::read(then.join(&now.files[1])).unwrap(), b"last month's");
+}
+
+/// The rest of LISTS#0: a song with a folder of its own went back to a lower number that was free.
+#[test]
+fn a_song_goes_back_to_its_own_folder_whatever_numbers_are_free() {
+    let root = folder("own-first");
+    let bass = [serum("Bass", "")];
+    for (save, folder) in [("/a/Demo.flp", "Demo"), ("/b/Demo.flp", "Demo (2)"), ("/c/Demo.flp", "Demo (3)")] {
+        assert_eq!(export::export(&bass, save, &root, None).unwrap().song_folder(), folder);
+    }
+    std::fs::remove_dir_all(root.join("Demo (2)")).unwrap();
+    assert_eq!(export::export(&bass, "/c/Demo.flp", &root, None).unwrap().song_folder(), "Demo (3)");
+    // The first folder without its note, as one from before: its own still comes first.
+    std::fs::remove_file(root.join("Demo").join("Presets").join(export::FROM_FILE)).unwrap();
+    assert_eq!(export::export(&bass, "/c/Demo.flp", &root, None).unwrap().song_folder(), "Demo (3)");
+    assert_eq!(names(&root), ["Demo", "Demo (3)"], "nothing is made on the way");
+    // Another one takes the number that's free.
+    std::fs::write(root.join("Demo").join("Presets").join("Serum - Bass.fxp"), b"older").unwrap();
+    assert_eq!(export::export(&bass, "/d/Demo.flp", &root, None).unwrap().song_folder(), "Demo (2)");
+}
+
+/// What may be in a folder with no note that this save goes on with: its own presets as they are now, Bitwig presets
+/// beside them, and what isn't anyone's preset.
+#[test]
+fn a_folder_with_no_note_is_this_saves_only_when_all_in_it_is() {
+    let lead = serum("Lead", "");
+    let pad = serum("Pad", "");
+    let goes_to = |name: &str, files: &[(&str, &[u8])]| {
+        let root = folder(name);
+        let old = export::folder_for(&root, "Demo.flp");
+        std::fs::create_dir_all(old.join("Mine")).unwrap();
+        for (file, bytes) in files {
+            std::fs::write(old.join(file), bytes).unwrap();
+        }
+        let out = export::export(&[lead.clone(), pad.clone()], "/a/Demo.flp", &root, None).unwrap();
+        for (file, bytes) in files {
+            assert_eq!(std::fs::read(old.join(file)).unwrap(), *bytes, "{name}: {file}");
+        }
+        out.song_folder()
+    };
+    let own: [(&str, &[u8]); 4] = [
+        ("Serum - Lead.fxp", &lead.data),
+        ("serum - lead.bwpreset", b"made from it"),
+        (".DS_Store", b"how it showed"),
+        ("Serum - Pad.fxp.mo-part-1-2", b"half"),
+    ];
+    assert_eq!(goes_to("own-only", &own), "Demo");
+    assert_eq!(goes_to("own-empty", &[]), "Demo");
+    // A Bitwig preset whose sound isn't beside it, a sound this save doesn't have, and the same size with other
+    // settings: any of them may be another song's.
+    let mut other = lead.data.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert_eq!(goes_to("own-bitwig", &[("Serum - Lead.bwpreset", b"of what?")]), "Demo (2)");
+    assert_eq!(goes_to("own-more", &[own[0], ("Serum - Keys.fxp", b"x")]), "Demo (2)");
+    assert_eq!(goes_to("own-changed", &[("Serum - Lead.fxp", &other)]), "Demo (2)");
+}
+
 #[test]
 fn a_preset_that_doesnt_read_back_isnt_put_in_place() {
     let root = folder("broken");
@@ -158,7 +254,8 @@ fn a_save_that_cant_be_read_exports_nothing() {
 #[test]
 fn half_written_files_a_crash_left_are_cleared() {
     let root = folder("left-behind");
-    let presets = export::folder_for(&root, "Song.flp");
+    // The song's own folder, from an export before.
+    let presets = export::export(&[serum("Lead", "")], "Song.flp", &root, None).unwrap().folder;
     std::fs::create_dir_all(presets.join("Kept.fxp.mo-part-1-1")).unwrap();
     let old = presets.join("Serum - Lead.fxp.mo-part-99-3");
     let fresh = presets.join("Serum - Pad.fxp.mo-part-98-0");
