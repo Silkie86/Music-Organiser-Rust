@@ -195,7 +195,10 @@ struct Slots {
     /// The sound types the track's name names ("Kick" on a Kick track), worked out with the library: the list's
     /// first filter.
     track_types: Mutex<Vec<String>>,
-    played: Mutex<Option<Played>>,
+    /// How the sound clicked went, with its click's number ([`Slots::clicked`]).
+    played: Mutex<Option<(u64, Played)>>,
+    /// Counts the clicks that play a sound: an older one's answer isn't about what was clicked since.
+    clicks: AtomicU64,
     /// How making the MIDI part again at the DAW's new tempo went ([`Shown::follow_tempo`]).
     remade: Mutex<Option<Played>>,
     /// How putting a sound in Bitwig's Sampler went, in words.
@@ -232,6 +235,18 @@ struct Slots {
 type DragReady = (Carried, Result<std::path::PathBuf, String>);
 
 impl Slots {
+    /// A sound was clicked to be heard: what's told how that went, for the window's next tick ([`Slots::answer`]).
+    fn clicked(self: &Arc<Self>) -> impl FnOnce(Played) + Send + 'static {
+        let (slots, click) = (Arc::clone(self), self.clicks.fetch_add(1, Ordering::AcqRel) + 1);
+        move |played| crate::threads::newer(&slots.played, click, played)
+    }
+
+    /// How a sound clicked went, once, and whether nothing was clicked since.
+    fn answer(&self) -> Option<(Played, bool)> {
+        let (click, played) = take(&self.played)?;
+        Some((played, click == self.clicks.load(Ordering::Acquire)))
+    }
+
     /// A line was dragged out: the number of this asking. An answer to an older one is dropped.
     fn ask_drag(&self) -> u64 {
         self.drag_asked.fetch_add(1, Ordering::AcqRel) + 1
@@ -828,7 +843,9 @@ impl Shown {
         let slots = Arc::new(Slots::default());
         // What the last window left playing: a click on it still stops it, and a part still follows the tempo.
         let left = lock(&instance.left_playing).take().unwrap_or_default();
-        let (heard, playing) = (Rc::new(Cell::new(left.heard)), Rc::new(Cell::new(left.playing)));
+        // How a part still being made then went was told to that window: here it counts as started, so it follows too.
+        let left_heard = left.heard.map(|(what, started)| (what, started || matches!(what, Heard::Part(_))));
+        let (heard, playing) = (Rc::new(Cell::new(left_heard)), Rc::new(Cell::new(left.playing)));
         let hearing =
             Hearing::new(Arc::clone(&instance.player), Rc::clone(&heard), Rc::clone(&playing), left.line, left.waits);
         hearing.show(&panel);
@@ -972,8 +989,7 @@ impl Shown {
             instance.knobs.tell_line(Knob::Sound, row, lines.row_count());
             *last_played.borrow_mut() = Some((row, sound, path.clone().into()));
             heard.set(Some((Heard::Line(sound), false)));
-            let slots = Arc::clone(&slots);
-            player.play(path.into(), from, lines.tempo(row), move |played| *lock(&slots.played) = Some(played));
+            player.play(path.into(), from, lines.tempo(row), slots.clicked());
         });
         let stop_it = Rc::clone(&stop);
         panel.on_stop(move || stop_it());
@@ -1552,8 +1568,7 @@ impl Shown {
             let Some(path) = recorded.borrow().clone() else { return };
             heard.set(None);
             *last_played.borrow_mut() = None;
-            let slots = Arc::clone(&slots);
-            player.play(path, 0.0, Own::NotALoop, move |played| *lock(&slots.played) = Some(played));
+            player.play(path, 0.0, Own::NotALoop, slots.clicked());
         });
         let (recorded, slots) = (Rc::clone(&self.recorded), Arc::clone(&self.slots));
         panel.on_recorded_drag_out(move || {
@@ -1670,8 +1685,7 @@ impl Shown {
             let tempo = player.tempo();
             let make = make_part(Arc::clone(&parts), at, tempo, player.midi_out());
             *part.borrow_mut() = Some(PartPlayed { parts, at, name: name.clone(), made_at: tempo });
-            let slots = Arc::clone(&slots);
-            player.play_made(name, make, move |played| *lock(&slots.played) = Some(played));
+            player.play_made(name, make, slots.clicked());
         });
     }
 
@@ -1711,8 +1725,7 @@ impl Shown {
                 heard.set(Some((Heard::Star(sound), false)));
                 // No line of the list was clicked: a waveform heard next isn't any line's.
                 *last_played.borrow_mut() = None;
-                let slots = Arc::clone(&slots);
-                player.play(path.into(), 0.0, lines.tempo_at(at), move |played| *lock(&slots.played) = Some(played));
+                player.play(path.into(), 0.0, lines.tempo_at(at), slots.clicked());
             })
         };
         let (sky, weak) = (Rc::clone(&self.sky), panel.as_weak());
@@ -2290,8 +2303,8 @@ impl Shown {
                 *row = now;
             }
         }
-        if let Some(played) = take(&self.slots.played) {
-            self.hearing.answered(&self.panel, played);
+        if let Some((played, newest)) = self.slots.answer() {
+            self.hearing.answered(&self.panel, played, newest);
         }
         if let Some(played) = take(&self.slots.remade) {
             self.hearing.remade(&self.panel, played);
@@ -2535,7 +2548,8 @@ impl Shown {
     fn follow_tempo(&self) {
         let player = &self.instance.player;
         let Some(now) = self.tempo.tempo(player.tempo()) else { return };
-        // One the DAW stopped is made again too: it plays again with the DAW's next play, at the tempo then.
+        // One the DAW stopped is made again too: it plays again with the DAW's next play, at the tempo then. One still
+        // being made for its click isn't yet ([`Hearing::part`]): it is once it plays.
         let Some(at) = self.hearing.part() else { return };
         let mut part = self.part.borrow_mut();
         let Some(p) = part.as_mut().filter(|p| p.at == at) else { return };
