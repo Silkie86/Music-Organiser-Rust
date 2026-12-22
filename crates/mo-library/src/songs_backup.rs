@@ -10,9 +10,10 @@
 //!   one (rule 28). A library that hasn't changed since is copied again after a week, so the copy is never one that
 //!   lay unread for long. A library found damaged as it's copied never takes the place of the copy.
 //! - **Put back** ([`put_back`]) as the app starts, before anything has the library open ([`crate::songs_db::at_start`]):
-//!   when `songs.db` can't be read because it's damaged, when it isn't there though its copy is, or when the app found
-//!   it damaged in an earlier run ([`ask_to_mend`], a note in the data folder) and SQLite's check says so too. The
-//!   copy is checked again, copied beside the library and given its name.
+//!   when `songs.db` can't be read because it's damaged (looked at twice, a moment apart), when it isn't there though
+//!   its copy is, or when the app found it damaged in an earlier run ([`ask_to_mend`], a note in the data folder) and
+//!   SQLite's check says so too. A read that only failed isn't damage without that note: the drive may not have
+//!   answered just then. The copy is checked again, copied beside the library and given its name.
 //! - **The damaged one** is put aside under a name of its own ([`damaged_ones`]) and never removed by the app: it holds
 //!   what changed since the copy was made. [`MOST_PUT_ASIDE`] of them at most, so they can't fill the drive either:
 //!   past that nothing is put back until you've moved them.
@@ -208,7 +209,7 @@ pub(crate) fn wanted(songs: &Path, found: Seen<'_>) -> Option<String> {
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             .then(|| "it wasn't there".to_owned()),
         Seen::Damaged(why) => Some(format!("it was damaged: {why}")),
-        Seen::Own if note.exists() => {
+        Seen::Own | Seen::NoAnswer if note.exists() => {
             let whole = open_read_only(songs)
                 .and_then(|conn| conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)));
             match whole {
@@ -221,7 +222,7 @@ pub(crate) fn wanted(songs: &Path, found: Seen<'_>) -> Option<String> {
         }
         // It can't be told just now (another program holds it): asked again at the next start.
         Seen::Other => return None,
-        Seen::Own => None,
+        Seen::Own | Seen::NoAnswer => None,
     };
     if why.is_none() {
         let _ = fs::remove_file(note);
@@ -236,6 +237,8 @@ pub(crate) enum Seen<'a> {
     Own,
     /// It can't be read, and that's the file itself.
     Damaged(&'a str),
+    /// The disk couldn't read it ([`crate::db::is_failed_read`]), which may be the drive just then and not the file.
+    NoAnswer,
     /// Anything else: another program holding it, a newer layout, one that isn't the app's own yet.
     Other,
 }

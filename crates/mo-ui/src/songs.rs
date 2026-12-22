@@ -198,7 +198,10 @@ fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc
         }
         let Ok(weak) = told.recv() else { return };
         let loaded = loaded.or_else(|e| load_again(&path, &details, own, &weak, e));
-        let Ok(Loaded { mut live, songs, found, years }) = loaded else { return };
+        let Ok(Loaded { mut live, songs, found, years }) = loaded else {
+            mo_app::live::cant_catch_up();
+            return;
+        };
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
             show(&app, songs, years);
@@ -214,6 +217,10 @@ fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc
 const LOAD_AGAIN: Duration = Duration::from_secs(3);
 const LOAD_AGAIN_MOST: Duration = Duration::from_secs(60);
 
+/// How many reads in a row the disk must fail before the library counts as damaged: a drive slow to wake, or a loose
+/// cable, reads it on the next try.
+const FAILED_READS: u32 = 4;
+
 /// The library at `path` couldn't be read, as `e` says: the page says so, and it's read again a few seconds later, and
 /// on, until it can be. Another program holding it for a moment as the app started (a backup tool, a virus checker, a
 /// second copy of the app) ended the page for the whole run (the whole-app review of 22 Dec, ZD-6). An error only when
@@ -227,8 +234,10 @@ fn load_again(
     mut e: LibraryError,
 ) -> Result<Loaded, LibraryError> {
     let mut wait = LOAD_AGAIN;
+    let mut failed_reads = 0;
     loop {
-        let damaged = e.is_damaged();
+        failed_reads = if e.is_failed_read() { failed_reads + 1 } else { 0 };
+        let damaged = e.is_damaged() && (failed_reads == 0 || failed_reads >= FAILED_READS);
         let why = e.to_string();
         let text = if damaged {
             mo_app::song_library::damaged(path, &why)
@@ -575,7 +584,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     let mut keep_again_at: Option<Instant> = None;
     // Whether a card said that what you give songs isn't kept this time: once a run is enough.
     let mut said_held = false;
-    // The same for a library found damaged as something is kept in it.
+    // The same for a library found damaged as something is kept in it ([`say_damaged`]).
     let mut said_damaged = false;
     // What came while the thread was busy, still to do ([`next`]).
     let mut waiting: VecDeque<Told> = VecDeque::new();
@@ -776,6 +785,9 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             tell_pages = true;
         }
         let closing = gave.take_waiting(live, &rx, &mut waiting);
+        if let Some(why) = gave.damaged.take() {
+            say_damaged(library, &why, weak, &mut said_damaged);
+        }
         if !closing {
             look_again.start(live, &look_tell);
             // Links the walks found in the project folders, watched on their own where the system needs that.
@@ -813,6 +825,12 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                     kept_now = true;
                     None
                 }
+                // Trying again doesn't help: the next start puts the library back, and reads what isn't in it.
+                Some(Err(e)) if e.is_damaged() => {
+                    log::warning("Songs", &format!("{e}: saves not kept yet are read again at the next start"));
+                    say_damaged(library, &e.to_string(), weak, &mut said_damaged);
+                    None
+                }
                 Some(Err(e)) if closing => {
                     log::warning(
                         "Songs",
@@ -822,10 +840,6 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 }
                 Some(Err(e)) => {
                     log::warning("Songs", &format!("{e}; it's kept with the next change, or in a minute"));
-                    if e.is_damaged() && !std::mem::replace(&mut said_damaged, true) {
-                        let text = mo_app::song_library::damaged(library, &e.to_string());
-                        let _ = weak.upgrade_in_event_loop(move |_| damaged_card(&text));
-                    }
                     Some(Instant::now() + KEEP_AGAIN_AFTER)
                 }
                 None => None,
@@ -1066,18 +1080,29 @@ struct Gave {
     not_kept: Vec<String>,
     /// Shown, but held here only until the app closes ([`mo_app::live::ChangeMade::held_only`], review SG-2).
     held: bool,
+    /// Why one wasn't kept, when that's the library being damaged ([`say_damaged`]).
+    damaged: Option<String>,
 }
 
 impl Gave {
+    /// One couldn't be kept: `what` for the log, and why for its card.
+    fn refused(&mut self, what: &str, e: &LibraryError) {
+        let why = e.to_string();
+        log::warning("Songs", &format!("{what}: {why}"));
+        if e.is_damaged() {
+            self.damaged = Some(why);
+            self.not_kept.push("The song library is damaged: close the app and open it again.".to_owned());
+        } else {
+            self.not_kept.push(why);
+        }
+    }
+
     /// Keeps `given` ([`Live::give`]). Why it can't be kept goes in the log now and on a card with the list.
     fn keep(&mut self, live: &mut Live, given: Given) {
         self.any = true;
         match live.give(&given.song, &given.save_ids, &given.change) {
             Ok(made) => self.held |= made.held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep what the song was given: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep what the song was given", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -1088,10 +1113,7 @@ impl Gave {
         self.any = true;
         match live.put_away(id, mtime) {
             Ok(held_only) => self.held |= held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep the stage guess put away: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep the stage guess put away", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -1101,10 +1123,7 @@ impl Gave {
         self.any = true;
         match live.put_off(key) {
             Ok(held_only) => self.held |= held_only,
-            Err(e) => {
-                log::warning("Songs", &format!("Couldn't keep the song off the Dust off card: {e}"));
-                self.not_kept.push(e.to_string());
-            }
+            Err(e) => self.refused("Couldn't keep the song off the Dust off card", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -1179,6 +1198,15 @@ const NOT_KEPT: &str = "Couldn't keep that for the song";
 const HELD_ONLY: &str = "Shown until the app closes";
 const HELD_ONLY_WHY: &str = "The app isn't keeping what you give songs on their cards (status, stars, hearts, tags, to-dos) \
                              in its song library this time, so it lasts only until the app closes.";
+
+/// The song library at `library` was found damaged (`why`) as something was kept in it: noted for the next start to put
+/// right, and said on a card, once a run (`said`).
+fn say_damaged(library: &Path, why: &str, weak: &slint::Weak<AppWindow>, said: &mut bool) {
+    if !std::mem::replace(said, true) {
+        let text = mo_app::song_library::damaged(library, why);
+        let _ = weak.upgrade_in_event_loop(move |_| damaged_card(&text));
+    }
+}
 
 /// The card that says the song library was found damaged, and what to do (`text`), on the window's thread.
 fn damaged_card(text: &str) {
@@ -3064,6 +3092,13 @@ mod tests {
         let (mut live, mut gave) = (loaded.live, Gave::default());
         gave.keep(&mut live, Given { song: "a song".to_owned(), save_ids: vec![1], change: Change::Rating(3) });
         assert!(gave.any && gave.held && gave.not_kept.is_empty());
+        // One a damaged library couldn't take is told apart from any other refused, so it's put right at the next start
+        // (the review of the 22 Dec fixes).
+        let refused = |why: &str| LibraryError::Write { path: library.clone(), why: why.to_owned() };
+        gave.refused("Couldn't keep it", &refused("no room"));
+        assert!(gave.damaged.is_none() && gave.not_kept[0].contains("no room"));
+        gave.refused("Couldn't keep it", &refused("database disk image is malformed"));
+        assert!(gave.damaged.is_some_and(|why| why.contains("malformed")) && gave.not_kept[1].contains("damaged"));
         // A library that can't be read says why, for the page to show; nothing crashes.
         assert!(load(&dir.join("gone").join("library.db"), LiveDetails::default(), false).is_err());
         // Started with no window and no event loop: the read needs neither. Never told a window (it couldn't be

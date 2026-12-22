@@ -194,6 +194,9 @@ fn lock(watcher: &Shared) -> MutexGuard<'_, RecommendedWatcher> {
     watcher.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Folders whose watch couldn't be begun again ([`Gather::renew`]), for the [`Keeper`] to begin at its next look.
+type Lost = Arc<Mutex<Vec<String>>>;
+
 /// Watches some folders until it's dropped. What was seen by then and not reported yet is still reported.
 pub struct FolderWatch {
     /// Dropping the watcher ends its events, and with them the thread that gathers them.
@@ -256,8 +259,9 @@ impl FolderWatch {
         let count = watched.len();
         let waiting = kept.len() - count;
         let watcher = Arc::new(Mutex::new(watcher));
-        let gather = Gather::new(all, watched, wanted, pace, Arc::downgrade(&watcher));
-        let keeper = Keeper { watcher: Arc::downgrade(&watcher), folders: kept, tell: tx };
+        let lost = Lost::default();
+        let gather = Gather::new(all, watched, wanted, pace, Arc::downgrade(&watcher), lost.clone());
+        let keeper = Keeper { watcher: Arc::downgrade(&watcher), folders: kept, lost, tell: tx };
         let (links, asked) = mpsc::channel();
         // Rule 21: what they do (looking at a folder moved in) never gets in the way of the window or a DAW.
         let start = |name: &str, work: Box<dyn FnOnce() + Send>| {
@@ -382,6 +386,7 @@ impl Kept {
 struct Keeper {
     watcher: Weak<Shared>,
     folders: Vec<Kept>,
+    lost: Lost,
     tell: mpsc::Sender<News>,
 }
 
@@ -423,6 +428,13 @@ impl Keeper {
     }
 
     fn look(&mut self) {
+        // Not watched any more, though its drive may never have gone: begun again below, as one that's back.
+        for path in std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner)) {
+            if let Some(k) = self.folders.iter_mut().find(|k| k.path == path) {
+                k.mark = None;
+                self.unwatch(&path);
+            }
+        }
         for at in 0..self.folders.len() {
             let Some(k) = self.folders.get(at) else { return };
             if k.not_before.is_some_and(|at| Instant::now() < at) {
@@ -569,6 +581,7 @@ struct Gather {
     keys: Vec<(String, Option<String>)>,
     pace: Pace,
     watcher: Weak<Shared>,
+    lost: Lost,
     wanted: fn(&str) -> bool,
     changes: Pending,
     /// Whether the event being taken in touched a file that matters, new or already waiting (a DAW writing one save
@@ -583,6 +596,7 @@ impl Gather {
         wanted: fn(&str) -> bool,
         pace: Pace,
         watcher: Weak<Shared>,
+        lost: Lost,
     ) -> Gather {
         let places: Vec<Place> = watched.into_iter().map(|w| Place::new(w, false)).collect();
         // Where a folder really is can only be told while it's there: the others' once they are ([`Gather::watched`]).
@@ -593,7 +607,7 @@ impl Gather {
                 if places.iter().any(|p| key_inside(&key, &p.keys.0)) { keys_of(r) } else { (key, None) }
             })
             .collect();
-        Gather { roots, places, keys, pace, watcher, wanted, changes: Pending::default(), touched: false }
+        Gather { roots, places, keys, pace, watcher, lost, wanted, changes: Pending::default(), touched: false }
     }
 
     fn run(mut self, rx: mpsc::Receiver<News>, mut report: impl FnMut(Changes)) {
@@ -690,8 +704,11 @@ impl Gather {
         {
             let mut watcher = lock(&watcher);
             let _ = watcher.unwatch(Path::new(path));
-            // Refused, its drive has gone again: the keeper sees that and waits for it.
-            let _ = watcher.watch(Path::new(path), RecursiveMode::Recursive);
+            // Refused, its drive may have gone again, or only not answered just then, which the keeper can't see (its
+            // own hold on the folder lives through that): it's told.
+            if watcher.watch(Path::new(path), RecursiveMode::Recursive).is_err() {
+                self.lost.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_owned());
+            }
         }
     }
 
@@ -899,7 +916,7 @@ mod tests {
     fn gather(roots: &[&str]) -> Gather {
         let watched = roots.iter().take(1).map(|r| (*r).to_owned()).collect();
         let roots = roots.iter().map(|r| (*r).to_owned()).collect();
-        Gather::new(roots, watched, is_project_file, windows(), Weak::new())
+        Gather::new(roots, watched, is_project_file, windows(), Weak::new(), Lost::default())
     }
 
     fn event(kind: EventKind, paths: &[&str]) -> notify::Result<Event> {
@@ -1080,6 +1097,37 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
         }
         drop(watch);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The review of the 22 Dec fixes: a folder whose watch couldn't be begun again before a look, as a network place
+    /// didn't answer just then, was watched by nobody until the next start.
+    #[test]
+    fn a_folder_whose_watch_couldnt_be_begun_again_is_watched_at_the_next_look() {
+        let dir = folder("lost");
+        let path = text(&dir);
+        let mut watcher = notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap();
+        let kept = Kept { mark: watch_now(&mut watcher, &path), ..Kept::new(&path, false) };
+        let watcher = Arc::new(Mutex::new(watcher));
+        let (tell, told) = mpsc::channel();
+        let lost = Lost::default();
+        let mut keeper = Keeper { watcher: Arc::downgrade(&watcher), folders: vec![kept], lost: lost.clone(), tell };
+        let mut g = gather(&[path.as_str()]);
+        (g.watcher, g.lost) = (Arc::downgrade(&watcher), lost);
+        // Begun again as it should be: nothing for the keeper to do.
+        g.renew(&path);
+        keeper.look();
+        assert!(told.try_recv().is_err());
+        // Not there for a moment, and back before the keeper looks, the same folder as before to it.
+        let aside = dir.with_extension("aside");
+        fs::rename(&dir, &aside).unwrap();
+        g.renew(&path);
+        fs::rename(&aside, &dir).unwrap();
+        keeper.look();
+        assert!(matches!(told.try_recv(), Ok(News::Away(p)) if p == path));
+        assert!(matches!(told.try_recv(), Ok(News::Watched { path: p, link: false, back: true }) if p == path));
+        keeper.look();
+        assert!(told.try_recv().is_err(), "once");
         let _ = fs::remove_dir_all(&dir);
     }
 

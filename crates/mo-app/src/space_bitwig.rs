@@ -995,6 +995,7 @@ pub fn free_noted(
                 .collect();
             let marked: Vec<PathBuf> = job.checked.iter().map(|(_, f)| f.clone()).collect();
             crate::space_fix_note::unfreed(note, &marked, when);
+            crate::space_fix_note::marks_changed();
             return done;
         }
     }
@@ -1017,6 +1018,8 @@ pub fn free_noted(
     if !none_went.is_empty() {
         crate::space_fix_note::unfreed(note, &none_went, when);
     }
+    // Only now are the marks the ones that stay: the Songs list takes in the projects that have one.
+    crate::space_fix_note::marks_changed();
     done
 }
 
