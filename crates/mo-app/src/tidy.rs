@@ -18,6 +18,8 @@
 //!   the copy doesn't.
 //!   A damaged settings file, list of what went to the Recycle Bin or note of moves under way is kept beside the new one
 //!   (`….unreadable`, a few KB) and never removed: only you may know what was in it.
+//! - The data folder again: a damaged MIDI index put aside when a new one was made (`midi-index.db.damaged`, one at
+//!   most, [`mo_midi::store::MidiStore::make_again`]), 30 days after.
 //! - The data folder again: a file of numbers "Sounds like this" was still writing
 //!   (`sound-likeness-<hash>.rows.<number>-<number>.mo-part`, or `sound-prints-…` for the analyser's fingerprints), an
 //!   hour old. The finished files (`sound-likeness-<hash>.rows`, `sound-prints-<hash>.rows`) are replaced by the code
@@ -166,6 +168,9 @@ const CURVES: &str = mo_presets::curves::FOLDER;
 /// How long a curve file the app made in its Curves folder stays after it was last used (`curves::file` stamps it
 /// at each use): it's made again the next time it's asked for.
 pub const CURVE_FILES_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a damaged MIDI index put aside stays.
+const MIDI_DAMAGED_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The twin test's copy of the library, beside its C# helper in `twin\cs\` (`tools/twin`, `run_songs`).
 const LIBRARY_COPY: &str = "library-copy.db";
@@ -360,6 +365,9 @@ pub fn sweep(places: &Places, now: SystemTime, bin: &dyn Bin) -> Tidied {
         // 19 Nov 2026 review's CU-5).
         done.add(remove_older(&curves, mo_presets::curves::is_made_file_name, CURVE_FILES_KEPT_FOR, now, false));
     }
+    // A damaged MIDI index put aside when a new one was made: only what you said about parts that couldn't be read out
+    // of it is nowhere else.
+    done.add(remove_older(&places.data, mo_midi::store::is_put_aside, MIDI_DAMAGED_KEPT_FOR, now, false));
     // A copy of an old database that was being put away when the app stopped (its own name, only while it's written).
     if let Some(archive) = real_folder(&places.data, &[crate::old_databases::FOLDER]) {
         done.add(remove_older(&archive, crate::old_databases::is_part, WRITING, now, false));

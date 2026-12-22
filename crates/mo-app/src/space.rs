@@ -357,7 +357,9 @@ const CACHE_FILES: [&str; 9] = [
 pub fn app_databases(data: &Path, library: PathBuf) -> Vec<AppDatabase> {
     let midi = mo_midi::store::MidiStore::path_beside(&library);
     let own_sounds = mo_sounds::compact::copy_of(&data.join("sounds.db"));
+    let damaged_midi = mo_midi::store::MidiStore::put_aside_path(&midi);
     let mut databases = app_files::databases(library, crate::sound_library::database_in(data), midi);
+    databases.push(app_files::damaged_midi_index(damaged_midi));
     // Made from library.db while the app still reads that: from the run it's made in to the next start, or longer when
     // it can't be taken yet (mo_library::songs_db::at_start).
     databases.push(app_files::new_song_library(data.join(mo_library::songs_db::FILE_NAME)));

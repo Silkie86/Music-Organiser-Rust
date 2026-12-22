@@ -77,6 +77,15 @@ pub fn song_library_copies(backup: PathBuf, damaged: impl IntoIterator<Item = Pa
     parts
 }
 
+/// The damaged MIDI index put aside when a new one was made, at `path`, as a part of its own.
+pub fn damaged_midi_index(path: PathBuf) -> AppDatabase {
+    AppDatabase {
+        name: "Damaged MIDI parts",
+        what: "Put aside when your MIDI was read again; it goes after a month",
+        path,
+    }
+}
+
 /// The old app's databases, by name.
 pub const OLD_DATABASE_FILES: [&str; 3] = ["library.db", "sounds.db", "midi.db"];
 
