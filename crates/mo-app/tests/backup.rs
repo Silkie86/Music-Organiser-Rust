@@ -987,6 +987,14 @@ fn a_try_that_failed_never_hides_the_last_good_backup() {
     fs::write(&file, "drive\t/mnt/backup\nlast\t2026-12-18 10:00:00\t0\tStopped \u{b7} 12 files checked\n").unwrap();
     let old = Settings::load(&file);
     assert!(old.last_here().is_none() && old.tried_here().is_some());
+    // Nor from before it was kept which drive it was on: another one picked now never had a backup.
+    fs::write(&file, "drive\t/mnt/backup\nlast\t2026-12-07 10:00:00\t1\t12 checked\n").unwrap();
+    let mut old = Settings::load(&file);
+    assert_eq!(old.last_here().unwrap().when, when(7).date().and_hms_opt(10, 0, 0).unwrap());
+    old.drive = Some(PathBuf::from("/mnt/other"));
+    assert!(old.last_here().is_none());
+    old.note_run(Path::new("/mnt/other"), &Ran::not_looked(when(22), "Stopped"));
+    assert!(old.last_here().is_none() && old.tried_here().is_some());
 }
 
 /// ZA#2: a settings file that's there but can't be read isn't written over with the defaults: it's set aside first.

@@ -125,8 +125,8 @@ pub struct Settings {
     /// The last run that didn't get to its end (stopped, a full drive, one pulled out), when it's later than
     /// [`Settings::last_run`]: said apart, so a try that failed never hides when your music was last backed up (BK-16).
     pub last_try: Option<LastRun>,
-    /// The backup [`Settings::last_run`], [`Settings::last_try`] and [`Settings::on_backup`] are about. `None` (from
-    /// before this was kept): the one picked.
+    /// The backup [`Settings::last_run`], [`Settings::last_try`] and [`Settings::on_backup`] are about. `None`: there's
+    /// none of those yet.
     pub last_on: Option<PathBuf>,
     /// How much was on that backup when it was last looked at, for when it isn't plugged in.
     pub on_backup: Option<u64>,
@@ -249,6 +249,11 @@ impl Settings {
             }
         }
         s.folders = folders::from_text(&folder_lines);
+        // From before it was kept: that run was on the drive picked then. Said now, before another one is picked, or its
+        // last backup would be taken for that one's.
+        if s.last_on.is_none() && (s.last_run.is_some() || s.last_try.is_some()) {
+            s.last_on = s.drive.clone();
+        }
         s
     }
 
