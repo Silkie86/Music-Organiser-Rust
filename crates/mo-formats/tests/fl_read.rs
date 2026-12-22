@@ -191,13 +191,18 @@ fn a_garbled_save_that_is_also_cut_short_says_both() {
 
 #[test]
 fn a_save_cut_short_lists_no_sample_as_unplayed() {
+    // Pattern 1 on its row, twice, as FL 7 saves it.
+    let mut row = [0u8; 28];
+    row[6..8].copy_from_slice(&0x6000u16.to_le_bytes());
+    row[8..12].copy_from_slice(&384u32.to_le_bytes());
+    row[12..15].copy_from_slice(&[0xE6, 0x78, 3]);
     let song = |cut: usize| {
         let bytes = Flp::new()
             .ascii(199, "7.0.2")
             .word(64, 0)
             .ascii(192, "Vocal")
             .ascii(196, r"C:\Samples\Vocal.wav")
-            .data(233, &[0; 40])
+            .data(233, &[row, row].concat())
             .build();
         read(&bytes[..bytes.len() - cut])
     };

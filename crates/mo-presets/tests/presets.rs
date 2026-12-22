@@ -257,6 +257,8 @@ fn an_fl_songs_sounds_get_their_channels_parts_and_effects_their_inserts() {
         automation: Vec::new(),
         muted_tracks: Vec::new(),
         curves: BTreeMap::new(),
+        shaped_lines: Vec::new(),
+        playlist_unread: false,
         warning: None,
     };
     let presets = vec![
@@ -435,6 +437,8 @@ fn serums_own_octave_counts_in_the_guess() {
         automation: Vec::new(),
         muted_tracks: Vec::new(),
         curves: BTreeMap::new(),
+        shaped_lines: Vec::new(),
+        playlist_unread: false,
         warning: None,
     };
     let serum = |octave| PresetBlob {

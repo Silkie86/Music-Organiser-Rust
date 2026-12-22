@@ -36,11 +36,15 @@ pub const DAW: &str = "FL Studio";
 /// samples in a save cut short, reads damaged FL 3.5 to 8.0 notes at 20 bytes (with a warning), and leaves out notes
 /// above MIDI's top key; 18 reads FL 25 and 26's extended events (event 172 and the real event after it) as one, so
 /// one inside a channel no longer reads as the channel's light or an old-style name; 19 lays the patterns of a song with
-/// nothing in its playlist one after another in the song's own bars (3 beats in 3/4 or 6/8), where every bar was 4.
+/// nothing in its playlist one after another in the song's own bars (3 beats in 3/4 or 6/8), where every bar was 4; 20
+/// (the whole-app review of Dec 2026) says when a playlist can't be read or part of it is damaged, where it was taken
+/// for an empty one, and lists no unplayed samples then (ZF#1).
+/// The mixer inserts muted in FL (`FlSong::silenced_by`) and the bent automation lines, read since the same review,
+/// didn't raise it: only the preview and a convert read them, from the save each time, and nothing keeps them.
 ///
 /// The channels with notes panned or finely pitched (`FlSong::fine_notes`, 20 Nov 2026) didn't raise it: only a
 /// convert reads them, from the save each time, and nothing keeps them.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 pub const EXTENSIONS: [&str; 1] = ["flp"];
 
 /// The Fruity Wrapper (FL's VST host) keeps a VST's details as records: u32 version, then (u32 id, u64 size, data).
@@ -267,10 +271,13 @@ fn read_with(raw: &[u8], resolve: &mut dyn FnMut(&str) -> String) -> ProjectInfo
             info.warnings.push(w.to_owned());
         }
         // A song cut short (too many notes to place, or a save that ends early, perhaps before its playlist) would
-        // list samples played only after the cut as unplayed: none are listed instead. Too many automation points
+        // list samples played only after the cut as unplayed: none are listed instead. Nor are they when its playlist
+        // couldn't be read, or not all of it: a sample played there would look unplayed. Too many automation points
         // leaves the notes and clips whole.
-        let cut_short =
-            song.warning == Some(song::TOO_MANY_NOTES) || flp.cut_short || flp.warning == Some(STOPPED_PART_WAY);
+        let cut_short = song.warning == Some(song::TOO_MANY_NOTES)
+            || flp.cut_short
+            || flp.warning == Some(STOPPED_PART_WAY)
+            || song::playlist_trouble(&flp).is_some();
         if !cut_short {
             note_unplayed(&song, resolve, &mut info);
         }

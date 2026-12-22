@@ -85,7 +85,7 @@ fn channel(index: u32, name: &str, instrument: Option<FlPlugin>, sample: &str, i
 }
 
 fn insert(index: u32, name: &str, effects: Vec<FlPlugin>) -> FlInsert {
-    FlInsert { index, name: name.into(), effects, fader: None, pan: None }
+    FlInsert { index, name: name.into(), effects, fader: None, pan: None, muted: false }
 }
 
 fn song(channels: Vec<FlChannel>, inserts: Vec<FlInsert>, automation: Vec<FlAutomation>) -> FlSong {
@@ -102,6 +102,8 @@ fn song(channels: Vec<FlChannel>, inserts: Vec<FlInsert>, automation: Vec<FlAuto
         automation,
         muted_tracks: Vec::new(),
         curves: Default::default(),
+        shaped_lines: Vec::new(),
+        playlist_unread: false,
         warning: None,
     }
 }
@@ -692,4 +694,162 @@ fn clip_fades_and_notes_panned_or_finely_pitched_are_listed_as_left_out() {
     let plain = song(vec![p_channel_with_audio(), channel(1, "Hats", None, "hat.wav", 0)], Vec::new(), Vec::new());
     let p = from_fl(&plain, Options::default(), &mut |_| None);
     assert!(!p.notes.iter().any(|n| n.contains("fades") || n.contains("finely pitched")), "{:?}", p.notes);
+}
+
+/// The whole-app review of Dec 2026, ZG#2: tracks muted in FL's mixer played in the copy, and nothing said so.
+#[test]
+fn a_muted_insert_mutes_the_tracks_of_every_channel_all_of_whose_sound_goes_through_it() {
+    let keys = |index, name: &str, insert| channel(index, name, Some(plugin(name, "VST2", "1")), "", insert);
+    let mut s = song(
+        vec![keys(0, "Bass", 3), keys(1, "Pad", 4), keys(2, "Lead", 5), keys(3, "Keys", 0), keys(4, "Sub", 3)],
+        vec![insert(0, "", vec![]), FlInsert { muted: true, ..insert(3, "Low end", vec![]) }, insert(4, "", vec![])],
+        vec![],
+    );
+    // The pad's insert goes on to insert 3 only; the lead's to the master, and is sent to 3 too.
+    s.routes = [(3, vec![0]), (4, vec![3]), (5, vec![0, 3])].into_iter().collect();
+    let p = plan(&s);
+    let muted: Vec<_> = p.tracks.iter().map(|t| (t.name.as_str(), t.muted)).collect();
+    assert_eq!(muted, [("Bass", true), ("Pad", true), ("Lead", false), ("Keys", false), ("Sub", true)]);
+    let said: Vec<_> = p.notes.iter().filter(|n| n.contains("muted")).collect();
+    assert_eq!(said, ["Mixer: Low end (insert 3) is muted in FL Studio, so the tracks of Bass, Pad, Sub are muted"]);
+
+    // The master muted would leave a silent project: it's said, and nothing is muted.
+    s.inserts = vec![FlInsert { muted: true, ..insert(0, "", vec![]) }];
+    let p = plan(&s);
+    assert!(p.tracks.iter().all(|t| !t.muted));
+    assert!(p.notes.iter().any(|n| n.starts_with("Mixer: the master is muted in FL Studio")), "{:?}", p.notes);
+}
+
+/// ZG#3: a Layer has neither a plugin nor a sample, so its notes went without a word.
+#[test]
+fn a_channel_with_notes_and_no_sound_of_its_own_is_said() {
+    let mut layer = channel(0, "Stack", None, "", 0);
+    layer.clips.push(FlClip { start: 384, ..layer.clips[0].clone() });
+    let mut child = channel(1, "Saw", Some(plugin("Serum", "VST2", "1")), "", 0);
+    child.notes.clear();
+    child.clips.clear();
+    let mut s = song(vec![layer, child], vec![], vec![]);
+    let p = plan(&s);
+    assert_eq!(p.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Saw"]);
+    let said = |start: &str| p.notes.iter().any(|n| n.starts_with(start));
+    assert!(said("Stack: its 2 clips of notes are left out, as it has no plugin or sample"), "{:?}", p.notes);
+    // The Layer may play the Saw, so it isn't said that nothing does.
+    assert!(said("Saw: the FL Studio playlist has no notes of its own for it"), "{:?}", p.notes);
+    assert!(!p.notes.iter().any(|n| n.contains("never plays it")), "{:?}", p.notes);
+
+    // An empty channel that plays nothing has nothing to say.
+    s.channels[0].notes.clear();
+    s.channels[0].clips.clear();
+    let p = plan(&s);
+    assert!(!p.notes.iter().any(|n| n.starts_with("Stack")), "{:?}", p.notes);
+    assert!(p.notes.iter().any(|n| n.starts_with("Saw: the FL Studio playlist never plays it")), "{:?}", p.notes);
+}
+
+/// ZG#4: a lane holds its first point from the song's start, so a volume clip in bar 9 that starts at silence made the
+/// eight bars before it silent.
+#[test]
+fn before_its_first_automation_clip_a_level_is_where_fl_has_it() {
+    let on_insert = |name: &str, control, points: &[(f64, f64)]| FlAutomation {
+        insert: Some(2),
+        ..automation(name, None, control, points)
+    };
+    let mut bass = channel(0, "Bass", Some(plugin("Bass", "VST2", "1")), "", 0);
+    bass.pan = 0.25;
+    let mut pad = channel(1, "Pad", Some(plugin("Pad", "VST2", "2")), "", 2);
+    pad.volume = 0.5;
+    let bus = FlInsert { fader: Some(12800), pan: Some(0), ..insert(2, "Bus", vec![]) };
+    let mut s = song(
+        vec![bass, pad],
+        vec![bus],
+        vec![
+            automation("Fade", Some(0), FlControl::Volume, &[(32.0, 0.0), (36.0, 0.78125)]),
+            automation("Swing", Some(0), FlControl::Pan, &[(4.0, 1.0)]),
+            on_insert("Bus fader", FlControl::InsertVolume, &[(8.0, 0.0)]),
+            on_insert("Bus pan", FlControl::InsertPan, &[(8.0, 1.0)]),
+        ],
+    );
+    let p = plan(&s);
+    let points = |p: &Plan, track, target: Target| -> Vec<(f64, f64)> {
+        let lane = p.lanes.iter().find(|l| l.track == TrackRef::Track(track) && l.target == target).unwrap();
+        lane.points.iter().map(|x| (x.beat, (x.value * 1e6).round() / 1e6)).collect()
+    };
+    assert_eq!(points(&p, 0, Target::Volume), [(0.0, 1.0), (32.0, 1.0), (32.0, 0.0), (36.0, 1.0)]);
+    assert_eq!(points(&p, 0, Target::Pan), [(0.0, -0.5), (4.0, -0.5), (4.0, 1.0)]);
+    // The pad's own level times the bus's 0 dB.
+    let level = (gain(0.5) * 1e6).round() / 1e6;
+    assert_eq!(points(&p, 1, Target::Volume), [(0.0, level), (8.0, level), (8.0, 0.0)]);
+    assert_eq!(points(&p, 1, Target::Pan), [(0.0, 0.0), (8.0, 0.0), (8.0, 1.0)]);
+    assert!(!p.notes.iter().any(|n| n.contains("until the bar")), "{:?}", p.notes);
+
+    // Where the bus's fader sat elsewhere, or wasn't saved, what it was before isn't known: that's said.
+    for (fader, pan) in [(Some(9000), Some(-20)), (None, None)] {
+        s.inserts[0].fader = fader;
+        s.inserts[0].pan = pan;
+        let p = plan(&s);
+        assert_eq!(points(&p, 1, Target::Volume), [(8.0, 0.0)]);
+        assert_eq!(points(&p, 1, Target::Pan), [(8.0, 1.0)]);
+        let said = "Automation: until the bar it starts in, what these move may be set differently than in FL Studio: \
+                    \"Bus fader\" (bar 3), \"Bus pan\" (bar 3)";
+        assert!(p.notes.contains(&said.to_owned()), "{:?}", p.notes);
+    }
+}
+
+/// A plugin's own settings are inside its saved state, which only the plugin can read.
+#[test]
+fn a_plugin_setting_automated_later_in_the_song_is_said_once() {
+    let mut s = song(
+        vec![channel(0, "Bass", Some(plugin("Bass", "VST2", "1")), "", 2), channel(1, "Pad", None, "pad.wav", 2)],
+        vec![insert(2, "", vec![effect("Pro-Q 3", "VST2", 1)])],
+        vec![
+            automation("Bass - Cutoff", Some(0), FlControl::PluginParameter, &[(16.0, 0.0), (24.0, 1.0)]),
+            // On every copy of the insert's effect: one line all the same.
+            FlAutomation {
+                insert: Some(2),
+                slot: Some(1),
+                parameter: 5,
+                ..automation("Pro-Q 3 - Gain", None, FlControl::InsertEffect, &[(5.0, 0.2)])
+            },
+            automation("Bass - Drive", Some(0), FlControl::PluginParameter, &[(0.0, 0.5)]),
+        ],
+    );
+    s.automation[2].parameter = 1;
+    let p = plan(&s);
+    assert_eq!(p.lanes.len(), 4);
+    let said: Vec<_> = p.notes.iter().filter(|n| n.contains("until the bar")).collect();
+    assert_eq!(
+        said,
+        ["Automation: until the bar it starts in, what these move may be set differently than in FL Studio: \
+          \"Bass - Cutoff\" (bar 5), \"Pro-Q 3 - Gain\" (bar 2)"]
+    );
+}
+
+/// ZG#5: only the clips that come across are named.
+#[test]
+fn bent_automation_lines_that_come_across_straight_are_said() {
+    let mut s = song(
+        vec![channel(0, "Bass", Some(plugin("Bass", "VST2", "1")), "", 0)],
+        vec![],
+        vec![
+            automation("Swell", Some(0), FlControl::Volume, &[(0.0, 0.0), (4.0, 1.0)]),
+            automation("Bend", Some(0), FlControl::Pitch, &[(0.0, 0.0), (4.0, 1.0)]),
+        ],
+    );
+    s.shaped_lines = vec!["Swell".into(), "Bend".into()];
+    let p = plan(&s);
+    let said: Vec<_> = p.notes.iter().filter(|n| n.contains("bent")).collect();
+    assert_eq!(
+        said,
+        ["Automation: bent or stepped lines aren't carried over yet, so these have straight ones: \"Swell\""]
+    );
+}
+
+/// ZF#1: with a playlist that couldn't be read, it isn't said that the playlist never plays a channel.
+#[test]
+fn what_an_unread_playlist_plays_isnt_guessed_at() {
+    let mut idle = channel(0, "Idle", Some(plugin("Pad", "VST2", "1")), "", 0);
+    idle.clips.clear();
+    idle.notes.clear();
+    let mut s = song(vec![idle], vec![], vec![]);
+    s.playlist_unread = true;
+    assert!(!plan(&s).notes.iter().any(|n| n.starts_with("Idle")));
 }

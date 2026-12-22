@@ -69,6 +69,10 @@ pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>)
             let view = crate::fl::arrangement::playlist_of(&flp, &song);
             // Each setting moved once, however many clips move it.
             let mut moving: Vec<String> = song
+            // A playlist that couldn't be read has no arrangement to measure: no shape, rather than an empty song's.
+            if song.playlist_unread {
+                return None;
+            }
                 .automation
                 .iter()
                 .filter(|a| moves(a.points.iter().map(|p| p.value)))
