@@ -748,11 +748,14 @@ fn connect_choices(app: &AppWindow) {
 /// Shows what goes by song or by folder.
 fn show_view(app: &AppWindow, by_song: bool) {
     SECTION.with(|s| s.borrow_mut().by_song = by_song);
-    app.global::<BackupData>().set_view(i32::from(by_song));
+    let data = app.global::<BackupData>();
+    data.set_view(i32::from(by_song));
+    // In a narrow window a song's card or a list of files is over what goes: it's what you asked to see.
+    while data.get_narrow() && close_side(app) {}
     show_side(app);
 }
 
-/// Ctrl+F: what goes by song, whose search box it's for.
+/// Ctrl+F: what goes by song, whose search box it's for, in sight.
 pub fn to_search(app: &AppWindow) {
     show_view(app, true);
 }

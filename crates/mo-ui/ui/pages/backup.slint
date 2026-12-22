@@ -6,7 +6,7 @@
 //
 // Words and numbers come from mo-app's `backup`, on `mo-ui`'s threads; nothing here asks a drive.
 import { Fit, ListBox, ListView } from "../list.slint";
-import { ActionKey, AppKeys, Caps, CloseButton, ColumnHead, CutText, EmptyState, Groove, HoverSense, Icons, InfoTip, LinkText, ListLine, MenuButton, MenuItem, Meter, NoticeStrip, PageHeader, Panel, PanelDivider, ProgressLine, Seam, SearchBox, Segmented, SidePanel, Space, StateLamp, StudioButton, Theme, TickSquare, Tip, ToggleChip, Type, Well, Widths } from "../studio.slint";
+import { ActionKey, AppKeys, Caps, CloseButton, ColumnHead, CutText, EmptyState, Groove, HoverSense, Icons, InfoTip, ListLine, MenuButton, MenuItem, Meter, NoticeStrip, PageHeader, Panel, PanelDivider, ProgressLine, Seam, SearchBox, Segmented, SidePanel, Space, StateLamp, StudioButton, Theme, TickSquare, Tip, ToggleChip, Type, Well, Widths } from "../studio.slint";
 
 // The card across the top.
 export struct BackupTop {
@@ -184,6 +184,8 @@ export global BackupData {
     callback song-picked(int);
     callback step(int);
 
+    // Too narrow for two cards side by side: the picked song or a list of files is over what goes then.
+    in-out property <bool> narrow;
     // The card on the right: the choices (0), the picked song (1) or a list of files (2). `closed` puts the last two
     // away.
     in property <int> side;
@@ -369,27 +371,44 @@ component DriveButtons inherits HorizontalLayout {
     }
 }
 
-// A line under the top card's words; a click on one that lists files opens the list.
+// A line under the top card's words, cut short when it's too long for the room beside the buttons, all of it on the
+// mouse; a click on one that lists files opens the list.
 component TopLine inherits Rectangle {
     in property <string> text;
     in property <color> tint: Theme.muted;
     in property <bool> lists;
     callback clicked;
     height: 20px;
-    if !root.lists: CutText {
+    words := CutText {
+        x: 0;
+        y: 0;
         width: parent.width;
         height: parent.height;
-        own-mouse: true;
+        own-mouse: !root.lists;
+        over: touch.has-hover && !touch.pressed;
+        anywhere: true;
         live: true;
         text: root.text;
         color: root.tint;
         font-size: Type.body;
         vertical-alignment: center;
     }
-    if root.lists: LinkText {
+    // Underlined under the mouse, as `LinkText` is.
+    Rectangle {
         x: 0;
-        text: root.text;
-        tint: root.tint;
+        y: (parent.height + words.preferred-height) / 2 - 1px;
+        width: touch.width;
+        height: 1px;
+        background: touch.has-hover ? root.tint : transparent;
+    }
+    // Only as far as the words go.
+    touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: min(words.preferred-width, parent.width);
+        height: parent.height;
+        enabled: root.lists;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -1169,6 +1188,15 @@ component LeftOut inherits VerticalLayout {
 
 // The older versions the backup keeps, and the way to let some go.
 component OlderVersions inherits VerticalLayout {
+    // A question is asked here, now between these (as the window has them): it has to be in sight.
+    callback asked(length, length);
+    // Once more when the room it takes is known.
+    property <string> asking: BackupData.older-ask == "" ? "" : BackupData.older-ask + self.height / 1px;
+    changed asking => {
+        if self.asking != "" {
+            root.asked(self.absolute-position.y, self.absolute-position.y + self.height);
+        }
+    }
     vertical-stretch: 0;
     spacing: Space.sm;
     alignment: start;
@@ -1290,7 +1318,9 @@ component Choices inherits SidePanel {
         Groove { }
         LeftOut { }
         Groove { }
-        OlderVersions { }
+        OlderVersions {
+            asked(top, bottom) => { root.reveal(top, bottom); }
+        }
     }
     // A wide window: one beside the other, so nothing stands far from its words.
     if self.width >= Wide.from: HorizontalLayout {
@@ -1309,7 +1339,9 @@ component Choices inherits SidePanel {
         VerticalLayout {
             max-width: Wide.column;
             horizontal-stretch: 1;
-            OlderVersions { }
+            OlderVersions {
+                asked(top, bottom) => { root.reveal(top, bottom); }
+            }
         }
         Rectangle { horizontal-stretch: 0.001; }
     }
@@ -1611,10 +1643,20 @@ export component BackupPage inherits Rectangle {
     property <length> room: root.width - 2 * Space.xl;
     property <bool> wide: self.room >= 944px;
     property <bool> covered: !self.wide && BackupData.side != 0;
+    init => { BackupData.narrow = !root.wide; }
+    changed wide => { BackupData.narrow = !root.wide; }
+    // Remove older versions is on the top card too, and asks on the choices' card: the last on the page in a narrow
+    // window, out of sight below the list.
+    property <string> asking: BackupData.older-ask;
+    changed asking => {
+        if self.asking != "" && !root.wide {
+            turn.content-y = min(0px, turn.height - turn.content-height);
+        }
+    }
     property <length> choices-height: 560px;
     property <length> list-height: self.covered || BackupData.view == 1 ? max(480px, root.height - 330px)
         : clamp(BackupData.rows.length * 44px + 64px, 280px, max(480px, root.height - 330px));
-    Flickable {
+    turn := Flickable {
         width: root.width;
         height: root.height;
         content-width: self.width;
