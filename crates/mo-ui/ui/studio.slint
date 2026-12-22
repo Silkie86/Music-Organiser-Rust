@@ -486,6 +486,8 @@ export global Widths {
     in-out property <length> sounds-edit: 320px;
     // 0 until it's dragged: the Songs list takes a third of the room then.
     in-out property <length> songs-list: 0px;
+    // 0 until it's dragged: the song's panel over the board takes two fifths of the room then.
+    in-out property <length> songs-board-card: 0px;
     // The lists' columns of fixed width, by page and column.
     in-out property <length> sounds-type: 110px;
     in-out property <length> sounds-key: 52px;
@@ -1354,6 +1356,46 @@ export component LikeFavourites inherits VerticalLayout {
     }
 }
 
+// The words of a one-line box (the search boxes, a card's small boxes, Ctrl+K). Words longer than the box slide along
+// so the cursor stays in sight: a bare TextInput stays where it is, and what you type goes on past the box's edge.
+export component LineInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <length> font-size <=> input.font-size;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    callback key-pressed(KeyEvent) -> EventResult;
+    // How far the words have slid; kept within their ends below, so taking letters off brings them back.
+    property <length> slid;
+    // Slint gives the keys to nothing with no width.
+    min-width: 1px;
+    clip: true;
+    forward-focus: input;
+    input := TextInput {
+        x: min(0px, max(parent.width - self.width - self.text-cursor-width, root.slid));
+        width: max(parent.width - self.text-cursor-width, self.preferred-width);
+        height: parent.height;
+        color: Theme.text;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Theme.accent.transparentize(60%);
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+        key-pressed(event) => { root.key-pressed(event) }
+        cursor-position-changed(at) => {
+            if (at.x + root.slid < 0px) {
+                root.slid = -at.x;
+            } else if (at.x + root.slid > root.width - self.text-cursor-width) {
+                root.slid = root.width - self.text-cursor-width - at.x;
+            }
+        }
+    }
+
+    public function select-all() {
+        input.select-all();
+    }
+}
+
 // The search box: a pressed-in field with its hint shown until something is typed. While it holds words it stays lit,
 // as a picked filter is, with a × that takes them off: a search left in it went on narrowing the list unseen
 // (Solomon, 12 Nov 2026: "why are only these showing as favourites").
@@ -1365,6 +1407,9 @@ export component SearchBox inherits Rectangle {
     in property <bool> page-search;
     // A search, lit with its × while it holds words; a box for a name (a rename) is neither.
     in property <bool> search: true;
+    // In a menu: no tooltip on its ×. A menu is a window of its own to Slint, and a tooltip put up from inside one came
+    // up as far from the app's corner as the × is from the menu's.
+    in property <bool> in-menu;
     // Whether the keys are in it: a page gives them back to its list when a box for a name goes (on a card).
     out property <bool> has-keys: input.has-focus;
     callback edited(string);
@@ -1405,16 +1450,12 @@ export component SearchBox inherits Rectangle {
         vertical-alignment: center;
         height: parent.height;
     }
-    input := TextInput {
+    input := LineInput {
         x: 34px;
         // Short of the × while it shows, so the words never run under it.
         width: parent.width - self.x - (root.narrows ? clear.width + 10px : 10px);
         height: parent.height;
-        color: Theme.text;
         font-size: Type.body;
-        vertical-alignment: center;
-        single-line: true;
-        selection-background-color: Theme.accent.transparentize(60%);
         edited => { root.edited(self.text); }
         key-pressed(event) => {
             // Down, Enter and Esc on their own go to the page; held with Ctrl, Alt or Meta they're other keys. The
@@ -1444,7 +1485,7 @@ export component SearchBox inherits Rectangle {
         visible: root.narrows;
         x: parent.width - self.width - 6px;
         y: (parent.height - self.height) / 2;
-        tip: "Clear the search";
+        tip: root.in-menu ? "" : "Clear the search";
         clicked => {
             input.text = "";
             root.edited("");
@@ -1536,6 +1577,8 @@ export component ToggleChip inherits Rectangle {
     // A drawn sign instead of words (one of the `Icons`), for an on/off chip whose sign is clear (Lock); `text` then
     // goes in its tooltip, with `tip` after it if given.
     in property <string> icon;
+    // What it does, in its tooltip: after `text` for a sign, on its own for a chip with words. Not for a chip in a
+    // menu, where a tooltip can't come up in its place (`SearchBox.in-menu`).
     in property <string> tip;
     in property <string> key;
     // A short figure after the sign (how many are waiting, say): the chip widens to hold it.
@@ -1586,8 +1629,9 @@ export component ToggleChip inherits Rectangle {
     touch := TouchArea {
         clicked => { root.clicked(); }
     }
-    if root.icon != "": Tip {
-        text: root.tip == "" ? root.text : root.text + ": " + root.tip;
+    // A sign's words, or what a chip with words does when its words don't say it.
+    if root.icon != "" || root.tip != "": Tip {
+        text: root.icon == "" ? root.tip : root.tip == "" ? root.text : root.text + ": " + root.tip;
         key: root.key;
         hovering: root.hovered;
         at-y: root.height + Space.xs;
@@ -1941,6 +1985,7 @@ export component PicksChip inherits MenuChipFace {
             if root.searchable: VerticalLayout {
                 padding-bottom: Space.xs;
                 search := SearchBox {
+                    in-menu: true;
                     hint: "Search";
                     edited(words) => { root.query = words; }
                 }
@@ -1960,7 +2005,6 @@ export component PicksChip inherits MenuChipFace {
                 alignment: start;
                 for o[i] in root.orders: ToggleChip {
                     text: o;
-                    tip: "Put the list in this order";
                     on: o == root.order;
                     joined-left: i > 0;
                     joined-right: i < root.orders.length - 1;
@@ -2184,8 +2228,9 @@ export component TickLine inherits Rectangle {
 }
 
 // A part that knows whether the mouse is over it (`hovered`), for what shows only then: a line's own small buttons
-// (Settings, Shortcuts). It takes no clicks from what's inside it. A button inside is over it, so a line that holds
-// one counts the mouse on that button with a HoverSense round the button too.
+// (Settings, Shortcuts; a to-do's ×). It takes no clicks from what's inside it, and the mouse on a button inside is
+// still on it: what it holds lies in its touch area, not over it. Lying over it, a button that shows on hover took
+// the mouse from the line, hid, gave it back and showed again, so it blinked and half its clicks went nowhere.
 export component HoverSense inherits Rectangle {
     out property <bool> hovered: sense.has-hover;
     // The mouse on it and not pressed, and where it is in the window: words in it that are cut short (`CutText`) show
@@ -2195,8 +2240,9 @@ export component HoverSense inherits Rectangle {
         x: sense.absolute-position.x + sense.mouse-x,
         y: sense.absolute-position.y + sense.mouse-y,
     };
-    sense := TouchArea { }
-    @children
+    sense := TouchArea {
+        @children
+    }
 }
 
 // A place the mouse works on directly (the curve editor's picture): a touch area that also says whether the mouse is
@@ -3061,15 +3107,11 @@ export component WordBox inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        input := TextInput {
+        input := LineInput {
             x: Space.md;
             width: parent.width - 2 * Space.md;
             height: parent.height;
-            color: Theme.text;
             font-size: Type.meta;
-            vertical-alignment: center;
-            single-line: true;
-            selection-background-color: Theme.accent.transparentize(60%);
             accepted => { root.accepted(self.text); }
             edited => { root.edited(self.text); }
             key-pressed(event) => {
@@ -4428,9 +4470,10 @@ export component RightClickMenu {
     menu := PopupWindow {
         x: root.at-x;
         y: root.at-y;
-        width: 280px;
+        // As wide as its longest line, words and key: a menu always 280 px wide cut "Play in FL Studio, or stop" short.
+        width: clamp(lines.preferred-width, 280px, 480px);
         close-policy: close-on-click-outside;
-        MenuItems {
+        lines := MenuItems {
             items: root.items;
             chosen(id) => {
                 menu.close();
@@ -5702,7 +5745,7 @@ component CheckText inherits Rectangle {
 }
 
 // A line of a checklist (a song's to-dos): tick it, × (on hover) takes it off; its day at the right.
-export component CheckLine inherits Rectangle {
+export component CheckLine inherits HoverSense {
     in property <string> text;
     in property <bool> done;
     in property <string> date;
@@ -5711,8 +5754,7 @@ export component CheckLine inherits Rectangle {
     callback removed;
     height: 30px;
     border-radius: Theme.radius;
-    background: sense.has-hover ? Theme.hover : transparent;
-    sense := TouchArea { }
+    background: root.hovered ? Theme.hover : transparent;
     HorizontalLayout {
         padding-left: Space.xs;
         padding-right: Space.xs;
@@ -5728,8 +5770,8 @@ export component CheckLine inherits Rectangle {
             horizontal-stretch: 1;
             text: root.text;
             done: root.done;
-            over: sense.has-hover;
-            mouse: { x: sense.absolute-position.x + sense.mouse-x, y: sense.absolute-position.y + sense.mouse-y };
+            over: root.hovered;
+            mouse: root.mouse;
         }
         Text {
             text: root.date;
@@ -5738,16 +5780,14 @@ export component CheckLine inherits Rectangle {
             font-size: Type.meta;
             vertical-alignment: center;
         }
-        // Shown while the mouse is on the line or on it (it lies over the line's own sense).
-        remove := HoverSense {
+        // Shown while the mouse is on the line.
+        VerticalLayout {
             width: 20px;
-            opacity: sense.has-hover || self.hovered ? 1 : 0;
-            VerticalLayout {
-                alignment: center;
-                CloseButton {
-                    tip: root.remove-tip;
-                    clicked => { root.removed(); }
-                }
+            alignment: center;
+            opacity: root.hovered ? 1 : 0;
+            CloseButton {
+                tip: root.remove-tip;
+                clicked => { root.removed(); }
             }
         }
     }

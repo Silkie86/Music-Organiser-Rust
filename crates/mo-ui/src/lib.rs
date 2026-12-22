@@ -156,8 +156,11 @@ pub fn new_app(look: &Look, shortcuts: Shortcuts, start: Place, feed: Feed) -> R
 /// so an unused key goes on.
 fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> bool {
     let _doing = watchdog::doing("a key");
+    // Ctrl+K is open over the page.
+    let finder_open = weak.upgrade().is_some_and(|app| app.global::<FinderData>().get_open());
     // Settings › Shortcuts listening for a new key: this press is the key, not a shortcut.
     if settings::listening()
+        && !finder_open
         && let Some(app) = weak.upgrade()
     {
         return repeat || settings::key_pressed(&app, key);
@@ -171,6 +174,18 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
             }
             true
         });
+    }
+    // A key Ctrl+K doesn't use itself must not work on the page behind it, out of sight: only its own key and full
+    // screen go on, and Esc closes it.
+    if finder_open {
+        return match shortcuts.action_for(key) {
+            Some(id @ ("app.jump" | "app.fullScreen")) => repeat || run(id, weak, feed, false),
+            Some("app.escape") => weak.upgrade().is_some_and(|app| {
+                finder::close(&app);
+                true
+            }),
+            _ => false,
+        };
     }
     // A page's own key beats an app-wide one, when there's something for it to do; otherwise the key goes on.
     if let Some(app) = weak.upgrade()
@@ -401,6 +416,9 @@ pub(crate) fn go_to(app: &AppWindow, index: i32) {
     if Place::from_index(before).is_some_and(presets_page) && !presets_page(place) {
         presets::left(app);
     }
+    if before == Place::Sounds.index() && place != Place::Sounds {
+        sounds::keys_gone(app);
+    }
     // The section first, so the page never shows the other place's list for a frame.
     match place {
         Place::Presets => presets::show_section(app, mo_app::presets::Section::Sounds),
@@ -625,10 +643,11 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
                 || (songs && arrangement_play::toggle_play(&app));
         }
         // Ctrl+F: the keys go to the page's search box, its words picked (review X3-22). The page on show sees the
-        // count change; a page without a search box lets the key go on. Not while Ctrl+K or the F12 note is open, as
-        // the keys would go to a box under it; the key sheet closes first, so the search is in sight.
+        // count change; a page without a search box lets the key go on. Not while the F12 note is open, as the keys
+        // would go to a box under it (Ctrl+K lets no such key through: `key_pressed`); the key sheet closes first, so
+        // the search is in sight.
         "app.search" => {
-            if app.global::<FinderData>().get_open() || app.get_note_open() || !searched_here() {
+            if app.get_note_open() || !searched_here() {
                 return false;
             }
             app.set_sheet_open(false);
@@ -642,6 +661,10 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         // Esc: one step back, in the same order on every page (review X3-12), and first what plays stops, whichever
         // page started it.
         "app.escape" => {
+            // A card held on the Songs board first: it's what the hand is on.
+            if place() == Some(Place::Songs) && songs::stop_carrying(&app) {
+                return true;
+            }
             if stop_what_plays(&app) {
                 return true;
             }
@@ -659,12 +682,9 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
         }
         // Home: the list on show back to its top, as the button over its corner does (Solomon's F12 note of 11
         // Nov). The list on show sees the count change. Off the places with lists the key goes on, and so it does
-        // while Ctrl+K or the F12 note is open over the page.
+        // while the F12 note is open over the page.
         "app.listTop" => {
-            if app.global::<FinderData>().get_open()
-                || app.get_note_open()
-                || !place().is_some_and(|p| LISTED.contains(&p))
-            {
+            if app.get_note_open() || !place().is_some_and(|p| LISTED.contains(&p)) {
                 return false;
             }
             let keys = app.global::<AppKeys>();

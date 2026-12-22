@@ -139,6 +139,8 @@ export global SettingsData {
     // copy is running, and whether one is ready for the next start.
     in property <string> data-folder;
     in property <string> data-note;
+    // Whether a launcher keeps its folders in it (Solomon's; an installed copy has none).
+    in property <bool> data-launcher;
     in property <bool> data-moving;
     in property <bool> data-ready;
     callback move-data();
@@ -151,7 +153,8 @@ export global SettingsData {
     in property <string> version;
     in property <string> credit;
 
-    // Folders.
+    // Folders. An empty page's button shows this tab.
+    callback open-folders();
     in property <string> folders-note;
     in property <[FolderGroupInfo]> folder-groups;
     // What the last change did, or why it couldn't; and whether one is being kept now.
@@ -191,6 +194,8 @@ export global SettingsData {
     // Apart from daws-installing: the links' buttons stay usable while Windows waits.
     in property <bool> plugin-asking;
     in property <bool> plugin-taking-out;
+    // On a Mac the plugin's folder is the user's own: nothing asks, so its words never name Windows.
+    in property <bool> plugin-mac;
     // Install on a row: Bitwig's extension (true) or FL Studio's script.
     callback install-daw(bool);
     // Take out on a DAW's row: which DAW's is being asked about (its name, or empty), then taking it out (Bitwig's?).
@@ -414,7 +419,7 @@ component ThemePicture inherits HoverSense {
     // The theme's own words, on the mouse (Solomon, 24 Nov 2026: explanations in tooltips, not on the page).
     Tip {
         text: root.info.description;
-        hovering: root.hovered;
+        hovering: root.hovered && !touch.pressed;
         at-y: root.height + Space.xs;
     }
 }
@@ -683,7 +688,7 @@ component GeneralTab inherits VerticalLayout {
     }
     SettingsCard {
         title: "Where the app keeps its data";
-        intro: "Your library, sound lists, settings, notes and logs. A fast drive with room makes every page quicker. Moving copies everything there while you work, checking each copy matches what was read, then the app switches to it the next time it starts. The old folder stays as it was; keep its run-latest-rust and run-latest folders, which hold the launcher.";
+        intro: "Your library, sound lists, settings, notes and logs. A fast drive with room makes every page quicker. Moving copies everything there while you work, checking each copy matches what was read, then the app switches to it the next time it starts. The old folder stays as it was" + (SettingsData.data-launcher ? "; keep its run-latest-rust and run-latest folders, which hold the launcher." : ".");
         Text {
             text: SettingsData.data-folder;
             color: Theme.text;
@@ -822,7 +827,7 @@ component FoldersTab inherits VerticalLayout {
             spacing: Space.sm;
             StudioButton {
                 text: "Choose folder\u{2026}";
-                tip: "Pick where kits, Bitwig converts, MIDI parts and presets go from now on";
+                tip: "Pick where kits, copies of songs for other DAWs, trimmed sounds, MIDI parts and presets go from now on";
                 enabled: !SettingsData.folders-busy;
                 clicked => { SettingsData.choose-export-folder(); }
             }
@@ -841,14 +846,13 @@ component FoldersTab inherits VerticalLayout {
     }
 }
 
-// An action and its key: click the key to give it another.
-// An action and its key. A key that isn't the one it started with has a lit dot before it, and its Default button
-// stays in sight; the other lines show "No key" and "Default" only under the mouse or while listening, so the list
-// reads as actions and keys, not as three columns of buttons (the UX review of 10 Nov, C3).
+// An action and its key: click the key to give it another. A key that isn't the one it started with has a lit dot
+// before it, and its Default button stays in sight; the other lines show "No key" only under the mouse or while
+// listening, so the list reads as actions and keys, not as three columns of buttons (the UX review of 10 Nov, C3).
 component KeyLineRow inherits HoverSense {
     in property <KeyLineInfo> line;
     property <bool> listening: SettingsData.listening == root.line.id;
-    property <bool> pointed: self.hovered || no-key.hovered || default.hovered || root.listening;
+    property <bool> pointed: self.hovered || root.listening;
     height: 32px;
     border-radius: Theme.radius;
     background: self.pointed ? Theme.hover.transparentize(50%) : transparent;
@@ -865,7 +869,8 @@ component KeyLineRow inherits HoverSense {
             font-size: Type.body;
             vertical-alignment: center;
         }
-        default := HoverSense {
+        // Each button keeps its room while it's hidden, so the keys stay in one column.
+        Rectangle {
             horizontal-stretch: 0;
             width: default-button.min-width;
             default-button := StudioButton {
@@ -876,7 +881,7 @@ component KeyLineRow inherits HoverSense {
                 clicked => { SettingsData.default-key(root.line.id); }
             }
         }
-        no-key := HoverSense {
+        Rectangle {
             horizontal-stretch: 0;
             width: no-key-button.min-width;
             no-key-button := StudioButton {
@@ -1019,9 +1024,9 @@ component DawsTab inherits VerticalLayout {
             if d.install != "": StudioButton {
                 horizontal-stretch: 0;
                 // The plugin's row is busy on its own (Windows' question can wait a long time), the links' rows together.
-                text: d.plugin ? (SettingsData.plugin-asking && !SettingsData.plugin-taking-out ? "Asking Windows\u{2026}" : d.install)
+                text: d.plugin ? (SettingsData.plugin-asking && !SettingsData.plugin-taking-out ? (SettingsData.plugin-mac ? "Installing\u{2026}" : "Asking Windows\u{2026}") : d.install)
                     : SettingsData.daws-installing ? (SettingsData.daws-taking-out ? "Taking out\u{2026}" : "Installing\u{2026}") : d.install;
-                tip: d.plugin ? "Puts the app's DAWmate plugin in the shared CLAP folder, where every DAW finds it. Windows asks first (Yes or No). Close your DAWs first."
+                tip: d.plugin ? "Puts the app's DAWmate plugin in the shared CLAP folder, where every DAW finds it. " + (SettingsData.plugin-mac ? "" : "Windows asks first (Yes or No). ") + "Close your DAWs first."
                     : d.bitwig ? "Puts the app's extension in Bitwig's folders and takes out the older script. Close Bitwig first." : "Puts the app's script in FL Studio's folders, keeping your setting for letting the app make changes";
                 enabled: d.plugin ? !SettingsData.plugin-asking : !SettingsData.daws-installing;
                 clicked => {
@@ -1035,14 +1040,14 @@ component DawsTab inherits VerticalLayout {
             if d.take-out-ask != "" && SettingsData.take-out-asking != d.daw: StudioButton {
                 horizontal-stretch: 0;
                 text: d.plugin && SettingsData.plugin-asking && SettingsData.plugin-taking-out ? "Taking out\u{2026}" : "Take out\u{2026}";
-                tip: d.plugin ? "Takes the app's own plugin out of the shared CLAP folder, after asking (a test plugin stays). Windows asks too."
+                tip: d.plugin ? "Takes the app's own plugin out of the shared CLAP folder, after asking (a test plugin stays)." + (SettingsData.plugin-mac ? "" : " Windows asks too.")
                     : d.bitwig ? "Takes the app's extension (and its older copies) out of Bitwig's folders, after asking" : "Takes the app's script (and its older copy) out of FL Studio's folders, after asking";
                 enabled: d.plugin ? !SettingsData.plugin-asking : !SettingsData.daws-installing;
                 clicked => { SettingsData.take-out-asking = d.daw; }
             }
         }
         // The plugin's Install or Take out waits for Windows' question, which can come up behind this window.
-        if d.plugin && SettingsData.plugin-asking: Text {
+        if d.plugin && SettingsData.plugin-asking && !SettingsData.plugin-mac: Text {
             text: "Windows asks whether DAWmate may change the shared CLAP folder. Answer its question to go on: it may be behind this window (look in the taskbar).";
             color: Theme.text;
             font-size: Type.body;
@@ -1353,9 +1358,11 @@ export component SettingsPage inherits Rectangle {
             // Coming back to the Developer tab from a shorter tab, the page's height is still the other tab's for a
             // few frames, too short to be turned to where it was: until the Developer tab's own height comes, it's at
             // least tall enough for that place.
-            content-height: max(shown.preferred-height, self.restoring ? self.height - SettingsData.developer-scroll : 0px);
+            content-height: max(self.natural, self.restoring ? self.height - SettingsData.developer-scroll : 0px);
             property <bool> restoring;
-            property <length> natural: shown.preferred-height;
+            // To where the tab really ends, as SidePanel does: Slint measures what's inside an `if` or a `for` as if none
+            // of its lines wrapped, so with a DAW's facts on two lines the page stopped short of its last card.
+            property <length> natural: end.y;
             changed natural => {
                 self.restoring = false;
             }
@@ -1379,12 +1386,20 @@ export component SettingsPage inherits Rectangle {
                 self.content-y = self.tab == 4 ? SettingsData.developer-scroll : 0;
             }
             shown := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: list.width;
+                // With room to spare below `end`, as that same measure of it falls short: nothing gets squeezed.
+                height: self.preferred-height + 400px;
                 alignment: start;
                 if SettingsData.tab == 0: GeneralTab { }
                 if SettingsData.tab == 1: FoldersTab { }
                 if SettingsData.tab == 2: DawsTab { }
                 if SettingsData.tab == 3: ShortcutsTab { }
                 if SettingsData.tab == 4: DeveloperTab { }
+                end := Rectangle {
+                    height: 0px;
+                }
             }
         }
     }

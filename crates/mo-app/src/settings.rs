@@ -288,8 +288,8 @@ pub fn folder_groups(
         FolderGroup {
             title: "Projects",
             list: Some(FolderList::Projects),
-            note: "Searched for Bitwig, FL Studio and Studio One projects, subfolders too. Autosaves, backups and the \
-                   demo songs that came with your DAWs are skipped.",
+            note: "Searched for Bitwig, FL Studio, Studio One and Ableton Live projects, subfolders too. Autosaves, backups \
+                   and the demo songs that came with your DAWs are skipped.",
             folders: projects,
             empty: "No project folders yet.",
         },
@@ -447,9 +447,9 @@ pub fn folder_change_note(
 
 /// The Folders tab's card on where exports go: its title and what it's for.
 pub const EXPORTS_TITLE: &str = "Exports";
-pub const EXPORTS_NOTE: &str = "Where the app puts what it makes for you: kits from Sounds (in Kits), songs converted \
-    for Bitwig and presets exported on Presets (in a folder named after each song), and MIDI parts sent to Bitwig (in \
-    MIDI browser). If the folder you choose isn't there when you export (its drive unplugged, say), the export stops \
+pub const EXPORTS_NOTE: &str = "Where the app puts what it makes for you: kits from Sounds (in Kits), copies of \
+    songs for another DAW and presets exported on Presets (in a folder named after each song), MIDI parts sent to \
+    Bitwig (in MIDI browser), and trimmed copies of sounds (in Trimmed sounds). If the folder you choose isn't there when you export (its drive unplugged, say), the export stops \
     and says so, rather than going anywhere else.";
 
 /// The folder picker's title for the export folder.

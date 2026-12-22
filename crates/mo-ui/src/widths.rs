@@ -29,13 +29,19 @@ pub fn connect(app: &AppWindow) {
     data.on_least(|name| widths::find(&name).map_or(UNKNOWN_LEAST, |p| p.least));
     data.on_most(|name| widths::find(&name).map_or(UNKNOWN_MOST, |p| p.most));
     data.on_usual(|name| widths::find(&name).map_or(0.0, |p| p.usual));
-    data.on_resized(|name, width| {
+    let weak = app.as_weak();
+    data.on_resized(move |name, width| {
         let Some(part) = widths::find(&name) else {
             log::warning("Widths", &format!("A seam for {name}, which isn't in the table, was dragged"));
             return;
         };
         let got = WIDTHS.with(|w| w.borrow_mut().set(part.name, width));
         log::info("Widths", &format!("{} dragged to {width:.0}, kept as {got:.0}", part.name));
+        // The page as it will open next time: the drag may have stopped between two whole pixels, or a hair over a
+        // limit.
+        if let Some(app) = weak.upgrade() {
+            give(&app, part.name, got);
+        }
         keep();
     });
     let weak = app.as_weak();
@@ -82,6 +88,7 @@ fn give(app: &AppWindow, name: &str, width: f32) {
         "songs.filters" => app.global::<crate::Widths>().set_songs_filters(width),
         "sounds.folders" => app.global::<crate::Widths>().set_sounds_folders(width),
         "sounds.edit" => app.global::<crate::Widths>().set_sounds_edit(width),
+        "songs.board-card" => app.global::<crate::Widths>().set_songs_board_card(width),
         "songs.list" => app.global::<crate::Widths>().set_songs_list(width),
         "curves.list" => app.global::<crate::Widths>().set_curves_list(width),
         "songs.tracks" => {

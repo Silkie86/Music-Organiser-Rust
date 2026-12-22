@@ -145,6 +145,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shots.push(("midi-playing.png".into(), capture(&window)));
     app.global::<mo_ui::MidiData>().set_playing(false);
     midi_right_click_while_playing(&app)?;
+    // A part's right-click menu, as wide as its longest line (Play in FL Studio, with its key).
+    let before = capture(&window);
+    right_click(&window, 600.0, 210.0);
+    let menu = capture(&window);
+    if before == menu {
+        return Err("midi-menu.png: the right click on the first part opened nothing; has the list moved?".into());
+    }
+    shots.push(("midi-menu.png".into(), menu));
+    click(&window, 600.0, 20.0);
+    hover(&window, -1.0, -1.0);
     // Playing through the track selected in Bitwig.
     mo_ui::midi::run_action(&app, "midi.playBitwig");
     app.global::<mo_ui::MidiData>().set_daw_note("Playing through \u{201c}Bass\u{201d} in Bitwig.".into());
@@ -684,7 +694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     songs.invoke_clear();
     // A song line's right-click menu (Night Drive, an FL Studio song): the panel's buttons with their keys (X3-24).
     let before = capture(&window);
-    right_click(&window, 400.0, 290.0);
+    right_click(&window, 560.0, 230.0);
     let menu = capture(&window);
     if before == menu {
         return Err("songs-menu.png: the right click on Night Drive opened nothing; has the list moved?".into());
@@ -982,6 +992,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", path.display());
     }
     app.set_note_open(false);
+    note_checks(&app, &window, &out)?;
+    songs_boxes_and_board(&app, &window, &out)?;
     // After the shots: it leaves a line picked on each of those pages.
     opened_in_sight(&app, &window)?;
     lists_keep_their_place(&app, &window)?;
@@ -1554,6 +1566,163 @@ fn keys_come_back_checks(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow)
     if wrong.is_empty() { Ok(()) } else { Err(format!("keys: {}", wrong.join("; "))) }
 }
 
+/// The F12 note (the 22 Dec review's ZU#0 and ZU#1): a note longer than its box scrolls with what's typed, so the
+/// last words are in sight (note-long.png); and opened over Ctrl+K, which closes, it has the keys. As the app opens it,
+/// but without its files: the real one would show the draft kept on this computer.
+fn note_checks(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    start_on_songs(app);
+    press(app, "k", true);
+    capture(window);
+    app.set_note_text("".into());
+    mo_ui::finder::close(app);
+    app.set_note_open(true);
+    capture(window);
+    for line in 1..=12 {
+        type_in(app, window, &format!("Line {line}"));
+    }
+    let typed = app.get_note_text();
+    let before = capture(window);
+    for c in "The last words".chars() {
+        press(app, c.to_string(), false);
+    }
+    let after = capture(window);
+    let path = out.join("note-long.png");
+    image::save_buffer(&path, &after, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+    println!("{}", path.display());
+    app.set_note_open(false);
+    app.set_note_text("".into());
+    capture(window);
+    if !typed.starts_with("Line 1\nLine 2\n") {
+        return Err(format!("note: over Ctrl+K it didn't get the keys: {typed:?}").into());
+    }
+    // Wider than the cursor, which blinks.
+    if changed_box(&before, &after).is_none_or(|(_, _, width, _)| width < 40) {
+        return Err("note: the thirteenth line typed isn't in sight".into());
+    }
+    Ok(())
+}
+
+/// The Songs card's to-do box keeps the keys as the to-dos added push it down the card in a short window, as the
+/// Sounds card's tag box does (the 22 Dec review's ZE#2), and a tag longer than its box slides along with the cursor
+/// (songs-long-tag.png, ZU#6); an arrow on the board says what it moved (songs-board-moved.png) and Undo puts it back
+/// (BG-8); the empty page's button goes to Settings, Folders (songs-empty.png, ZX#12); and a theme's tooltip shows
+/// there (tip-theme.png, MM-1).
+fn songs_boxes_and_board(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let songs = app.global::<mo_ui::SongsData>();
+    let saved = |name: &str, pixels: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+        let path = out.join(name);
+        image::save_buffer(&path, pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    start_on_songs(app);
+    songs.invoke_clear();
+    // Two more letters at the end of words too long for the box move all of them along; Home brings their start back.
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    capture(window);
+    press(app, "t", true);
+    let typed = |words: &str| {
+        for c in words.chars() {
+            press(app, c.to_string(), false);
+        }
+        capture(window)
+    };
+    let long = typed("for the long drive home with the windows do");
+    let longer = typed("wn");
+    saved("songs-long-tag.png", &longer)?;
+    let slid = changed_box(&long, &longer);
+    let end = {
+        press(app, slint::platform::Key::Home, false);
+        changed_box(&longer, &capture(window))
+    };
+    songs.set_tag_typed("".into());
+    for moved in [slid, end] {
+        if moved.is_none_or(|(_, _, width, _)| !(100..170).contains(&width)) {
+            return Err(format!("tag box: long words didn't slide inside it: {slid:?}, then with Home {end:?}").into());
+        }
+    }
+    window.set_size(PhysicalSize::new(WIDTH, SHORT));
+    capture(window);
+    capture(window);
+    let (x, y) = TODO_BOX;
+    click(window, x, y);
+    capture(window);
+    let had = songs.get_song_todos().row_count();
+    for n in 1..=12 {
+        type_in(app, window, &format!("Another thing to do {n}"));
+    }
+    let added = songs.get_song_todos().row_count() - had;
+    press(app, slint::platform::Key::Escape, false);
+    capture(window);
+    let closed = !mo_ui::songs::has_pick();
+    let worked = keys_work(app, window, "once Esc closed the song's card from its to-do box");
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    capture(window);
+    if added != 12 {
+        return Err(format!("to-do box: 12 to-dos typed after a click at {x}, {y} added {added}").into());
+    }
+    if !closed {
+        return Err("to-do box: Esc in it, empty, didn't close the song's card".into());
+    }
+    worked?;
+
+    songs.set_board(true);
+    capture(window);
+    let count = |at: usize| songs.get_board_columns().row_data(at).map(|c| c.count.to_string()).unwrap_or_default();
+    let was = (count(0), count(3));
+    let night = mo_ui::songs::sample_row("Night Drive").and_then(|r| i32::try_from(r).ok()).unwrap_or(-1);
+    songs.invoke_board_take(night, "Mixing".into());
+    saved("songs-board-moved.png", &capture(window))?;
+    let (moved, said) = ((count(0), count(3)), songs.get_board_moved().to_string());
+    songs.invoke_board_undo();
+    capture(window);
+    let back = (count(0), count(3));
+    songs.set_board(false);
+    capture(window);
+    if moved == was || back != was || said != "Night Drive moved to Mixing" || !songs.get_board_moved().is_empty() {
+        return Err(
+            format!("board: Idea and Mixing held {was:?}, then {moved:?} ({said:?}), and after Undo {back:?}").into()
+        );
+    }
+
+    songs.set_message("No songs in the library yet".into());
+    songs.set_message_text("Add the folders your projects are in on Settings \u{203a} Folders.".into());
+    songs.set_can_add(true);
+    let empty = capture(window);
+    songs.set_message("".into());
+    songs.set_message_text("".into());
+    songs.set_can_add(false);
+    saved("songs-empty.png", &empty)?;
+    let settings = app.global::<mo_ui::SettingsData>();
+    settings.invoke_open_folders();
+    capture(window);
+    let tab = settings.get_tab();
+    if app.get_place() != Place::Settings.index() as i32 || tab != mo_app::settings::Tab::Folders.index() as i32 {
+        return Err(format!("empty page: Add folders\u{2026} went to place {}, tab {tab}", app.get_place()).into());
+    }
+    settings.invoke_tab_picked(mo_app::settings::Tab::General.index() as i32);
+    capture(window);
+    hover(window, 490.0, 260.0);
+    let before = capture_after(window, Duration::from_millis(150));
+    let tip = capture_after(window, Duration::from_millis(750));
+    hover(window, -1.0, -1.0);
+    saved("tip-theme.png", &tip)?;
+    if changed_box(&before, &tip).is_none_or(|(_, _, width, _)| width < 60) {
+        return Err("tip-theme.png: no tooltip came up on the Studio theme".into());
+    }
+    start_on_songs(app);
+    capture(window);
+    Ok(())
+}
+
 /// Whether F1 opens the key sheet now, or what went wrong `after` what.
 fn keys_work(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow, after: &str) -> Result<(), String> {
     if f1_works(app, window) { Ok(()) } else { Err(format!("{after}, F1 did nothing: no part had the keys")) }
@@ -1693,6 +1862,23 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
         wrong.push(format!("Esc on Shortcuts left its search's words {:?}", searched()));
         empty_search();
     }
+    // "No key" under the mouse, which shows only with the mouse on its line, stays there and takes the click (it
+    // blinked, and half its clicks did nothing: the 22 Dec review's RC#0).
+    let keyless = || settings.get_key_lines().iter().filter(|l| l.key == "None").map(|l| l.id).collect::<Vec<_>>();
+    let before = keyless();
+    let (x, y) = KEY_LINE_NO_KEY;
+    for _ in 0..3 {
+        hover(window, x, y);
+        capture(window);
+    }
+    click(window, x, y);
+    capture(window);
+    hover(window, -1.0, -1.0);
+    match keyless().into_iter().find(|id| !before.contains(id)) {
+        Some(id) => settings.invoke_default_key(id),
+        None => wrong.push(format!("a click on No key at {x}, {y} on Shortcuts took no key away")),
+    }
+    capture(window);
     // Words typed in the search, then the General tab: the box goes with its tab.
     if found {
         press(app, "f", true);
@@ -4859,6 +5045,15 @@ fn settings_shots(
     mo_ui::settings::show_plugin(app, launcher, false, false);
     capture(window);
     shots.push(("settings-daws-plugin-launcher.png".into(), capture(window)));
+    // On a Mac, being put in: nothing asks, and no word of Windows.
+    let on_mac = mo_app::settings::PluginLook {
+        folder: Some(std::path::PathBuf::from("/Users/you/Library/Audio/Plug-Ins/CLAP")),
+        mac: true,
+        ..plugin.clone()
+    };
+    mo_ui::settings::show_plugin(app, on_mac, true, false);
+    capture(window);
+    shots.push(("settings-daws-plugin-mac.png".into(), capture(window)));
     mo_ui::settings::show_plugin(app, plugin, false, false);
     scroll(window, 900.0, 500.0, PAGE_DOWN);
     // Further down, the program each DAW's songs open in: FL Studio's chosen here (an invented path, set before
@@ -5837,7 +6032,10 @@ fn click(window: &MinimalSoftwareWindow, x: f32, y: f32) {
 }
 
 /// Settings, Shortcuts: where the fourth line's "No key" button shows once the mouse is on the line.
-const KEY_LINE_NO_KEY: (f32, f32) = (1218.0, 421.0);
+const KEY_LINE_NO_KEY: (f32, f32) = (1200.0, 551.0);
+
+/// The box to add a to-do on the second sample song's card (Glass Harbour, with four to-dos).
+const TODO_BOX: (f32, f32) = (1000.0, 510.0);
 
 /// The Sounds list's year strip: the date's name at its top ("Changed"), which opens the Years by menu, and that
 /// menu's First used line (its fourth, under Made, Changed and Opened).

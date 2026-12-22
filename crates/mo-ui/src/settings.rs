@@ -177,8 +177,8 @@ fn show_scan_states(force: bool) {
 
 /// Reads the settings before the window opens: this app's file in `folder` and the C# app's choices from `library`,
 /// opened read-only. What went wrong goes to the log; the app opens whatever happens. Also whether changes may be
-/// saved this run (not when the file is there but couldn't be read).
-pub fn load(folder: &Path, library: &Path) -> (AppSettings, bool) {
+/// saved this run (not when the file is there but couldn't be read), and what a card should say about it.
+pub fn load(folder: &Path, library: &Path) -> app_settings::Loaded {
     let lib = match Library::open_read_only(library) {
         Ok(lib) => Some(lib),
         // No library yet (a new computer): only this app's own settings.
@@ -199,7 +199,7 @@ pub fn load(folder: &Path, library: &Path) -> (AppSettings, bool) {
     let s = &loaded.settings;
     log::info("Settings", &page::programs_line(|k| s.get(k).map(str::to_owned), |k| s.changed_here(k), Os::THIS));
     EARLY.with(|e| *e.borrow_mut() = Some(loaded.settings.clone()));
-    (loaded.settings, loaded.writable)
+    loaded
 }
 
 /// The look the settings choose.
@@ -370,8 +370,15 @@ pub fn connect(app: &AppWindow, setup: Setup) {
     data.set_credit(page::SLINT_CREDIT.into());
     data.set_exports_title(page::EXPORTS_TITLE.into());
     data.set_exports_note(page::EXPORTS_NOTE.into());
+    data.set_data_launcher(setup_live && !mo_app::data_move::launchers_in(&mo_app::paths::data_dir()).is_empty());
     show(app);
 
+    let weak = app.as_weak();
+    data.on_open_folders(move || {
+        if let Some(app) = weak.upgrade() {
+            open_on(&app, Tab::Folders);
+        }
+    });
     let weak = app.as_weak();
     data.on_tab_picked(move |i| {
         let Some(tab) = usize::try_from(i).ok().and_then(Tab::from_index) else { return };
@@ -1989,10 +1996,11 @@ fn take_out(app: &AppWindow, bitwig: bool) {
 /// the settings keep what you chose (`mo_app::daw_links::plugin_kept_after`) and the row looks again.
 fn plugin_choice(app: &AppWindow, choice: mo_app::daw_links::PluginChoice) {
     use mo_app::daw_links::{PluginChoice, PluginDone};
-    let folder = PAGE.with(|p| {
+    let ready = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         let p = p.as_mut().filter(|p| p.live && !p.plugin_asking)?;
         let look = p.plugin.as_ref()?;
+        let mac = look.mac;
         let row = page::plugin_row(Some(look));
         let can = match choice {
             PluginChoice::Install => !row.install.is_empty(),
@@ -2002,14 +2010,14 @@ fn plugin_choice(app: &AppWindow, choice: mo_app::daw_links::PluginChoice) {
         // The row says Windows is asking (settings.slint), right where the button was pressed.
         p.plugin_asking = true;
         p.plugin_taking_out = choice == PluginChoice::TakeOut;
-        Some(folder)
+        Some((folder, mac))
     });
     // Only the plugin row's ask: a link's, open meanwhile, stays (the two run apart).
     let data = app.global::<SettingsData>();
     if data.get_take_out_asking().as_str() == page::PLUGIN_ROW {
         data.set_take_out_asking(SharedString::new());
     }
-    let Some(folder) = folder else { return };
+    let Some((folder, mac)) = ready else { return };
     show(app);
     let weak = app.as_weak();
     let started = background::spawn("Settings plugin", move || {
@@ -2019,7 +2027,7 @@ fn plugin_choice(app: &AppWindow, choice: mo_app::daw_links::PluginChoice) {
             for (key, value) in mo_app::daw_links::plugin_kept_after(choice, &done, crate::daw_links::VERSION) {
                 kept &= remember(key, &value);
             }
-            let mut note = mo_app::daw_links::plugin_note(choice, &done, &folder);
+            let mut note = mo_app::daw_links::plugin_note(choice, &done, &folder, mac);
             if !kept {
                 note.push_str(
                     " Your settings file couldn't be written, so the app may do otherwise at its next start.",
@@ -2280,7 +2288,13 @@ fn show(app: &AppWindow) {
             _ => "",
         };
         let how = if how.is_empty() { String::new() } else { format!("\n\n{how}") };
-        data.set_summary(format!("{}.{how}\n\nYour changes are saved as you make them.", tab.summary()).into());
+        // Not so when the settings file couldn't be read at the start (the screenshots keep nothing either way).
+        let kept = if p.live && !p.writable {
+            format!("{}. {}", app_settings::UNREAD_TITLE, app_settings::NOT_KEPT_THIS_RUN)
+        } else {
+            "Your changes are saved as you make them.".to_owned()
+        };
+        data.set_summary(format!("{}.{how}\n\n{kept}", tab.summary()).into());
 
         let cards: Vec<ThemeCardInfo> = page::theme_cards(s.get(THEME_KEY))
             .into_iter()
@@ -2382,6 +2396,7 @@ fn show(app: &AppWindow) {
             )),
         };
         let plugin = page::plugin_row(p.plugin.as_ref());
+        let plugin_mac = p.plugin.as_ref().is_some_and(|l| l.mac);
         let plugin_files: &[PathBuf] = match &p.plugin {
             Some(look) if plugin.take_out => &look.files,
             _ => &[],
@@ -2391,15 +2406,12 @@ fn show(app: &AppWindow) {
         data.set_daws(ModelRc::new(VecModel::from(vec![
             row(bitwig, bw_install, bw_ask),
             row(fl, fl_install, fl_ask),
-            row(
-                plugin.status,
-                plugin.install,
-                page::plugin_take_out_ask(plugin_files, p.plugin.as_ref().is_some_and(|l| l.mac)),
-            ),
+            row(plugin.status, plugin.install, page::plugin_take_out_ask(plugin_files, plugin_mac)),
         ])));
         data.set_daws_checking(p.daws_checking);
         data.set_daws_installing(p.daws_installing);
         data.set_daws_taking_out(p.daws_taking_out);
+        data.set_plugin_mac(plugin_mac);
         data.set_plugin_asking(p.plugin_asking);
         data.set_plugin_taking_out(p.plugin_taking_out);
         // An ask whose DAW has nothing left to take out (looked at again, or another folder chosen) is closed, so it

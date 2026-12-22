@@ -20,8 +20,8 @@ pub struct Part {
     /// Its name in the setting: `<page>.<part>`.
     pub name: &'static str,
     /// Its width until you drag it, and again after a double-click on its edge. 0 where the page works it out (the
-    /// Songs list, a third of the room; a song's track names, by the view's width): then the page is given 0, and its
-    /// own width is used.
+    /// Songs list, a third of the room; the song's panel over the board; a song's track names, by the view's width):
+    /// then the page is given 0, and its own width is used.
     pub usual: f32,
     /// The least and the most it may be: enough for what it shows, and not so much the rest of the page goes.
     pub least: f32,
@@ -66,6 +66,8 @@ pub const PARTS: &[Part] = &[
     part("sounds.edit", 320.0, 240.0, 900.0),
     // The Songs list beside the song's panel. Its usual width is none: the page gives it a third of the room then.
     part("songs.list", 0.0, 320.0, 1200.0),
+    // The song's panel over the board. None usual: the page gives it two fifths of the room then.
+    part("songs.board-card", 0.0, 400.0, 2400.0),
     // The Curves list beside the curve editor. None usual: the page gives it about a fifth of the room then.
     part("curves.list", 0.0, 220.0, 720.0),
     // The track names in a song's arrangement: usual 118 or 172 by the view's width, worked out by the view.
@@ -192,7 +194,7 @@ mod tests {
         for (i, p) in all.iter().enumerate() {
             // A usual width of 0 only where the page works one out (the Songs list's third of the room): anywhere else
             // the part would be given no width at all.
-            let worked_out = p.name == "songs.list" || p.name == "curves.list" || p.name == "songs.tracks";
+            let worked_out = ["songs.list", "songs.board-card", "curves.list", "songs.tracks"].contains(&p.name);
             assert!(if worked_out { p.usual == 0.0 } else { p.least <= p.usual && p.usual <= p.most }, "{}", p.name);
             assert!(p.least <= p.most, "{}", p.name);
             assert!(p.name.contains('.') && !p.name.contains(['=', ';']), "{}", p.name);
