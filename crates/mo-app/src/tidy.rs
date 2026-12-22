@@ -12,6 +12,8 @@
 //!   (`backup.txt.<number>-<number>.mo-part`, `rust-settings.json.mo-part`, `presets.db.new-<number>`), once it's an
 //!   hour old, so one being written right now is left alone; and, as old, a file the app wrote once but no longer
 //!   reads ([`RETIRED`]).
+//!   A damaged settings file, list of what went to the Recycle Bin or note of moves under way is kept beside the new one
+//!   (`….unreadable`, a few KB) and never removed: only you may know what was in it.
 //! - The data folder again: a file of numbers "Sounds like this" was still writing
 //!   (`sound-likeness-<hash>.rows.<number>-<number>.mo-part`, or `sound-prints-…` for the analyser's fingerprints), an
 //!   hour old. The finished files (`sound-likeness-<hash>.rows`, `sound-prints-<hash>.rows`) are replaced by the code
