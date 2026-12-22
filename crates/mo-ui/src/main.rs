@@ -17,6 +17,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if mo_space::admin::run_step(&args) {
         return Ok(());
     }
+    // Started by a copy that has closed, or waits for its graphics card, to show a box: that and nothing else.
+    if let Some((error, words)) = mo_ui::startup::box_asked(&args) {
+        log_crashes();
+        std::process::exit(i32::from(!mo_ui::startup::show_box(error, words)));
+    }
     // Started as administrator to put the CLAP plugin into Common Files\CLAP (mo_ui::daw_links): do it and stop.
     if args.first().is_some_and(|a| a == mo_ui::daw_links::PUT_CLAP_PLUGIN) {
         log_crashes();
@@ -63,7 +68,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     mo_ui::startup::step("one copy");
     // The graphics card takes a while to wake up: it's looked for while the log and the settings start.
-    mo_ui::gpu::look_ahead();
+    mo_ui::gpu::look_ahead(opened_again);
     // The data folder was moved to a drive that isn't there now: ask what to do before anything opens the old copy
     // (F-2), rather than quietly opening on it.
     while let Some(problem) = mo_app::paths::missing_now() {
@@ -95,9 +100,6 @@ fn main() -> Result<(), slint::PlatformError> {
     mo_app::shell::get_ready();
     mo_ui::startup::step("log");
     let feed = Feed::default();
-    if opened_again {
-        mo_ui::startup::say_opened_again(&feed);
-    }
     // Using the old copy of the data this run: a card says so until it's put away (Settings says so too).
     if let Some(problem) = mo_app::paths::problem() {
         feed.notice("Using the old copy of your data", &problem);
@@ -163,8 +165,11 @@ fn main() -> Result<(), slint::PlatformError> {
         &format!("Pace {}: {} background threads", pace.name(), pace.threads(mo_app::background::cores())),
     );
     // The graphics card draws the window and the galaxy; without one, the processor does.
-    mo_ui::gpu::choose();
+    let with_card = mo_ui::gpu::choose();
     mo_ui::startup::step("graphics card");
+    if opened_again {
+        mo_ui::startup::say_opened_again(&feed, with_card);
+    }
     let look = mo_ui::settings::look_of(&settings);
     let start = mo_app::app_settings::start_place(&settings);
     let full_screen = mo_app::app_settings::opens_full_screen(&settings);
@@ -174,7 +179,7 @@ fn main() -> Result<(), slint::PlatformError> {
             // Rule 17: the reason the window couldn't open reaches the log too.
             log::error("App", &format!("The window couldn't open: {e}"));
             session.close();
-            // Another copy may be tried while the box is up.
+            // Another copy may be tried from now on.
             if let mo_app::one_copy::Claim::Ours { held, .. } = &one_copy {
                 held.let_go();
             }
@@ -333,7 +338,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     finish(held.as_deref(), session, ran.as_ref().err().map(ToString::to_string));
     if let Some(after) = after {
-        // Everything is written: if Windows ends the session while the box is up, there's nothing left to do for it.
+        // Everything is written: if Windows ends the session meanwhile, there's nothing left to do for it.
         #[cfg(windows)]
         mo_ui::close_ask::on_session_end(|| {});
         after.go();

@@ -137,9 +137,11 @@ pub fn keep_up_to_date(library: PathBuf, feed: Feed) {
             let keep = Keep {
                 first_look,
                 still: (still_now != still).then_some(still_now),
-                // Kept only when every folder took it: a folder Bitwig had open is tried again at the next start (DK-1).
+                // Kept only when every folder took it: a folder Bitwig had open is tried again at the next start (DK-1),
+                // and an older copy in one that's away now once it's back.
                 fl: done.fl.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(d)),
-                bitwig: done.bitwig.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(&d.installed)),
+                bitwig: links.bw_away.is_empty()
+                    && done.bitwig.as_ref().is_some_and(|(_, d)| daw_links::went_everywhere(&d.installed)),
                 loaded_from: asked.filter(|a| Some(a) != kept_loaded_from.as_ref()),
                 ..Keep::default()
             };
@@ -239,6 +241,9 @@ fn put_in(
     };
     let bw = daw_links::step(links.bw_state, first.1, !folders.is_empty(), newer.1);
     log::info("DAW links", &format!("Bitwig extension: {:?}, so {bw:?}", links.bw_state));
+    for away in &links.bw_away {
+        log::info("DAW links", &format!("{} isn't there now, so it's left out", away.display()));
+    }
     if bw != Step::Leave {
         let not_yet: Vec<PathBuf> = folders
             .iter()
@@ -700,6 +705,7 @@ mod tests {
             bw_users: vec![root.join("K"), root.join("Documents")],
             bw_state: scripts::bitwig_state(&source, &bw_folders),
             bw_folders,
+            bw_away: Vec::new(),
             bw_source: Some(source.clone()),
         };
         assert_eq!((links.fl_state, links.bw_state), (ScriptState::Installed, ScriptState::Outdated));
@@ -735,6 +741,7 @@ mod tests {
             bw_users: vec![bitwig.clone()],
             bw_state: scripts::bitwig_state(&source, &bw_folders),
             bw_folders: bw_folders.clone(),
+            bw_away: Vec::new(),
             bw_source: Some(source.clone()),
         };
         let mut done = Done::default();

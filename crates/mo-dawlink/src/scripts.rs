@@ -358,6 +358,18 @@ pub fn bitwig_extension_folders(user_folders: &[PathBuf], loaded_from: Option<&s
     folders
 }
 
+/// Takes out of `folders` (as [`bitwig_extension_folders`] gives them) the ones whose user folder isn't there now, a
+/// chosen one on a drive that isn't plugged in, and gives those user folders. As long as another is there, that's where
+/// Bitwig loads its extensions from now: one that's away says nothing about how the link stands, and would stop the
+/// whole install ([`install_bitwig`] is all or nothing). With none there at all, nothing is taken out.
+pub fn leave_out_away(folders: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    let there = |f: &PathBuf| f.parent().is_some_and(Path::is_dir);
+    if !folders.iter().any(there) {
+        return Vec::new();
+    }
+    folders.extract_if(.., |f| !there(f)).filter_map(|f| f.parent().map(Path::to_owned)).collect()
+}
+
 /// The version a built extension gives in its manifest (`Implementation-Version`), if it says.
 pub fn extension_version(file: &Path) -> Option<String> {
     let mut zip = zip::ZipArchive::new(fs::File::open(file).ok()?).ok()?;

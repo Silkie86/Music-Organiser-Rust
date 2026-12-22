@@ -3146,10 +3146,11 @@ fn scan_curves(at: &Where) -> Result<Option<CurvesRead>, String> {
         shapes.extend(logic::duck_folders(program_data.as_deref(), home.as_deref()));
         (library, shapes)
     };
-    let (library_roots, shape_roots) = background::on_pool(find_roots);
+    let (library_roots, shape_roots) = background::on_curves_pool(find_roots);
     // Both looked through side by side.
-    let (library, shapes) =
-        background::on_pool(|| rayon::join(|| logic::curve_files(&library_roots), || logic::shape_files(&shape_roots)));
+    let (library, shapes) = background::on_curves_pool(|| {
+        rayon::join(|| logic::curve_files(&library_roots), || logic::shape_files(&shape_roots))
+    });
     // Only the folders the look itself listed count as looked through, and every folder it couldn't list (gone away
     // while it was looked through, a link leading nowhere, no permission) is named: what was found under one of those
     // before is kept, even if it's back by now.
@@ -3164,7 +3165,7 @@ fn scan_curves(at: &Where) -> Result<Option<CurvesRead>, String> {
     // that comes up a little late after Windows starts), wasn't looked through: it counts as one that couldn't be
     // listed, so what was found in it before is kept, not forgotten for being missed twice in a row (the whole-app
     // review of 26 Nov, PZ-2). The next read lists it.
-    let (library_now, shapes_now) = background::on_pool(find_roots);
+    let (library_now, shapes_now) = background::on_curves_pool(find_roots);
     for root in library_now.into_iter().chain(shapes_now) {
         if !looked_in.contains(&root) && !unlisted.contains(&root) {
             log::info(
@@ -3225,7 +3226,7 @@ fn scan_curves(at: &Where) -> Result<Option<CurvesRead>, String> {
         }
     }
     let ends = Ends(finished);
-    let scanned = background::on_pool(|| db.scan_in(&paths, folders, &progress));
+    let scanned = background::on_curves_pool(|| db.scan_in(&paths, folders, &progress));
     drop(ends);
     match scanned {
         Ok(n) => {

@@ -792,6 +792,13 @@ pub fn bitwig_extension_facts(
     (facts, button)
 }
 
+/// Bitwig's user folders that aren't there now and so are left out, a line each on its row
+/// ([`mo_dawlink::scripts::leave_out_away`]).
+pub fn bitwig_away_facts(away: &[PathBuf]) -> Vec<Fact> {
+    let line = |f: &PathBuf| Fact { what: "Left out", value: format!("{} isn't there now", f.display()), button: None };
+    away.iter().map(line).collect()
+}
+
 /// How the app's CLAP plugin stands, for its row on the DAWs tab (the 26 Nov review's DK-2): found away from the
 /// window, as the links are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1615,6 +1622,9 @@ mod tests {
         assert_eq!(facts[0].value, "The app's own 3.34 is installed, but not in every folder");
         assert_eq!(facts[1].value, format!("{} (not in it yet)", folder.display()));
         assert_eq!(facts[2].value, "Documents");
+        // A folder on a drive that isn't plugged in is named (LINKS#3 of the 22 Dec review).
+        let away = bitwig_away_facts(&[PathBuf::from(r"K:\Bitwig Studio")]);
+        assert_eq!((away.len(), away[0].value.as_str()), (1, r"K:\Bitwig Studio isn't there now"));
         let done = BitwigInstalled {
             installed: Installed { failed: vec![(folder.clone(), "in use".into())], ..Installed::default() },
             removed: vec![],

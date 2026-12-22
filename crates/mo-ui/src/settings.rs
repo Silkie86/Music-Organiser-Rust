@@ -78,6 +78,8 @@ struct Page {
     bw_folders: Vec<PathBuf>,
     /// The ones of them with no extension in them.
     bw_without: Vec<PathBuf>,
+    /// The user folders left out of them, as they aren't there now.
+    bw_away: Vec<PathBuf>,
     bw_users: Vec<PathBuf>,
     bw_loaded_from: Option<String>,
     /// The app's own files of each link found in the DAWs' folders, for Take out (FL Studio's, Bitwig's).
@@ -291,6 +293,7 @@ pub fn connect(app: &AppWindow, setup: Setup) {
             bw_state: None,
             bw_folders: Vec::new(),
             bw_without: Vec::new(),
+            bw_away: Vec::new(),
             bw_users: Vec::new(),
             fl_files: Vec::new(),
             bw_files: Vec::new(),
@@ -1526,6 +1529,8 @@ pub(crate) struct Links {
     pub bw_users: Vec<PathBuf>,
     /// Where the Bitwig extension goes.
     pub bw_folders: Vec<PathBuf>,
+    /// Bitwig's user folders left out of that, as they aren't there now and another is.
+    pub bw_away: Vec<PathBuf>,
     /// The app's own built extension, when there's one beside the app.
     pub bw_source: Option<PathBuf>,
     pub bw_state: ScriptState,
@@ -1546,10 +1551,11 @@ pub(crate) fn find_links(library: &Path, chosen: Option<&str>, loaded_from: Opti
     let fl_folders = scripts::fl_script_folders(&scripts::fl_user_data_folders(&documents, &roots));
     let fl_state = scripts::fl_state(&fl_folders);
     let bw_users = scripts::bitwig_user_folders(chosen, std::slice::from_ref(&documents));
-    let bw_folders = scripts::bitwig_extension_folders(&bw_users, loaded_from);
+    let mut bw_folders = scripts::bitwig_extension_folders(&bw_users, loaded_from);
+    let bw_away = scripts::leave_out_away(&mut bw_folders);
     let bw_source = std::env::current_exe().ok().and_then(|exe| scripts::bitwig_extension_source(&exe));
     let bw_state = bw_source.as_deref().map_or(ScriptState::NotInstalled, |s| scripts::bitwig_state(s, &bw_folders));
-    Links { fl_folders, fl_state, bw_users, bw_folders, bw_source, bw_state }
+    Links { fl_folders, fl_state, bw_users, bw_folders, bw_away, bw_source, bw_state }
 }
 
 /// Keeps that this app's version wrote a DAW's link last (`key`: FL Studio's or Bitwig's), so the installed copy
@@ -1617,8 +1623,15 @@ fn look_at_scripts(app: &AppWindow) {
     let Some((library, loaded_from, chosen, programs, asked)) = asked else { return };
     let weak = app.as_weak();
     let started = background::spawn("Settings DAW scripts", move || {
-        let Links { fl_folders: folders, fl_state: state, bw_users: users, bw_folders, bw_source: source, bw_state } =
-            find_links(&library, chosen.as_deref(), loaded_from.as_deref());
+        let Links {
+            fl_folders: folders,
+            fl_state: state,
+            bw_users: users,
+            bw_folders,
+            bw_away,
+            bw_source: source,
+            bw_state,
+        } = find_links(&library, chosen.as_deref(), loaded_from.as_deref());
         let bw_version = source.as_deref().and_then(scripts::extension_version);
         let (fl_without, bw_without) = (scripts::fl_without(&folders), scripts::bitwig_without(&bw_folders));
         let fl_files = scripts::fl_installed_files(&folders);
@@ -1638,6 +1651,7 @@ fn look_at_scripts(app: &AppWindow) {
                 p.bw_state = Some(bw_state);
                 p.bw_folders = bw_folders;
                 p.bw_without = bw_without;
+                p.bw_away = bw_away;
                 p.bw_users = users;
                 p.fl_files = fl_files;
                 p.bw_files = bw_files;
@@ -1692,6 +1706,7 @@ fn choose_bitwig_folder(app: &AppWindow, chosen: Option<(PathBuf, bool)>) {
             p.bw_state = None;
             p.bw_folders.clear();
             p.bw_without.clear();
+            p.bw_away.clear();
             p.bw_files.clear();
         }
     });
@@ -1884,9 +1899,9 @@ fn install_bitwig(app: &AppWindow) {
         let p = p.as_mut().filter(|p| p.live && !p.daws_installing && !p.bw_folders.is_empty())?;
         let source = p.bw_source.clone()?;
         p.daws_installing = true;
-        Some((source, p.bw_folders.clone(), p.bw_users.clone(), p.bw_state))
+        Some((source, p.bw_folders.clone(), p.bw_users.clone(), p.bw_state, p.bw_away.is_empty()))
     });
-    let Some((source, folders, users, was)) = job else { return };
+    let Some((source, folders, users, was, all_there)) = job else { return };
     show(app);
     let weak = app.as_weak();
     let started = background::spawn("Settings Bitwig install", move || {
@@ -1895,8 +1910,8 @@ fn install_bitwig(app: &AppWindow) {
         drop(writing);
         log_bitwig_install(&done, "Settings");
         let note = page::bitwig_installed_note(&done, was);
-        // Only when every folder took it: else the look at the next start tries the rest again (DK-1).
-        let wrote = mo_app::daw_links::went_everywhere(&done.installed);
+        // Only when every folder took it, with none left out: else the look at a later start tries the rest again (DK-1).
+        let wrote = all_there && mo_app::daw_links::went_everywhere(&done.installed);
         let _ = slint::invoke_from_event_loop(move || {
             if wrote {
                 kept_who_wrote(mo_app::daw_links::BITWIG_BY_KEY);
@@ -2089,6 +2104,7 @@ pub fn show_bitwig_extension(app: &AppWindow, state: ScriptState, version: &str,
             p.bw_state = Some(state);
             p.bw_folders = folders;
             p.bw_without.clear();
+            p.bw_away.clear();
         }
     });
     show(app);
@@ -2374,6 +2390,7 @@ fn show(app: &AppWindow) {
         let built = p.bw_source.as_ref().map(|_| p.bw_version.clone());
         let (more, bw_install) = page::bitwig_extension_facts(p.bw_state, built, &p.bw_folders, &p.bw_without);
         bitwig.facts.extend(more);
+        bitwig.facts.extend(page::bitwig_away_facts(&p.bw_away));
         let fl_install = match p.fl_state {
             Some(ScriptState::NotInstalled | ScriptState::SomeWithout) if !p.fl_folders.is_empty() => "Install",
             Some(ScriptState::Outdated) => "Update",
