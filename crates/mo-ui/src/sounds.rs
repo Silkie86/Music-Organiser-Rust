@@ -2921,6 +2921,12 @@ pub fn key_up(app: &AppWindow, text: &str) {
     edit_strip::key_up(app, text);
 }
 
+/// The keys went elsewhere (another app's window, another page, the F12 note), so a key held down here is never seen let
+/// go: O counts as let go now. It went on playing the original in the edit's place, and the next O did nothing.
+pub fn keys_gone(app: &AppWindow) {
+    edit_strip::keys_gone(app);
+}
+
 /// The card's buttons and the right-click menu, with each one's key and tooltip from the shortcut list (rule 15).
 fn show_actions(data: &SoundsData, shortcuts: &Shortcuts) {
     // Play has the app-wide key, but the page plays it itself (`on_menu_chosen`). A line with no words is the rule

@@ -177,7 +177,8 @@ export component AppWindow inherits Window {
     changed finder-open => {
         // A tooltip put up from inside it (a hit cut short, then clicked) would stay over the page.
         TipState.hide();
-        if (!self.finder-open) {
+        // F12 closes it for the note, which has the keys then.
+        if (!self.finder-open && !root.note-open) {
             keys.focus();
         }
     }

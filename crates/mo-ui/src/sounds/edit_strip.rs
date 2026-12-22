@@ -621,6 +621,11 @@ pub(super) fn key_up(app: &AppWindow, text: &str) {
     strip::key_up(&host(app), &crate::key_name(text, false, false, false, false));
 }
 
+/// The page can't see a key let go any more: the original stops as if O was.
+pub(super) fn keys_gone(app: &AppWindow) {
+    strip::hear_original(&host(app), false);
+}
+
 /// The page's ticker, while the strip's play plays: `at` is where the player is (seconds into what it plays; none
 /// until it has the play). The strip's screen shows where the edit has got to, lit from where the play started, and its
 /// meter how loud that is. Whether it goes on: a play of the part picked stops at its end.

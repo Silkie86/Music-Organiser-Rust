@@ -1,4 +1,5 @@
 // The parts of the window shell that sit over every page: activity cards, the key sheet and the F12 note.
+import { ScrollView } from "std-widgets.slint";
 import { Theme, Type, Space, Busy, Meter, StudioButton, Well, Caps, Groove, CloseButton, TickBox } from "studio.slint";
 
 export struct CardInfo {
@@ -294,18 +295,34 @@ export component NoteDialog inherits Rectangle {
             }
             Well {
                 vertical-stretch: 1;
-                input := TextInput {
+                // A note longer than the box scrolls with what you type (a bare TextInput showed only its first lines).
+                words := ScrollView {
                     x: 10px;
                     y: 8px;
-                    width: parent.width - 20px;
+                    width: parent.width - 14px;
                     height: parent.height - 16px;
-                    text <=> root.text;
-                    color: Theme.text;
-                    font-size: Type.body;
-                    wrap: word-wrap;
-                    single-line: false;
-                    selection-background-color: Theme.accent.transparentize(60%);
-                    edited => { root.edited(self.text); }
+                    mouse-drag-pan-enabled: false;
+                    content-width: self.visible-width;
+                    content-height: max(self.visible-height, input.preferred-height);
+                    input := TextInput {
+                        text <=> root.text;
+                        color: Theme.text;
+                        font-size: Type.body;
+                        wrap: word-wrap;
+                        single-line: false;
+                        selection-background-color: Theme.accent.transparentize(60%);
+                        page-height: words.visible-height;
+                        edited => { root.edited(self.text); }
+                        // `at` is the top of the cursor's line.
+                        property <length> line: self.font-size * 1.4;
+                        cursor-position-changed(at) => {
+                            if (at.y + words.content-y < 0px) {
+                                words.content-y = -at.y;
+                            } else if (at.y + self.line + words.content-y > words.visible-height) {
+                                words.content-y = min(0px, max(words.visible-height - self.height, words.visible-height - at.y - self.line));
+                            }
+                        }
+                    }
                 }
             }
             HorizontalLayout {

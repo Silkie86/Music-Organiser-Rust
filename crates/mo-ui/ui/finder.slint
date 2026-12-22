@@ -1,6 +1,6 @@
 // Ctrl+K: one box, from anywhere, that jumps to a song, a sound, a page or an action. What it finds and every word on
 // it come from mo-app's `finder`; this only shows them and passes keys and clicks back.
-import { Theme, Type, Space, Caps, Groove, ListLine, CutText, Segmented, StudioButton, Icons } from "studio.slint";
+import { Theme, Type, Space, Caps, Groove, ListLine, CutText, Segmented, StudioButton, LineInput, Icons } from "studio.slint";
 
 // One line of the list: a group's heading, a thing found, a "12 more songs" line or a quiet note.
 export struct FinderLine {
@@ -108,13 +108,12 @@ export component Finder inherits Rectangle {
                         vertical-alignment: center;
                         height: parent.height;
                     }
-                    input := TextInput {
+                    input := LineInput {
+                        x: 0;
+                        width: 100%;
+                        height: 100%;
                         text <=> FinderData.query;
-                        color: Theme.text;
                         font-size: Type.heading;
-                        vertical-alignment: center;
-                        single-line: true;
-                        selection-background-color: Theme.accent.transparentize(60%);
                         init => { self.focus(); }
                         edited => { FinderData.edited(self.text); }
                         key-pressed(event) => {
