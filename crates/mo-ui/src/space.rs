@@ -1258,7 +1258,7 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                 }
             }
             for job in &mut jobs {
-                job.reread = reread;
+                job.reread = reread.clone();
                 // The song's older fixed projects still as Fix wrote them: left behind with it (FS-3).
                 job.older_fixed = space_bitwig::older_fixed(job, &space_fix_note::file());
             }
