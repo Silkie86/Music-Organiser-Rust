@@ -123,7 +123,9 @@ pub fn copy_for(
     let plays =
         |v: &Arrangement| v.lanes.iter().flat_map(|l| &l.clips).any(|c| !c.notes.is_empty() || !c.audio.is_empty());
     let chosen = if views.first().is_some_and(plays) { 0 } else { views.iter().position(plays).unwrap_or(0) };
-    let first_view = views.first().map(|v| v.view);
+    // One whose playlist couldn't be read isn't empty: its own notes say why its patterns are laid out in a row.
+    let unread = |v: &&Arrangement| v.notes.iter().any(|n| n == mo_formats::fl::song::PLAYLIST_UNREAD);
+    let first_view = views.first().filter(|v| !unread(v)).map(|v| v.view);
     if views.is_empty() {
         return Err("The app can't read this kind of project's arrangement.".into());
     }
@@ -314,25 +316,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// Recipe save 02 with nothing in its playlist: FL plays its pattern in pattern mode.
-    fn pattern_mode_flp(dir: &Path) -> PathBuf {
+    /// Recipe save 02 with no playlist, or this one in its place: without one, FL plays its pattern in pattern mode.
+    fn flp_with_playlist(dir: &Path, playlist: Option<&[u8]>) -> PathBuf {
         let raw = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../mo-formats/tests/fixtures/recipe/fl/MO Recipe 02 notes.flp"),
         )
         .unwrap();
         let flp = mo_formats::fl::events::load(&raw).unwrap();
         let mut body = Vec::new();
-        for e in flp.events.iter().filter(|e| e.id != mo_formats::fl::events::EV_PLAYLIST) {
+        for e in &flp.events {
+            let data: &[u8] = match (e.id, playlist) {
+                (mo_formats::fl::events::EV_PLAYLIST, None) => continue,
+                (mo_formats::fl::events::EV_PLAYLIST, Some(other)) => other,
+                _ => &e.data,
+            };
             body.push(e.id);
             if e.id >= 192 {
-                let mut n = e.data.len();
+                let mut n = data.len();
                 while n >= 0x80 {
                     body.push((n & 0x7f) as u8 | 0x80);
                     n >>= 7;
                 }
                 body.push(n as u8);
             }
-            body.extend_from_slice(&e.data);
+            body.extend_from_slice(data);
         }
         // The header as it was (FLhd, its 6 bytes, FLdt), then the events' new length.
         let mut out = raw[..18].to_vec();
@@ -348,7 +355,7 @@ mod tests {
         // 1,743 of Solomon's FL saves are played in pattern mode (real-song test, 27 Nov 2026): their playlist is
         // empty, so a copy from it had nothing in it and wasn't made.
         let d = dir("pattern-mode");
-        let flp = pattern_mode_flp(&d);
+        let flp = flp_with_playlist(&d, None);
         let views = arrangement::read(&flp).unwrap();
         assert!(views[0].lanes.is_empty() && views[1].note_count() > 0, "{views:?}");
         let copy = copy_for(&flp, &d.join("Exports"), Daw::StudioOne, &as_named).unwrap();
@@ -356,6 +363,20 @@ mod tests {
         assert!(!copy.left_out.iter().any(|l| l.contains("laid out")), "{:?}", copy.left_out);
         let back = arrangement::read(&copy.file).unwrap().remove(0);
         assert_eq!(back.note_count(), views[1].note_count());
+    }
+
+    /// FLBW#4 of the Dec 2026 review's second look: a playlist the app can't read isn't called empty.
+    #[test]
+    fn a_song_whose_playlist_cant_be_read_isnt_said_to_have_an_empty_one() {
+        let d = dir("playlist-unread");
+        let flp = flp_with_playlist(&d, Some(&[7u8; 100]));
+        let views = arrangement::read(&flp).unwrap();
+        assert!(views[0].lanes.is_empty() && views[1].note_count() > 0, "{views:?}");
+        let copy = copy_for(&flp, &d.join("Exports"), Daw::StudioOne, &as_named).unwrap();
+        assert!(!copy.message.contains("is empty"), "{}", copy.message);
+        assert_eq!(copy.message.matches(mo_formats::fl::song::PLAYLIST_UNREAD).count(), 1, "{}", copy.message);
+        assert_eq!(arrangement::read(&copy.file).unwrap()[0].note_count(), views[1].note_count());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

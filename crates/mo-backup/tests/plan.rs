@@ -238,7 +238,8 @@ fn a_songs_own_audio_goes_even_when_no_project_names_it() {
 }
 
 /// The whole-app review of 19 Dec, AB-3: Live keeps old sets in its Backup folder, which made the backup take an Ableton
-/// song's folder for a shared one and leave out a long recording the set doesn't use now.
+/// song's folder for a shared one and leave out a long recording the set doesn't use now. Those sets, the saves you made
+/// before, go too, at every level.
 #[test]
 fn an_ableton_songs_recordings_go_beside_lives_own_backups() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mo-backup-ableton");
@@ -253,11 +254,17 @@ fn an_ableton_songs_recordings_go_beside_lives_own_backups() {
     let saves = [save(&path("Night.als"), 0)];
     let roots = [root.to_string_lossy().into_owned()];
     let never = std::sync::atomic::AtomicBool::new(false);
-    let report = mo_space::song::measure(&saves, &roots, &[], Default::default(), None, &never).unwrap();
-    let songs = [SongInfo { report: &report, saves: &saves, milestones: &[] }];
-    let files = vec![file(&path("Night.als"), 7), file(&path("Samples/Recorded/A.wav"), 40 * MB)];
-    let p = plan(files, &songs, &Used::default(), nowhere(), Rules::default());
-    assert!(goes(&p, &path("Samples/Recorded/A.wav")), "{:?}", p.left_out);
+    let kept = path("Backup/Night [2026-12-01 101500].als");
+    for (level, keep_backups) in [(Level::Slim, 5), (Level::Essentials, 0)] {
+        // As the backup asks at each level.
+        let settings = mo_space::song::CompactSettings { keep_backups, ..Default::default() };
+        let report = mo_space::song::measure(&saves, &roots, &[], settings, None, &never).unwrap();
+        let songs = [SongInfo { report: &report, saves: &saves, milestones: &[] }];
+        let files = vec![file(&path("Night.als"), 7), file(&kept, 4), file(&path("Samples/Recorded/A.wav"), 40 * MB)];
+        let p = plan(files, &songs, &Used::default(), nowhere(), Rules { level, ..Rules::default() });
+        assert!(goes(&p, &path("Samples/Recorded/A.wav")), "{:?}", p.left_out);
+        assert!(goes(&p, &kept), "{:?}", p.left_out);
+    }
 }
 
 #[test]

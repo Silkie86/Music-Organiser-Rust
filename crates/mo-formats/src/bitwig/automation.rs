@@ -51,6 +51,9 @@ pub struct AutomationClip {
     pub length: f64,
     pub muted: bool,
     pub points: Vec<ClipPoint>,
+    /// The whole of its content and the clip's length, when it plays only part of it: what [`VERSION`] 1 gave as its
+    /// points, for the curves library to know the clip's curve by (a name or a hide you gave it then).
+    pub content: Option<(Vec<ClipPoint>, f64)>,
 }
 
 /// Every automation clip in the project, in the order the file has them. A clip with no points is left out.
@@ -79,7 +82,8 @@ fn clip(doc: &Document, o: ObjId) -> Option<AutomationClip> {
         return None;
     }
     points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-    let (points, length) = played(points, timing(doc, o), c.num(0x26).unwrap_or(0.0));
+    let (content, clip_length) = (points.clone(), c.num(0x26).unwrap_or(0.0));
+    let (points, length) = played(points, timing(doc, o), clip_length);
     if points.is_empty() {
         return None;
     }
@@ -94,6 +98,7 @@ fn clip(doc: &Document, o: ObjId) -> Option<AutomationClip> {
         start: c.num(0x2af).unwrap_or(0.0),
         length,
         muted: c.num(0x10f8).is_some_and(|m| m != 0.0),
+        content: (points != content || length != clip_length).then_some((content, clip_length)),
         points,
     })
 }
@@ -280,6 +285,10 @@ mod tests {
         assert_eq!((c.start, c.length, c.muted, c.moves), (28.0, 4.0, false, Moved::Other));
         let beats: Vec<(f64, f64, f64)> = c.points.iter().map(|p| (p.beat, p.value, p.bend)).collect();
         assert_eq!(beats, [(0.0, 0.0, 0.82), (2.0, 1.0, 0.0), (4.0, 0.0, 0.0)]);
+        assert_eq!(c.content, None, "it plays all of it");
+        // One that plays part of it still says what the whole is.
+        let half = &clips(&lane_with_clip(CUTOFF, 2.0, None, &[(0.0, 0.0, 0.82), (2.0, 1.0, 0.0), (4.0, 0.0, 0.0)]))[0];
+        assert_eq!((half.points.len(), half.content.clone()), (2, Some((c.points.clone(), 2.0))));
     }
 
     /// ZO#1: a clip split in two holds the whole content twice; each half plays its own part of it.
@@ -334,6 +343,9 @@ mod tests {
         };
         let round = (vec![(0.0, 0.0, 0.0), (2.0, 1.0, 0.0), (4.0, 0.0, 0.0)], 4.0);
         assert_eq!(looped(0.0, (0.0, 4.0), 16.0), round);
+        // Its points may be all there are, but over one round, not the clip's whole length: another curve.
+        let all = lane_with_clip(CUTOFF, 16.0, Some((0.0, (0.0, 8.0), true)), &content);
+        assert_eq!(clips(&all)[0].content.as_ref().map(|c| (c.0.len(), c.1)), Some((4, 16.0)));
         // Split part-way through the loop, or started before it: the loop is still what it plays.
         assert_eq!(looped(3.0, (0.0, 4.0), 13.0), round);
         assert_eq!(looped(0.0, (4.0, 4.0), 16.0), (vec![(0.0, 0.0, 0.0), (4.0, 1.0, 0.0)], 4.0));

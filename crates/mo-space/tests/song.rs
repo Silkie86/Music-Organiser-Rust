@@ -114,27 +114,30 @@ fn a_song_with_its_own_folder_lists_copies_old_autosaves_and_unused_audio() {
     assert!(copy.ticked_at_first() && !report.items[3].ticked_at_first());
 }
 
-/// The whole-app review of 19 Dec, AB-3: the sets Live keeps in its Backup folder are its autosaves, not another song's
-/// project, so an Ableton song has its folder to itself: its recordings are measured and its older backups offered. A
-/// set of yours in that folder (no time from Live in its name) still makes the folder shared.
+/// The whole-app review of 19 Dec, AB-3: the sets Live keeps in its Backup folder are the song's, not another song's
+/// project, so an Ableton song has its folder to itself: its recordings are measured. They're the saves you made
+/// before, so none is ever offered, however many there are (PLUGINS#1 of the second look). A set of yours in that folder
+/// (no time from Live in its name) still makes the folder shared.
 #[test]
 fn an_ableton_song_with_lives_backups_has_its_folder_to_itself() {
     let root = fixtures("mo-space-ableton-backups");
     let song = root.join("Night Project");
     let set = write(&song, "Night.als", b"the set", 9);
     for n in 0..7 {
-        write(&song, &format!("Backup/Night [2026-03-14 1{n}1500].als"), b"auto", n);
+        write(&song, &format!("Backup/Night [2026-03-14 1{n}1500].als"), b"mine", n);
     }
     write(&song, "Samples/Recorded/0001 Vocal.wav", &[0; 100], 0);
     write(&song, "Samples/Recorded/0002 Used.wav", &[0; 50], 0);
     // What Live made of a frozen track, which the set plays though its samples don't name it: never offered.
     write(&song, "Samples/Processed/Freeze/Freeze Bass.wav", &[0; 30], 0);
     write(&song, "Ableton Project Info/Project8_1.cfg", &[0; 3], 0);
-    let look = || {
+    let look_keeping = |keep_backups: usize| {
         let used = vec!["Samples/Recorded/0002 Used.wav".to_owned()];
         let stop = AtomicBool::new(false);
-        measure(&[save(&set, 9)], &[s(&root)], &used, CompactSettings::default(), None, &stop).unwrap()
+        let settings = CompactSettings { keep_backups, ..CompactSettings::default() };
+        measure(&[save(&set, 9)], &[s(&root)], &used, settings, None, &stop).unwrap()
     };
+    let look = || look_keeping(CompactSettings::default().keep_backups);
     let report = look();
     assert!(report.own_folder);
     assert_eq!((report.saves, report.backups, report.audio, report.other), (7, 7 * 4, 180, 3));
@@ -143,14 +146,9 @@ fn an_ableton_song_with_lives_backups_has_its_folder_to_itself() {
         .iter()
         .map(|i| (i.kind, Path::new(&i.path).file_name().unwrap().to_string_lossy().into()))
         .collect();
-    assert_eq!(
-        listed,
-        [
-            (CompactKind::Backup, "Night [2026-03-14 111500].als".into()),
-            (CompactKind::Backup, "Night [2026-03-14 101500].als".into()),
-            (CompactKind::UnusedAudio, "0001 Vocal.wav".into()),
-        ]
-    );
+    assert_eq!(listed, [(CompactKind::UnusedAudio, "0001 Vocal.wav".into())]);
+    // As the backup's Essentials asks, which leaves every autosave out.
+    assert_eq!(look_keeping(0).items, report.items);
     for yours in ["Backup/Night old.als", "Backup/Night [2026-03-14].als", "Ideas/Night [2026-03-14 101500].als"] {
         let at = write(&song, yours, b"mine", 0);
         let report = look();

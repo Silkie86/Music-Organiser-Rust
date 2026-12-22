@@ -205,16 +205,19 @@ struct Copies<'a> {
     /// What [`Copies::another`] found, by copy and path: many sample files share a path, and each is asked of the disk
     /// once.
     asked: RefCell<HashMap<(usize, String), bool>>,
+    /// Set as the app closes: no file is read any more ([`Copies::another`]), and what's made is thrown away ([`fix`]).
+    stop: &'a AtomicBool,
 }
 
 impl<'a> Copies<'a> {
-    fn new(project_dir: &Path, listed: &'a [Listed]) -> Self {
+    fn new(project_dir: &Path, listed: &'a [Listed], stop: &'a AtomicBool) -> Self {
         let here = std::path::absolute(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
         Copies {
             listed,
             here: key(&here.to_string_lossy()).trim_end_matches('/').to_owned(),
             folder: key(&project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
             asked: RefCell::default(),
+            stop,
         }
     }
 
@@ -236,12 +239,13 @@ impl<'a> Copies<'a> {
 
     /// Whether the file at `path` is there and isn't the copy `at`: another project's folder can have this one's name,
     /// and another sound under the copy's (the whole-app review of 22 Dec, ZC-5: Fix gave it the copy's original's). One
-    /// that can't be read counts as another, so it's left alone; one that isn't there says nothing.
+    /// that can't be read counts as another, so it's left alone; one that isn't there says nothing. Nor is one read once
+    /// `stop` is set: it's another then too.
     fn another(&self, at: usize, path: &str) -> bool {
         paths::is_absolute(path)
             && *self.asked.borrow_mut().entry((at, path.to_owned())).or_insert_with(|| {
                 let (file, copy) = (Path::new(path), &self.listed[at].copy);
-                file.is_file() && !same_file_once(file, copy, &AtomicBool::new(false))
+                file.is_file() && !same_file_once(file, copy, self.stop)
             })
     }
 
@@ -266,7 +270,7 @@ fn texts_mut(value: &mut Value) -> Vec<&mut Text> {
 /// end and the offsets in the header stay right.
 pub fn relink(raw: &[u8], project_dir: &Path, relinks: &[Relink]) -> Result<(Vec<u8>, Vec<bool>), String> {
     let listed = listed(project_dir, relinks)?;
-    relink_listed(raw, project_dir, &listed, &[]).map(|r| (r.bytes, r.changed))
+    relink_listed(raw, project_dir, &listed, &[], &AtomicBool::new(false)).map(|r| (r.bytes, r.changed))
 }
 
 /// A project pointed back at the Library.
@@ -283,12 +287,13 @@ fn relink_listed(
     project_dir: &Path,
     listed: &[Listed],
     known_libraries: &[PathBuf],
+    stop: &AtomicBool,
 ) -> Result<Relinked, String> {
     let mut doc = bitwig::decode(raw).map_err(|_| "not a Bitwig project".to_owned())?;
     if let Some(e) = &doc.body_error {
         return Err(format!("the project couldn't be read to the end ({e}), so it's left as it is"));
     }
-    let copies = Copies::new(project_dir, listed);
+    let copies = Copies::new(project_dir, listed, stop);
     let mut changed = vec![false; listed.len()];
     // Points a text at the Library file, and says which copy it named.
     let point = |t: &mut Text| -> Option<usize> {
@@ -905,7 +910,7 @@ pub fn could_point(fixed: &Path, relinks: &[Relink]) -> usize {
     if listed.is_empty() {
         return 0;
     }
-    let Ok(Relinked { bytes, changed, .. }) = relink_listed(&raw, dir, &listed, &[]) else { return 0 };
+    let Ok(Relinked { bytes, changed, .. }) = relink_listed(&raw, dir, &listed, &[], &never) else { return 0 };
     changed.iter().zip(named_in(&bytes, &listed)).filter(|(c, still)| **c && !still).count()
 }
 
@@ -979,7 +984,10 @@ fn fix(
         return Err(format!("no copy is the same as its Library file, so nothing was written: {}", left.join("; ")));
     }
     let raw = std::fs::read(from).map_err(|e| format!("Couldn't read {}: {e}", from.display()))?;
-    let Relinked { bytes, mut changed, found } = relink_listed(&raw, &dir, &listed, libraries)?;
+    let Relinked { bytes, mut changed, found } = relink_listed(&raw, &dir, &listed, libraries, stop)?;
+    if stopped() {
+        return Err(STOPPED.to_owned());
+    }
     if !changed.contains(&true) {
         left.push("the project uses none of the other copies".to_owned());
         return Err(format!("nothing was written: {}", left.join("; ")));
@@ -1268,4 +1276,32 @@ fn other_bitwig_files(project: &Path, dir: &Path) -> Result<Vec<PathBuf>, String
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PLUGINS#3 of the Dec 2026 review's second look: as the app closes, the other folder's file isn't read to the end
+    /// first (it may be long, on a slow drive).
+    #[test]
+    fn no_file_is_compared_once_the_app_is_closing() {
+        let root = std::env::temp_dir().join(format!("mo-relink-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"RIFF kick").unwrap();
+            path
+        };
+        let (copy, library) = (write("2025/Song/samples/Kick-2.wav"), write("Pack/Kick.wav"));
+        let same = write("2024/Song/samples/Kick-2.wav").to_string_lossy().into_owned();
+        let project = root.join("2025/Song");
+        let listed = listed(&project, &[Relink { copy, library }]).unwrap();
+        let (closing, open) = (AtomicBool::new(true), AtomicBool::new(false));
+        // Not known to be the same, so nothing is pointed anywhere; and that isn't remembered as the answer.
+        assert_eq!(Copies::new(&project, &listed, &closing).of(&same), None);
+        assert_eq!(Copies::new(&project, &listed, &open).of(&same), Some(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -173,10 +173,11 @@ enum Mend {
     #[default]
     NotLooked,
     /// The saves still to be read again (by id, unchanged or not); those that couldn't be read this time (in a folder
-    /// that couldn't be read, a drive that's away, not on the list or not found by the walk): noted as owed, and only
-    /// they are read again at the next start (review finding G-1; for the Bitwig saves, the whole-app review of 19 Nov:
-    /// one not read again can't say which projects' samples it uses); and those read again: one of them the library
-    /// then won't take is owed too, not every save read again at the next start.
+    /// that couldn't be read, on a drive that's away): noted as owed, and only they are read again at the next start
+    /// (review finding G-1; for the Bitwig saves, the whole-app review of 19 Nov: one not read again can't say which
+    /// projects' samples it uses); and those read again: one of them the library then won't take is owed too, not every
+    /// save read again at the next start. One that's only not on the list, or in no project folder now, isn't owed for
+    /// it ([`Live::settle_owed`]).
     Reading { ids: HashSet<i64>, owed: HashSet<i64>, read: HashSet<i64> },
     /// Nothing (more) to do this time.
     Done,
@@ -970,13 +971,13 @@ impl Live {
         self.look_for_mends();
         let rechecked = self.recheck_installed();
         let roots = self.roots.clone();
-        if roots.is_empty() {
-            self.mend = Mend::Done;
+        if roots.is_empty() && !matches!(self.mend, Mend::Reading { .. }) {
             self.walked = true;
             self.note_caught_up();
             return Updated { rechecked: rechecked + self.recheck_samples(), ..Updated::default() };
         }
-        let mut done = self.update(&Changes { overflowed: roots, ..Changes::default() });
+        let files = self.mends_outside();
+        let mut done = self.update(&Changes { files, overflowed: roots, ..Changes::default() });
         done.rechecked += rechecked;
         // The saves still to mend that it didn't get to aren't taken off.
         if done.stopped {
@@ -988,9 +989,8 @@ impl Live {
         // added and scanned, in this run or an earlier one): after the walk, so new and changed saves list first.
         done.rechecked += self.recheck_samples();
         // One the walk didn't find (gone, so marked missing, or outside the project folders now) can't be read again
-        // now: owed (one marked missing is left off the owed list at the next start, `song_writes::to_mend`). Only
-        // those waiting to be tried again are still to come. One in a folder that couldn't be read is owed already
-        // ([`Live::walk`]).
+        // now: owed, until it's looked for on its own below. Only those waiting to be tried again are still to come.
+        // One in a folder that couldn't be read is owed already ([`Live::walk`]).
         if let Mend::Reading { ids, owed, .. } = &mut self.mend {
             let waiting: HashSet<String> = self.retry.keys().map(|p| case::key(p)).collect();
             let waiting: HashSet<i64> =
@@ -998,7 +998,127 @@ impl Live {
             owed.extend(ids.iter().filter(|id| !waiting.contains(id)));
             ids.retain(|id| waiting.contains(id));
         }
+        done.mended += self.settle_owed();
         done
+    }
+
+    /// The listed saves to mend that are in no project folder now (its folder was taken off, say) and whose file is
+    /// still there: the walk passes them by, so they're handed over by name, and read like any other.
+    fn mends_outside(&self) -> Vec<String> {
+        let Mend::Reading { ids, .. } = &self.mend else { return Vec::new() };
+        let inside = scan::Inside::new(&self.roots);
+        let mut look = Whereabouts::default();
+        self.saves
+            .iter()
+            .filter(|s| ids.contains(&s.id) && !inside.holds(&s.path))
+            .filter(|s| !self.stopping() && look.at(&s.path) == Whereabout::There)
+            .map(|s| s.path.clone())
+            .collect()
+    }
+
+    /// Looks for each save still owed a read ([`Mend::Reading`]) by its own path, and takes it off when there's nothing
+    /// to wait for, so one that never can be read again isn't owed for ever, keeping Free the space from what it may
+    /// use (the Dec 2026 review's second look, FLBW#0): one that's gone from a drive that's here (as Free the space
+    /// takes it), one the list leaves out (an autosave copy, one in the export folder), read here and kept, and one on
+    /// a drive that's away when the list has the same file under another drive letter, read again. Any other stays
+    /// owed. Says how many were read.
+    fn settle_owed(&mut self) -> usize {
+        let Mend::Reading { ids, owed, .. } = &self.mend else { return 0 };
+        let Some(songs_db) = self.writes.clone() else { return 0 };
+        if owed.is_empty() || self.stopping() {
+            return 0;
+        }
+        let listed: HashMap<i64, &Save> = self.saves.iter().map(|s| (s.id, s)).collect();
+        let left_out: HashMap<i64, Save> = if owed.iter().all(|id| listed.contains_key(id)) {
+            HashMap::new()
+        } else {
+            match Library::open_read_only(&songs_db).and_then(|l| l.saves()) {
+                Ok(all) => all.into_iter().filter(|s| owed.contains(&s.id)).map(|s| (s.id, s)).collect(),
+                Err(e) => {
+                    crate::log::warning("Songs", &format!("{e}; some saves to read again are read at the next start"));
+                    return 0;
+                }
+            }
+        };
+        // The saves read again already, by their file's path without its drive letter, its size and its time.
+        let same = |s: &Save| (mo_library::plugins::sample_key(&s.path), s.size, s.mtime);
+        let read_again: HashSet<(String, i64, i64)> = self
+            .saves
+            .iter()
+            .filter(|s| !s.file_missing && s.error.is_none() && !ids.contains(&s.id) && !owed.contains(&s.id))
+            .map(same)
+            .collect();
+        // A project folder that isn't there now is waited for, as in the walk.
+        let away: Vec<&String> = self.roots.iter().filter(|r| !Path::new(r.as_str()).is_dir()).collect();
+        let mut look = Whereabouts::default();
+        let (mut settled, mut to_read) = (Vec::new(), Vec::new());
+        for id in owed {
+            if self.stopping() {
+                return 0;
+            }
+            let Some(save) = listed.get(id).copied().or_else(|| left_out.get(id)) else { continue };
+            if away.iter().any(|r| scan::is_inside(&save.path, r)) {
+                continue;
+            }
+            match look.at(&save.path) {
+                Whereabout::Gone => settled.push(*id),
+                Whereabout::Away if read_again.contains(&same(save)) => settled.push(*id),
+                Whereabout::There if !listed.contains_key(id) => to_read.push(save.clone()),
+                Whereabout::There | Whereabout::Away => {}
+            }
+        }
+        let read = self.read_left_out(&songs_db, &to_read);
+        if let Mend::Reading { owed, .. } = &mut self.mend {
+            for id in settled.iter().chain(&read) {
+                owed.remove(id);
+            }
+        }
+        read.len()
+    }
+
+    /// Reads again `saves`, which the library has and the list leaves out, and keeps them as they are in the library:
+    /// they stay off the list. Says which were kept, by id.
+    fn read_left_out(&mut self, songs_db: &Path, saves: &[Save]) -> Vec<i64> {
+        let mut read = Vec::new();
+        if saves.is_empty() {
+            return read;
+        }
+        let samples = self.sample_locator();
+        let (installed, stop) = (&self.installed, &*self.stop);
+        // A few at a time: their details are only held until they're kept.
+        for some in saves.chunks(64) {
+            let put: Vec<Put> = on_pool(|| {
+                some.par_iter()
+                    .filter_map(|old| {
+                        if stop.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let mut detail = read_save(&old.path, installed, &samples)?;
+                        if detail.save.error.is_some() {
+                            return None;
+                        }
+                        keep_your_fields(&mut detail.save, old);
+                        detail.save.id = old.id;
+                        Some(Put { detail, known_as: Some(old.path.clone()) })
+                    })
+                    .collect()
+            });
+            if put.is_empty() {
+                continue;
+            }
+            let ids: Vec<(i64, String)> = put.iter().map(|p| (p.detail.save.id, p.detail.save.path.clone())).collect();
+            match one_by_one(songs_db, Batch { put, ..Batch::default() }) {
+                Ok(kept) => {
+                    let refused: HashSet<&String> = kept.not_kept.iter().map(|(path, _)| path).collect();
+                    read.extend(ids.iter().filter(|(_, path)| !refused.contains(path)).map(|(id, _)| *id));
+                }
+                Err(e) => {
+                    crate::log::warning("Songs", &format!("{e}; some saves to read again are read at the next start"));
+                    break;
+                }
+            }
+        }
+        read
     }
 
     /// Looks again at whether every save's plugins are installed, when the installed plugins or the rules changed
@@ -1218,7 +1338,8 @@ impl Live {
         let Some(songs_db) = &self.writes else { return };
         match song_writes::to_mend(songs_db) {
             Ok(Some(ids)) => {
-                // One not on the list (in a folder taken off the project folders, say) can't be read here: owed.
+                // One not on the list (an autosave copy, one in the export folder) isn't read with the rest: owed,
+                // until [`Live::settle_owed`] reads it on its own.
                 let listed: HashSet<i64> = self.saves.iter().map(|s| s.id).collect();
                 let (ids, owed) = ids.into_iter().partition(|id| listed.contains(id));
                 self.mend = Mend::Reading { ids, owed, read: HashSet::new() };
@@ -2116,6 +2237,43 @@ pub(crate) fn can_look_in(path: &str) -> bool {
 fn opens(path: &str) -> std::io::Result<()> {
     use std::io::Read as _;
     std::fs::File::open(path)?.read(&mut [0; 1]).map(|_| ())
+}
+
+/// Where a save's file is ([`Whereabouts::at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whereabout {
+    There,
+    /// Its folder can be looked in and it isn't there, or its folder is gone from a drive that's here.
+    Gone,
+    /// It can't be told: its drive is away, or its folder is busy or denied.
+    Away,
+}
+
+/// Looks for saves by their paths, asking each drive and each folder once: one that's away can take seconds to answer.
+#[derive(Default)]
+struct Whereabouts {
+    drives: HashMap<Option<PathBuf>, bool>,
+    folders: HashMap<String, bool>,
+}
+
+impl Whereabouts {
+    fn at(&mut self, path: &str) -> Whereabout {
+        use crate::plugins::folder_fixes::{drive_root, drive_there};
+        let file = Path::new(path);
+        if !*self.drives.entry(drive_root(file)).or_insert_with(|| drive_there(file)) {
+            return Whereabout::Away;
+        }
+        match std::fs::metadata(file) {
+            Ok(_) => Whereabout::There,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                // Behind a link whose own drive is away, the link is there and what it leads to isn't.
+                let look = || can_look_in(path) && !file.ancestors().any(|a| a.is_symlink() && !a.exists());
+                let looked = *self.folders.entry(folder_key(path)).or_insert_with(look);
+                if looked { Whereabout::Gone } else { Whereabout::Away }
+            }
+            Err(_) => Whereabout::Away,
+        }
+    }
 }
 
 /// The folder of the file at `path`, as a key ([`case::key`]).
@@ -3756,6 +3914,96 @@ mod tests {
         let kept = live.keep().unwrap().unwrap();
         assert_eq!((kept.written.put, kept.written.mended), (1, true));
         assert_eq!(mo_library::song_writes::to_mend(&songs).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FLBW#0 of the Dec 2026 review's second look: a save to mend the walk doesn't come by (its project folder was taken
+    /// off, or the list leaves it out) is looked for by its own path, so it isn't owed for ever: read when it's there,
+    /// taken off when it's gone. Only one on a drive that's away still waits.
+    #[test]
+    fn a_save_to_mend_the_walk_doesnt_come_by_isnt_owed_for_good() {
+        let dir = std::env::temp_dir().join(format!("mo-live-mend-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mo-formats/tests/fixtures/recipe/bitwig/MO Recipe 04 audio clip.bwproject");
+        let bitwig = std::fs::read(recipe).unwrap();
+        let no_drive = if cfg!(windows) {
+            let free = ('D'..='Z').rev().find(|l| !Path::new(&format!("{l}:\\")).exists()).unwrap();
+            format!("{free}:")
+        } else {
+            "/mnt/no drive plugged in for the test".to_owned()
+        };
+        let projects = dir.join("Projects");
+        let here = projects.join("Song/Song.bwproject");
+        // One in the project folder; one in a folder taken off, still there; one gone from there; one on a drive that's
+        // away; and Bitwig's own backup of the first, which the list leaves out.
+        let mut paths = vec![
+            here.clone(),
+            dir.join("Taken off/Old/Old.bwproject"),
+            dir.join("Taken off/Gone/Gone.bwproject"),
+            PathBuf::from(format!("{no_drive}/Songs/Away.bwproject")),
+            projects.join("Song/auto-backups/Song-1.bwproject"),
+        ];
+        for path in [&paths[0], &paths[1], &paths[4]] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &bitwig).unwrap();
+        }
+        if cfg!(windows) {
+            // And the first as it was listed before its drive got another letter.
+            paths.push(PathBuf::from(format!("{no_drive}{}", &here.display().to_string()[2..])));
+        }
+        let old = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+        old.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE roots (path TEXT PRIMARY KEY);
+             CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL COLLATE NOCASE,
+                 name TEXT NOT NULL, daw TEXT NOT NULL, folder TEXT, size INTEGER, mtime INTEGER, info TEXT);",
+        )
+        .unwrap();
+        old.execute("INSERT INTO roots VALUES (?1)", [projects.display().to_string()]).unwrap();
+        for (i, path) in paths.iter().enumerate() {
+            let file = std::fs::metadata(if i == 5 { &here } else { path }).ok();
+            let folder = path.parent().unwrap().display().to_string();
+            let name = path.file_stem().unwrap().to_string_lossy();
+            let size = file.as_ref().map_or(1, |m| m.len() as i64);
+            old.execute(
+                "INSERT INTO projects (id, path, name, daw, folder, size, mtime)
+                 VALUES (?1, ?2, ?3, 'Bitwig Studio', ?4, ?5, ?6)",
+                (i as i64 + 1, path.display().to_string(), name, folder, size, file.as_ref().map_or(1, scan::mtime)),
+            )
+            .unwrap();
+        }
+        drop(old);
+        let songs = dir.join(mo_library::songs_db::FILE_NAME);
+        mo_library::songs_db::make(&dir.join("library.db"), &songs, &mut |_| {}).unwrap();
+        assert!(mo_library::songs_db::at_start(&dir, "test").is_songs_db());
+        let change = |sql: &str| rusqlite::Connection::open(&songs).unwrap().execute_batch(sql).unwrap();
+        change("UPDATE projects SET notes = 'keep me' WHERE id = 5");
+        let run = || {
+            let lib = Library::open_read_only(&songs).unwrap();
+            let mut live = Live::load(&lib, 6, LiveDetails::default()).unwrap().with_writes(songs.clone());
+            let caught = live.catch_up();
+            assert!(live.note_to_keep());
+            assert!(live.keep().unwrap().unwrap().written.mended);
+            (caught.mended, live.saves.iter().any(|s| s.id == 5))
+        };
+        assert_eq!(run(), (3, false), "three read, Bitwig's backup still off the list");
+        assert_eq!(song_writes::to_mend(&songs).unwrap(), Some(vec![4]), "only the one away is owed");
+        let detail = |id: i64| Library::open_read_only(&songs).unwrap().detail(id).unwrap().unwrap();
+        for id in [1, 2, 5] {
+            assert!(!detail(id).samples.is_empty(), "{id} was read again");
+        }
+        assert_eq!(detail(5).save.notes, "keep me");
+        // The same with no project folder at all: it isn't left waiting for a walk that never comes.
+        change(
+            "DELETE FROM roots; DELETE FROM samples;
+             DELETE FROM songs_info WHERE key LIKE '%mended' OR key LIKE '%owed'",
+        );
+        assert_eq!(song_writes::bitwig_reread(&songs), song_writes::BitwigReread::Waiting);
+        run();
+        let song_writes::BitwigReread::Owed(owed) = song_writes::bitwig_reread(&songs) else { panic!("one is owed") };
+        assert_eq!(owed.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), [paths[3].display().to_string()]);
+        assert!(!detail(2).samples.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

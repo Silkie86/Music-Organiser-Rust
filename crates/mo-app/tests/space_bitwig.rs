@@ -230,7 +230,7 @@ fn single_sample_copies_are_found_through_the_sounds_library() {
 #[test]
 fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
     use mo_app::space_bitwig::{ToFree, free, rows_for};
-    use mo_library::song_writes::BitwigReread;
+    use mo_library::song_writes::{BitwigReread, OwedSave};
     let dir = fixtures("mo-app-space-bitwig-sample-elsewhere");
     let projects = dir.join("K/Bitwig Studio/Projects");
     let kick = [5u8; 3000];
@@ -239,19 +239,22 @@ fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
     write(&projects, "Song/Song.bwproject", b"project");
     let copy = projects.join("Song/samples/Kick-01.wav");
     // The other song, with samples/Kick-01.wav of its own, plays Song's by its full path.
-    let mut doc = bitwig::decode(bitwig_fixtures::bitwig_collected_bytes(true)).unwrap();
-    let mut reference = Object::new(0x2a);
-    reference.fields.push(Field { id: 0x3b, value: Value::Str(Text::new(&copy.to_string_lossy())) });
-    let reference = doc.add(reference);
-    let mut sample = Object::new(0x4a6);
-    sample.fields.push(Field { id: 0x512, value: Value::Str(Text::new("Kick-01.wav")) });
-    sample.fields.push(Field { id: 0xd3a, value: Value::Str(Text::new("")) });
-    sample.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
-    let sample = doc.add(sample);
-    let root = doc.root.unwrap();
-    doc.obj_mut(root).fields.push(Field { id: 0x7f11, value: Value::Obj(Slot::Obj(sample)) });
+    let playing = |project: Vec<u8>, file: &Path| -> Vec<u8> {
+        let mut doc = bitwig::decode(project).unwrap();
+        let mut reference = Object::new(0x2a);
+        reference.fields.push(Field { id: 0x3b, value: Value::Str(Text::new(&file.to_string_lossy())) });
+        let reference = doc.add(reference);
+        let mut sample = Object::new(0x4a6);
+        sample.fields.push(Field { id: 0x512, value: Value::Str(Text::new("Kick-01.wav")) });
+        sample.fields.push(Field { id: 0xd3a, value: Value::Str(Text::new("")) });
+        sample.fields.push(Field { id: 0xd3b, value: Value::Obj(Slot::Obj(reference)) });
+        let sample = doc.add(sample);
+        let root = doc.root.unwrap();
+        doc.obj_mut(root).fields.push(Field { id: 0x7f11, value: Value::Obj(Slot::Obj(sample)) });
+        bitwig::encode(&doc, None).unwrap()
+    };
     let other = projects.join("Other/Other.bwproject");
-    write(&projects, "Other/Other.bwproject", &bitwig::encode(&doc, None).unwrap());
+    write(&projects, "Other/Other.bwproject", &playing(bitwig_fixtures::bitwig_collected_bytes(true), &copy));
     let rows: Vec<(String, String)> = bitwig::read(&other)
         .unwrap()
         .samples
@@ -267,7 +270,8 @@ fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
     let originals = Originals { named: Some(&named), whole: true };
     let found = look(std::slice::from_ref(&projects), &[], &[], &mut None, None, originals, &stop, |_, _| {}).unwrap();
     let song = found.projects.iter().find(|p| p.copies.iter().any(|c| Path::new(&c.in_project) == copy)).unwrap();
-    write(&projects, "Song/Song (fixed).bwproject", b"fixed");
+    let plain = bitwig_fixtures::bitwig_template(bitwig_fixtures::Template::default());
+    write(&projects, "Song/Song (fixed).bwproject", &playing(plain, &pack));
     let mut job = ToFree {
         project: song.clone(),
         checked: vec![(projects.join("Song/Song.bwproject"), projects.join("Song/Song (fixed).bwproject"))],
@@ -278,17 +282,26 @@ fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
         older_fixed: Vec::new(),
     };
     let bin = FolderBin { dir: dir.join("bin"), held: Default::default() };
+    let owed = |path: &str, names: Option<&[&str]>| OwedSave {
+        path: path.into(),
+        left_out: names.map(|n| n.iter().map(|n| (*n).to_owned()).collect()),
+    };
+    // One that can't use it, and two that may: by the name of a file of its own, or as nothing of it is known.
+    let (cant, may) =
+        (owed("Q:\\Old.bwproject", Some(&["hat.wav"])), owed("Q:\\May.bwproject", Some(&["kick-01.wav"])));
+    let unknown = owed("Q:\\Damaged.bwproject", None);
     // Not all read again yet: nothing goes, and it says why.
     for (reread, why) in [
         (BitwigReread::Waiting, "still reading your Bitwig saves again"),
-        (BitwigReread::Owed(1), "1 Bitwig save couldn't be read again"),
+        (BitwigReread::Owed(vec![cant.clone(), may.clone()]), "Q:\\May.bwproject couldn't be read again"),
+        (BitwigReread::Owed(vec![may, unknown]), "Q:\\May.bwproject and 1 other Bitwig save couldn't be read again"),
         (BitwigReread::NotOwn, "doesn't keep its own song library yet"),
         (BitwigReread::Unknown, "couldn't be read just now"),
     ] {
         job.reread = reread;
         let done = free(&job, &bin, &stop);
-        assert!(done.removed.is_empty() && !done.problems.is_empty(), "{reread:?}");
-        assert!(done.problems.iter().all(|p| p.why.contains(why)), "{reread:?}: {:?}", done.problems);
+        assert!(done.removed.is_empty() && !done.problems.is_empty(), "{:?}", job.reread);
+        assert!(done.problems.iter().all(|p| p.why.contains(why)), "{:?}: {:?}", job.reread, done.problems);
     }
     // Read again: the library knows who plays it.
     job.reread = BitwigReread::Done;
@@ -301,6 +314,13 @@ fn a_sample_another_song_plays_stays_though_it_has_its_own_of_the_same_name() {
         done.problems
     );
     assert_eq!(fs::read(&copy).unwrap(), kick);
+    // FLBW#0 of the review's second look: nobody plays it, and the one save never read again can't either. That one
+    // doesn't hold it up for good.
+    job.elsewhere = Ok(Vec::new());
+    job.reread = BitwigReread::Owed(vec![cant]);
+    let done = free(&job, &bin, &stop);
+    assert_eq!(done.removed.len(), 1, "{:?}", done.problems);
+    assert!(!copy.exists() && pack.is_file());
 }
 
 #[test]
@@ -542,10 +562,13 @@ fn free_the_space_sends_a_copy_once_every_song_using_it_is_fixed_and_checked() {
     let done = free(&not_read, &bin, &stop);
     assert!(done.removed.is_empty() && !done.problems.is_empty(), "{:?}", done.problems);
     assert!(done.problems.iter().all(|p| p.why.contains("still reading")), "{:?}", done.problems);
-    not_read.reread = mo_library::song_writes::BitwigReread::Owed(2);
+    // Nor a multisample while any save couldn't be: which it plays from outside its folder wasn't listed before.
+    let old = mo_library::song_writes::OwedSave { path: "Q:\\Old.bwproject".into(), left_out: Some(HashSet::new()) };
+    not_read.reread = mo_library::song_writes::BitwigReread::Owed(vec![old]);
     let done = free(&not_read, &bin, &stop);
+    assert!(done.removed.is_empty(), "{:?}", done.problems);
     assert!(
-        done.problems.iter().any(|p| p.why.contains("2 Bitwig saves couldn't be read again")),
+        done.problems.iter().all(|p| p.why.contains("Old.bwproject couldn't be read again")),
         "{:?}",
         done.problems
     );
