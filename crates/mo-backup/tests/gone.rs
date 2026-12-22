@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use mo_backup::copy::{Options, run};
-use mo_backup::gone::{Gone, Holdings, Kept, find};
+use mo_backup::gone::{Gone, Holdings, Kept, Places, Whereabouts, find};
 use mo_backup::pack::{Packer, SONGS};
 use mo_backup::plan::{Listed, place_on_backup};
 use mo_space::size::{FileEntry, files};
@@ -97,6 +97,19 @@ fn a_file_or_a_folder_you_deleted_is_found_with_where_the_backup_keeps_it() {
     // A copy removed from the backup by hand isn't kept any more: no warning for it.
     fs::remove_file(on_backup("Samples/Snare.wav")).unwrap();
     assert_eq!(gone_from(&backup, &music).len(), 2);
+}
+
+#[test]
+fn where_a_file_is_now_is_only_said_when_it_can_be_told() {
+    let root = fixtures("backup-gone-whereabouts");
+    let song = root.join("music/Song/Song.flp");
+    write(&song, b"FLhd", 100);
+    let places = Places::default();
+    assert_eq!(places.of(&song), Whereabouts::There);
+    assert_eq!(places.of(&root.join("music/Song/Song_2.flp")), Whereabouts::Gone);
+    assert_eq!(places.of(&root.join("music/Old song/Old.flp")), Whereabouts::Gone, "its folder went with it");
+    let away = if cfg!(windows) { r"Q:\Songs\Song.flp" } else { "/mnt/mo-no-such-drive/Songs/Song.flp" };
+    assert_eq!(places.of(Path::new(away)), Whereabouts::Unsure);
 }
 
 #[test]

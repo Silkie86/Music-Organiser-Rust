@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mo_space::size::size_text;
 
-use super::{FileLine, LeftOutWords, News, Prepared, Problem, Settings, left_out_files, new_files, thousands};
+use super::{Choices, FileLine, LeftOutWords, News, Prepared, Problem, Settings, left_out_files, new_files, thousands};
 use crate::songs::plural;
 
 /// The most files a list shows: there can be 100,000, and the biggest are the ones you'd look for.
@@ -66,8 +66,18 @@ impl FilesCard {
     /// What's new since the last backup.
     pub fn new_since(prepared: &Prepared, settings: &Settings, news: &News) -> FilesCard {
         let files = new_files(prepared, settings, news, MOST_FILES);
-        let line = format!("{} not on the backup yet", plural(files.1, "file"));
-        card("New files", line, files)
+        let choices = Choices::of(prepared, settings);
+        match choices.going().filter(|&i| news.is_new(i) && news.has(i)).count() {
+            0 => card("New files", format!("{} not on the backup yet", plural(files.1, "file")), files),
+            again => {
+                let line = format!(
+                    "{} · {} of them on the backup in the other format",
+                    plural(files.1, "file"),
+                    if again == files.1 { "all".to_owned() } else { thousands(again) }
+                );
+                card("Files to copy", line, files)
+            }
+        }
     }
 
     /// What the last backup couldn't take: the first of them, and how many there were in all.

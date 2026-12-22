@@ -88,6 +88,9 @@ pub struct Ran {
     pub finished: bool,
     /// The backup drive filled up: how many bytes of what's new didn't fit (or weren't tried after that).
     pub didnt_fit: Option<u64>,
+    /// There was nothing on the backup as it began: it's a new one, or was wiped, and what was noted of it before isn't
+    /// about this one ([`Settings::note_run`]).
+    pub was_empty: bool,
     /// What couldn't go, and why: the first [`MOST_PROBLEMS`] of `problems_of`.
     pub problems: Vec<Problem>,
     pub problems_of: usize,
@@ -112,6 +115,7 @@ impl Ran {
             kept_older: 0,
             finished: false,
             didnt_fit: None,
+            was_empty: false,
             problems: Vec::new(),
             problems_of: 0,
         }
@@ -121,14 +125,14 @@ impl Ran {
     /// went.
     pub fn not_looked(when: NaiveDateTime, why: &str) -> Ran {
         let line = if why == "Stopped" { "Stopped before anything was copied".to_owned() } else { why.to_owned() };
-        Ran::nothing(LastRun { when, ok: false, line })
+        Ran::nothing(LastRun { when, ok: false, only_away: false, line })
     }
 
     /// A run that broke part way, at `when`: nothing counts as gone, so the next run checks everything again.
     pub fn broke(when: NaiveDateTime) -> Ran {
         let line = "The backup stopped part way on something it didn't expect (the log says what). The next run checks it all again."
             .to_owned();
-        Ran::nothing(LastRun { when, ok: false, line })
+        Ran::nothing(LastRun { when, ok: false, only_away: false, line })
     }
 }
 
@@ -229,7 +233,7 @@ pub fn run_on(
     going.meter.say();
     let last = match end {
         Ok(()) => going.finished(when),
-        Err(end) => LastRun { when, ok: false, line: going.ended_early(end) },
+        Err(end) => LastRun { when, ok: false, only_away: false, line: going.ended_early(end) },
     };
     going.note_in_log();
     let went = prepared
@@ -248,6 +252,7 @@ pub fn run_on(
         kept_older: going.kept_older + going.switched,
         finished: end.is_ok(),
         didnt_fit,
+        was_empty: news.nothing_there(),
         problems,
         problems_of,
     }
@@ -806,12 +811,10 @@ impl<'a> Going<'a> {
         }
         // A song that went as plain folders is safe, but not as you asked: the run isn't all right. Samples in a folder
         // that's off stay out by its tick: said, but nothing went wrong.
-        let ok = self.problems.is_empty()
-            && self.damaged == 0
-            && self.plain_songs == 0
-            && self.doubtful.is_empty()
-            && !self.stays_out.any_away();
-        LastRun { when, ok, line }
+        let all_went =
+            self.problems.is_empty() && self.damaged == 0 && self.plain_songs == 0 && self.doubtful.is_empty();
+        let away = self.stays_out.any_away();
+        LastRun { when, ok: all_went && !away, only_away: all_went && away, line }
     }
 
     /// What the line only counts, one by one in the app's log (a run that ended early too).

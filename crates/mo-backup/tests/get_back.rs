@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use mo_backup::copy::{Options, run};
-use mo_backup::get_back::{At, CantGetBack, GotBack, Saved, Wanted, find_files, get_back, is_notes, saves_of, sweep};
+use mo_backup::get_back::{
+    At, CantGetBack, GotBack, Saved, Wanted, bytes_of, find_files, get_back, is_notes, saves_of, sweep,
+};
 use mo_backup::gone::Holdings;
 use mo_backup::older;
 use mo_backup::pack::Packer;
+use mo_backup::plan::place_on_backup;
 use mo_space::size::files;
 
 mod small_drive;
@@ -45,8 +48,10 @@ fn saves(backup: &Path, song: &Path) -> Vec<Saved> {
     holdings.refresh(backup, &stop).unwrap();
     let kept = older::read(backup, &stop).unwrap();
     // As the library knows them: "Song_2 (2).flp" is no save of it, but a name the backup gave.
-    let known = |p: &Path| p.parent() == Some(song) && !p.to_string_lossy().contains('(');
-    saves_of(backup, 1, &known, &holdings, &kept)
+    // Told by its place on the backup, as a test folder's path can be written two ways on Windows.
+    let at = |p: &Path| place_on_backup(backup, p);
+    let known = |p: &Path| (p.parent().and_then(at) == at(song) && !p.to_string_lossy().contains('(')).then_some(true);
+    saves_of(backup, &known, &|zip| zip.song == Some(1), &holdings, &kept)
 }
 
 /// Gets one save back with these samples, into `to`.
@@ -118,6 +123,42 @@ fn every_save_on_the_backup_is_listed_once_newest_first() {
     ];
     assert_eq!(what, want.map(|(n, s, o)| (n.to_owned(), s, o)));
     assert!(matches!(&found[4].at, At::Zip { inside, .. } if inside.ends_with("Song_0.flp")));
+}
+
+/// FIXES2#0: a library made anew numbers its songs afresh, so a zip can name a song that isn't its own any more.
+#[test]
+fn a_songs_saves_are_found_in_a_zip_that_names_another_song() {
+    let f = fixture("backup-get-back-other-zip");
+    let stop = AtomicBool::new(false);
+    let (one, two) = (f.song.join("Song_1.flp"), f.root.join("music/Other/Other_1.flp"));
+    let lost = f.root.join("music/Lost/Lost.flp");
+    write(&one, b"FLhd 1", 5000);
+    write(&two, b"FLhd other", 4000);
+    write(&lost, b"FLhd lost", 3000);
+    let packer = Packer::new(&f.backup).unwrap();
+    packer.pack_song(&[one.clone(), two.clone(), lost.clone()], "Song.zip", 7, &stop).unwrap();
+    let mut holdings = Holdings::default();
+    holdings.refresh(&f.backup, &stop).unwrap();
+    let kept = older::read(&f.backup, &stop).unwrap();
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let whose = |p: &Path| match name(p).as_str() {
+        "Song_1.flp" => Some(true),
+        "Other_1.flp" => Some(false),
+        _ => None,
+    };
+    let found = |its_zip: bool| -> Vec<String> {
+        saves_of(&f.backup, &whose, &|_| its_zip, &holdings, &kept).into_iter().map(|s| name(&s.was)).collect()
+    };
+    assert_eq!(found(false), ["Song_1.flp"], "by what's known of each save, whatever the zip says");
+    assert_eq!(found(true), ["Lost.flp", "Song_1.flp"], "and what nobody knows in the song's own zip");
+    // What the backup holds, for telling whose it is; and a save read where it lies.
+    let mut held: Vec<(String, u64)> = holdings.saves().into_iter().map(|s| (name(&s.was), s.size)).collect();
+    held.sort();
+    assert_eq!(held, [("Lost.flp", 9), ("Other_1.flp", 10), ("Song_1.flp", 6)].map(|(n, s)| (n.to_owned(), s)));
+    assert!(holdings.saves().iter().all(|s| s.zip.is_some_and(|z| z.song == Some(7))) && !holdings.is_empty());
+    let save = &saves_of(&f.backup, &whose, &|_| false, &holdings, &kept)[0];
+    assert_eq!(bytes_of(&save.at, save.size).unwrap(), b"FLhd 1");
+    assert!(bytes_of(&save.at, save.size - 1).is_err(), "more in it than the list says");
 }
 
 #[test]

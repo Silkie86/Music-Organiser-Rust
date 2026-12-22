@@ -49,12 +49,22 @@ pub enum State {
 
 /// How the backup has every file of a plan, by place in the plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct News(Vec<State>);
+pub struct News {
+    states: Vec<State>,
+    /// Those that are on the backup as they are now, but in the other format: a plain file that goes in a zip now, or
+    /// the other way round. A run copies them, but they aren't news.
+    other_way: Vec<bool>,
+}
 
 impl News {
     /// How the backup has the file at this place; a place the plan doesn't have counts as there.
     pub fn state(&self, i: usize) -> State {
-        self.0.get(i).copied().unwrap_or(State::There)
+        self.states.get(i).copied().unwrap_or(State::There)
+    }
+
+    /// Whether the backup has the file at this place as it is now, in the format it goes in or in the other one.
+    pub fn has(&self, i: usize) -> bool {
+        !self.is_new(i) || self.other_way.get(i).copied().unwrap_or(false)
     }
 
     /// Whether the file at this place goes in the next run.
@@ -103,39 +113,55 @@ pub fn look(
     let zip_index = Index::new(zipped.iter().map(|&(z, l)| key_of(&holdings.zips()[z].files[l].2)));
     let folders = Folders::new(backup);
 
-    let mut states: Vec<State> = files
+    // Whether it's in a zip as it is now: in this song's, or any.
+    let in_zip = |key: &str, f: &FileEntry, song: Option<u64>| {
+        let found = zip_index.find(key, |n| {
+            let (z, l) = zipped[n];
+            let list = &holdings.zips()[z];
+            let (size, time, inside) = &list.files[l];
+            (song.is_none() || list.song == song)
+                && *size == f.size
+                && same_time(*time, f.modified)
+                && key_of(inside) == key
+        });
+        found.is_some()
+    };
+    // Whether it's there as a plain file, as it is now.
+    let is_plain = |key: &str, rel: &str, dest: &Path, f: &FileEntry| {
+        match plain_index.find(key, |n| key_of(&plain[n].2) == key) {
+            Some(n) => plain[n].0 == f.size && same_time(plain[n].1, f.modified) && folders.has_folders_of(rel),
+            // Not in the record (a lost one): the file itself, from its folder's list.
+            None => folders.as_listed(dest, f),
+        }
+    };
+    let found: Vec<(State, bool)> = files
         .par_iter()
         .enumerate()
         .map(|(i, f)| {
             if stop.load(Ordering::Relaxed) {
-                return State::There;
+                return (State::There, false);
             }
-            let Some(dest) = place_on_backup(backup, &f.path) else { return State::New };
-            let Some(rel) = record::rel_path(backup, &dest) else { return folders.as_listed(&dest, f) };
-            let key = key_of(&rel);
-            let there = match way(i) {
-                Way::Zip(song) => zip_index
-                    .find(&key, |n| {
-                        let (z, l) = zipped[n];
-                        let list = &holdings.zips()[z];
-                        let (size, time, inside) = &list.files[l];
-                        list.song == Some(song)
-                            && *size == f.size
-                            && same_time(*time, f.modified)
-                            && key_of(inside) == key
-                    })
-                    .is_some(),
-                Way::Plain => match plain_index.find(&key, |n| key_of(&plain[n].2) == key) {
-                    Some(n) => {
-                        plain[n].0 == f.size && same_time(plain[n].1, f.modified) && folders.has_folders_of(&rel)
-                    }
-                    // Not in the record (a lost one): the file itself, from its folder's list.
-                    None => return folders.as_listed(&dest, f),
-                },
+            let Some(dest) = place_on_backup(backup, &f.path) else { return (State::New, false) };
+            let Some(rel) = record::rel_path(backup, &dest) else {
+                let there = folders.as_listed(&dest, f);
+                return (if there { State::There } else { State::New }, false);
             };
-            if there { State::There } else { State::New }
+            let key = key_of(&rel);
+            let (there, other) = match way(i) {
+                Way::Zip(song) if in_zip(&key, f, Some(song)) => (true, false),
+                // Asked of the record only: a folder's list is read for a file that should be there, not for each of
+                // thousands that were never backed up.
+                Way::Zip(_) => (
+                    false,
+                    plain_index.find(&key, |n| key_of(&plain[n].2) == key).is_some() && is_plain(&key, &rel, &dest, f),
+                ),
+                Way::Plain if is_plain(&key, &rel, &dest, f) => (true, false),
+                Way::Plain => (false, in_zip(&key, f, None)),
+            };
+            (if there { State::There } else { State::New }, other)
         })
         .collect();
+    let (mut states, other_way): (Vec<State>, Vec<bool>) = found.into_iter().unzip();
     if stop.load(Ordering::Relaxed) {
         return Err(stopped());
     }
@@ -164,7 +190,7 @@ pub fn look(
             }
         }
     }
-    Ok(News(states))
+    Ok(News { states, other_way })
 }
 
 /// The bytes the backup keeps of each of these folders (a folder that's off, or on a drive that isn't plugged in): its
@@ -249,25 +275,19 @@ impl<'a> Folders<'a> {
         })
     }
 
-    /// A file's state by its folder's list on the backup, as the copy tells it: the same size and time.
-    fn as_listed(&self, dest: &Path, file: &FileEntry) -> State {
-        let (Some(folder), Some(name)) = (dest.parent(), dest.file_name()) else { return State::New };
+    /// Whether a file is there by its folder's list on the backup, as the copy tells it: the same size and time.
+    fn as_listed(&self, dest: &Path, file: &FileEntry) -> bool {
+        let (Some(folder), Some(name)) = (dest.parent(), dest.file_name()) else { return false };
         let known = lock(&self.listed).get(folder).cloned();
         let listing = known.unwrap_or_else(|| {
             let listing = Listing::new(list(folder));
             lock(&self.listed).insert(folder.to_path_buf(), listing.clone());
             listing
         });
-        match listing.get(&case::key(&name.to_string_lossy())) {
-            // Within a drive's clock steps.
-            Some((size, time))
-                if *size == file.size
-                    && (*time - file.modified).abs().to_std().is_ok_and(|d| d < Duration::from_secs(2)) =>
-            {
-                State::There
-            }
-            _ => State::New,
-        }
+        // Within a drive's clock steps.
+        listing.get(&case::key(&name.to_string_lossy())).is_some_and(|(size, time)| {
+            *size == file.size && (*time - file.modified).abs().to_std().is_ok_and(|d| d < Duration::from_secs(2))
+        })
     }
 }
 

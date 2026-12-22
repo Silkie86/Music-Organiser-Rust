@@ -24,8 +24,9 @@ use chrono::Local;
 use mo_app::activity::Feed;
 use mo_app::background::{self, Newest};
 use mo_app::backup::{
-    self, BackedUp, DriveRoom, Facts, FilesCard, LeftOutWords, News, PlanState, Prepared, Problem, Progress, Ran,
-    Settings, SongOrder, SongView, State, There, bytes_of, level_at, library_folders, song_list, turn_to_work_out,
+    self, BackedUp, DriveRoom, Facts, FilesCard, HeldSong, LeftOutWords, Lost, News, PlanState, Prepared, Problem,
+    Progress, Ran, Settings, SongList, SongOrder, SongView, State, There, bytes_of, level_at, library_folders,
+    song_list, turn_to_work_out,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -42,14 +43,15 @@ use mo_space::prints::Prints;
 use slint::{ComponentHandle, Weak};
 
 pub use samples::{
-    Sample, sample, sample_files, sample_gone, sample_no_older, sample_older, sample_song, sample_songs,
+    Sample, sample, sample_files, sample_gone, sample_no_older, sample_older, sample_song, sample_song_held,
+    sample_songs, sample_songs_held, sample_songs_none,
 };
 pub use show::{
     OlderCard, show_choices, show_files, show_gone, show_keys, show_older, show_overview, show_removing, show_songs,
 };
 pub use song_card::{SongPanel, show_song_card};
 
-use crate::{AppWindow, BackupData};
+use crate::{AppKeys, AppWindow, BackupData};
 
 /// What the page knows, on the window's thread.
 #[derive(Default)]
@@ -80,6 +82,14 @@ struct Section {
     catching_up: bool,
     /// What of `prepared` is new, and the drive that was asked.
     news: Option<(PathBuf, Arc<News>)>,
+    /// The songs the backup holds that aren't in your folders, by the last look, and the drive that was asked. Kept
+    /// while what's new is looked up again (after a run, for another format), and once the drive isn't plugged in.
+    held: Option<(PathBuf, Arc<Vec<HeldSong>>)>,
+    /// The backup's folder wasn't there when its drive was asked, and what's in it hasn't been read since: whatever is
+    /// known of the last backup may not be about that ([`Facts::was_gone`]).
+    was_gone: Option<PathBuf>,
+    /// Folders that weren't plugged in are being looked for ([`look_for_folders`]).
+    looking_for_folders: bool,
     /// Why that drive couldn't be read, when the last look failed.
     look_failed: Option<(PathBuf, String)>,
     failed: Option<String>,
@@ -181,7 +191,8 @@ struct Job {
     after_run: bool,
 }
 
-/// Runs a planner's job on the shared pool, or on the copying one ([`Job::after_run`]).
+/// Runs a planner's look at the drive on the shared pool, or on the copying one ([`Job::after_run`]). Never the plan
+/// itself: that holds the turn ([`turn_to_work_out`]) the next run waits for on the copying pool.
 fn on_pool<T: Send>(after_run: bool, work: impl FnOnce() -> T + Send) -> T {
     if after_run { background::on_copy_pool(work) } else { background::on_bulk_pool(work) }
 }
@@ -348,7 +359,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                     let current = s.asked == asked;
                     if current {
                         s.room = room;
-                        s.there = Some((on, there));
+                        s.note_there(on, there);
                     }
                     current
                 });
@@ -358,24 +369,28 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 }
             });
         }
-        // Nothing to walk yet: only the drive's room is wanted.
-        let result = plan.map(Ok).or_else(|| {
-            settings.any_on().then(|| {
-                // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
-                // store of prints breaks as it's opened.
-                let planned = background::guarded(|| {
-                    let prints = prints();
-                    on_pool(after_run, || {
-                        // Its turn only once it runs: the pool can be busy for minutes with a scan, and a backup you
-                        // ask for meanwhile would wait for that too (ZA#8).
-                        let _turn = turn_to_work_out(&stop).ok_or("Stopped")?;
-                        let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                        backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
-                    })
-                });
-                broke = planned.is_err();
-                planned.and_then(|plan| plan)
-            })
+        // With no folder on, nothing's walked and nothing goes, but the songs the backup has are still looked up: the
+        // folder of one you want back may be off the list.
+        let any_on = settings.any_on();
+        let result = plan.map(Ok).unwrap_or_else(|| {
+            // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
+            // store of prints breaks as it's opened.
+            let planned = background::guarded(|| {
+                // A plan without songs would have every print forgotten.
+                let prints = any_on.then(prints);
+                // On the shared pool, also after a run: it holds the turn, and the next run waits for that on the
+                // copying one (the review of 22 Dec, FIXES2#1: the thread the plan waited on could take that run's work
+                // on top of its own, and the two waited for each other).
+                background::on_bulk_pool(|| {
+                    // Its turn only once it runs: the pool can be busy for minutes with a scan, and a backup you
+                    // ask for meanwhile would wait for that too (ZA#8).
+                    let _turn = turn_to_work_out(&stop).ok_or("Stopped")?;
+                    let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
+                    backup::prepare(&lib, &settings, prints.as_deref(), &stop).map(Arc::new)
+                })
+            });
+            broke = planned.is_err();
+            planned.and_then(|plan| plan)
         });
         if broke {
             // Let go of the store first, so it can be removed; not while a run still reads it (the next plan that
@@ -385,10 +400,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 mo_space::prints::forget(&store);
             }
         }
-        let ready = match &result {
-            Some(Ok(p)) => Some(Arc::clone(p)),
-            _ => None,
-        };
+        let ready = result.as_ref().ok().map(Arc::clone);
         let plan_weak = weak.clone();
         let on = drive.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -401,19 +413,18 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 }
                 s.planning = false;
                 s.room = room;
-                s.there = Some((on, there));
+                s.note_there(on, there);
                 match result {
-                    Some(Ok(p)) if !only_look => s.take_plan(p, changes),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => {
+                    Ok(p) if !only_look => s.take_plan(p, changes),
+                    Ok(_) => {}
+                    Err(e) => {
                         s.drop_plan();
                         s.failed = Some(e);
                     }
-                    None => s.drop_plan(),
                 }
-                s.prepared.is_some()
+                s.prepared.is_some() && any_on && there != There::NoFolder
             });
-            // No plan, so no look for gone files: the strip from before goes.
+            // No look for gone files comes: the strip from before goes.
             if !planned {
                 put_gone(&plan_weak, None);
             }
@@ -465,6 +476,10 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                     }
                 });
             }
+        }
+        // With every folder off, what's gone from them can't be told.
+        if !any_on {
+            return;
         }
         let found = on_pool(after_run, || backup_gone::find(&prepared, &settings, &drive, holdings, &stop));
         let warning = match found {
@@ -622,8 +637,11 @@ fn connect_folders(app: &AppWindow) {
     });
     let weak = app.as_weak();
     data.on_row_removed(move |i| {
-        if let Some((RowOf::Folder(n), _)) = row(i) {
-            change(&weak, |s| s.remove_folder(n));
+        match row(i) {
+            Some((RowOf::Folder(n), _)) => change(&weak, |s| s.remove_folder(n)),
+            // Only one that isn't plugged in has the ×: gone for good, it's forgotten.
+            Some((RowOf::Outside(path), _)) => change(&weak, |s| s.forget_outside(&path)),
+            _ => {}
         }
     });
 }
@@ -668,9 +686,10 @@ fn connect_songs(app: &AppWindow) {
     data.on_songs_chip(move |chip| {
         SECTION.with(|s| {
             let view = &mut s.borrow_mut().song_view;
-            // One or the other: no song is both.
-            let (new, off) = (chip == "new" && !view.only_new, chip == "off" && !view.only_off);
-            (view.only_new, view.only_off) = (new, off);
+            // One of them: no song is two of these.
+            let on = |name: &str, was: bool| chip == name && !was;
+            (view.only_new, view.only_off, view.only_gone) =
+                (on("new", view.only_new), on("off", view.only_off), on("gone", view.only_gone));
         });
         show_song_list(&weak);
     });
@@ -1039,7 +1058,8 @@ fn pick_drive(weak: &Weak<AppWindow>) {
 /// The page is on show: the first time, its folders are walked to work out what goes, and the drive's older versions
 /// are read. They're read again each time it's shown after a read that failed (the drive may be plugged in now), and
 /// so is what goes, when that was a while ago or you've saved songs since. The drive is looked at again when it (or the
-/// backup's folder) wasn't there, couldn't be read or had too little room: you may have done something about it.
+/// backup's folder) wasn't there, couldn't be read or had too little room: you may have done something about it. So are
+/// folders of yours that weren't plugged in.
 pub fn shown(app: &AppWindow) {
     let (first, failed, old, again) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
@@ -1064,6 +1084,64 @@ pub fn shown(app: &AppWindow) {
     }
     // What the drive watch found while the page was away isn't sure any more.
     watch_drive();
+    look_for_folders(&app.as_weak());
+}
+
+/// The window came to the front with the page on show: you may have been in Explorer, making the backup's folder again
+/// or plugging a drive in, so those are looked for (the review of 22 Dec, FIXES2#4 and #9: doing just what the page asked
+/// changed nothing on it). Saves you made in your DAW meanwhile are caught up with now, not as they were made: nobody
+/// was looking, and each time walks your folders and wakes the backup drive (FIXES2#10).
+pub fn came_to_front(app: &AppWindow) {
+    if crate::place() != Some(Place::Backup) {
+        return;
+    }
+    let (on_show, gone) = SECTION.with(|s| {
+        let s = s.borrow();
+        (s.shown, s.away() == Some(There::NoFolder) && s.running.is_none() && !s.planning)
+    });
+    if !on_show {
+        return;
+    }
+    let weak = app.as_weak();
+    if gone {
+        look_again();
+        reread_older();
+    }
+    look_for_folders(&weak);
+    catch_up(&weak);
+}
+
+/// Folders that weren't plugged in as what goes was worked out (on the list, or with samples your songs use) are looked
+/// for: with one of them there, it's worked out again. Only they are asked, off the window's thread.
+fn look_for_folders(weak: &Weak<AppWindow>) {
+    let Some((folders, asked)) = SECTION.with(|s| {
+        let mut s = s.borrow_mut();
+        let idle = s.running.is_none() && !s.planning && !s.looking_for_folders;
+        let folders = s.prepared.as_ref().filter(|_| idle)?.not_plugged_in();
+        s.looking_for_folders = !folders.is_empty();
+        s.looking_for_folders.then_some((folders, s.asked))
+    }) else {
+        return;
+    };
+    let weak = weak.clone();
+    let started = background::spawn("Backup folder watch", move || {
+        let there = folders.iter().any(|f| f.is_dir());
+        let _ = slint::invoke_from_event_loop(move || {
+            let again = SECTION.with(|s| {
+                let mut s = s.borrow_mut();
+                s.looking_for_folders = false;
+                // Not when it has been asked for meanwhile, or a run makes its own.
+                there && s.asked == asked && s.running.is_none()
+            });
+            if again {
+                replan();
+                show(&weak);
+            }
+        });
+    });
+    if started.is_err() {
+        SECTION.with(|s| s.borrow_mut().looking_for_folders = false);
+    }
 }
 
 /// The library has new or changed saves (you saved a song, or it caught up with your folders). What goes was worked out
@@ -1085,9 +1163,10 @@ pub fn songs_changed(app: &AppWindow) {
 }
 
 /// Works out what goes again when the library has taken in saves since, at most every [`CATCH_UP`]. Only while the page
-/// is on show and no backup runs.
+/// is on show in a window in front ([`came_to_front`] asks again) and no backup runs.
 fn catch_up(weak: &Weak<AppWindow>) {
-    if crate::place() != Some(Place::Backup) {
+    let in_front = || weak.upgrade().is_some_and(|app| app.global::<AppKeys>().get_window_active());
+    if crate::place() != Some(Place::Backup) || !in_front() {
         return;
     }
     let Some(wait) = SECTION.with(|s| s.borrow_mut().catch_up_in()) else { return };
@@ -1108,7 +1187,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 /// The drive isn't plugged in: it's looked for every few seconds while the page is on show, so the page comes to life
 /// by itself once it is. Only one that isn't there is asked; one that is can sleep, also when the backup's folder on it
-/// is gone.
+/// is gone (that one's looked for as the window comes to the front).
 fn watch_drive() {
     let start = SECTION.with(|s| {
         let mut s = s.borrow_mut();
@@ -1330,9 +1409,11 @@ impl Section {
     /// let go off the window's thread (BK-20).
     fn take_plan(&mut self, plan: Arc<Prepared>, changes: u64) {
         self.drop_plan();
-        // The folders outside the list it met are kept, for when the drive of one isn't plugged in.
-        if self.settings.outside_seen != plan.outside_seen {
+        // The folders outside the list it met are kept, for when the drive of one isn't plugged in; and those you said
+        // are gone for good, without any that's there again.
+        if self.settings.outside_seen != plan.outside_seen || self.settings.forgotten != plan.forgotten {
             self.settings.outside_seen.clone_from(&plan.outside_seen);
+            self.settings.forgotten.clone_from(&plan.forgotten);
             write_later(SETTINGS_SLOT, self.settings_file.clone(), self.settings.to_text());
         }
         self.prepared = Some(plan);
@@ -1365,10 +1446,62 @@ impl Section {
         self.look_failed = None;
     }
 
+    /// Notes whether the backup on this drive is there. With its folder gone, nothing that was read of it is right any
+    /// more, also once there's a folder by that name again: it may be a new, empty one (the review of 22 Dec, FIXES2#3:
+    /// the page said everything was on it).
+    fn note_there(&mut self, drive: PathBuf, there: There) {
+        if there == There::NoFolder {
+            background::free_later((self.news.take(), self.held.take()));
+            self.kept = Some((drive.clone(), Err(backup_older::away(&drive, there))));
+            self.was_gone = Some(drive.clone());
+        }
+        self.there = Some((drive, there));
+    }
+
+    /// Keeps what a look at this drive found. Whether the settings, and which songs are backed up, have to be written
+    /// for it.
+    fn take_news(&mut self, drive: &Path, news: Arc<News>) -> (bool, bool) {
+        let (mut settings, mut songs) = (false, false);
+        if news.known() {
+            self.held = Some((drive.to_path_buf(), Arc::clone(&news.songs)));
+            self.was_gone = None;
+            // It was wiped, or its folder made again: the last backup isn't on it, so nothing goes on saying so.
+            if news.nothing_there() {
+                settings = self.settings.note_empty(drive);
+                songs = self.backed.forget(drive);
+            }
+            settings |= self.settings.note_held(drive, news.holds);
+        }
+        background::free_later(self.news.replace((drive.to_path_buf(), news)));
+        self.look_failed = None;
+        (settings, songs)
+    }
+
+    /// The song list, as the page shows it now.
+    fn songs(&self) -> SongList {
+        let facts = self.facts();
+        let held = self.held().map(|h| h.as_slice());
+        song_list(&self.settings, facts.plan, facts.news, held, &self.song_view, facts.now)
+    }
+
+    /// The songs that are only on the list because the backup picked now has them, once it has been looked at.
+    fn held(&self) -> Option<&Arc<Vec<HeldSong>>> {
+        self.here(&self.held)
+    }
+
+    /// What the page knows of a song that isn't in your folders, by which its saves are found should the library not
+    /// have it.
+    fn lost(&self, id: u64) -> Option<Lost> {
+        let song = self.held()?.iter().find(|h| h.id == id)?;
+        Some(Lost { key: song.key.clone(), title: song.title.clone() })
+    }
+
     /// What goes, as the page shows it now.
     fn plan(&self) -> PlanState<'_> {
         match (&self.prepared, &self.failed) {
-            _ if self.settings.drive.is_none() || !self.settings.any_on() => PlanState::Waiting,
+            _ if self.settings.drive.is_none() => PlanState::Waiting,
+            // Nothing goes, but there's a list of the songs the backup has.
+            (None, _) if !self.settings.any_on() => PlanState::Waiting,
             (_, Some(why)) => PlanState::Failed(why),
             // While a backup runs, what's on show is what it copies.
             (Some(p), None) if self.old || (self.behind() && self.running.is_none()) => PlanState::Old(p),
@@ -1417,6 +1550,7 @@ impl Section {
         Facts {
             settings: &self.settings,
             there,
+            was_gone: self.was_gone.is_some() && self.was_gone == self.settings.drive && there != Some(There::NoFolder),
             room: self.here(&self.room).copied(),
             plan: self.plan(),
             // Looked up for the other format, it isn't what a run would copy now; nor is it once the folder it was
@@ -1434,13 +1568,14 @@ impl Section {
 
 /// Keeps what's new of the plan shown, looked up on this drive, and how much that holds for when it isn't plugged in.
 fn take_news(drive: &Path, news: Arc<News>) {
-    let holds = news.known().then_some(news.holds);
-    let changed = SECTION.with(|s| {
+    let (changed, songs) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        background::free_later(s.news.replace((drive.to_path_buf(), news)));
-        s.look_failed = None;
-        holds.is_some_and(|bytes| s.settings.note_held(drive, bytes))
+        let (changed, songs) = s.take_news(drive, news);
+        (changed, songs.then(|| (s.backed_file.clone(), s.backed.to_text())))
     });
+    if let Some((path, text)) = songs {
+        write_later(SONGS_SLOT, path, text);
+    }
     if changed {
         keep(|_| {});
     }
@@ -1637,13 +1772,15 @@ fn ended(ran: Ran, drive: Option<PathBuf>, again: bool) -> bool {
         let read = matches!(&s.kept, Some((d, Ok(_))) if Some(d) == s.settings.drive.as_ref());
         // A run that broke may have kept some before it stopped.
         let reread = ran.kept_older > 0 || !last.ok || !read;
+        // Nothing was on it as the run began: the songs a backup before took aren't there any more.
+        let wiped = drive.as_deref().is_some_and(|d| ran.was_empty && s.backed.forget(d));
         // The drive the run went to, which may not be the one picked now.
         let songs = match &drive {
             Some(d) if !ran.went.is_empty() => {
                 s.backed.add(d, &ran.went, last.when);
                 Some((s.backed_file.clone(), s.backed.to_text()))
             }
-            _ => None,
+            _ => wiped.then(|| (s.backed_file.clone(), s.backed.to_text())),
         };
         // A run stopped only to start again with a change isn't the last backup: the one it starts is.
         // What was new before it isn't any more: the page says it's looking until that's looked up again, not that what
@@ -1763,7 +1900,7 @@ fn show(weak: &Weak<AppWindow>) {
         let mut s = s.borrow_mut();
         let facts = s.facts();
         let overview = backup::overview(&facts);
-        let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
+        let songs = s.songs();
         // And its older versions, not another drive's.
         let kept = match (&s.kept, &s.settings.drive) {
             (Some((d, Ok(kept))), Some(drive)) if d == drive => KeptState::Ready(kept),
@@ -1833,11 +1970,9 @@ fn show_again(app: &AppWindow) {
 /// the rest of the page isn't worked out again for each letter typed.
 fn show_song_list(weak: &Weak<AppWindow>) {
     let Some(app) = weak.upgrade() else { return };
-    let now = Local::now().naive_local();
     let (songs, view, state) = SECTION.with(|s| {
         let mut s = s.borrow_mut();
-        let facts = s.facts();
-        let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
+        let songs = s.songs();
         s.note_songs(&songs);
         let state = s.overview.as_ref().map_or(State::Looking, |o| o.status.state);
         (songs, s.song_view.clone(), state)
@@ -1880,6 +2015,8 @@ fn use_place(weak: &Weak<AppWindow>, picked: PathBuf) {
         let _ = slint::invoke_from_event_loop(move || {
             change(&weak, |s| s.drive = Some(place));
             reread_older();
+            // The open song's saves are on the drive before.
+            song_card::drive_changed(&weak);
         });
     });
     if let Err(e) = started {
@@ -1898,6 +2035,9 @@ pub fn song_line(song: &mo_library::songs::Song, newest: chrono::NaiveDateTime) 
         // Wherever it was backed up to isn't there now.
         if let (Some(drive), Some(There::NoFolder)) = (&s.settings.drive, s.away()) {
             return There::NoFolder.line(drive).unwrap_or_default();
+        }
+        if s.facts().was_gone {
+            return "Not checked since the backup's folder was gone".to_owned();
         }
         s.backed.song_line(s.settings.drive.as_deref(), id, newest, Local::now().naive_local())
     })
@@ -1942,5 +2082,53 @@ mod tests {
         s.catching_up = false;
         s.take_plan(Arc::default(), 5);
         assert!(matches!(s.plan(), PlanState::Ready(_)) && s.catch_up_in().is_none());
+    }
+
+    /// FIXES2#3: what was read of a backup isn't right any more once its folder was gone, also when there's one by that
+    /// name again.
+    #[test]
+    fn a_backup_folder_that_was_gone_is_not_known_until_its_looked_at() {
+        let drive = PathBuf::from("/backup");
+        let mut s = Section::default();
+        s.settings.drive = Some(drive.clone());
+        s.settings.folders = vec![Folder { path: PathBuf::from("/music"), mode: Mode::Slimmed }];
+        let mut plan = Prepared::default();
+        plan.made_for = (s.settings.folders.clone(), s.settings.level);
+        s.take_plan(Arc::new(plan), 0);
+        let song = HeldSong {
+            id: 7,
+            title: "Night Drive".to_owned(),
+            key: "a key".to_owned(),
+            newest: None,
+            why: backup::NotGoing::Gone,
+        };
+        s.held = Some((drive.clone(), Arc::new(vec![song])));
+        s.note_there(drive.clone(), There::Here);
+        assert_eq!((s.songs().rows.len(), s.facts().was_gone), (1, false));
+        assert_eq!(s.lost(7).map(|l| (l.key, l.title)), Some(("a key".to_owned(), "Night Drive".to_owned())));
+        // Not plugged in, it still has them.
+        s.note_there(drive.clone(), There::NoDrive);
+        assert_eq!(s.songs().gone, 1);
+
+        s.note_there(drive.clone(), There::NoFolder);
+        assert_eq!(backup::overview(&s.facts()).status.state, State::FolderGone);
+        assert!(s.songs().rows.is_empty() && s.lost(7).is_none() && matches!(s.kept, Some((_, Err(_)))));
+        s.note_there(drive, There::Here);
+        let status = backup::overview(&s.facts()).status;
+        assert_eq!((status.state, status.head.as_str()), (State::Looking, "/backup is there again"));
+        // Another drive: nothing of this one is about it.
+        s.settings.drive = Some(PathBuf::from("/other"));
+        assert!(!s.facts().was_gone);
+    }
+
+    /// FIXES2#0: with every folder off nothing goes, but there's still a list of the songs the backup has.
+    #[test]
+    fn the_songs_on_the_backup_are_listed_with_every_folder_off() {
+        let mut s = Section::default();
+        s.settings.drive = Some(PathBuf::from("/backup"));
+        assert!(matches!(s.plan(), PlanState::Waiting));
+        s.take_plan(Arc::default(), 0);
+        assert!(matches!(s.plan(), PlanState::Ready(_)));
+        assert_eq!(backup::overview(&s.facts()).status.state, State::NoFolders);
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use mo_backup::plan::{LeftOut, Listed};
 
-use super::{Prepared, Settings};
+use super::{OutsideFolder, Prepared, Settings};
 
 /// Which of a plan's files your ticks leave out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,7 +36,11 @@ impl Choices {
         // songs that go miss.
         let off: Vec<bool> = prepared.outside.iter().map(|f| !settings.outside_on(f)).collect();
         let used = |songs: &&Vec<u64>| !all_off(songs, &songs_off);
-        let away = prepared.outside.iter().zip(&off).map(|(f, off)| (f.away.iter().filter(used).count(), *off));
+        // Nothing in one you said is gone for good is missed.
+        let missed = |f: &OutsideFolder| {
+            if settings.is_forgotten(f) { 0 } else { f.away.iter().filter(used).count() }
+        };
+        let away = prepared.outside.iter().zip(&off).map(|(f, off)| (missed(f), *off));
         let away = away.collect();
         if off.contains(&true) {
             for (i, out) in out.iter_mut().enumerate().filter(|(_, out)| out.is_none()) {

@@ -30,6 +30,7 @@ use std::time::SystemTime;
 
 use rayon::prelude::*;
 
+use crate::broken::is_save;
 use crate::pack::{self, Line, ZipList};
 use crate::plan::{Listed, from_backup, place_on_backup};
 use crate::record;
@@ -120,12 +121,45 @@ impl Holdings {
         &self.zips
     }
 
+    /// Every DAW save the backup holds outside its older versions, as plain files and in song zips.
+    pub fn saves(&self) -> Vec<HeldSave<'_>> {
+        let save = |line: &'_ Line, zip| {
+            let (size, time, rel) = line;
+            let was = Some(rel).filter(|r| is_save(Path::new(r))).and_then(|r| from_backup(r))?;
+            Some(HeldSave { was, size: *size, time: *time, zip })
+        };
+        let plain = self.plain().iter().filter_map(|l| save(l, None));
+        let zipped = self.zips.iter().flat_map(|z| z.files.iter().filter_map(move |l| save(l, Some(z))));
+        plain.chain(zipped).collect()
+    }
+
+    /// The backup holds no file at all: it's empty, its own lists are gone, or what they name was cleared away (its
+    /// folders, with the lists left behind, as they're hidden). Asks the backup drive.
+    pub fn is_empty(&self) -> bool {
+        // The folders at its top that the record names files in: one for each drive.
+        let tops: HashSet<&str> = self.plain().iter().filter_map(|(_, _, rel)| rel.split('/').next()).collect();
+        self.zips.iter().all(|z| z.files.is_empty())
+            && !tops.iter().any(|top| record::place(&self.backup, top).is_some_and(|at| at.exists()))
+    }
+
     /// The room the backup takes, without its older versions: its plain files, those with the same bytes counted once
     /// when the drive shares them (`shares`), and its song zips.
     pub fn bytes(&self, shares: bool) -> u64 {
         let plain = if shares { self.record.1.shared_bytes } else { self.record.1.bytes };
         self.zips.iter().filter(|z| z.song.is_some()).map(ZipList::zip_bytes).fold(plain, u64::saturating_add)
     }
+}
+
+/// A DAW's save the backup holds.
+#[derive(Clone, Debug)]
+pub struct HeldSave<'a> {
+    /// Where it was in your folders.
+    pub was: PathBuf,
+    pub size: u64,
+    /// When it was saved, in nanoseconds since 1970.
+    pub time: i128,
+    /// The song's zip it's in; none for a plain file.
+    pub zip: Option<&'a ZipList>,
 }
 
 /// The files the backup at `backup` keeps that are gone from your folders, in order of where they were.
@@ -288,15 +322,37 @@ enum At {
     Unsure,
 }
 
+/// Where a file of yours is now, as far as the system can say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// At its place.
+    There,
+    /// Gone from a place that can be seen.
+    Gone,
+    /// It can't be told: its drive isn't there, or a folder over it can't be looked in.
+    Unsure,
+}
+
 /// Asks the system about places, about each drive and each folder once however many files were in it (several
 /// threads at a time): a drive that isn't there costs one question, not one for each file on it.
 #[derive(Default)]
-pub(crate) struct Places {
+pub struct Places {
     folders: Mutex<HashMap<PathBuf, At>>,
     drives: Mutex<HashMap<PathBuf, bool>>,
 }
 
 impl Places {
+    /// Where the file that was at `was` is.
+    pub fn of(&self, was: &Path) -> Whereabouts {
+        if self.gone(was) {
+            Whereabouts::Gone
+        } else if self.there(was) {
+            Whereabouts::There
+        } else {
+            Whereabouts::Unsure
+        }
+    }
+
     /// Whether a file is gone from a place that can be seen: the system says nothing is there (a file it can't read,
     /// or one a walk left out, such as a link or a file only online, is still there), the nearest folder above it
     /// that's there is a real folder, and its drive is there.

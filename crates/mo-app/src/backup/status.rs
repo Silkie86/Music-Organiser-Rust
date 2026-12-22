@@ -11,9 +11,9 @@ use mo_formats::case;
 use mo_space::size::{FileEntry, size_text};
 
 use super::{
-    Choices, Count, DriveRoom, IN_BACKUP, LeftOutLine, Live, News, Numbers, OutsideFolder, PlanState, Prepared,
+    Choices, Count, DriveRoom, Format, IN_BACKUP, LeftOutLine, Live, News, Numbers, OutsideFolder, PlanState, Prepared,
     Progress, RowState, Settings, StaysOut, There, bytes_of, drive_label, left_out_count, left_out_lines,
-    left_out_title, thousands, when_text,
+    left_out_title, short_place, thousands, when_text,
 };
 use crate::songs::plural;
 
@@ -23,6 +23,9 @@ pub struct Facts<'a> {
     pub settings: &'a Settings,
     /// Whether the backup was there when it was last asked; `None` before that.
     pub there: Option<There>,
+    /// Its folder was gone, and it's there again: what's kept of the last backup may not be about what's in it now, so
+    /// nothing's said of that until it has been looked at.
+    pub was_gone: bool,
     pub room: Option<DriveRoom>,
     pub plan: PlanState<'a>,
     /// What's new of that plan ([`super::look`]), when it has been looked at.
@@ -112,8 +115,8 @@ pub struct Status {
     pub head: String,
     /// Under it: "337 new files since then".
     pub line: String,
-    /// What isn't on the backup though nothing's new, in amber under that ([`State::NotAll`]), or empty: "1,240 samples
-    /// in J:\\samples stay out (same drive)".
+    /// What isn't on the backup though nothing's new ([`State::NotAll`]), and what couldn't be read whatever else is
+    /// new, in amber under that, or empty: "1,240 samples in J:\\samples stay out (same drive)".
     pub stays_out: String,
     /// What went wrong last, or empty: a try that didn't get to its end ("Today 14:02: Stopped · 12 files checked"),
     /// apart from the last backup in `head` (BK-16), or what that one couldn't do.
@@ -165,6 +168,9 @@ pub struct Row {
     pub mark: RowMark,
     /// Why it's marked, what the backup still has of one that's off, or the folder on the list it's in.
     pub tip: String,
+    /// It's outside the list and isn't plugged in: should it never be again, it can be forgotten
+    /// ([`Settings::forget_outside`]).
+    pub can_forget: bool,
 }
 
 /// A line of "Left out", and what its list opens with ([`left_out_files`]).
@@ -204,7 +210,7 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
     let stays_out = plan.zip(choices.as_ref()).map(|(p, c)| StaysOut::of(p, c)).unwrap_or_default();
     let rows = Rows { facts, plan, count: count.as_ref() };
     let folders = (0..facts.settings.folders.len()).map(|i| rows.folder(i)).collect();
-    let outside = plan.map(|p| p.outside.as_slice()).unwrap_or_default();
+    let outside = plan.into_iter().flat_map(|p| outside_shown(p, facts.settings));
     let left_out = plan.zip(choices.as_ref()).map(|(p, c)| {
         let songs = p.picks.iter().filter(|s| !s.goes(facts.settings)).count();
         left_out_lines(&p.plan, c).iter().map(|l| left_out_words(l, songs)).collect()
@@ -212,8 +218,13 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
     Overview {
         status: status(facts, count.as_ref(), short, &stays_out),
         folders,
-        outside: outside.iter().enumerate().map(|(n, f)| rows.outside(n, f)).collect(),
-        total: count.as_ref().map(|c| size_text(c.total.bytes.saturating_add(rows.kept_away()))).unwrap_or_default(),
+        outside: outside.map(|(n, f)| rows.outside(n, f)).collect(),
+        // With every folder off, nothing goes: no number for that.
+        total: count
+            .as_ref()
+            .filter(|_| facts.settings.any_on())
+            .map(|c| size_text(c.total.bytes.saturating_add(rows.kept_away())))
+            .unwrap_or_default(),
         left_out: left_out.unwrap_or_default(),
         updating: matches!(facts.plan, PlanState::Old(_)),
     }
@@ -238,7 +249,8 @@ impl Overview {
                 rows.going(row, live, at);
             }
         }
-        for (n, row) in self.outside.iter_mut().enumerate().filter(|(_, r)| r.on && r.mark != RowMark::Unplugged) {
+        let outside = outside_shown(plan, facts.settings).map(|(n, _)| n);
+        for (row, n) in self.outside.iter_mut().zip(outside).filter(|(r, _)| r.on && r.mark != RowMark::Unplugged) {
             if let Some(at) = Some(on_list + n).filter(|&at| at < live.rows.len()) {
                 rows.going(row, live, at);
             }
@@ -246,11 +258,21 @@ impl Overview {
     }
 }
 
+/// The folders outside the list that have a line, each with its place in [`Prepared::outside`]: not those you said are
+/// gone for good.
+fn outside_shown<'a>(
+    plan: &'a Prepared,
+    settings: &'a Settings,
+) -> impl Iterator<Item = (usize, &'a OutsideFolder)> + use<'a> {
+    plan.outside.iter().enumerate().filter(|(_, f)| !settings.is_forgotten(f))
+}
+
 fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_out: &StaysOut) -> Status {
     let s = facts.settings;
     let new = count.map(|c| c.total).unwrap_or_default();
-    // Only what was looked up on the backup is new, not everything because nothing is known yet.
-    let known = facts.news.is_some_and(News::known) && count.is_some();
+    // Only what was looked up on the backup is new, not everything because nothing is known yet. With every folder off
+    // there's nothing to be new.
+    let known = facts.news.is_some_and(News::known) && count.is_some() && s.any_on();
     let state = match (&s.drive, facts.running) {
         (_, Some(_)) => State::Running,
         (None, _) => State::NoDrive,
@@ -275,17 +297,24 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
     let drive = s.drive.as_deref();
     let label = drive.map(drive_label).unwrap_or_default();
     let last = s.last_here();
-    let backed_up = || match last {
-        Some(l) => format!("Backed up {}", when_text(l.when, facts.now)),
-        None => "Not backed up yet".to_owned(),
+    let backed_up = || match (last, drive) {
+        // Whatever the last backup was, nobody knows whether it's in there.
+        (_, Some(d)) if facts.was_gone => format!("{} is there again", short_place(d)),
+        (Some(l), _) => format!("Backed up {}", when_text(l.when, facts.now)),
+        (None, _) => "Not backed up yet".to_owned(),
     };
     let away = |there: There| drive.and_then(|d| there.line(d)).unwrap_or_default();
     let (head, line) = match state {
         State::NoDrive => ("No backup drive yet".to_owned(), "Pick a drive for the copy of your music".to_owned()),
         State::NotThere => (away(There::NoDrive), "Plug it in, or pick another drive".to_owned()),
-        State::FolderGone => (away(There::NoFolder), "Make it again, or pick another folder".to_owned()),
+        // Another drive may have its letter now: then making the folder would start a second backup on the wrong one.
+        State::FolderGone => (
+            away(There::NoFolder),
+            format!("Is {label} the right drive? If so, make the folder again, or pick another"),
+        ),
         State::NoFolders if s.folders.is_empty() => (backed_up(), "Add a folder to back up".to_owned()),
         State::NoFolders => (backed_up(), "Every folder is off".to_owned()),
+        State::Looking if facts.was_gone => (backed_up(), "Looking for what's on it…".to_owned()),
         State::Looking => (backed_up(), "Looking for what's new…".to_owned()),
         State::CantLook => {
             let line = match facts.plan {
@@ -305,8 +334,7 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
             let short = size_text(short.unwrap_or_default());
             (format!("Not enough room on {label}"), format!("{short} short · songs go first"))
         }
-        State::New if last.is_none() => (backed_up(), format!("{} to back up", plural(new.new_files, "file"))),
-        State::New => (backed_up(), format!("{} since then", plural(new.new_files, "new file"))),
+        State::New => (backed_up(), new_line(&new, s.format, last.is_some())),
         State::NotAll => {
             let what = if stays_out.any_away() {
                 "Nothing new in the folders that could be read"
@@ -320,7 +348,7 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
     // Nothing's known of what a backup whose folder is gone still holds.
     let out_of_reach = matches!(state, State::NotThere | State::FolderGone);
     let held = facts.news.filter(|n| n.known()).map(|n| n.holds).or(s.held_here());
-    let held = held.filter(|_| state != State::FolderGone);
+    let held = held.filter(|_| state != State::FolderGone && !facts.was_gone);
     let on_backup = |held: u64| {
         let when = last.map(|l| when_text(l.when, facts.now)).filter(|_| state == State::NotThere);
         let words = when.map_or_else(|| "on the backup".to_owned(), |w| format!("on the backup, {w}"));
@@ -328,7 +356,11 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
     };
     let mut left = held.map(on_backup).unwrap_or_default();
     let mut right = match known && new.new_files > 0 && !out_of_reach {
-        true => Figure { number: size_text(new.new_bytes), words: "new".to_owned() },
+        // What's there in the other format is copied, but isn't new.
+        true => {
+            let words = if new.other_format > 0 { "to copy" } else { "new" };
+            Figure { number: size_text(new.new_bytes), words: words.to_owned() }
+        }
         false => Figure::default(),
     };
     let mut bar = Bar::default();
@@ -346,21 +378,24 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         bar.new = ((new.new_bytes - over) as f64 / all) as f32;
         bar.short = (over as f64 / all) as f32;
     }
+    // Whether what isn't plugged in is said by itself, as it is now.
+    let says_away = matches!(state, State::NoRoom | State::New | State::NotAll | State::AllBackedUp);
     let trouble = match (state, s.tried_here(), last) {
         // Said by the state itself.
         (State::Running | State::NoDrive, ..) => String::new(),
+        _ if facts.was_gone => String::new(),
         (_, Some(tried), _) => {
             let when = when_text(tried.when, facts.now);
             let mut letters = when.chars();
             let when: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             format!("{when}: {}", tried.line)
         }
-        (_, None, Some(l)) if !l.ok => l.line.clone(),
+        (_, None, Some(l)) if !l.ok && !(l.only_away && says_away) => l.line.clone(),
         _ => String::new(),
     };
     // Not for a drive with too little room: a run asks that afresh, as you may have made some. One that isn't plugged in
     // is looked for every few seconds while the page is on show, so the button comes on by itself once it is; a folder
-    // that's gone is looked for again when the page is opened.
+    // that's gone is looked for again when the page is opened or the window comes to the front.
     let why_not = match state {
         State::NoDrive => "Pick a backup drive first".to_owned(),
         State::NoFolders if s.folders.is_empty() => "Add a folder first".to_owned(),
@@ -373,10 +408,13 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         }
     };
     let free = facts.room.filter(|_| state != State::NoDrive && !out_of_reach);
-    let stays_out = if state == State::NotAll { stays_out.words().join(" · ") } else { String::new() };
+    // With new files too, only when something couldn't be read: what's new in there isn't among them.
+    let says_out = state == State::NotAll || says_away && stays_out.any_away();
+    let stays_out = if says_out { stays_out.words().join(" · ") } else { String::new() };
+    let care = !trouble.is_empty() || !stays_out.is_empty();
     Status {
         state,
-        lamp: lamp(state, last.is_some(), !trouble.is_empty(), !s.folders.is_empty()),
+        lamp: lamp(state, last.is_some() && !facts.was_gone, care, !s.folders.is_empty()),
         head,
         line,
         stays_out,
@@ -390,9 +428,29 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
     }
 }
 
+/// "337 new files since then", or "41 files to back up" when there was no backup yet (`ran`); and what's only copied
+/// again as the format was changed: "3,200 files to copy as zips".
+fn new_line(new: &Numbers, format: Format, ran: bool) -> String {
+    let again = new.other_format.min(new.new_files);
+    let really = new.new_files - again;
+    let how = match format {
+        Format::Folders => "as plain folders",
+        Format::Zips => "as zips",
+    };
+    let what = match (really, ran) {
+        // Nothing's new, though no run said so yet.
+        (0, _) if again == 0 => return "Nothing new to copy".to_owned(),
+        (0, _) => return format!("{} to copy {how}", plural(again, "file")),
+        (n, true) => format!("{} since then", plural(n, "new file")),
+        (n, false) => format!("{} to back up", plural(n, "file")),
+    };
+    if again == 0 { what } else { format!("{what} · {} to copy {how}", thousands(again)) }
+}
+
 /// The round light for a state. Green only while the last backup went well: one that never ran, one that couldn't take
-/// everything and a try that failed since are amber, whatever else there is to say.
-fn lamp(state: State, backed_up: bool, trouble: bool, any_folders: bool) -> Lamp {
+/// everything, a try that failed since and something that isn't plugged in (`care`) are amber, whatever else there is to
+/// say.
+fn lamp(state: State, backed_up: bool, care: bool, any_folders: bool) -> Lamp {
     let (sign, tone) = match state {
         State::Running => ("backup", Tone::Working),
         State::NoDrive => ("drive", Tone::Quiet),
@@ -401,10 +459,10 @@ fn lamp(state: State, backed_up: bool, trouble: bool, any_folders: bool) -> Lamp
         State::CantLook | State::NotAll | State::FolderGone => ("warn", Tone::Care),
         State::NoFolders if any_folders => ("backup", Tone::Care),
         State::NoFolders => ("backup", Tone::Quiet),
-        State::Looking if backed_up && !trouble => ("tick", Tone::Quiet),
+        State::Looking if backed_up && !care => ("tick", Tone::Quiet),
         State::Looking => ("backup", Tone::Quiet),
         State::New if !backed_up => ("backup", Tone::Care),
-        State::New | State::AllBackedUp if trouble => ("warn", Tone::Care),
+        State::New | State::AllBackedUp if care => ("warn", Tone::Care),
         State::New | State::AllBackedUp => ("tick", Tone::Good),
     };
     Lamp { sign, tone }
@@ -439,7 +497,7 @@ impl Rows<'_> {
     fn kept_away(&self) -> u64 {
         let settings = self.facts.settings;
         let on_list = self.plan.map_or(0, |p| p.above.len());
-        let outside = self.plan.into_iter().flat_map(|p| p.outside.iter().enumerate());
+        let outside = self.plan.into_iter().flat_map(|p| outside_shown(p, settings));
         let outside = outside
             .filter(|(_, f)| !f.away.is_empty() && settings.outside_on(f))
             .map(|(n, _)| self.kept(on_list + n))
@@ -501,6 +559,7 @@ impl Rows<'_> {
             on,
             mode: if on { 1 } else { 2 },
             note: if on { samples } else { format!("Off · {samples}") },
+            can_forget: !f.away.is_empty(),
             ..Row::default()
         };
         if f.on_backup_drive {

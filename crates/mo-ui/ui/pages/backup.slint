@@ -63,6 +63,8 @@ export struct BackupRow {
     // 1 not plugged in, 2 on the backup's own drive, 3 inside the backup.
     mark: int,
     tip: string,
+    // Outside the list and not plugged in: it has an × too, for one that's gone for good.
+    forget: bool,
 }
 
 // A song (Solomon, 8 Dec 2026: pick which songs are backed up).
@@ -78,6 +80,10 @@ export struct BackupSongLine {
     always: bool,
     // Its newest save: 1 isn't on the backup yet, 2 is, 0 not known or left out.
     state: int,
+    // It's only here because the backup has it: why ("Only on backup"), in the place of that sign, and what that means.
+    // There's nothing to tick. Empty for the others.
+    held: string,
+    held-tip: string,
 }
 
 // One of the reasons files are left out.
@@ -167,8 +173,11 @@ export global BackupData {
     in-out property <string> songs-search;
     in property <int> songs-new;
     in property <int> songs-off;
+    // The songs that are on the backup and not in your folders.
+    in property <int> songs-gone;
     in property <bool> songs-only-new;
     in property <bool> songs-only-off;
+    in property <bool> songs-only-gone;
     // The column the list goes by ("Saved"), and whether it's turned round.
     in property <string> songs-sort;
     in property <bool> songs-reversed;
@@ -698,8 +707,9 @@ component FolderLine inherits ListLine {
         VerticalLayout {
             alignment: center;
             width: FolderLines.close-room;
-            if root.folder.kind == 0: CloseButton {
-                tip: "Take this folder off the list (nothing on disk changes)";
+            if root.folder.kind == 0 || root.folder.forget: CloseButton {
+                tip: root.folder.forget ? "Gone for good? Stop missing it (what the backup has of it stays)"
+                    : "Take this folder off the list (nothing on disk changes)";
                 clicked => { root.removed(); }
             }
         }
@@ -867,14 +877,14 @@ component SongList inherits ListBox {
             kept-y <=> BackupData.songs-y;
             for song[i] in BackupData.songs: song-line := ListLine {
                 height: songs.row-height;
-                property <color> words: song.on ? Theme.muted : Theme.faint;
+                property <color> words: song.on || song.held != "" ? Theme.muted : Theme.faint;
                 selected: i == BackupData.songs-picked;
-                tip: "See its saves on the backup, and get one back";
-                tip-from: self.width - 56px;
+                tip: song.held != "" ? song.held-tip : "See its saves on the backup, and get one back";
+                tip-from: self.width - 56px - (song.held != "" ? Widths.backup-state : 0px);
                 clicked => {
                     root.take-keys();
                     // The tick's own edge is small to hit: a click anywhere at the line's start does the same.
-                    if !AppKeys.picking-for-menu && !song.always && self.at-tick {
+                    if !AppKeys.picking-for-menu && !song.always && song.held == "" && self.at-tick {
                         BackupData.song-ticked(i);
                     } else {
                         BackupData.song-picked(i);
@@ -887,6 +897,7 @@ component SongList inherits ListBox {
                     VerticalLayout {
                         alignment: center;
                         TickSquare {
+                            visible: song.held == "";
                             done: song.on;
                             fixed: song.always;
                             tip: song.always ? "Always goes: it's in a Whole folder" : "";
@@ -897,7 +908,7 @@ component SongList inherits ListBox {
                         over: song-line.resting;
                         mouse: song-line.mouse;
                         text: song.title;
-                        color: song.on ? Theme.text : Theme.faint;
+                        color: song.on ? Theme.text : song-line.words;
                         font-size: Type.body;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -933,6 +944,16 @@ component SongList inherits ListBox {
                             font-size: Type.meta;
                             vertical-alignment: center;
                         }
+                        if song.held != "": CutText {
+                            over: song-line.resting;
+                            mouse: song-line.mouse;
+                            text: song.held;
+                            color: Theme.muted;
+                            font-size: Type.meta;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            horizontal-stretch: 1;
+                        }
                         if song.state == 2: VerticalLayout {
                             alignment: center;
                             Sign {
@@ -944,7 +965,8 @@ component SongList inherits ListBox {
                     VerticalLayout {
                         width: 20px;
                         alignment: center;
-                        if song-line.selected || song-line.hovered: Sign {
+                        // Always on one that's only on the backup: that's what its line is for.
+                        if song-line.selected || song-line.hovered || song.held != "": Sign {
                             sign: Icons.get-back;
                             tint: song-line.selected ? Theme.text : Theme.muted;
                         }
@@ -957,6 +979,10 @@ component SongList inherits ListBox {
 
 // The card on the left: what goes, by folder or by song.
 component WhatGoes inherits Panel {
+    property <bool> gone-chip: BackupData.view == 1 && (BackupData.songs-gone > 0 || BackupData.songs-only-gone);
+    // No room for all of the songs' chips with their words: the card's own name goes, and the third chip is its sign
+    // and its number.
+    property <bool> cramped: root.gone-chip && root.width < 800px;
     // Ctrl+F: the app has put Songs on show by then.
     property <int> search-asked: AppKeys.search;
     changed search-asked => { search.focus-all(); }
@@ -985,7 +1011,7 @@ component WhatGoes inherits Panel {
             padding-right: Space.sm;
             spacing: Space.md;
             vertical-stretch: 0;
-            Caps {
+            if !root.cramped: Caps {
                 text: "WHAT GOES";
                 vertical-alignment: center;
             }
@@ -997,7 +1023,7 @@ component WhatGoes inherits Panel {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                min-width: 120px;
+                min-width: root.cramped ? 96px : 120px;
                 height: 32px;
                 search := SearchBox {
                     width: parent.width;
@@ -1024,6 +1050,19 @@ component WhatGoes inherits Panel {
                     on: BackupData.songs-only-new;
                     dim: BackupData.songs-new == 0;
                     clicked => { BackupData.songs-chip("new"); }
+                }
+            }
+            // Only there when there are any, as one is what you'd open this page for.
+            if root.gone-chip: VerticalLayout {
+                alignment: center;
+                ToggleChip {
+                    icon: root.cramped ? Icons.get-back : "";
+                    badge: BackupData.songs-gone;
+                    text: root.cramped ? "Only on backup" : "Only on backup " + BackupData.songs-gone;
+                    tip: "Not in your folders now (deleted, or on a drive that isn't plugged in). Click one to get it back";
+                    on: BackupData.songs-only-gone;
+                    dim: BackupData.songs-gone == 0;
+                    clicked => { BackupData.songs-chip("gone"); }
                 }
             }
             if BackupData.view == 1: VerticalLayout {
