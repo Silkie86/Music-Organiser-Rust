@@ -348,6 +348,10 @@ fn a_bitwig_project_with_only_launcher_clips_shows_its_scenes_first() {
         [(0.0, "Scene 1"), (8.0, "Scene 2"), (10.0, "Scene 3")]
     );
 
+    // Its shape is of the arranger, where nothing is: the scenes one after another aren't a song's length (AB-7).
+    let shape = mo_formats::shape::read_bytes(Path::new("Jam.bwproject"), bytes).unwrap();
+    assert_eq!((shape.seconds, shape.bars, shape.markers, shape.tracks), (0.0, 0.0, 0, 3));
+
     let empty = read("Empty.bwproject", &bitwig_project(|b| track(b, "Keys", None, |_| {}, |_| {})));
     assert_eq!(empty.notes, ["Nothing is on the arrangement timeline or in the clip launcher yet."]);
 }

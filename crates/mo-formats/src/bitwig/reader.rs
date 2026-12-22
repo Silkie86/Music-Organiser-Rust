@@ -633,10 +633,6 @@ fn body_tracks(doc: &Document) -> (TrackTree<ObjId>, Option<ObjId>) {
     (tree, field_obj(doc, project, F_MASTER_TRACK))
 }
 
-/// The project's mixer for its shape ([`crate::shape`]): each track's effects (a group's own count too, as it's mixed
-/// like a track), the effect (send) tracks, and the master's effects, each in the order the file has them. A device in
-/// a chain or layer inside a track counts for that track. Instruments and note effects are left out, and so is a
-/// deactivated track, with all on it: no sound goes through it.
 /// Each automated setting's values in a save from before Bitwig 6, which keeps them on the track itself: its old
 /// timeline (0x15d) lists one curve (class 0x122) a setting in 0x239, with 0x4cc what it moves and 0x48e.0x21f its
 /// points, 0x28f each one's value (0x12e on or off for an on/off setting) (found on Solomon's Bitwig 4.3 to 5.3 saves, 27 Nov 2026; Bitwig 6 has lanes in
@@ -662,10 +658,21 @@ pub(crate) fn old_automation(doc: &Document) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The project's mixer for its shape ([`crate::shape`]): each track's effects (a group's own count too, as it's mixed
+/// like a track), the effect (send) tracks, and the master's effects, each in the order the file has them. A device in
+/// a chain or layer inside a track counts for that track. Instruments and note effects are left out, and so is a
+/// deactivated track, with all on it, and every track in a deactivated group: no sound goes through it.
 pub(crate) fn chains(doc: &Document) -> crate::shape::Chains {
     let (body, master) = body_tracks(doc);
-    let active: Vec<ObjId> =
-        body.tracks.iter().copied().filter(|&t| !super::arrangement::switched_off(doc, t).0).collect();
+    // Each group comes before the tracks in it, so what's off is passed down as they're met.
+    let mut off: HashSet<ObjId> = HashSet::new();
+    for &t in &body.tracks {
+        if off.contains(&t) || super::arrangement::switched_off(doc, t).0 {
+            off.insert(t);
+            off.extend(doc.field_list(t, F_GROUP_TRACKS));
+        }
+    }
+    let active: Vec<ObjId> = body.tracks.iter().copied().filter(|t| !off.contains(t)).collect();
     let at: HashMap<ObjId, usize> = active.iter().enumerate().map(|(i, &t)| (t, i)).collect();
     let sends: HashSet<ObjId> = body.effect_tracks.iter().copied().collect();
     let all: HashSet<ObjId> = body.tracks.iter().chain(&body.effect_tracks).chain(&master).copied().collect();

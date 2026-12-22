@@ -51,6 +51,25 @@ fn bitwig_counts_tracks_automation_lanes_sends_and_markers() {
     assert_eq!(s.markers, 1);
 }
 
+/// A group that's deactivated silences the tracks in it: they aren't mixer tracks (ZF#6).
+#[test]
+fn a_deactivated_bitwig_groups_tracks_are_not_counted() {
+    use mo_formats::bitwig::{self, ObjId, Value};
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recipe/bitwig/MO Recipe 06 group and off.bwproject");
+    let mut doc = bitwig::decode(std::fs::read(&path).unwrap()).unwrap();
+    // The project's own group (0x4dd) holds the one group and a track beside it; the group holds a track that's on and
+    // one that's off.
+    let project = doc.field_obj(doc.root.unwrap(), 0x4dd).unwrap();
+    let inside = doc.field_list(project, 0x4de);
+    let groups: Vec<ObjId> = inside.into_iter().filter(|&t| !doc.field_list(t, 0x4de).is_empty()).collect();
+    assert_eq!(groups.len(), 1);
+    doc.obj_mut(groups[0]).set(0x1380, Value::Bool(0));
+    let zip = doc.zip().map(<[u8]>::to_vec);
+    let off = shape::read_bytes(&path, bitwig::encode(&doc, zip.as_deref()).unwrap()).unwrap();
+    assert_eq!(off.tracks, 1);
+}
+
 #[test]
 fn a_damaged_bitwig_save_has_no_shape() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
