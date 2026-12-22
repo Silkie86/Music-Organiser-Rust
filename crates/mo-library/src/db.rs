@@ -61,7 +61,34 @@ pub fn is_full(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
 }
 
+/// Whether SQLite found the file damaged (one cut short, a page spoilt, something that isn't a database), or the disk
+/// couldn't read part of it (a bad sector): reading it again won't help. As the sound library has it.
+pub fn is_damage(e: &rusqlite::Error) -> bool {
+    use rusqlite::{ErrorCode, ffi};
+    match e {
+        rusqlite::Error::SqliteFailure(e, _) => {
+            matches!(e.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                || matches!(e.extended_code, ffi::SQLITE_IOERR_READ | ffi::SQLITE_IOERR_SHORT_READ)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `why` has SQLite's own words for a damaged file, or for something that isn't a database.
+pub fn says_damage(why: &str) -> bool {
+    why.contains("database disk image is malformed") || why.contains("file is not a database")
+}
+
 impl LibraryError {
+    /// Whether the library is damaged ([`is_damage`]), so trying again won't help.
+    pub fn is_damaged(&self) -> bool {
+        match self {
+            LibraryError::Read(e) => is_damage(e),
+            LibraryError::Open { why, .. } | LibraryError::Write { why, .. } => says_damage(why),
+            LibraryError::Setting { .. } | LibraryError::Busy { .. } => false,
+        }
+    }
+
     /// Whether trying again in a moment could work: the library was busy.
     pub fn is_busy(&self) -> bool {
         matches!(self, LibraryError::Busy { .. })

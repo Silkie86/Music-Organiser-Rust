@@ -21,7 +21,8 @@
 //!
 //! **When it's used** ([`at_start`]): from the next start, when `library.db` hasn't changed since it was made (or has
 //! gone); one that's out of step is made again. From then on it's the app's own (`own_since`): the app opens it and
-//! never `library.db`, which stays where it is for the archive (step 6 of the new databases).
+//! never `library.db`, which stays where it is for the archive (step 6 of the new databases). One of its own that's
+//! damaged, or gone, is put back from its backup copy first ([`crate::songs_backup`]).
 
 use std::collections::HashSet;
 use std::fs;
@@ -36,7 +37,9 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params_from_iter};
 use sha2::{Digest, Sha256};
 
+use crate::db::is_damage;
 use crate::list_copy::{stamp_of, with_ending};
+use crate::songs_backup::{self, PutBack, Seen};
 use crate::{Library, LibraryError};
 
 /// The app's own song library, in the app's data folder.
@@ -234,6 +237,12 @@ pub enum State {
     /// `songs.db`, made just now, empty, as there was no library at all: a new PC, or one that never had the C# app
     /// ([`start_new`]). The app's own from the start; `folders` is how many project folders it was given.
     New { folders: usize },
+    /// `songs.db`, just put back from its backup copy, as `why` ("it was damaged: …"): the copy was made at `made`
+    /// (Unix seconds), and the damaged one is put aside as `aside`, if there was one ([`songs_backup`]).
+    PutBack { why: String, made: i64, aside: Option<String> },
+    /// `songs.db`, which can't be read (`why`) and couldn't be put back from its backup copy just now (`not`). It's
+    /// left as it is, and never `library.db` instead: that's from before all you gave your songs since.
+    NotPutBack { why: String, not: String },
 }
 
 impl AtStart {
@@ -244,7 +253,7 @@ impl AtStart {
 
     /// Whether the app reads its own `songs.db` (rather than `library.db`).
     pub fn is_songs_db(&self) -> bool {
-        matches!(self.state, State::Own | State::Switched | State::Only { .. } | State::New { .. })
+        !matches!(self.state, State::Old { .. } | State::Kept { .. } | State::Unread { .. } | State::Unusable { .. })
     }
 
     /// Whether there's no library at all yet (no `songs.db`, no `library.db`): the app makes a new one
@@ -273,11 +282,28 @@ impl AtStart {
                 "There was no song library yet, so a new, empty songs.db was made, the app's own, with {folders} of \
                  the DAWs' usual project folders"
             ),
+            State::PutBack { why, made, aside } => format!(
+                "Reading songs.db, put back from its backup copy of {} as {why}{}",
+                songs_backup::date(*made),
+                aside.as_ref().map(|name| format!(" (kept as {name})")).unwrap_or_default()
+            ),
+            State::NotPutBack { why, not } => {
+                format!("Reading songs.db, though {why}: it couldn't be put back from its backup copy ({not})")
+            }
+        }
+    }
+
+    /// The card's title for [`AtStart::notice`].
+    pub fn notice_title(&self) -> &'static str {
+        match &self.state {
+            State::PutBack { .. } => "Put your song library back from its backup copy",
+            State::NotPutBack { .. } => "Couldn't put your song library back",
+            _ => "Your song library couldn't be read",
         }
     }
 
     /// What a card should say this time, if anything: the app shows its old library, and changes to settings may be
-    /// refused ([`may_be_own`]).
+    /// refused ([`may_be_own`]); or its own was put back from its backup copy, or couldn't be.
     pub fn notice(&self) -> Option<String> {
         match &self.state {
             State::Unread { why } => Some(format!(
@@ -288,6 +314,21 @@ impl AtStart {
             State::Unusable { why } => Some(format!(
                 "Your song library, songs.db, can't be used ({why}), so the Songs page shows the old library.db, and \
                  songs.db is left as it is. If this stays, press F12 to send a note about it."
+            )),
+            State::PutBack { why, made, aside } => Some(format!(
+                "Your songs' statuses, stars, tags and notes are as they were on {}, as songs.db couldn't be used \
+                 ({why}). What you gave songs after that has to be given again; saves made since are read by \
+                 themselves.{}",
+                songs_backup::date(*made),
+                match aside {
+                    Some(name) => format!(" The damaged one is kept in the app's data folder, as {name}."),
+                    None => String::new(),
+                }
+            )),
+            State::NotPutBack { why, not } => Some(format!(
+                "Your song library, songs.db, can't be used ({why}), and it couldn't be put back from its backup copy: \
+                 {not}. Nothing was changed. Close the app and open it again; if this stays, press F12 to send a note \
+                 about it."
             )),
             _ => None,
         }
@@ -332,7 +373,22 @@ pub fn at_start(dir: &Path, app: &str) -> AtStart {
             ),
         }),
     };
-    match look_closely(&songs, START_WAIT) {
+    let found = look_closely(&songs, START_WAIT);
+    // Damaged or gone, with a backup copy: put back from that before anything reads it.
+    let seen = match &found {
+        Ok(Found::Nothing) => Seen::Nothing,
+        Ok(Found::Songs { own: Some(_), .. }) => Seen::Own,
+        Err(Unread { why, damaged: true, .. }) => Seen::Damaged(why),
+        _ => Seen::Other,
+    };
+    if let Some(why) = songs_backup::wanted(&songs, seen) {
+        let state = match songs_backup::put_back(&songs) {
+            Ok(PutBack { made, aside }) => State::PutBack { why, made, aside },
+            Err(not) => State::NotPutBack { why, not },
+        };
+        return AtStart { library: songs, state };
+    }
+    match found {
         Ok(Found::Songs { own: Some(_), .. }) => AtStart { library: songs, state: State::Own },
         Ok(Found::Songs { own: None, made_from }) => match stamp_of(&old) {
             Some(now) if made_from.as_deref() == Some(now.as_str()) => switch(Some(&now)),
@@ -348,8 +404,8 @@ pub fn at_start(dir: &Path, app: &str) -> AtStart {
         }),
         // library.db put away (or never there): songs.db is all there is to open.
         Err(Unread { why, .. }) if !old.exists() => AtStart { library: songs, state: State::Only { why } },
-        Err(Unread { why, passing: true }) => old_one(State::Unread { why }),
-        Err(Unread { why, passing: false }) => old_one(State::Unusable { why }),
+        Err(Unread { why, passing: true, .. }) => old_one(State::Unread { why }),
+        Err(Unread { why, passing: false, .. }) => old_one(State::Unusable { why }),
     }
 }
 
@@ -367,14 +423,18 @@ const NO_LIBRARY_YET: &str = "there's no library yet";
 pub fn start_new(dir: &Path, project_folders: &[PathBuf]) -> Result<AtStart, LibraryError> {
     let songs_db = dir.join(FILE_NAME);
     let failed = |why: String| LibraryError::Write { path: songs_db.clone(), why };
-    // Only when both are surely not there: anything by either name (a file that can't be read, a link to a drive
-    // that's away), or a folder that can't be looked in, is someone's library, never replaced by an empty one.
-    for name in [OLD_FILE_NAME, FILE_NAME] {
+    // Only when they're surely not there: anything by either name (a file that can't be read, a link to a drive
+    // that's away), or a folder that can't be looked in, is someone's library, never replaced by an empty one. So is
+    // a backup copy of one, which the next start puts back.
+    let backup = with_ending(Path::new(FILE_NAME), songs_backup::BACKUP_END);
+    for name in [Path::new(OLD_FILE_NAME), Path::new(FILE_NAME), &backup] {
         match fs::symlink_metadata(dir.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) if name == FILE_NAME => return Ok(at_start(dir, "")),
-            Ok(_) => return Err(failed(format!("{name} is there, so the library is made from it instead"))),
-            Err(e) => return Err(failed(format!("{name} couldn't be looked at ({e})"))),
+            Ok(_) if name == Path::new(FILE_NAME) => return Ok(at_start(dir, "")),
+            Ok(_) => {
+                return Err(failed(format!("{} is there, so the library is made from it instead", name.display())));
+            }
+            Err(e) => return Err(failed(format!("{} couldn't be looked at ({e})", name.display()))),
         }
     }
     let new = new_path(&songs_db);
@@ -519,7 +579,7 @@ pub fn may_be_own(songs: &Path) -> bool {
 }
 
 /// What's at `songs.db`'s place.
-enum Found {
+pub(crate) enum Found {
     Nothing,
     /// A `songs.db` of this layout: the [`stamp_of`] of the `library.db` it was made from, and since when it's been the
     /// app's own library.
@@ -531,14 +591,19 @@ enum Found {
     Newer(i32),
 }
 
+/// Why a file that isn't the app's song library can't be read as it.
+const NOT_OURS: &str = "it isn't the app's song library";
+
 /// Why `songs.db` couldn't be looked at, and whether it may read another time (another program holding it just then),
 /// rather than what it holds or the app's rights to it (those are the same at every start).
 struct Unread {
     why: String,
     passing: bool,
+    /// The file itself is what's wrong: damaged, cut short, or without what the app's own always has.
+    damaged: bool,
 }
 
-fn look(songs: &Path) -> Result<Found, String> {
+pub(crate) fn look(songs: &Path) -> Result<Found, String> {
     look_closely(songs, WAIT).map_err(|u| u.why)
 }
 
@@ -552,7 +617,8 @@ fn look_closely(songs: &Path, wait: Duration) -> Result<Found, Unread> {
         conn.busy_timeout(wait)?;
         let id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if id != APPLICATION_ID {
-            return Ok(Err("it isn't the app's song library".to_owned()));
+            // An empty file reads so too (a write cut off by a crash).
+            return Ok(Err(NOT_OURS.to_owned()));
         }
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > VERSION {
@@ -575,13 +641,15 @@ fn look_closely(songs: &Path, wait: Duration) -> Result<Found, Unread> {
         Ok(Ok(Found::Songs { made_from, own }))
     })();
     match found {
-        Ok(found) => found.map_err(|why| Unread { why, passing: false }),
+        Ok(found) => found.map_err(|why| Unread { damaged: why == NOT_OURS, why, passing: false }),
         // Busy or locked passes, and so does a file another program holds without sharing it: on Windows that comes
         // as "unable to open" or an I/O error once SQLite's own tries are up (review SG-9). Anything else is the same
         // at every start: what the file holds, the app's rights to it, a folder in its place.
         Err(e) => Err(Unread {
             passing: matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
                 || held_unshared(songs),
+            // A table it always has that isn't there comes as SQLite's plain error.
+            damaged: is_damage(&e) || e.sqlite_error_code() == Some(ErrorCode::Unknown),
             why: e.to_string(),
         }),
     }
@@ -594,7 +662,7 @@ fn held_unshared(path: &Path) -> bool {
     cfg!(windows) && matches!(fs::File::open(path).err().and_then(|e| e.raw_os_error()), Some(32 | 33))
 }
 
-fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(WAIT)?;
     Ok(conn)
@@ -731,24 +799,24 @@ fn remove_with_sides(songs_db: &Path) -> Result<(), String> {
 }
 
 /// Where a new `songs.db` is made: `songs.db.new-<process>`, which the start-up sweep clears if a crash leaves it.
-fn new_path(songs_db: &Path) -> PathBuf {
+pub(crate) fn new_path(songs_db: &Path) -> PathBuf {
     with_ending(songs_db, &format!(".new-{}", std::process::id()))
 }
 
 /// A new `songs.db` being made: removed (with SQLite's files beside it) unless it's [`Part::kept`].
-struct Part {
+pub(crate) struct Part {
     path: PathBuf,
     keep: bool,
 }
 
 impl Part {
-    fn new(path: PathBuf) -> Part {
+    pub(crate) fn new(path: PathBuf) -> Part {
         let part = Part { path, keep: false };
         part.remove();
         part
     }
 
-    fn kept(&mut self) {
+    pub(crate) fn kept(&mut self) {
         self.keep = true;
     }
 
@@ -975,6 +1043,6 @@ pub(crate) fn inflate(blob: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// The time now, in Unix seconds.
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
 }

@@ -12,6 +12,10 @@
 //!   (`backup.txt.<number>-<number>.mo-part`, `rust-settings.json.mo-part`, `presets.db.new-<number>`), once it's an
 //!   hour old, so one being written right now is left alone; and, as old, a file the app wrote once but no longer
 //!   reads ([`RETIRED`]).
+//!   The song library's one backup copy (`songs.db.backup`) is replaced by the code that makes it, once a day at most,
+//!   and half-made it has the library's own `songs.db.new-<number>` name. A damaged library put aside
+//!   (`songs.db.damaged`, `-2` and on, five at most: [`mo_library::songs_backup`]) is never removed: it may hold what
+//!   the copy doesn't.
 //!   A damaged settings file, list of what went to the Recycle Bin or note of moves under way is kept beside the new one
 //!   (`….unreadable`, a few KB) and never removed: only you may know what was in it.
 //! - The data folder again: a file of numbers "Sounds like this" was still writing
@@ -3282,6 +3286,10 @@ mod tests {
         assert!(!is_cut_short("library.db.new-12") && !is_cut_short("backup.txt.mo-part.2"));
         assert!(is_cut_short("library-list-rust.db.new-12") && is_cut_short("library-list-rust.db.new-3-journal"));
         assert!(!is_cut_short("library-list-rust.db") && !is_cut_short("library-list-rust.db.new-"));
+        // The song library's backup copy half made, and never the copy, nor a damaged library put aside.
+        assert!(is_cut_short("songs.db.new-12") && is_cut_short("songs.db.new-12-journal"));
+        assert!(!is_cut_short("songs.db.backup") && !is_cut_short("songs.db.damaged"));
+        assert!(!is_cut_short("songs.db.damaged-2") && !is_cut_short(mo_library::songs_backup::MEND_NOTE));
         assert!(is_cut_short("preset-sounds.db.new-12") && !is_cut_short("preset-sounds.db"));
         assert!(mo_presets::export::is_half_written("A.bwcurve.mo-part-1-0"));
         assert!(!mo_presets::export::is_half_written("A.bwcurve.mo-part-1-x"));

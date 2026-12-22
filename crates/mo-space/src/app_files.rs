@@ -56,6 +56,27 @@ pub fn new_song_library(songs: PathBuf) -> AppDatabase {
     }
 }
 
+/// What the parts with the song library's backup copy, and its damaged ones put aside, are called
+/// ([`song_library_copies`]).
+pub const SONG_LIBRARY_BACKUP: &str = "Your library's backup";
+pub const DAMAGED_SONG_LIBRARY: &str = "Damaged library";
+
+/// The song library's checked backup copy (`backup`), and the damaged ones put aside when it was put back from that
+/// (`damaged`, as one part).
+pub fn song_library_copies(backup: PathBuf, damaged: impl IntoIterator<Item = PathBuf>) -> Vec<AppDatabase> {
+    let mut parts = vec![AppDatabase {
+        name: SONG_LIBRARY_BACKUP,
+        what: "A checked copy of your library, made once a day, to put it back from if it's ever damaged",
+        path: backup,
+    }];
+    parts.extend(damaged.into_iter().map(|path| AppDatabase {
+        name: DAMAGED_SONG_LIBRARY,
+        what: "Put aside when your library was put back from its backup: the app never removes it",
+        path,
+    }));
+    parts
+}
+
 /// The old app's databases, by name.
 pub const OLD_DATABASE_FILES: [&str; 3] = ["library.db", "sounds.db", "midi.db"];
 

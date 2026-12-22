@@ -30,7 +30,7 @@ use mo_library::scan::is_project_file;
 use mo_library::song_fields::{self, Change};
 use mo_library::songs::DEFAULT_RUN_GAP_MONTHS;
 use mo_library::watch::{Changes, FolderWatch};
-use mo_library::{Library, STATUSES, SaveDetail, Todo};
+use mo_library::{Library, LibraryError, STATUSES, SaveDetail, Todo};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 
 use crate::filters::FilterModels;
@@ -186,27 +186,19 @@ pub fn read_ahead(path: PathBuf, own: bool) -> Ahead {
 }
 
 /// Starts the page's thread: it reads the library at `path` at once ([`load`]), waits to be told its window, puts
-/// the list there and then keeps it up to date ([`watch`]). A read that fails is logged as it fails, and shown once
-/// there's a window. If it's never told a window (the window couldn't be made), it ends.
+/// the list there and then keeps it up to date ([`watch`]). A read that fails is logged as it fails, shown once
+/// there's a window, and tried again until it works ([`load_again`]). If it's never told a window (the window couldn't
+/// be made), it ends.
 fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc::Sender<slint::Weak<AppWindow>>> {
     let (window, told) = mpsc::channel::<slint::Weak<AppWindow>>();
     background::spawn("Songs", move || {
-        let loaded = load(&path, details, own);
+        let loaded = load(&path, details.clone(), own);
         if let Err(e) = &loaded {
-            log::warning("Songs", e);
+            log::warning("Songs", &e.to_string());
         }
         let Ok(weak) = told.recv() else { return };
-        let Loaded { mut live, songs, found, years } = match loaded {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                let _ = weak.upgrade_in_event_loop(move |app| {
-                    let data = app.global::<SongsData>();
-                    data.set_message(CANT_READ.into());
-                    data.set_message_text(e.into());
-                });
-                return;
-            }
-        };
+        let loaded = loaded.or_else(|e| load_again(&path, &details, own, &weak, e));
+        let Ok(Loaded { mut live, songs, found, years }) = loaded else { return };
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
             show(&app, songs, years);
@@ -216,6 +208,56 @@ fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc
         watch(&mut live, &weak, &path);
     })?;
     Ok(window)
+}
+
+/// How long after the library couldn't be read it's tried again: twice as long each time, up to [`LOAD_AGAIN_MOST`].
+const LOAD_AGAIN: Duration = Duration::from_secs(3);
+const LOAD_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// The library at `path` couldn't be read, as `e` says: the page says so, and it's read again a few seconds later, and
+/// on, until it can be. Another program holding it for a moment as the app started (a backup tool, a virus checker, a
+/// second copy of the app) ended the page for the whole run (the whole-app review of 22 Dec, ZD-6). An error only when
+/// it's no use: the library is damaged (the next start puts it back from its backup copy, which a card says), or the
+/// window is closing.
+fn load_again(
+    path: &Path,
+    details: &LiveDetails,
+    own: bool,
+    weak: &slint::Weak<AppWindow>,
+    mut e: LibraryError,
+) -> Result<Loaded, LibraryError> {
+    let mut wait = LOAD_AGAIN;
+    loop {
+        let damaged = e.is_damaged();
+        let why = e.to_string();
+        let text = if damaged {
+            mo_app::song_library::damaged(path, &why)
+        } else {
+            format!("{why}. It's tried again by itself.")
+        };
+        let said = weak.upgrade_in_event_loop(move |app| {
+            let data = app.global::<SongsData>();
+            data.set_message(CANT_READ.into());
+            if damaged {
+                damaged_card(&text);
+            }
+            data.set_message_text(text.into());
+        });
+        if damaged || said.is_err() {
+            return Err(e);
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(LOAD_AGAIN_MOST);
+        let before = e.to_string();
+        match load(path, details.clone(), own) {
+            Ok(loaded) => return Ok(loaded),
+            Err(again) => e = again,
+        }
+        // Said once in the log while it stays the same.
+        if e.to_string() != before {
+            log::warning("Songs", &e.to_string());
+        }
+    }
 }
 
 /// How long FL Studio has had each song open, from the details the library at `path` keeps of its newest FL save:
@@ -280,7 +322,7 @@ fn fit_songs(songs: &Songs) -> Vec<mo_app::midi_fits::SongChoice> {
 
 /// Reads the library at `path` and makes the page's list from it, to be kept in the library if it's the app's own
 /// songs.db (`own`, as the app found at its start). Why not, when it can't be read.
-fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> {
+fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, LibraryError> {
     let began = Instant::now();
     let read = Library::open_read_only(path)
         .and_then(|lib| Live::load(&lib, DEFAULT_RUN_GAP_MONTHS, details))
@@ -296,7 +338,7 @@ fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> 
                 live
             }
         });
-    let live = read.map_err(|e| e.to_string())?;
+    let live = read?;
     let read_in = began.elapsed();
     let songs = live.songs();
     let found = Arc::new(finder::songs(&songs, Local::now().naive_local()));
@@ -532,6 +574,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     let mut keep_again_at: Option<Instant> = None;
     // Whether a card said that what you give songs isn't kept this time: once a run is enough.
     let mut said_held = false;
+    // The same for a library found damaged as something is kept in it.
+    let mut said_damaged = false;
     // What came while the thread was busy, still to do ([`next`]).
     let mut waiting: VecDeque<Told> = VecDeque::new();
     // The start-up catch-up found saves songs.db didn't have, and the pages that took their saves from it before
@@ -775,6 +819,10 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 }
                 Some(Err(e)) => {
                     log::warning("Songs", &format!("{e}; it's kept with the next change, or in a minute"));
+                    if e.is_damaged() && !std::mem::replace(&mut said_damaged, true) {
+                        let text = mo_app::song_library::damaged(library, &e.to_string());
+                        let _ = weak.upgrade_in_event_loop(move |_| damaged_card(&text));
+                    }
                     Some(Instant::now() + KEEP_AGAIN_AFTER)
                 }
                 None => None,
@@ -1118,6 +1166,15 @@ const NOT_KEPT: &str = "Couldn't keep that for the song";
 const HELD_ONLY: &str = "Shown until the app closes";
 const HELD_ONLY_WHY: &str = "The app isn't keeping what you give songs on their cards (status, stars, hearts, tags, to-dos) \
                              in its song library this time, so it lasts only until the app closes.";
+
+/// The card that says the song library was found damaged, and what to do (`text`), on the window's thread.
+fn damaged_card(text: &str) {
+    FEED.with(|f| {
+        if let Some(feed) = f.borrow().as_ref() {
+            mo_app::song_library::say_damaged(text, feed);
+        }
+    });
+}
 
 /// A card that says what couldn't be done (`title`) and why, on the window's thread.
 fn failed_card(title: &str, why: &str) {

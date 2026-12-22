@@ -25,13 +25,14 @@ mod setting_list;
 pub mod song_fields;
 pub mod song_writes;
 pub mod songs;
+pub mod songs_backup;
 pub mod songs_db;
 pub mod stage;
 pub mod watch;
 
 pub use db::{
-    Library, LibraryError, PathSet, ProjectFile, ProjectPlugin, ProjectSample, SampleUsage, SampleUse, SaveDetail,
-    UsageRules,
+    Library, LibraryError, NO_ROOM, PathSet, ProjectFile, ProjectPlugin, ProjectSample, SampleUsage, SampleUse,
+    SaveDetail, UsageRules, is_damage, is_full, says_damage,
 };
 pub use mo_formats::{Confidence, PluginKind};
 /// The short text a [`PluginUse`] holds its names in.
