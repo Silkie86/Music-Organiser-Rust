@@ -899,6 +899,8 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
     // Each carried channel's tracks (its instrument track first), and its plugin's place on its instrument track.
     let mut placed: HashMap<u32, (usize, usize)> = HashMap::new();
     let mut instruments: HashMap<u32, (usize, FlPlugin)> = HashMap::new();
+    // A channel that plays notes with no sound of its own may be a Layer, playing them on other channels.
+    let layered = song.channels.iter().any(|c| c.instrument.is_none() && c.sample.is_empty() && !c.notes.is_empty());
 
     for c in &song.channels {
         let first = tracks.len();
@@ -909,8 +911,10 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
                 instruments.insert(c.index, i);
             }
             own.push(track);
-            if c.clips.is_empty() && !audio.contains(&c.index) {
-                planner.notes.push(format!("{}: {}", c.name, notes::PLAYS_NOTHING));
+            // With a playlist that couldn't be read, what plays isn't known; the song's own warning says that.
+            if c.clips.is_empty() && !audio.contains(&c.index) && !song.playlist_unread {
+                let why = if layered { notes::PLAYS_NOTHING_ITSELF } else { notes::PLAYS_NOTHING };
+                planner.notes.push(format!("{}: {why}", c.name));
             }
         }
         if !c.audio_clips.is_empty() && c.sample.is_empty() {
@@ -930,6 +934,10 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
             own.extend(planner.audio_tracks(c, at, taken));
         }
         if own.is_empty() {
+            let clips = c.clips.iter().filter(|k| !k.notes.is_empty()).count();
+            if clips > 0 {
+                planner.notes.push(format!("{}: {}", c.name, notes::no_sound_of_its_own(clips)));
+            }
             continue;
         }
         let copies = planner.tracks_with_effects.get(&c.index).copied().unwrap_or(0);
@@ -976,6 +984,23 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
                 third_party.join(", ")
             ));
         }
+    }
+
+    // An insert muted in FL's mixer silences every channel whose sound all goes through it: their tracks are muted.
+    // (Nothing sent to one is lost here, as sends aren't carried over.)
+    let mut silenced: BTreeMap<u32, (&FlInsert, Vec<&str>)> = BTreeMap::new();
+    for c in &song.channels {
+        let (Some(&(first, count)), Some(insert)) = (placed.get(&c.index), song.silenced_by(c.insert)) else {
+            continue;
+        };
+        for t in tracks.iter_mut().skip(first).take(count) {
+            t.muted = true;
+        }
+        silenced.entry(insert.index).or_insert_with(|| (insert, Vec::new())).1.push(&c.name);
+    }
+    planner.notes.extend(silenced.values().map(|(insert, names)| notes::muted_insert(insert, names)));
+    if planner.inserts.get(&0).is_some_and(|master| master.muted) {
+        planner.notes.push(notes::MASTER_MUTED.to_owned());
     }
 
     // FL's insert faders and pans where they sit (not automated) aren't carried yet: the fader's curve is measured as
@@ -1187,21 +1212,63 @@ pub fn from_fl(song: &FlSong, options: Options, read_sample: &mut dyn FnMut(&str
             ));
         }
     }
+    // The automation clips whose bent or stepped lines are straight here.
+    let straightened: Vec<&str> = song
+        .shaped_lines
+        .iter()
+        .filter(|name| lanes.iter().any(|l| l.clips.contains(name)))
+        .map(String::as_str)
+        .collect();
+    planner.notes.extend(notes::shaped_lines(&straightened));
+    // What each lane's setting is until its first point, where that's known: a lane would hold its first point until
+    // then. FL leaves a setting as the project was saved with it until its first automation, and so must the lane.
+    let before = |lane: &Lane| -> Option<f64> {
+        let track = match lane.track {
+            TrackRef::Track(t) => tracks.get(t),
+            TrackRef::Master | TrackRef::Song => None,
+        };
+        let insert = lane.from_insert.map(|i| planner.inserts.get(&i).copied());
+        match (&lane.target, insert) {
+            (Target::Tempo, _) => Some(tempo),
+            // The channel's own knob, as the track's fader and pan have it.
+            (Target::Volume, None) => track.map(|t| t.gain),
+            (Target::Pan, None) => track.map(|t| t.pan),
+            // An insert's fader, times the channel's level: known only where FL leaves a fader (what another place on it
+            // is on the automation's scale isn't worked out), and its pan only in the middle.
+            (Target::Volume, Some(Some(i))) if i.fader == Some(song::INSERT_FADER_DEFAULT) => {
+                Some(track.map_or(1.0, |t| t.gain))
+            }
+            (Target::Pan, Some(Some(i))) if i.pan == Some(0) => Some(0.0),
+            // A plugin's settings are inside its own saved state, which only the plugin reads; and an effect whose slot
+            // is switched by automation is read as on.
+            _ => None,
+        }
+    };
+    let bar = song.signature.beats();
+    let mut unknown_before: Vec<(String, u64)> = Vec::new();
     // Several FL clips moving one thing share a lane.
     for lane in &mut lanes {
         lane.points = in_song_order(std::mem::take(&mut lane.points));
         // Automation clips in song order (Bitwig shows a lane's clips only up to one out of order: Solomon's sly_17,
         // 2026-11-02). Where they overlap is the writer's to settle.
         lane.parts.sort_by(|a, b| a.start.total_cmp(&b.start));
-        // Until FL's first tempo point the song plays at the project's tempo; a lane would hold its first point.
-        if lane.target == Target::Tempo
-            && let Some(&first) = lane.points.first()
-            && first.beat > SAME_BEAT
-        {
-            let held = LanePoint { beat: 0.0, value: tempo, from: 0.0, ..first };
-            lane.points.splice(0..0, [held, LanePoint { beat: first.beat, ..held }]);
+        let Some(&first) = lane.points.first().filter(|p| p.beat > SAME_BEAT) else { continue };
+        match before(lane) {
+            Some(value) => {
+                let held = LanePoint { beat: 0.0, value, from: 0.0, ..first };
+                lane.points.splice(0..0, [held, LanePoint { beat: first.beat, ..held }]);
+            }
+            None => {
+                let name = lane.clips.get(first.source).cloned().unwrap_or_default();
+                unknown_before.push((name, (first.beat / bar + SAME_BEAT).floor() as u64 + 1));
+            }
         }
     }
+    // One FL clip can move a setting on several tracks (an insert's effect, copied to each): said once.
+    let mut named = HashSet::new();
+    unknown_before.retain(|(name, _)| named.insert(name.clone()));
+    let unknown_before: Vec<(&str, u64)> = unknown_before.iter().map(|(name, bar)| (name.as_str(), *bar)).collect();
+    planner.notes.extend(notes::before_first_automation(&unknown_before));
 
     let mut seen = HashSet::new();
     // Samples that keep Ogg Vorbis inside a WAV file, as FL Studio's own sounds do: said once for the song, after

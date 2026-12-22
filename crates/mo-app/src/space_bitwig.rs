@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
+use mo_convert::export::Daw;
 use mo_convert::relink::{self, Relink};
 use mo_formats::paths;
 use mo_library::song_writes::BitwigReread;
@@ -179,6 +180,21 @@ impl Copies {
     }
 }
 
+/// What the Sounds library gives a look for the originals of single sample copies.
+#[derive(Clone, Copy)]
+pub struct Originals<'a> {
+    /// Its sounds of a name; none when it has no sounds.
+    pub named: Option<&'a bitwig::Named<'a>>,
+    /// Whether that's all it has: not when it's there but couldn't be read whole just now. A look then finds too few
+    /// copies, so it isn't a [`whole`] one (the whole-app review of 19 Dec, SF-5).
+    pub whole: bool,
+}
+
+impl Originals<'_> {
+    /// No Sounds library yet: a look without one sees all there is to see.
+    pub const NONE: Self = Self { named: None, whole: true };
+}
+
 /// How often a look writes the fingerprints read so far to the store.
 const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -188,8 +204,8 @@ const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// copies. `index` is the last look's Library, kept so a file already read isn't read again while it's unchanged
 /// (rule 12); the first look makes it, taking in the fingerprints kept in `prints` (the store in the app's data
 /// folder, `mo_space::prints::FILE_NAME`) so a restart doesn't read them again either. What was read is written there
-/// as it goes and at the end, also when stopped. `named` gives the Sounds library's sounds of a name, when it could be
-/// read: each project's `samples` folder is then looked through too, for single sample copies of those sounds
+/// as it goes and at the end, also when stopped. `originals` gives the Sounds library's sounds of a name, when it has
+/// any: each project's `samples` folder is then looked through too, for single sample copies of those sounds
 /// (`mo_space::bitwig::sample_copies_in`). `progress` hears how many project folders have been looked through, of how
 /// many. Reads the disks, so call it off the window's thread, inside the low-priority pool (rule 21).
 #[allow(clippy::too_many_arguments)]
@@ -199,17 +215,18 @@ pub fn look(
     extra: &[PathBuf],
     index: &mut Option<LibraryIndex>,
     prints: Option<&Path>,
-    named: Option<&bitwig::Named<'_>>,
+    originals: Originals<'_>,
     stop: &AtomicBool,
     progress: impl FnMut(usize, usize),
 ) -> Result<Copies, Stopped> {
     let started = std::time::Instant::now();
-    let found = look_through(roots, studios, extra, index, prints, named, stop, progress);
+    let found = look_through(roots, studios, extra, index, prints, originals.named, stop, progress);
     if let Some(index) = index.as_ref() {
         // A look that stopped forgets nothing; a whole one forgets the files it didn't ask about. One that found no
-        // Library, or with a project folder away (a drive asleep or unplugged), isn't whole: what's there is kept for
-        // when it's back.
-        let whole = found.as_ref().is_ok_and(|f| !f.library.is_empty()) && roots.iter().all(|r| r.is_dir());
+        // Library, with a project folder away (a drive asleep or unplugged) or the Sounds library not read whole, isn't
+        // whole: what's there is kept for when it's back.
+        let whole =
+            found.as_ref().is_ok_and(|f| !f.library.is_empty()) && roots.iter().all(|r| r.is_dir()) && originals.whole;
         // (With no project folder at all there's no Library either, so this is [`whole`].)
         if let Err(e) = index.keep(whole) {
             crate::log::warning("Space", &format!("Couldn't keep the Bitwig copies' fingerprints for next time: {e}"));
@@ -416,10 +433,11 @@ pub fn found_when(from: SystemTime, now: SystemTime) -> String {
 }
 
 /// Whether a look that ended saw everything: it found a Library, and every one of your project folders (`roots`)
-/// was there, with at least one to look in. One with a drive asleep or unplugged, or the song library unread, isn't
-/// whole: what an earlier look kept (its fingerprints, and what it found) stays for when it's back.
-pub fn whole(found: &Copies, roots: &[PathBuf]) -> bool {
-    !found.library.is_empty() && !roots.is_empty() && roots.iter().all(|r| r.is_dir())
+/// was there, with at least one to look in, and all the Sounds library has was read (`sounds_whole`,
+/// [`Originals::whole`]). One with a drive asleep or unplugged, or the song library unread, isn't whole: what an
+/// earlier look kept (its fingerprints, and what it found) stays for when it's back.
+pub fn whole(found: &Copies, roots: &[PathBuf], sounds_whole: bool) -> bool {
+    sounds_whole && !found.library.is_empty() && !roots.is_empty() && roots.iter().all(|r| r.is_dir())
 }
 
 /// What the card says when what it shows is an earlier run's ([`crate::space_bitwig_kept`]), found at `from`: when
@@ -501,19 +519,27 @@ pub struct ToFree {
     /// window's thread.
     pub choices: SongChoices,
     /// The saves the library knows that use one of the project's copies by its path, with the copy's path as stored
-    /// (`mo_library::Library::saves_using`): one in another folder keeps the copy. Err (and why) when the library
+    /// (`mo_library::Library::saves_using`): one in another folder keeps the copy, as does a copy of a song the app
+    /// made for another DAW ([`exports_using`]). Err (and why) when the library
     /// couldn't be read: every copy stays then. Nothing goes until it's been read.
     pub elsewhere: Result<Vec<(String, String)>, String>,
-    /// How far the library is with reading every Bitwig save again for the multisamples it finds outside its folder by
-    /// their full path (`mo_library::song_writes::bitwig_reread`): until it's done, [`ToFree::elsewhere`] can't name a
-    /// save in another folder that uses a multisample copy, so every multisample copy stays (the whole-app review of
-    /// 19 Nov, FS-5). Read with it, off the window's thread.
+    /// How far the library is with reading every Bitwig save again for the samples and multisamples it finds outside its
+    /// folder by their full path (`mo_library::song_writes::bitwig_reread`): until it's done, [`ToFree::elsewhere`]
+    /// can't name every save in another folder that uses a copy, so every copy stays (the whole-app reviews of 19 Nov,
+    /// FS-5, and Dec 2026, ZC#0: it only kept the multisamples). Read just before it, off the window's thread: read
+    /// after it, the saves could have been read again in between, and what [`ToFree::elsewhere`] says would be from
+    /// before that.
     pub reread: BitwigReread,
     /// Each checked save's older fixed projects beside it that are still as Fix wrote them, with when each last
     /// changed: they're left behind with the song's older saves ([`older_fixed`]). Read with it, off the window's
     /// thread; none until then.
     pub older_fixed: Vec<(PathBuf, Option<SystemTime>)>,
 }
+
+/// Why nothing goes yet ([`ToFree::elsewhere`]) while the library may not have every save: one made while the app was
+/// closed, or by an app before it listed "(fixed)" projects, is only found by the walk of the project folders a little
+/// after the start ([`crate::live::caught_up`]).
+pub const STILL_LOOKING: &str = "the app is still looking through your project folders for new saves: try again soon";
 
 impl ToFree {
     /// The copies' paths, as [`ToFree::elsewhere`] asks the library about them.
@@ -528,6 +554,64 @@ pub fn rows_for(job: &ToFree, rows: &[(String, String)]) -> Vec<(String, String)
     let mine: HashSet<String> =
         job.project.copies.iter().map(|c| mo_library::plugins::sample_key(&c.in_project)).collect();
     rows.iter().filter(|(sample, _)| mine.contains(&mo_library::plugins::sample_key(sample))).cloned().collect()
+}
+
+/// The projects the app itself made of a project's songs for another DAW (the Songs page's Open a copy, in the export
+/// folder: [`mo_convert::export::file_for`]) that use one of the project's copies by its path, as [`ToFree::elsewhere`]
+/// has the saves the library knows: the library leaves the export folder out, and those projects name the sample where
+/// the song's own copy is (the whole-app review of 19 Dec, SF-3). `setting` is the export folder of Settings and
+/// `documents` this computer's Documents. Err when it can't be told: the folder set isn't there now, or one of those
+/// projects can't be read. Reads the disk, so call it off the window's thread.
+pub fn exports_using(
+    job: &ToFree,
+    setting: Option<&str>,
+    documents: Option<&Path>,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(root) = crate::bitwig_convert::export_root(setting, documents) else { return Ok(Vec::new()) };
+    if crate::bitwig_convert::export_root(setting, None).is_some() && !root.is_dir() {
+        return Err(format!(
+            "the export folder {} isn't there, so the app can't look at the copies it made for other DAWs",
+            root.display()
+        ));
+    }
+    let mine: HashSet<String> = job.copy_paths().iter().map(|c| without_drive(key(c))).collect();
+    let saves = &job.project.saves;
+    let files = saves.iter().flat_map(|s| std::iter::once(&s.path).chain(s.fixed.as_ref().map(|(f, _)| f)));
+    let songs: HashSet<&PathBuf> = files.collect();
+    let mut out = Vec::new();
+    for song in songs {
+        for daw in [Daw::FlStudio, Daw::StudioOne, Daw::AbletonLive] {
+            let made = mo_convert::export::file_for(song, &root, daw, "");
+            let Some(folder) = made.parent() else { continue };
+            let listing =
+                std::fs::read_dir(folder).and_then(|l| l.map(|e| Ok(e?.path())).collect::<Result<Vec<_>, _>>());
+            let listing = match listing {
+                Ok(listing) => listing,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{} can't be opened: {e}", folder.display())),
+            };
+            for path in listing.into_iter().filter(|p| daw.owns(p) && p.is_file()) {
+                // Read whole or not at all: the readers go on past damage with a warning, and what's past it could be
+                // a sample. FL Studio's also warns of things that aren't damage, so its events are asked.
+                let read = mo_catch::catch(std::panic::AssertUnwindSafe(|| match daw {
+                    Daw::FlStudio => {
+                        let raw = std::fs::read(&path).ok()?;
+                        let flp = mo_formats::fl::events::load(&raw).ok()?;
+                        (flp.warning.is_none() && !flp.cut_short).then(|| mo_formats::fl::read_from(&raw, &path))
+                    }
+                    Daw::StudioOne => mo_formats::studio_one::read(&path).ok().filter(|i| i.warnings.is_empty()),
+                    Daw::AbletonLive => mo_formats::ableton::read(&path).ok().filter(|i| i.warnings.is_empty()),
+                }));
+                let Ok(Some(info)) = read else {
+                    return Err(format!("the app can't read {}, a copy it made for {}", path.display(), daw.name()));
+                };
+                let save = path.to_string_lossy().into_owned();
+                let uses = info.samples.into_iter().filter(|s| mine.contains(&without_drive(key(s))));
+                out.extend(uses.map(|s| (s, save.clone())));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The saves whose copies stop being found when a project's copies go (Solomon, 17 Nov 2026: he chose that they go
@@ -690,42 +774,44 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
     let elsewhere = match &job.elsewhere {
         Ok(e) => e,
         Err(why) => {
-            done.problems.extend(everyone(&format!("The library couldn't be read to see who else uses it ({why}).")));
+            done.problems.extend(everyone(&format!("What else uses it can't be told now ({why}), so it stays.")));
             return done;
         }
-    };
-    // Without the drive letter: the library keeps a save under the letter its drive had when it was read.
-    let folder = without_drive(key(&job.project.folder.to_string_lossy()));
-    let inside = |save: &str| {
-        let k = without_drive(key(save));
-        k.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
     };
     // The same words for every copy, so the card can give them when nothing went (FS-15).
     let not_yet = match job.reread {
         BitwigReread::Done => None,
         BitwigReread::Waiting => Some(
-            "The app is still reading your Bitwig saves again to see which use a multisample copy from another \
-             folder, so the multisample copies stay. Try again once that's done (the Songs page's look through \
-             your folders)."
+            "The app is still reading your Bitwig saves again to see which use a sample or multisample from another \
+             folder, so the copies stay. Try again once that's done (the Songs page's look through your folders)."
                 .to_owned(),
         ),
         BitwigReread::Owed(n) => Some(format!(
             "{} couldn't be read again (outside your project folders now, or on a drive that's away), so whether \
-             {} a multisample copy from another folder isn't known and the multisample copies stay. {} tried \
-             again at each start.",
+             {} a sample or multisample from another folder isn't known and the copies stay. {} tried again at each \
+             start.",
             plural(n, "Bitwig save"),
             if n == 1 { "it uses" } else { "they use" },
             if n == 1 { "It's" } else { "They're" }
         )),
         BitwigReread::NotOwn => Some(
-            "The app doesn't keep its own song library yet, so which saves in other folders use a multisample copy \
-             can't be told, and the multisample copies stay."
+            "The app doesn't keep its own song library yet, so which saves in other folders use a copy can't be told, \
+             and the copies stay."
                 .to_owned(),
         ),
-        BitwigReread::Unknown => Some(
-            "The song library couldn't be read just now, so the multisample copies stay. Try again in a moment."
-                .to_owned(),
-        ),
+        BitwigReread::Unknown => {
+            Some("The song library couldn't be read just now, so the copies stay. Try again in a moment.".to_owned())
+        }
+    };
+    if let Some(why) = not_yet {
+        done.problems.extend(everyone(&why));
+        return done;
+    }
+    // Without the drive letter: the library keeps a save under the letter its drive had when it was read.
+    let folder = without_drive(key(&job.project.folder.to_string_lossy()));
+    let inside = |save: &str| {
+        let k = without_drive(key(save));
+        k.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
     };
     // Worked out once for the project, not for each copy (FS-10): the copies a save the library knows still uses,
     // with that save. A save in another folder that names a copy by its full path (saved without copying its samples)
@@ -748,13 +834,6 @@ pub fn free(job: &ToFree, bin: &dyn mo_space::clean::Bin, stop: &AtomicBool) -> 
     }
     let used_elsewhere = |copy: &Path| -> Option<String> {
         let name = paths::file_name(&copy.to_string_lossy()).to_owned();
-        let multisample = copy
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(relink::COPY_FOLDERS[0]));
-        if multisample && let Some(why) = &not_yet {
-            return Some(why.clone());
-        }
         kept_by.get(&without_drive(key(&copy.to_string_lossy()))).map(|(save, there)| {
             if *there {
                 format!("{save} uses {name} too, so it stays.")
@@ -849,6 +928,21 @@ pub fn fixed_still_using(job: &ToFree) -> Vec<(PathBuf, PathBuf, usize)> {
             (n > 0).then(|| (save.clone(), fixed.clone(), n))
         })
         .collect()
+}
+
+/// Of the out of date fixed projects `found` has, those whose song's copies Free the space sent to the Recycle Bin and
+/// that weren't all put back ([`crate::space_fix_note::freed`], from the note at `note`): the save can't find them, nor
+/// could a new fixed project written from it. None when the note can't be read (Fix and Free say so themselves).
+/// Reads the note: call it off the window's thread.
+pub fn freed_since_saved(found: &Copies, note: &Path) -> HashSet<PathBuf> {
+    let saves = found.projects.iter().flat_map(|p| &p.saves);
+    let outdated: Vec<&PathBuf> =
+        saves.filter_map(|s| s.fixed.as_ref()).filter(|(_, new)| !new).map(|(f, _)| f).collect();
+    if outdated.is_empty() {
+        return HashSet::new();
+    }
+    let freed = crate::space_fix_note::all_freed(note).unwrap_or_default();
+    outdated.into_iter().filter(|f| freed.contains(&key(&f.to_string_lossy()))).cloned().collect()
 }
 
 /// Whether the drive a path is on isn't here now (unplugged, or another letter now): on Windows its drive's root isn't
@@ -1000,6 +1094,9 @@ pub struct Fixes {
     /// and how many it could point at their originals. Each counts only while it's still the save's fixed project; Fix
     /// can then write the next one from it (the whole-app review of 19 Nov, FS-3).
     still_uses: HashMap<PathBuf, (PathBuf, usize)>,
+    /// The out of date fixed projects whose song's copies Free the space sent away, as the last look found them
+    /// ([`freed_since_saved`]).
+    freed: HashSet<PathBuf>,
     /// From the moment Fix starts until it has finished, as planned or not.
     running: bool,
 }
@@ -1008,9 +1105,10 @@ pub struct Fixes {
 pub const TICK_ALL: &str = "Tick each song's newest save";
 
 /// Whether a save Fix can write for (in `state`) is ticked out of the box: its song's `newest` save, unless Fix has
-/// just failed on it (pressing Fix again wouldn't help until something changes).
+/// just failed on it (pressing Fix again wouldn't help until something changes), or its copies went to the Recycle Bin
+/// (a new fixed project would miss them: the whole-app review of 19 Dec, SF-4).
 fn ticked_at_first(newest: bool, state: &State<'_>) -> bool {
-    newest && !matches!(state, State::Failed(_) | State::StillUses(_, _, Some(_)))
+    newest && !matches!(state, State::Failed(_) | State::StillUses(_, _, Some(_)) | State::Outdated(_, true))
 }
 
 /// Where a save is, as its line says.
@@ -1022,8 +1120,9 @@ enum State<'a> {
     /// it. With why, when Fix tried and couldn't.
     StillUses(&'a Path, usize, Option<&'a str>),
     Failed(&'a str),
-    /// Its fixed project was written before it was saved again.
-    Outdated(&'a Path),
+    /// Its fixed project was written before it was saved again; and whether its copies went to the Recycle Bin since
+    /// ([`Fixes::freed`]). Fix never writes from that fixed project: it hasn't what was changed in the save since.
+    Outdated(&'a Path, bool),
     /// Not fixed yet.
     Open,
 }
@@ -1045,15 +1144,16 @@ impl Fixes {
 
     fn state<'a>(&'a self, save: &'a Save) -> State<'a> {
         let fixing = self.fixing.get(&save.path);
+        let outdated = |file: &'a Path| State::Outdated(file, self.freed.contains(file));
         let state = match (fixing, &save.fixed) {
             (Some(Fixing::Writing), _) => State::Writing,
             // Written this time: fixed, unless a look has found that very file older than the save (saved again
             // since). A look that found no fixed project, or an older one, started before Fix wrote.
-            (Some(Fixing::Written(file)), Some((on_disk, false))) if on_disk == file => State::Outdated(file),
+            (Some(Fixing::Written(file)), Some((on_disk, false))) if on_disk == file => outdated(file),
             (Some(Fixing::Written(file)), _) => State::Fixed(file),
             (_, Some((file, true))) => State::Fixed(file),
             (Some(Fixing::Failed(why)), _) => State::Failed(why),
-            (_, Some((file, false))) => State::Outdated(file),
+            (_, Some((file, false))) => outdated(file),
             _ => State::Open,
         };
         match (state, self.still_uses.get(&save.path)) {
@@ -1071,7 +1171,7 @@ impl Fixes {
     /// A save's tick: None when it can't be fixed now (it's fixed or being written, or it's one of Bitwig's backups
     /// in a folder below, which the converter only fixes beside the project); else whether it's ticked. Out of the box
     /// that's each song's `newest` save, unless Fix has just failed on it: pressing Fix again wouldn't help until
-    /// something changes, so it waits for you to tick it again.
+    /// something changes, so it waits for you to tick it again. Nor one whose copies went to the Recycle Bin.
     ///
     /// A fixed save's tick says you've opened its fixed project in Bitwig and heard it play: its copies may then go
     /// to the Recycle Bin ([`to_free`](Self::to_free)). It's never ticked out of the box.
@@ -1081,7 +1181,7 @@ impl Fixes {
             // Only a song's newest save frees its copies; while Fix writes, nothing can be ticked.
             return (newest && !save.below && !self.running).then(|| self.heard.get(&save.path) == Some(&file.into()));
         }
-        if save.below || !matches!(state, State::Failed(_) | State::Outdated(_) | State::StillUses(..) | State::Open) {
+        if save.below || !matches!(state, State::Failed(_) | State::Outdated(..) | State::StillUses(..) | State::Open) {
             return None;
         }
         Some(self.ticks.get(&save.path).copied().unwrap_or_else(|| ticked_at_first(newest, &state)))
@@ -1177,8 +1277,9 @@ impl Fixes {
     /// A look arrived. Once Fix has finished (the page looks again then), the look saw everything Fix wrote, so what's
     /// on disk counts from now on: what Fix wrote this time is forgotten, and a fixed project deleted since shows as
     /// the look found it. Why a save couldn't be fixed stays. While Fix is on, the look may have started before Fix
-    /// wrote, so what Fix wrote is kept.
-    pub fn looked(&mut self) {
+    /// wrote, so what Fix wrote is kept. `freed` is what [`freed_since_saved`] says of what it found.
+    pub fn looked(&mut self, freed: HashSet<PathBuf>) {
+        self.freed = freed;
         if !self.busy() {
             self.fixing.retain(|_, fixing| !matches!(fixing, Fixing::Written(_)));
         }
@@ -1198,7 +1299,7 @@ impl Fixes {
     /// Whether Fix can write for a save now (not fixed, or its fixed project is out of date or still uses copies a
     /// later look found, or Fix failed on it).
     fn fixable(&self, save: &Save) -> bool {
-        matches!(self.state(save), State::Failed(_) | State::Outdated(_) | State::StillUses(..) | State::Open)
+        matches!(self.state(save), State::Failed(_) | State::Outdated(..) | State::StillUses(..) | State::Open)
     }
 
     /// What Free the space found ([`fixed_still_using`]): each checked save whose fixed project still uses copies a later
@@ -1386,7 +1487,14 @@ fn state_words(project: &Project, save: &Save, state: &State<'_>, speaks: Speaks
             ),
             false,
         ),
-        State::Outdated(f) => {
+        State::Outdated(f, true) => (
+            format!(
+                "Its copies went to the {BIN}: put them back before you fix it again, or go on from \"{}\".",
+                file(f)
+            ),
+            false,
+        ),
+        State::Outdated(f, false) => {
             (format!("\"{}\" is older than this save or than the newest Fix: fix it again.", file(f)), false)
         }
         State::Open if matches!(speaks, Speaks::Song) => ("The newest save of this song.".to_owned(), false),
@@ -1876,6 +1984,46 @@ mod tests {
         assert_eq!(Fixes::default().button(Some(&found)), None);
     }
 
+    /// The whole-app review of 19 Dec, SF-4: a save saved again after Free the space can't find its copies, so a new
+    /// fixed project wouldn't either. It isn't ticked for you, its line says what to do, and Fix never writes from the
+    /// fixed project, which hasn't what you did in the save since.
+    #[test]
+    fn a_save_saved_again_after_its_copies_went_isnt_ticked_for_you() {
+        let mut p = project("Night", &[200 * MB]);
+        let fixed = PathBuf::from(r"K:\Bitwig Studio\Projects\Night\Night (fixed).bwproject");
+        p.saves[0].fixed = Some((fixed.clone(), false));
+        let save = p.saves[0].path.clone();
+        let found = Copies { library: sample().library, folders: 1, projects: vec![p] };
+        let mut fixes = Fixes::default();
+        // Not freed: fixed again, as before.
+        assert_eq!(fixes.to_fix(&found).len(), 1);
+        fixes.looked(HashSet::from([fixed]));
+        assert!(fixes.to_fix(&found).is_empty());
+        assert_eq!(fixes.button(Some(&found)), Some(("Fix".to_owned(), false)));
+        assert_eq!(fixes.all_tick(Some(&found)), None, "nor by the tick for all");
+        let line = &card(Some(&found), None, &fixes).parts[0];
+        assert_eq!(
+            line.status,
+            format!(
+                "Its copies went to the {BIN}: put them back before you fix it again, or go on from \"Night \
+                 (fixed).bwproject\"."
+            )
+        );
+        // Ticked all the same: written from the save.
+        fixes.set_tick(Some(&found), save.clone(), true);
+        let jobs = fixes.to_fix(&found);
+        assert_eq!((jobs.len(), &jobs[0].save, &jobs[0].from), (1, &save, &None));
+    }
+
+    /// The whole-app review of 19 Dec, SF-5.
+    #[test]
+    fn a_look_without_all_of_the_sounds_library_isnt_whole() {
+        let roots = [PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+        assert!(whole(&sample(), &roots, true));
+        assert!(!whole(&sample(), &roots, false));
+        assert!(!whole(&sample(), &[], true));
+    }
+
     #[test]
     fn each_song_in_a_folder_gets_its_own_tick() {
         // A folder with a song, a later save of it, and another track made from the same sounds.
@@ -1950,7 +2098,7 @@ mod tests {
         // have started before Fix wrote (it found only the older fixed project), doesn't change that.
         fixes.done(newest.clone(), Fixing::Written(fixed.clone()));
         assert!(fixes.busy());
-        fixes.looked();
+        fixes.looked(HashSet::new());
         let line = status(&p, &fixes);
         assert_eq!(
             line.status,
@@ -1965,7 +2113,7 @@ mod tests {
         // Finished, the look after it finds the fixed project on disk: that counts from now on.
         fixes.finished();
         p.saves[0].fixed = Some((fixed.clone(), true));
-        fixes.looked();
+        fixes.looked(HashSet::new());
         assert!(!fixes.busy() && fixes.fixing.is_empty());
         assert_eq!(status(&p, &fixes).open, Some((Opens::InBitwig, fixed.clone())));
         // The older save is the only one left to fix, and it isn't ticked.
@@ -1990,7 +2138,7 @@ mod tests {
         let line = status(&p, &fixes);
         assert_eq!(line.status, "Not fixed: every copy is still needed, so nothing was written");
         assert!(line.problem && line.tick == Some((vec![newest.clone()], false)));
-        fixes.looked();
+        fixes.looked(HashSet::new());
         assert!(status(&p, &fixes).problem, "a look keeps why it couldn't be fixed");
         fixes.ticks.insert(newest.clone(), true);
         assert_eq!(status(&p, &fixes).tick, Some((vec![newest.clone()], true)));
@@ -2081,7 +2229,7 @@ mod tests {
                 .collect(),
             ..Done::default()
         };
-        let one = "The song library couldn't be read just now, so the multisample copies stay. Try again in a moment.";
+        let one = "The song library couldn't be read just now, so the copies stay. Try again in a moment.";
         assert_eq!(freed_words(&stayed(&[one, one, one])), Err(format!("None went (3 stayed): {one}")));
         assert_eq!(freed_words(&stayed(&[one])), Err(format!("None went: {one}")));
         let mixed = freed_words(&stayed(&[one, "K:/Other.bwproject uses 1.multisample too, so it stays."]));

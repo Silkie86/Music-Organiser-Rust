@@ -30,6 +30,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
+use crate::db::is_damage;
 use crate::{Sound, SoundsError};
 
 /// The file the prints are kept in, beside the sound library.
@@ -39,8 +40,10 @@ pub const FILE_NAME: &str = "sound-copies.db";
 const APP_ID: i32 = 0x4D4F_5343;
 
 /// The file's layout, and how a print is made: a change to either starts the file afresh (its prints are only a
-/// cache: they're made again as needed).
-const LAYOUT: i32 = 1;
+/// cache: they're made again as needed). 2: an MP3 joined end to end is read whole ([`mo_audio::READS`] 4), so two
+/// with the same first part aren't taken for the same sound by the print of that part (ZH-2, the review of 22 Dec
+/// 2026); and an Ogg's or a damaged file's sound as reader 5 gives it.
+const LAYOUT: i32 = 2;
 
 /// How many seconds of a WAV or AIFF are decoded at a time: a long file is gone through a part at a time, so it never
 /// has to be held whole (about 11 MB a part for 48 kHz stereo).
@@ -250,22 +253,32 @@ impl Kept {
         }
     }
 
-    /// The file, if it's this app's of this layout (or new); else whether it may be made afresh.
+    /// The file, if it's this app's of this layout (or new); else whether it may be made afresh. A damaged file can
+    /// answer the first questions and fail any later one (its marks are in the file's first bytes, its tables aren't), so
+    /// damage met anywhere in the look means made afresh.
     fn try_open(path: &Path) -> Result<Opened, SoundsError> {
         let conn = Connection::open(path).map_err(|e| open_error(path, e))?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(SoundsError::Read)?;
-        // Not a database (or a damaged one): SQLite says so on the first read.
-        let damaged = |e: &rusqlite::Error| {
-            matches!(
-                e.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
-            )
-        };
         let id: i32 = match conn.query_row("PRAGMA application_id", [], |r| r.get(0)) {
             Ok(id) => id,
-            Err(e) if damaged(&e) => return Ok(Opened::Remake),
+            // Not a database, or one damaged from its first bytes: SQLite says so on the first read.
+            Err(e) if is_damage(&e) => return Ok(Opened::Remake),
             Err(e) => return Err(e.into()),
         };
+        let looked = match Self::look(&conn, id) {
+            // Only one marked as this app's: another app's, damaged, isn't this app's to remove.
+            Err(e) if id == APP_ID && is_damage(&e) => return Ok(Opened::Remake),
+            looked => looked?,
+        };
+        Ok(match looked {
+            Looked::Ours => Opened::Kept(Kept { conn }),
+            Looked::Remake => Opened::Remake,
+            Looked::Foreign => Opened::Foreign,
+        })
+    }
+
+    /// What the file open on `conn`, marked as the app `id`'s, is, once a new, empty one is given its marks and table.
+    fn look(conn: &Connection, id: i32) -> rusqlite::Result<Looked> {
         let layout: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
         if id == 0 && layout == 0 && tables == 0 {
@@ -280,9 +293,9 @@ impl Kept {
                  COMMIT;"
             ))?;
         } else if id != APP_ID {
-            return Ok(Opened::Foreign);
+            return Ok(Looked::Foreign);
         } else if layout != LAYOUT {
-            return Ok(Opened::Remake);
+            return Ok(Looked::Remake);
         }
         // Marked as this app's but without its table (made by a build before the marks and table went in together, and
         // stopped half way): made afresh.
@@ -292,17 +305,10 @@ impl Kept {
             |r| r.get(0),
         )?;
         if !has_prints {
-            return Ok(Opened::Remake);
+            return Ok(Looked::Remake);
         }
-        let check: String = match conn.query_row("PRAGMA quick_check", [], |r| r.get(0)) {
-            Ok(check) => check,
-            Err(e) if damaged(&e) => return Ok(Opened::Remake),
-            Err(e) => return Err(e.into()),
-        };
-        if check != "ok" {
-            return Ok(Opened::Remake);
-        }
-        Ok(Opened::Kept(Kept { conn }))
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        Ok(if check == "ok" { Looked::Ours } else { Looked::Remake })
     }
 
     fn known(&self) -> Result<HashMap<String, (Stamp, Print)>, SoundsError> {
@@ -365,6 +371,13 @@ enum Opened {
     /// This app's file of another layout, or damaged: it may be made afresh.
     Remake,
     /// Another app's database: never touched.
+    Foreign,
+}
+
+/// What [`Kept::look`] found the file to be.
+enum Looked {
+    Ours,
+    Remake,
     Foreign,
 }
 

@@ -237,6 +237,29 @@ fn a_songs_own_audio_goes_even_when_no_project_names_it() {
     assert!(goes(&p, "/exports/Old master.wav"), "a folder you mark always goes");
 }
 
+/// The whole-app review of 19 Dec, AB-3: Live keeps old sets in its Backup folder, which made the backup take an Ableton
+/// song's folder for a shared one and leave out a long recording the set doesn't use now.
+#[test]
+fn an_ableton_songs_recordings_go_beside_lives_own_backups() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mo-backup-ableton");
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Night Project");
+    for (rel, bytes) in [("Night.als", 7), ("Backup/Night [2026-12-01 101500].als", 4), ("Samples/Recorded/A.wav", 9)] {
+        let at = song.join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, vec![0u8; bytes]).unwrap();
+    }
+    let path = |rel: &str| song.join(rel).to_string_lossy().into_owned();
+    let saves = [save(&path("Night.als"), 0)];
+    let roots = [root.to_string_lossy().into_owned()];
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let report = mo_space::song::measure(&saves, &roots, &[], Default::default(), None, &never).unwrap();
+    let songs = [SongInfo { report: &report, saves: &saves, milestones: &[] }];
+    let files = vec![file(&path("Night.als"), 7), file(&path("Samples/Recorded/A.wav"), 40 * MB)];
+    let p = plan(files, &songs, &Used::default(), nowhere(), Rules::default());
+    assert!(goes(&p, &path("Samples/Recorded/A.wav")), "{:?}", p.left_out);
+}
+
 #[test]
 fn the_newest_save_goes_whatever_another_songs_list_says() {
     let a = SongSpaceReport::default();

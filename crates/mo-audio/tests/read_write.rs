@@ -981,3 +981,136 @@ fn a_file_that_says_its_shorter_than_it_is_gets_its_whole_length() {
     let flac = read(&tone("tone.flac"), 0.2).unwrap();
     assert_eq!((flac.len(), flac.file_seconds), (4410, 0.5));
 }
+
+/// The review of 22 Dec 2026, ZK-0: some programs leave out the spare byte after a chunk of an odd size (a LIST or bext
+/// one, mostly). The sound after it was never found, and what follows a sound of an odd size was missed.
+#[test]
+fn a_chunk_of_an_odd_size_with_no_spare_byte_is_passed_over_right() {
+    let sound = pcm16(&[16384, -16384, 8192]);
+    let unpadded = |id: &[u8; 4], body: &[u8], big: bool| {
+        let mut c = chunk(id, body, big);
+        assert_eq!(c.pop(), Some(0));
+        c
+    };
+    let list = [b'x'; 0x4F];
+    let mut smpl = vec![0u8; 36];
+    smpl[12] = 40;
+    let smpl = chunk(b"smpl", &smpl, false);
+    for (name, list) in [("odd.wav", chunk(b"LIST", &list, false)), ("odd-bare.wav", unpadded(b"LIST", &list, false))] {
+        let path = fixture(name, &riff(&[fmt(1, 1, 10, 16), list, chunk(b"data", &sound, false), smpl.clone()]));
+        let a = read(&path, 60.0).unwrap();
+        assert_eq!((a.channels, a.embedded_root_note), (vec![vec![0.5, -0.5, 0.25]], Some(40)), "{name}");
+    }
+    // Before the format too, for what says whether it's read exactly.
+    let first = riff(&[unpadded(b"LIST", &list, false), fmt(1, 1, 10, 16), chunk(b"data", &sound, false)]);
+    let path = fixture("odd-first.wav", &first);
+    assert!(mo_audio::reads_exactly(&path));
+    assert_eq!(read(&path, 60.0).unwrap().len(), 3);
+    // The sound itself of an odd size (24-bit mono), with nothing after its last byte but the next chunk.
+    let odd = [0u8, 0, 0x40, 0, 0, 0xC0, 0, 0, 0x20];
+    for data in [chunk(b"data", &odd, false), unpadded(b"data", &odd, false)] {
+        let a = read(&fixture("odd-data.wav", &riff(&[fmt(1, 1, 10, 24), data, smpl.clone()])), 60.0).unwrap();
+        assert_eq!((a.channels, a.embedded_root_note), (vec![vec![0.5, -0.5, 0.25]], Some(40)));
+    }
+    // An AIFF the same way.
+    let mut comm = Vec::new();
+    comm.extend_from_slice(&1u16.to_be_bytes());
+    comm.extend_from_slice(&3u32.to_be_bytes());
+    comm.extend_from_slice(&16u16.to_be_bytes());
+    comm.extend_from_slice(&extended80(44100.0));
+    let ssnd: Vec<u8> = [0i32, 0].iter().flat_map(|n| n.to_be_bytes()).chain([0x40, 0, 0xC0, 0, 0x20, 0]).collect();
+    let body = [unpadded(b"NAME", b"Kick 1!", true), chunk(b"COMM", &comm, true), chunk(b"SSND", &ssnd, true)].concat();
+    let mut form = b"FORM".to_vec();
+    form.extend_from_slice(&(4 + body.len() as u32).to_be_bytes());
+    form.extend_from_slice(b"AIFF");
+    form.extend(body);
+    let path = fixture("odd.aif", &form);
+    assert_eq!(read(&path, 60.0).unwrap().channels, [vec![0.5, -0.5, 0.25]]);
+    assert!(mo_audio::reads_exactly(&path));
+}
+
+/// The review of 22 Dec 2026, ZK-1: an RF64 keeps its sound's length in a chunk of its own, and what comes after the
+/// sound (notes) was read as sound: a burst of noise at its end.
+#[test]
+fn an_rf64_ends_where_its_sound_ends() {
+    let rf64 = |long: u64| {
+        let mut ds64 = 0u64.to_le_bytes().to_vec();
+        ds64.extend_from_slice(&long.to_le_bytes());
+        ds64.extend_from_slice(&[0; 12]);
+        let mut smpl = vec![0u8; 36];
+        smpl[12] = 40;
+        let mut data = chunk(b"data", &pcm16(&[16384, -16384]), false);
+        data[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let after = [chunk(b"iXML", &[0x55; 60], false), chunk(b"smpl", &smpl, false)].concat();
+        let mut f = riff(&[chunk(b"ds64", &ds64, false), fmt(1, 1, 10, 16), data, after]);
+        f[..8].copy_from_slice(b"RF64\xFF\xFF\xFF\xFF");
+        f
+    };
+    let a = read(&fixture("long.wav", &rf64(4)), 60.0).unwrap();
+    assert_eq!((a.channels, a.file_seconds, a.embedded_root_note), (vec![vec![0.5, -0.5]], 0.2, Some(40)));
+    // A length past the file's end, or none told: what's there, as for a plain WAV.
+    for long in [1 << 40, 0] {
+        assert_eq!(read(&fixture("long-wrong.wav", &rf64(long)), 60.0).unwrap().len(), 2 + 34 + 22, "{long}");
+    }
+}
+
+/// The review of 22 Dec 2026, ZK-2: a float file can hold what no sound is, and it went to the sound card (or into the
+/// DAW's mix) as it was.
+#[test]
+fn a_float_that_is_no_sound_reads_as_silence_and_an_enormous_one_is_held() {
+    let floats = [0.5f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, 3.0, -0.25];
+    let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let a = read(&fixture("broken-floats.wav", &riff(&[fmt(3, 1, 10, 32), chunk(b"data", &bytes, false)])), 60.0);
+    // What only goes over full scale stays, to be seen and turned down.
+    assert_eq!(a.unwrap().channels, [vec![0.5, 0.0, 0.0, 0.0, 16.0, -16.0, 3.0, -0.25]]);
+    let bytes: Vec<u8> = [0.5f64, f64::NAN, 1e300].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let a = read(&fixture("broken-doubles.wav", &riff(&[fmt(3, 1, 10, 64), chunk(b"data", &bytes, false)])), 60.0);
+    assert_eq!(a.unwrap().channels, [vec![0.5, 0.0, 0.0]]);
+}
+
+/// The review of 19 Dec 2026, AE-4: an AIFF cut short (a copy that never finished) is as long as what's there, as a WAV
+/// is, not as long as it was meant to be.
+#[test]
+fn an_aiff_cut_short_is_as_long_as_what_is_there() {
+    let mut comm = Vec::new();
+    comm.extend_from_slice(&1u16.to_be_bytes());
+    comm.extend_from_slice(&1000u32.to_be_bytes());
+    comm.extend_from_slice(&16u16.to_be_bytes());
+    comm.extend_from_slice(&extended80(10.0));
+    let mut f = b"FORM\0\0\x07\xFEAIFF".to_vec();
+    f.extend(chunk(b"COMM", &comm, true));
+    f.extend_from_slice(b"SSND");
+    f.extend_from_slice(&2008u32.to_be_bytes());
+    f.extend_from_slice(&[0; 8]);
+    f.extend_from_slice(&[0x40, 0, 0xC0, 0]);
+    let a = read(&fixture("cut.aif", &f), 60.0).unwrap();
+    assert_eq!((a.channels, a.file_seconds), (vec![vec![0.5, -0.5]], 0.2));
+}
+
+/// The review of 19 Dec 2026, AE-1: an Ogg with two sounds side by side in it, read from part way in, had symphonia's
+/// reader go round for ever (a click hung, with a core busy). It's decoded from its start instead, its first sound.
+#[test]
+fn an_ogg_with_two_sounds_side_by_side_is_read_from_part_way_in() {
+    let ogg = std::fs::read(tone("tone.ogg")).unwrap();
+    let other = ogg_changed(&ogg, |page, _| page[14..18].copy_from_slice(&0x5EC0_2D00u32.to_le_bytes()));
+    let pages = |ogg: &[u8]| {
+        let mut starts: Vec<usize> = (0..ogg.len()).filter(|&i| ogg[i..].starts_with(b"OggS")).collect();
+        starts.push(ogg.len());
+        starts.windows(2).map(|w| ogg[w[0]..w[1]].to_vec()).collect::<Vec<_>>()
+    };
+    let (first, second) = (pages(&ogg), pages(&other));
+    assert!(first.len() == second.len() && first.len() > 2, "{} pages", first.len());
+    // Each one's first page at the start, as Ogg has it, then theirs in turn, the first sound's last.
+    let mut both = [first[0].clone(), second[0].clone()].concat();
+    for (a, b) in first.iter().zip(&second).skip(1) {
+        both.extend(b);
+        both.extend(a);
+    }
+    let path = fixture("side by side.ogg", &both);
+    let whole = read(&tone("tone.ogg"), f64::INFINITY).unwrap();
+    let (rate, part, _) = parts_from(&path, 0.3);
+    assert_eq!(rate, whole.sample_rate);
+    let at = frame_at(0.3, rate) as usize;
+    let want: Vec<Vec<f32>> = whole.channels.iter().map(|c| c[at..].to_vec()).collect();
+    assert_same(&part, &want, 1e-6, "side by side");
+}

@@ -321,3 +321,26 @@ fn a_sample_that_cant_be_unpacked_says_so_and_isnt_saved() {
     let said = summary(&found, Marked::default());
     assert!(said.ends_with("1 couldn't be looked at: there was no room on the disk to unpack it."), "{said}");
 }
+
+/// ZJ-2 of 22 Dec 2026: with the drive of the sounds unplugged, their samples aren't called different audio, nor
+/// saved again beside them.
+#[test]
+fn a_sample_whose_sound_cant_be_opened_says_so_and_isnt_saved() {
+    let dir = folder("away");
+    let snare = dir.join("snare.wav");
+    wav(&snare, &tone(7, 3000));
+    let other = dir.join("other.wav");
+    wav(&other, &tone(9, 2100));
+    let bytes = |p: &Path| fs::read(p).unwrap();
+    let samples = [("Snare 1.wav", bytes(&snare)), ("Renamed.wav", bytes(&snare)), ("Other.wav", bytes(&other))];
+    let m = multisample(&dir.join("Kit.multisample"), &samples);
+    let unplugged = dir.join("J").join("Snare 1.wav");
+    let library = vec![sound(1, &unplugged, 3000)];
+    let found = look(&[m], &library, &dir, &AtomicBool::new(false), |_, _| {});
+    assert_eq!(found.missing.iter().map(|m| m.why).collect::<Vec<_>>(), [Why::Away, Why::Away, Why::NoSuchName]);
+    let said = summary(&found, Marked { newly: 0, already: 0, typed: 0 });
+    assert!(said.contains("connect"), "{said}");
+    let into = dir.join("Samples");
+    let saved = save_missing(&found.missing, &into, &AtomicBool::new(false));
+    assert_eq!(saved.written, 1, "only the one that's no sound of his");
+}

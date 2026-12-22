@@ -71,6 +71,11 @@ const BEFORE_CHANNEL_NAME: u8 = 212;
 pub struct Written {
     pub bytes: Vec<u8>,
     pub left_out: Vec<String>,
+    /// The notes that play in what was written, counted as [`Arrangement::note_count`] counts them, and the audio
+    /// clips: what the project must read back with. Less than the song's own where something didn't fit (tracks after
+    /// the 500th, patterns after the 999th, clips outside the playlist), which [`Written::left_out`] says.
+    pub notes: usize,
+    pub audio: usize,
 }
 
 /// A channel to write: an empty Sampler for a track's notes, or an audio clip channel for a file.
@@ -114,6 +119,10 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     let mut same_pattern: HashMap<(u16, Vec<[u8; 24]>, u32), u16> = HashMap::new();
     let mut empty_pattern: HashMap<(String, u32), u16> = HashMap::new();
     let mut stretched = false;
+    let mut reversed = false;
+    let mut outside = false;
+    let mut notes_written = 0usize;
+    let mut audio_written = 0usize;
     let mut automation = false;
     let mut too_many_patterns = false;
     let mut gain = false;
@@ -144,12 +153,16 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
             let clip = if clip.start < 0.0 && clip.start + clip.length > 0.0 {
                 let (moved, early) = from_song_start(clip, 60.0 / tempo);
                 early_notes += early;
+                outside |= moved.audio.len() < clip.audio.len();
                 from_start = moved;
                 &from_start
             } else {
                 clip
             };
-            let Some(at) = ticks(clip.start) else { continue };
+            let Some(at) = ticks(clip.start) else {
+                outside = true;
+                continue;
+            };
             if !clip.notes.is_empty() {
                 let channel = *sampler.get_or_insert_with(|| {
                     channels.push(Channel::Sampler(lane.name.clone()));
@@ -173,6 +186,11 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
                 };
                 // FL repeats a pattern clip longer than its pattern: the clip stops where its notes' bars do.
                 let length = clip_ticks(clip).min(key.2);
+                // Every note of the clip counts, one `pattern_notes` had to leave out too: that's a mistake, and the
+                // copy's check must see it.
+                if !lane.muted && !clip.muted {
+                    notes_written += clip.notes.iter().filter(|n| !n.muted).count();
+                }
                 items.push(Item { at, length, what: PATTERN_BASE + number, track, muted: clip.muted, audio: None });
             } else if clip.audio.is_empty() && clip.points.is_empty() {
                 // A clip with nothing in it (an empty pattern laid out as a section): an empty pattern of its name,
@@ -200,17 +218,20 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
                     channels.push(Channel::Audio(part.path.clone()));
                     (channels.len() - 1) as u16
                 });
-                let Some(part_at) = ticks(clip.start + part.start) else { continue };
+                let Some(part_at) = ticks(clip.start + part.start) else {
+                    outside = true;
+                    continue;
+                };
                 let rate = part.seconds_per_beat.unwrap_or(60.0 / tempo);
-                if (rate - 60.0 / tempo).abs() > 1e-6 || part.semitones != 0.0 || part.reversed {
-                    stretched = true;
-                }
+                stretched |= (rate - 60.0 / tempo).abs() > 1e-6 || part.semitones != 0.0;
+                reversed |= part.reversed;
                 gain |= part.gain_db != 0.0;
                 let from = (part.from * 1000.0) as f32;
                 let to = ((part.from + part.length * rate) * 1000.0) as f32;
                 let (fade_in, fade_out) = clip.fades_of(part);
                 let ms = |beats: f64| (beats * 60_000.0 / tempo) as f32;
                 let (fade_in, fade_out) = (ms(fade_in), ms(fade_out));
+                audio_written += 1;
                 items.push(Item {
                     at: part_at,
                     length: ticks(part.length).unwrap_or(0).max(1),
@@ -224,10 +245,13 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     }
     if stretched {
         left_out.push(
-            "Audio that's stretched, transposed or reversed plays at its own speed and pitch: FL stretches it in the \
-             channel's settings."
+            "Audio that's stretched or transposed plays at its own speed and pitch: FL stretches it in the channel's \
+             settings."
                 .into(),
         );
+    }
+    if reversed {
+        left_out.push("Reversed audio: it plays forwards.".into());
     }
     if gain {
         left_out.push("Audio clips' own volume: they play at full volume.".into());
@@ -241,6 +265,9 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     }
     if automation {
         left_out.push("Automation.".into());
+    }
+    if outside {
+        left_out.push("Clips outside FL's playlist (before the song's start, or past its end).".into());
     }
     if too_many_patterns {
         left_out.push(format!("Clips after the first {PATTERNS} different ones (FL holds no more patterns)."));
@@ -256,7 +283,7 @@ pub fn write(song: &Arrangement, title: &str, created: f64) -> Written {
     }
     items.sort_by_key(|i| (i.at, std::cmp::Reverse(i.track)));
     let bytes = assemble(song, title, created, &channels, &patterns, &items, &track_names);
-    Written { bytes, left_out }
+    Written { bytes, left_out, notes: notes_written, audio: audio_written }
 }
 
 /// The tempo the copy is written at: the song's, inside FL's range (120 when it isn't a number).

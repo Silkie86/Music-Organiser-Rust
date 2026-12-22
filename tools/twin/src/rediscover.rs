@@ -240,7 +240,7 @@ fn rust_side(db: &Path, uses: &[Value]) -> Result<Value, String> {
                 slots[0].sound = sounds.iter().find(|s| s.path == path).map(|s| s.id);
                 slots[0].locked = true;
             }
-            let seed = roll(&sounds, &usage, &index, &mut slots, &k.options, |_| false);
+            let seed = roll(&sounds, &usage, &index, &mut slots, &k.options, |_| false, |_| None);
             json!({ "Seed": seed, "Pads": slots.iter().map(|s| s.sound).collect::<Vec<_>>() })
         })
         .collect();

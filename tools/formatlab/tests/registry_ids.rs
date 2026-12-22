@@ -114,6 +114,9 @@ const NOT_IDS: &[(&str, &str)] = &[
     // FL: the wrapper version FL 7 and 8 save, and the playlist's pattern numbering (item above 20480).
     ("fl/mod.rs", "OLD_WRAPPER"),
     ("fl/song.rs", "PATTERN_BASE"),
+    // FL: a bit of an insert's flags (event 236), and the bits of a point's flags in event 234 that say its line's kind.
+    ("fl/song.rs", "INSERT_ON"),
+    ("fl/automation.rs", "KIND"),
 ];
 
 /// Ids the readers write as bare numbers rather than named constants: (file, which list, id). For Bitwig the list is

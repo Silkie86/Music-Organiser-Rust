@@ -2,11 +2,16 @@
 //! in the background, a little after the app starts, with a card that says how it went. The app switches to it at
 //! the next start ([`mo_library::songs_db::at_start`]); until then, and if it can't be made, `library.db` is read as
 //! before (one that fails the same way twice waits a week, or for a change: [`songs_db::note_failed`]).
+//!
+//! And keeping `songs.db`'s one backup copy, once a day at most ([`back_up_daily`]), which the start puts a damaged
+//! library back from ([`mo_library::songs_backup`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mo_library::songs::thousands;
+use mo_library::songs_backup::{self, BackedUp};
 use mo_library::songs_db::{self, Made};
 
 use crate::activity::Feed;
@@ -15,6 +20,13 @@ use crate::log;
 /// How long after the start it waits, so the pages read what they show first: making it reads the whole of
 /// `library.db` (a minute or more on a slow drive).
 const WAIT: Duration = Duration::from_secs(45);
+
+/// How long after the start the song library's backup copy is first looked at: the pages have read what they show, and
+/// the catch-up with your project folders is kept by then.
+const BACK_UP_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How often it's looked at while the app stays open: only a few notes are read unless a day has gone by.
+const BACK_UP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Room left free on the drive beyond the new file.
 const SPARE_ROOM: u64 = 1 << 30;
@@ -84,6 +96,95 @@ pub fn tune_soon(songs: PathBuf) {
     });
     if let Err(e) = started {
         log::warning("Song library", &format!("Couldn't start giving songs.db its indexes: {e}"));
+    }
+}
+
+/// Keeps the backup copy of the app's own library at `songs` up to date while the app is open
+/// ([`songs_backup::back_up`]): once a day at most, on a low-priority thread of its own. One found damaged as it's
+/// copied is said on a card of `feed`, and put back at the next start.
+pub fn back_up_daily(songs: PathBuf, feed: Feed) {
+    let started = crate::background::spawn("Song library backup", move || {
+        std::thread::sleep(BACK_UP_AFTER);
+        while back_up_now(&songs, &feed) {
+            std::thread::sleep(BACK_UP_EVERY);
+        }
+    });
+    if let Err(e) = started {
+        log::warning("Song library", &format!("Couldn't start keeping songs.db's backup copy: {e}"));
+    }
+}
+
+/// Makes the backup copy of the library at `songs` if one is due, with a line in the log. Whether to look again later:
+/// not once the library was found damaged, as it's put back at the next start.
+fn back_up_now(songs: &Path, feed: &Feed) -> bool {
+    if !songs_backup::due(songs) {
+        return true;
+    }
+    if let Err(why) = room_to_back_up(songs) {
+        log::warning("Song library", &format!("Didn't make songs.db's backup copy: {why}; tried again in an hour"));
+        return true;
+    }
+    match songs_backup::back_up(songs) {
+        None => {}
+        Some(BackedUp::Made { bytes, took }) => log::info(
+            "Song library",
+            &format!(
+                "Made songs.db's backup copy ({}) and checked it, in {:.1} s",
+                mo_space::size_text(bytes),
+                took.as_secs_f32()
+            ),
+        ),
+        Some(BackedUp::NotNow(why)) => log::warning(
+            "Song library",
+            &format!("Couldn't make songs.db's backup copy just now: {why}; tried again in an hour"),
+        ),
+        Some(BackedUp::Damaged(why)) => {
+            say_damaged(&damaged(songs, &why), feed);
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the drive has room for a backup copy of the library at `songs`, with [`SPARE_ROOM`] to spare.
+fn room_to_back_up(songs: &Path) -> Result<(), String> {
+    let needed = std::fs::metadata(songs).map_or(0, |m| m.len()) + SPARE_ROOM;
+    match crate::data_move::free_room(songs) {
+        Some(free) if free < needed => Err(format!(
+            "there isn't room on the drive: it needs about {} and has {} free",
+            mo_space::size_text(needed),
+            mo_space::size_text(free)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The card's title when the song library is found damaged while the app is open.
+pub const DAMAGED: &str = "Your song library is damaged";
+
+/// The library at `songs` was found damaged (`why`) while the app is open: notes that the next start is to put it back
+/// from its backup copy ([`songs_backup::ask_to_mend`]), and gives the words for it. Not for the window's thread: it
+/// reads the copy's notes.
+pub fn damaged(songs: &Path, why: &str) -> String {
+    log::error("Song library", &format!("{} is damaged: {why}", songs.display()));
+    match songs_backup::ask_to_mend(songs, why) {
+        Some(made) => format!(
+            "Close the app and open it again: your library is put back from its backup copy of {}. What's given to \
+             songs until then may not be kept.",
+            songs_backup::date(made)
+        ),
+        None => format!(
+            "It couldn't be read ({why}), and there's no backup copy of it. It's left as it is: press F12 to send a \
+             note about it."
+        ),
+    }
+}
+
+/// Says on a card of `feed`, once a run, that the song library was found damaged (`text`: [`damaged`]).
+pub fn say_damaged(text: &str, feed: &Feed) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        feed.notice(DAMAGED, text);
     }
 }
 
@@ -193,6 +294,31 @@ mod tests {
         assert_eq!(cards[0].title, "Made the app's own song library");
         // Made once: the next start switches to it.
         assert_eq!(songs_db::at_start(&dir, "test").library, dir.join("songs.db"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-app review of 22 Dec, ZD-6: songs.db had no copy, so a damaged one was lost with all you'd given
+    /// your songs.
+    #[test]
+    fn the_librarys_copy_is_made_and_a_damaged_library_is_said_with_the_copys_date() {
+        let dir = std::env::temp_dir().join(format!("mo-song-library-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let songs = songs_db::start_new(&dir, &[]).unwrap().library;
+        let feed = Feed::default();
+        // Nothing to put it back from yet.
+        assert!(damaged(&songs, "malformed").contains("there's no backup copy"));
+        assert!(back_up_now(&songs, &feed));
+        assert!(songs_backup::backup_of(&songs).is_file());
+        assert!(feed.visible(Instant::now()).is_empty(), "a copy made is no card");
+        let line = damaged(&songs, "malformed");
+        assert!(line.starts_with("Close the app and open it again") && line.contains("backup copy of "), "{line}");
+        assert!(dir.join(songs_backup::MEND_NOTE).is_file());
+        say_damaged(&line, &feed);
+        say_damaged(&line, &feed);
+        let cards = feed.visible(Instant::now());
+        assert_eq!(cards.len(), 1, "said once a run");
+        assert_eq!(cards[0].title, DAMAGED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,7 @@ use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_MP1, CO
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_OGG;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -60,8 +61,9 @@ const SETTLE_SECONDS: f64 = 0.1;
 /// the place is decoded. Before, every part up to it was decoded and thrown away, so a click near the end of a long MP3
 /// was silent for as long as that took, half a second for 7 minutes, seconds for an hour-long mix (the whole-app review
 /// of 26 Nov, AD-1). None when it can't be gone into that way (a chained Ogg, whose streams joined on are only found by
-/// going through it; a place past the length the file says, as in two MP3s joined; a file symphonia can't go into):
-/// then it's for the caller to decode it from its start. Its whole length in seconds, as [`read_other_parts`] gives it.
+/// going through it; an Ogg with two sounds side by side; a place past the length the file says, as in two MP3s joined;
+/// a file symphonia can't go into): then it's for the caller to decode it from its start. Its whole length in seconds,
+/// as [`read_other_parts`] gives it.
 pub(crate) fn read_other_parts_from(
     path: &Path,
     from_seconds: f64,
@@ -75,6 +77,13 @@ pub(crate) fn read_other_parts_from(
         }
         let mut format = probe(file, path)?;
         let Some(id) = format.default_track(TrackType::Audio).map(|t| t.id) else { return Ok(None) };
+        // Going into an Ogg with two sounds side by side in it, symphonia's reader (0.6.1) looks at the other sound's
+        // packet for ever: a click hung there with a core busy (AE-1, the review of 19 Dec 2026). Only an Ogg: the other
+        // kinds are gone into whatever else is in them.
+        let sounds = format.tracks().iter().filter(|t| t.track_type() == Some(TrackType::Audio)).count();
+        if sounds > 1 && format.format_info().format == FORMAT_ID_OGG {
+            return Ok(None);
+        }
         let to = from_seconds - SETTLE_SECONDS;
         if to > 0.0 {
             let Some(time) = Time::try_from_secs_f64(to) else { return Ok(None) };
@@ -658,6 +667,10 @@ fn each_stretch(
             continue;
         }
         buf.copy_to_vecs_planar(&mut scratch);
+        // A damaged frame can decode into numbers no sound has.
+        for s in scratch.iter_mut().flatten() {
+            *s = crate::read::sane(*s);
+        }
         let frames = scratch.first().map_or(0, Vec::len) as u64;
         if owed > 0
             && let Some(left) = silence(rate, count, frames_in(std::mem::take(&mut owed), stream.time_base, rate), take)

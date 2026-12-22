@@ -6,7 +6,7 @@
 //! Rolling is quick; exporting reads and writes audio: call it on the app's low-priority pool, never the window's
 //! thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dotnet_random::DotnetRandom;
@@ -97,7 +97,9 @@ fn is_loop(s: &Sound) -> bool {
 /// Fills every unlocked pad. Returns the seed used, so the kit can be rolled again the same. `sounds` is the whole
 /// library (hidden copies and silent sounds are left out here, and so are those `left_out`, by their place in
 /// `sounds`: the folders you hid on the folder tree, whose sounds never show), `usage` from [`crate::usage::usage`],
-/// `index` from [`SoundIndex::build`].
+/// `index` from [`SoundIndex::build`]. `copy_group` says which group of copies (the same audio) a sound is in, by its
+/// place, when it's in one: no two pads get the same audio (ZJ-1, the review of 22 Dec 2026: two packs' copies of one
+/// rim shot filled both percussion pads).
 pub fn roll(
     sounds: &[Sound],
     usage: &HashMap<i64, Usage>,
@@ -105,6 +107,7 @@ pub fn roll(
     slots: &mut [KitSlot],
     o: &Options,
     left_out: impl Fn(usize) -> bool,
+    copy_group: impl Fn(usize) -> Option<u32>,
 ) -> i32 {
     let seed = if o.seed != 0 { o.seed } else { crate::rediscover::fresh_seed() };
     let mut rng = DotnetRandom::new(seed);
@@ -146,6 +149,9 @@ pub fn roll(
         }
         _ => HashMap::new(),
     };
+    let groups: HashMap<i64, u32> =
+        sounds.iter().enumerate().filter_map(|(i, s)| Some((s.id, copy_group(i)?))).collect();
+    let mut used_groups: HashSet<u32> = locked_ids.iter().filter_map(|id| groups.get(id).copied()).collect();
     let mut used = locked_ids;
     for slot in slots.iter_mut() {
         if slot.kept() {
@@ -161,6 +167,7 @@ pub fn roll(
                     && !is_loop(s)
                     && slot.types.iter().any(|t| *t == s.sound_type)
                     && !used.contains(&s.id)
+                    && groups.get(&s.id).is_none_or(|g| !used_groups.contains(g))
             })
             .map(|s| (s, the_pack.as_ref().map(|_| pack(s))))
             .collect();
@@ -213,6 +220,7 @@ pub fn roll(
         let pick = sample(&scored, o.randomness, &mut rng);
         slot.sound = Some(pick.id);
         used.push(pick.id);
+        used_groups.extend(groups.get(&pick.id));
     }
     seed
 }
@@ -498,6 +506,7 @@ mod tests {
             &mut kit,
             &Options { seed: 4, ..Options::default() },
             |_| false,
+            |_| None,
         );
         assert_eq!(seed, 4);
         let by_id: HashMap<i64, &Sound> = sounds.iter().map(|s| (s.id, s)).collect();
@@ -521,6 +530,7 @@ mod tests {
             &mut again,
             &Options { seed: 4, ..Options::default() },
             |_| false,
+            |_| None,
         );
         assert_eq!(kit, again);
     }
@@ -539,7 +549,7 @@ mod tests {
         for seed in 1..=20 {
             let mut kit = default_drum_kit();
             let o = Options { seed, randomness: 1.0, ..Options::default() };
-            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false);
+            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false, |_| None);
             assert_eq!(kit[0].sound, Some(2), "seed {seed}");
         }
         kicks(&mut sounds, 0);
@@ -551,6 +561,7 @@ mod tests {
             &mut kit,
             &Options { seed: 3, ..Options::default() },
             |_| false,
+            |_| None,
         );
         assert_eq!(kit[0].sound, None);
     }
@@ -563,7 +574,7 @@ mod tests {
         kit[0].sound = Some(16);
         kit[0].locked = true;
         let o = Options { same_pack: true, seed: 9, randomness: 1.0, ..Options::default() };
-        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false);
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false, |_| None);
         assert_eq!(kit[0].sound, Some(16));
         let by_id: HashMap<i64, &Sound> = sounds.iter().map(|s| (s.id, s)).collect();
         for id in kit.iter().filter_map(|s| s.sound) {
@@ -572,7 +583,7 @@ mod tests {
         // A locked pad keeps its sound even once it's hidden.
         let mut sounds = sounds.clone();
         sounds[15].hidden = true;
-        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false);
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false, |_| None);
         assert_eq!(kit[0].sound, Some(16));
         for id in kit.iter().filter_map(|s| s.sound) {
             assert_eq!(pack(by_id[&id]), sep("/s/Pack B"), "{id}");
@@ -588,7 +599,7 @@ mod tests {
         for seed in 1..=10 {
             let mut kit = default_drum_kit();
             let o = Options { seed, randomness: 1.0, ..Options::default() };
-            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, in_pack_a);
+            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, in_pack_a, |_| None);
             let by_id: HashMap<i64, &Sound> = sounds.iter().map(|s| (s.id, s)).collect();
             assert!(kit.iter().filter_map(|s| s.sound).all(|id| by_id[&id].path.contains("Pack B")), "seed {seed}");
             assert!(kit[0].sound.is_some());
@@ -597,8 +608,26 @@ mod tests {
         kit[0].sound = Some(1);
         kit[0].locked = true;
         let o = Options { same_pack: true, seed: 2, ..Options::default() };
-        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, in_pack_a);
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, in_pack_a, |_| None);
         assert_eq!(kit[0].sound, Some(1));
+    }
+
+    #[test]
+    fn no_two_pads_get_the_same_audio() {
+        let sounds = library();
+        // The claps are one sound in several packs, and one of them is locked on the first pad.
+        let claps: Vec<usize> = (0..sounds.len()).filter(|&i| sounds[i].sound_type == "Clap").collect();
+        assert!(claps.len() > 1);
+        let group = |i: usize| claps.contains(&i).then_some(7);
+        let mut kit = vec![KitSlot::new("Clap", &["Clap"]), KitSlot::new("Clap 2", &["Clap"])];
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &Options::default(), |_| false, group);
+        assert!(kit[0].sound.is_some());
+        assert_eq!(kit[1].sound, None);
+        kit[0].locked = true;
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &Options::default(), |_| false, group);
+        assert_eq!(kit[1].sound, None);
+        roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &Options::default(), |_| false, |_| None);
+        assert!(kit[1].sound.is_some());
     }
 
     #[test]
@@ -617,6 +646,7 @@ mod tests {
                 &mut kit,
                 &Options { seed, randomness: 0.0, ..Options::default() },
                 |_| false,
+                |_| None,
             );
             assert_eq!(kit[0].sound, Some(2));
         }
@@ -633,7 +663,7 @@ mod tests {
         for seed in 1..20 {
             let mut kit = default_drum_kit();
             let o = Options { seed, randomness: 0.0, key_tonic: Some(0), ..Options::default() };
-            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false);
+            roll(&sounds, &HashMap::new(), &SoundIndex::default(), &mut kit, &o, |_| false, |_| None);
             assert_eq!(kit[8].sound, Some(c));
         }
     }

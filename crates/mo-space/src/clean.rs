@@ -1415,6 +1415,20 @@ struct Drive {
     size: u64,
 }
 
+/// The name Windows keeps for the drive `path` is on (links followed), whatever letter it has: another drive given the
+/// same letter has another. `None` when Windows can't say (a network drive), and on a Mac or Linux.
+pub fn drive_id(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        volume_of_path(&crate::really(path)).map(|(_, id)| id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Windows: where the drive holding `real` starts ("C:\", or the folder a drive is mounted in, ending in a 0 as Windows
 /// reads it), and its id (the `{…}` of `\\?\Volume{…}\`): the same id is the same drive, whatever letter or folder it's
 /// reached by. `None` when Windows can't say.

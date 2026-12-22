@@ -135,6 +135,9 @@ struct Page {
     sounds_stale: bool,
     /// The same for the curves, while a read of them was going on: read once more when it ends.
     curves_again: bool,
+    /// Songs were saved while the app is open, and the curves were read before that: read again when Curves is next
+    /// opened ([`songs_saved`]).
+    curves_stale: bool,
     /// How many times you've changed a curve (a name, hidden, one saved): a read of the curves that one landed in lists
     /// them again, as its own list was taken before the change.
     curve_changes: u64,
@@ -657,19 +660,48 @@ pub fn shown(app: &AppWindow) {
     if APP.with(|a| a.borrow().is_none()) {
         return;
     }
-    let (start, again) = PAGE.with(|p| {
+    let (start, again, curves) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         let start = !std::mem::replace(&mut p.started, true);
         // Read before the Songs page had caught up: again now, as the page opens ([`songs_caught_up`]).
         let again = !start && p.reading.is_none() && std::mem::take(&mut p.sounds_stale);
-        (start, again)
+        // Read before your last saves: again now, with what's kept on show meanwhile.
+        let curves = p.section == Section::Curves && std::mem::take(&mut p.curves_stale) && p.curves_reading.is_none();
+        (start, again, curves)
     });
     if start {
         read_sounds(app);
     } else if again {
         read_again(app);
     }
+    if curves {
+        read_curves(app);
+    }
     show_all(app);
+}
+
+/// Songs you saved while the app is open are in songs.db now, and the curves take their saves from there: they're read
+/// again, now when Curves is on show, else when it's next opened (a curve drawn in Bitwig wasn't there until the next
+/// start: the whole-app review of 19 Dec, ZO-0). Only the saves that changed are read, and the list stays on show
+/// meanwhile. Not before the first read, which takes the saves as they are then. The sounds aren't: a read of them
+/// empties their list, and a song's Presets tab asks for its own save ([`show_song`]).
+pub fn songs_saved(app: &AppWindow) {
+    let read = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        if !p.curves_started {
+            return false;
+        }
+        if p.curves_reading.is_some() {
+            p.curves_again = true;
+            return false;
+        }
+        let on_show = crate::on_presets_page(app.get_place()) && p.section == Section::Curves;
+        p.curves_stale = !on_show;
+        on_show
+    });
+    if read {
+        read_curves(app);
+    }
 }
 
 /// The Songs page has caught up with the saves made while the app was closed, and songs.db has them. The sounds and

@@ -32,6 +32,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use mo_formats::bitwig::arrangement::Moved;
 use mo_formats::bitwig::{self, automation, curve};
 use mo_formats::fl::automation::FlAutomation;
 use mo_formats::fl::events;
@@ -442,16 +443,23 @@ fn fl_curves(automation: &[FlAutomation], plugin_of: &dyn Fn(Option<u32>) -> Str
     out
 }
 
-/// Bitwig's automation clips, on lanes whose values run 0 to 1 (a volume lane goes a little over 1, by Bitwig's
-/// cube-root gain, and is scaled to fit; the tempo lane, in BPM, is left out).
+/// Bitwig's automation clips, on lanes whose values run 0 to 1: a volume lane goes a little over 1, by Bitwig's
+/// cube-root gain, and is scaled to fit; a pan lane, -1 (left) to 1, is moved into 0 to 1 (centre 0.5), as the preview
+/// draws it. The tempo lane, in BPM, is left out. What a lane moves is told by its setting's ID, not by its values: by
+/// them, a pan that went left at all was taken for a lane out of range and left out (ZO#3).
 fn bitwig_curves(clips: &[automation::AutomationClip], place: &Place<'_>) -> Vec<Found> {
     clips
         .iter()
-        .filter(|c| c.points.iter().all(|p| p.value >= -1e-6 && p.value <= 1.26))
+        .filter(|c| c.moves != Moved::Tempo)
         .filter_map(|clip| {
+            let value =
+                |p: &automation::ClipPoint| if clip.moves == Moved::Pan { (p.value + 1.0) / 2.0 } else { p.value };
+            if !clip.points.iter().all(|p| (-1e-6..=1.26).contains(&value(p))) {
+                return None;
+            }
             // A volume lane that goes over 0 dB is scaled down to fit, rather than cut flat at the top.
-            let top = clip.points.iter().map(|p| p.value).fold(1.0, f64::max);
-            let points: Vec<(f64, f64, f64)> = clip.points.iter().map(|p| (p.beat, p.value / top, p.bend)).collect();
+            let top = clip.points.iter().map(value).fold(1.0, f64::max);
+            let points: Vec<(f64, f64, f64)> = clip.points.iter().map(|p| (p.beat, value(p) / top, p.bend)).collect();
             let source = place.source(SourceKind::BitwigClip, &clip.name, &clip.device, &clip.setting, clip.start);
             found(shape(&points, clip.length), span_of(&points, clip.length), source)
         })
@@ -1894,20 +1902,31 @@ mod tests {
         assert_eq!(made_name(s), "sly_17 - LegacyCell - setting 0");
 
         let point = |beat, value, bend| automation::ClipPoint { beat, value, bend };
-        let clip = |name: &str, values: [f64; 2]| automation::AutomationClip {
+        let clip = |name: &str, moves: Moved, values: [f64; 2]| automation::AutomationClip {
             name: name.into(),
             device: "Acid V".into(),
             setting: "Cutoff".into(),
+            moves,
             start: 28.0,
             length: 4.0,
             muted: false,
             points: vec![point(0.0, values[0], 0.82), point(4.0, values[1], 0.0)],
         };
-        // The tempo lane, in BPM, isn't a curve.
-        let found = bitwig_curves(&[clip("Basic Sequence #1", [0.0, 1.0]), clip("", [120.0, 140.0])], &place);
+        // The tempo lane, in BPM, isn't a curve; nor is a lane of another device's own numbers.
+        let clips = [
+            clip("Basic Sequence #1", Moved::Other, [0.0, 1.0]),
+            clip("", Moved::Tempo, [120.0, 140.0]),
+            clip("", Moved::Other, [-1.0, 1.0]),
+        ];
+        let found = bitwig_curves(&clips, &place);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].points, [p(0.0, 0.0, 0.82), p(1.0, 1.0, 0.0)]);
         assert_eq!(made_name(&found[0].source), "Basic Sequence #1");
+        // A pan, -1 (left) to 1 (right), with its centre half way up (ZO#3); a volume over 0 dB scaled to fit.
+        let found = bitwig_curves(&[clip("", Moved::Pan, [-1.0, 0.0]), clip("", Moved::Volume, [0.0, 1.25])], &place);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].points, [p(0.0, 0.0, 0.82), p(1.0, 0.5, 0.0)]);
+        assert_eq!(found[1].points, [p(0.0, 0.0, 0.82), p(1.0, 1.0, 0.0)]);
     }
 
     #[test]

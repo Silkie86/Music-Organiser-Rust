@@ -76,10 +76,13 @@ pub fn usage(sounds: &[Sound], uses: &[SampleUse], projects: &HashMap<i64, Proje
     } else {
         HashMap::new()
     };
+    let mut by_start: ByStart<'_> = HashMap::new();
     let mut by_path: HashMap<String, Usage> = HashMap::new();
     let mut by_name: HashMap<String, Usage> = HashMap::new();
     for u in uses {
-        let original = crate::trimmed::mark_in(file_name(&u.path)).and_then(|m| originals.get(m)).copied();
+        let original = crate::trimmed::mark_in(file_name(&u.path)).and_then(|m| {
+            originals.get(m).copied().or_else(|| moved_original(file_name(&u.path), sounds, &mut by_start))
+        });
         let path = original.unwrap_or(&u.path);
         by_path.entry(case::key(path)).or_default().add(u);
         by_name.entry(case::key(file_name(path))).or_default().add(u);
@@ -102,6 +105,25 @@ pub fn usage(sounds: &[Sound], uses: &[SampleUse], projects: &HashMap<i64, Proje
         u.count_songs(projects);
     }
     out
+}
+
+/// Each sound's path by what a copy keeps of its name ([`crate::trimmed::Kept`]): none for one several sounds have.
+type ByStart<'a> = HashMap<crate::trimmed::Kept, HashMap<String, Option<&'a str>>>;
+
+/// The original of the copy called `copy`, whose mark is no sound's: the mark is of the path it was made from, and the
+/// original has been moved since (a pack's folder renamed). It's found by its name, which the copy's starts with, when
+/// only one sound in the library has it, as any other file of a project is (ZH-5, the review of 22 Dec 2026: a song
+/// using a trimmed copy no longer counted once the sample moved). `by_start` is worked out at the first one.
+fn moved_original<'a>(copy: &str, sounds: &'a [Sound], by_start: &mut ByStart<'a>) -> Option<&'a str> {
+    let (kept, start) = crate::trimmed::original_in(copy)?;
+    let starts = by_start.entry(kept).or_insert_with(|| {
+        let mut starts: HashMap<String, Option<&str>> = HashMap::with_capacity(sounds.len());
+        for s in sounds {
+            starts.entry(case::key(&kept.of(&s.path))).and_modify(|one| *one = None).or_insert(Some(s.path.as_str()));
+        }
+        starts
+    });
+    *starts.get(&case::key(start))?
 }
 
 impl Usage {
@@ -156,6 +178,29 @@ mod tests {
         );
         assert_eq!(found[&1].projects, 3);
         assert!(!found.contains_key(&2));
+    }
+
+    /// ZH-5: the sample has moved since its copies were made, so their marks are of a path no sound has.
+    #[test]
+    fn a_copy_of_a_sound_moved_since_still_counts_for_it() {
+        let sounds = vec![
+            sound(1, "D:\\Samples\\Drums 2026\\Kick 01.wav"),
+            sound(2, "D:\\Samples\\A\\01.wav"),
+            sound(3, "D:\\Samples\\B\\01.aif"),
+        ];
+        let was = "D:\\Samples\\Drums\\Kick 01.wav";
+        let names = [
+            crate::trimmed::copy_name(was, -60),
+            crate::trimmed::edit_name(was, "[]"),
+            crate::trimmed::slice_name(was, "cuts", 3),
+            // A name two sounds have says nothing.
+            crate::trimmed::copy_name("D:\\Old\\01.wav", -60),
+        ];
+        let uses: Vec<SampleUse> =
+            names.iter().zip(2021..).map(|(n, year)| used(&format!("E:\\Exports\\{n}"), 1, 0, &[year])).collect();
+        let found = usage(&sounds, &uses, &HashMap::new());
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[&1].projects, found[&1].years.clone()), (3, vec![2021, 2022, 2023]));
     }
 
     fn used(path: &str, projects: u32, recent: u32, years: &[i32]) -> SampleUse {

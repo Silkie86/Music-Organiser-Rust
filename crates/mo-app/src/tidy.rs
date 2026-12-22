@@ -12,6 +12,14 @@
 //!   (`backup.txt.<number>-<number>.mo-part`, `rust-settings.json.mo-part`, `presets.db.new-<number>`), once it's an
 //!   hour old, so one being written right now is left alone; and, as old, a file the app wrote once but no longer
 //!   reads ([`RETIRED`]).
+//!   The song library's one backup copy (`songs.db.backup`) is replaced by the code that makes it, once a day at most,
+//!   and half-made it has the library's own `songs.db.new-<number>` name. A damaged library put aside
+//!   (`songs.db.damaged`, `-2` and on, five at most: [`mo_library::songs_backup`]) is never removed: it may hold what
+//!   the copy doesn't.
+//!   A damaged settings file, list of what went to the Recycle Bin or note of moves under way is kept beside the new one
+//!   (`….unreadable`, a few KB) and never removed: only you may know what was in it.
+//! - The data folder again: a damaged MIDI index put aside when a new one was made (`midi-index.db.damaged`, one at
+//!   most, [`mo_midi::store::MidiStore::make_again`]), 30 days after.
 //! - The data folder again: a file of numbers "Sounds like this" was still writing
 //!   (`sound-likeness-<hash>.rows.<number>-<number>.mo-part`, or `sound-prints-…` for the analyser's fingerprints), an
 //!   hour old. The finished files (`sound-likeness-<hash>.rows`, `sound-prints-<hash>.rows`) are replaced by the code
@@ -164,6 +172,9 @@ const CURVES: &str = mo_presets::curves::FOLDER;
 /// How long a curve file the app made in its Curves folder stays after it was last used (`curves::file` stamps it
 /// at each use): it's made again the next time it's asked for.
 pub const CURVE_FILES_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a damaged MIDI index put aside stays.
+const MIDI_DAMAGED_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The twin test's copy of the library, beside its C# helper in `twin\cs\` (`tools/twin`, `run_songs`).
 const LIBRARY_COPY: &str = "library-copy.db";
@@ -362,6 +373,9 @@ pub fn sweep(places: &Places, now: SystemTime, bin: &dyn Bin) -> Tidied {
         // 19 Nov 2026 review's CU-5).
         done.add(remove_older(&curves, mo_presets::curves::is_made_file_name, CURVE_FILES_KEPT_FOR, now, false));
     }
+    // A damaged MIDI index put aside when a new one was made: only what you said about parts that couldn't be read out
+    // of it is nowhere else.
+    done.add(remove_older(&places.data, mo_midi::store::is_put_aside, MIDI_DAMAGED_KEPT_FOR, now, false));
     // A copy of an old database that was being put away when the app stopped (its own name, only while it's written).
     if let Some(archive) = real_folder(&places.data, &[crate::old_databases::FOLDER]) {
         done.add(remove_older(&archive, crate::old_databases::is_part, WRITING, now, false));
@@ -3308,6 +3322,10 @@ mod tests {
         assert!(!is_cut_short("library.db.new-12") && !is_cut_short("backup.txt.mo-part.2"));
         assert!(is_cut_short("library-list-rust.db.new-12") && is_cut_short("library-list-rust.db.new-3-journal"));
         assert!(!is_cut_short("library-list-rust.db") && !is_cut_short("library-list-rust.db.new-"));
+        // The song library's backup copy half made, and never the copy, nor a damaged library put aside.
+        assert!(is_cut_short("songs.db.new-12") && is_cut_short("songs.db.new-12-journal"));
+        assert!(!is_cut_short("songs.db.backup") && !is_cut_short("songs.db.damaged"));
+        assert!(!is_cut_short("songs.db.damaged-2") && !is_cut_short(mo_library::songs_backup::MEND_NOTE));
         assert!(is_cut_short("preset-sounds.db.new-12") && !is_cut_short("preset-sounds.db"));
         assert!(mo_presets::export::is_half_written("A.bwcurve.mo-part-1-0"));
         assert!(!mo_presets::export::is_half_written("A.bwcurve.mo-part-1-x"));

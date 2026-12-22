@@ -181,12 +181,17 @@ impl Host for OnPage<'_> {
     }
 
     /// Swapped in by the player itself, so nothing is heard twice or missed: only while it still has the strip's play
-    /// (by the play's number). Where a play of the part picked stops is the page's ticker's to see to, for a sound
-    /// swapped in as for the one first played, so `held` changes nothing here.
-    fn swap(&self, audio: Arc<AudioData>, place: &dyn Fn(f64) -> f64, _held: bool) -> bool {
-        let key = PAGE.with(|p| p.borrow().play).to_string();
+    /// (by the play's number). A play of the part picked still ends at the part's end, but for the original: that
+    /// plays on past it for as long as it's `held`.
+    fn swap(&self, audio: Arc<AudioData>, place: &dyn Fn(f64) -> f64, held: bool) -> bool {
+        let (play, part) = PAGE.with(|p| {
+            let p = p.borrow();
+            (p.play, p.play_part)
+        });
+        let key = play.to_string();
+        let till = part.filter(|_| !held).map(|(_, end)| end);
         player()
-            .play_from(audio, key.clone(), |now| match now {
+            .play_from(audio, key.clone(), till, |now| match now {
                 Some((k, at)) if k == key => Ok(place(at)),
                 _ => Err(()),
             })
@@ -840,6 +845,7 @@ fn show(app: &AppWindow, showing: Showing) {
         levels,
         drag_text,
         can_drag,
+        drags_itself,
         save_text,
         can_save,
         saved,
@@ -898,6 +904,7 @@ fn show(app: &AppWindow, showing: Showing) {
     data.set_over(over);
     data.set_drag_text(drag_text.into());
     data.set_can_drag(can_drag);
+    data.set_drags_itself(drags_itself);
     data.set_save_text(save_text.into());
     data.set_can_save(can_save);
     data.set_saved(saved);

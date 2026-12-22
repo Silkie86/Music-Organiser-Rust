@@ -31,7 +31,7 @@ use mo_backup::outside::Nearest;
 use mo_backup::plan::{self, Folders, LeftOut, Level, Plan, Rules, Skipped, SongInfo, Used};
 use mo_formats::case;
 use mo_library::Library;
-use mo_library::songs::{Song, file_id, group_songs, marked};
+use mo_library::songs::{Song, file_ids, group_songs, marked};
 use mo_space::folder_move::{Drives, SystemDrives};
 use mo_space::prints::Prints;
 use mo_space::size::{FileEntry, is_online_only, size_text};
@@ -763,8 +763,11 @@ fn opens_of<'a>(song: &'a Song, own: bool, picked: &[&'a mo_library::Save]) -> O
         let latest = case::key(&song.latest.path);
         return picked.iter().any(|v| case::key(&v.path) == latest).then_some(song.latest.path.as_str());
     }
-    let id = file_id(&song.latest)?;
-    picked.iter().find(|c| file_id(c).is_some_and(|c| c == id)).map(|c| c.path.as_str())
+    let all: Vec<&mo_library::Save> = std::iter::once(&song.latest).chain(picked.iter().copied()).collect();
+    let ids = file_ids(&all);
+    let (latest, copies) = ids.split_first()?;
+    let same = copies.iter().position(|c| c.is_some() && c == latest)?;
+    picked.get(same).map(|c| c.path.as_str())
 }
 
 /// What the library knows of each save's size, for finding big changes. A save the reader couldn't read says

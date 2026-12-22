@@ -5,8 +5,9 @@
 //! The original is never changed or moved (rule 2). Copies go in `Edited sounds` in the export folder, beside
 //! `Trimmed sounds`: they're yours, as DAW projects go on using them, so the app never tidies them away (only a copy
 //! whose making was cut short, [`is_half_made`]). A copy's name says which part of which sound it is, or which edits
-//! of it (`mo_sounds::trimmed::part_name`, `edit_name`), so the same part or the same edits again reuse the copy, an
-//! original changed since gets it made again, and a project that uses it still counts as using the original.
+//! of it (`mo_sounds::trimmed::part_name`, `edit_name`), so the same part or the same edits again reuse the copy, and
+//! a project that uses it still counts as using the original. A copy is never written over: when the sound's file has
+//! been replaced since, the sound as it is now gets copies of its own beside it ([`crate::trim_copy::place`]).
 //!
 //! Slices for a drum machine's pads (the Edit strip's Slices) go in a folder of their own there, one per slicing
 //! ("Loop 128 slices (5e6f7a8b)", `mo_sounds::trimmed::slices_folder`), numbered in their order.
@@ -19,6 +20,8 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use mo_audio::edit;
+
+use crate::trim_copy::{name_copy, place, version_of};
 
 /// The export folder's folder for edited copies.
 pub const FOLDER: &str = "Edited sounds";
@@ -101,8 +104,11 @@ pub fn read_to_edit(source: &Source) -> Result<ToEdit, Unread> {
             read_part(path, from, to).map_err(failed)?
         }
         None => {
-            let audio = mo_audio::read(path, EDIT_MOST_SECONDS + 1.0).map_err(|e| failed(e.to_string()))?;
-            if !edit::is_whole(&audio) {
+            let most = EDIT_MOST_SECONDS + 1.0;
+            let audio = mo_audio::read(path, most).map_err(|e| failed(e.to_string()))?;
+            // Read as far as it may be, and there's more. One that ends sooner than it says (cut short, or damaged) is
+            // edited as it is, and as it plays: it was called too long (AE-4, the review of 19 Dec 2026).
+            if !edit::is_whole(&audio) && audio.seconds() + 1.0 / f64::from(audio.sample_rate) >= most {
                 return Err(Unread::TooLong);
             }
             audio
@@ -130,9 +136,13 @@ pub fn edit_to_keep(
 /// The file name of the copy of `source` with `edits`: its mark is of the part read (to the millisecond) and every
 /// edit, written out in full, so the same edits of the same part are the same copy.
 pub fn edit_file_name(source: &Source, edits: &[edit::Edit]) -> String {
+    mo_sounds::trimmed::edit_name(&source.path.to_string_lossy(), &edit_text(source, edits))
+}
+
+/// What tells one edit of a sound from another ([`edit_file_name`]).
+fn edit_text(source: &Source, edits: &[edit::Edit]) -> String {
     let ms = |s: f64| if s.is_finite() { (s.max(0.0) * 1000.0).round() as u64 } else { 0 };
-    let what = format!("{:?} {edits:?}", source.span.map(|(from, to)| (ms(from), ms(to))));
-    mo_sounds::trimmed::edit_name(&source.path.to_string_lossy(), &what)
+    format!("{:?} {edits:?}", source.span.map(|(from, to)| (ms(from), ms(to))))
 }
 
 /// [`edit_to_keep`]'s work, with copies kept in `folder`.
@@ -147,13 +157,19 @@ pub fn edit_in(
     if edits.is_empty() {
         return Err("There are no edits to save yet.".to_owned());
     }
-    let changed = unchanged_since(original, read_changed)?;
-    let copy = folder.join(edit_file_name(source, edits));
-    if fresh(&copy, changed) {
+    let (changed, version) = unchanged_since(original, read_changed)?;
+    let place = || {
+        place(folder.join(edit_file_name(source, edits)), changed, || {
+            let what = format!("{} {version}", edit_text(source, edits));
+            folder.join(mo_sounds::trimmed::edit_name(&original.to_string_lossy(), &what))
+        })
+    };
+    if let (copy, true) = place() {
         return Ok(copy);
     }
     let _making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if fresh(&copy, changed) {
+    let (copy, there) = place();
+    if there {
         return Ok(copy);
     }
     let edited = edit::apply(audio, edits);
@@ -264,16 +280,25 @@ pub fn slices_in(
     if spans.len() > MOST_SLICES {
         return Err(format!("That's {} slices: {MOST_SLICES} is the most.", spans.len()));
     }
-    let changed = unchanged_since(original, read_changed)?;
-    let slicing = slicing_text(source, what, spans);
+    let (changed, version) = unchanged_since(original, read_changed)?;
+    let mut slicing = slicing_text(source, what, spans);
     let path = original.to_string_lossy();
-    let into = folder.join(mo_sounds::trimmed::slices_folder(&path, &slicing));
+    let slice = |slicing: &str, number: usize| {
+        let into = folder.join(mo_sounds::trimmed::slices_folder(&path, slicing));
+        into.join(mo_sounds::trimmed::slice_name(&path, slicing, number))
+    };
+    // Slices there of another file the sound's name had stay as they are ([`place`]): this one's go in a folder of
+    // their own, all of them, so no folder holds slices of both.
+    let of_another = |number| place(slice(&slicing, number), changed, PathBuf::new).0.as_os_str().is_empty();
+    if (1..=spans.len()).any(of_another) {
+        slicing = format!("{slicing} {version}");
+    }
     let mut made = Vec::with_capacity(spans.len());
     for (i, &span) in spans.iter().enumerate() {
-        let copy = into.join(mo_sounds::trimmed::slice_name(&path, &slicing, i + 1));
-        if !fresh(&copy, changed) {
+        let copy = slice(&slicing, i + 1);
+        if !copy.is_file() {
             let _making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !fresh(&copy, changed) {
+            if !copy.is_file() {
                 let slice = edit::part(audio, span);
                 if slice.is_empty() {
                     return Err(format!("Slice {} has no sound in it.", i + 1));
@@ -288,7 +313,8 @@ pub fn slices_in(
 }
 
 /// The name of the folder the slices `spans` of `source` go in ([`slices_to_keep`]; `what` tells its edits from
-/// others): "Loop 128 slices (5e6f7a8b)".
+/// others): "Loop 128 slices (5e6f7a8b)". Said without looking at the disk, so not for a sound whose file has been
+/// replaced since it was last sliced the same way: those digits are others.
 pub fn slices_folder_name(source: &Source, what: &str, spans: &[edit::Span]) -> String {
     mo_sounds::trimmed::slices_folder(&source.path.to_string_lossy(), &slicing_text(source, what, spans))
 }
@@ -301,9 +327,10 @@ fn slicing_text(source: &Source, what: &str, spans: &[edit::Span]) -> String {
     format!("{:?} {what} {spans:?}", source.span.map(|(from, to)| (ms(from), ms(to))))
 }
 
-/// When the sound at `original` was last changed, if that's still when it was read (`read_changed`); or that it has
-/// changed since: a copy of the old sound would carry the new one's date, and be taken for it from then on.
-fn unchanged_since(original: &Path, read_changed: Option<SystemTime>) -> Result<Option<SystemTime>, String> {
+/// When the sound at `original` was last changed, if that's still when it was read (`read_changed`), and what tells
+/// this version of its file from another ([`version_of`]); or that it has changed since: a copy of the old sound would
+/// carry the new one's date, and be taken for it from then on.
+fn unchanged_since(original: &Path, read_changed: Option<SystemTime>) -> Result<(Option<SystemTime>, String), String> {
     let meta = std::fs::metadata(original).map_err(|e| format!("Couldn't look at {}: {e}", original.display()))?;
     let changed = meta.modified().ok();
     if changed != read_changed {
@@ -312,13 +339,7 @@ fn unchanged_since(original: &Path, read_changed: Option<SystemTime>) -> Result<
             original.file_name().map_or_else(|| original.display().to_string(), |n| n.to_string_lossy().into_owned())
         ));
     }
-    Ok(changed)
-}
-
-/// Whether the copy at `copy` was made before, and the original (last changed `changed`) hasn't changed since: a copy
-/// carries its original's date.
-fn fresh(copy: &Path, changed: Option<SystemTime>) -> bool {
-    std::fs::metadata(copy).is_ok_and(|c| c.is_file() && c.modified().ok().zip(changed).is_none_or(|(c, o)| c >= o))
+    Ok((changed, version_of(meta.len(), changed)))
 }
 
 /// The copy of the part of the sound at `original` from `from` to `to` seconds in, made now or before, in [`FOLDER`]
@@ -345,13 +366,19 @@ pub fn part_in(original: &Path, from: f64, to: f64, folder: &Path) -> Result<Pat
     }
     let meta = std::fs::metadata(original).map_err(|e| format!("Couldn't look at {}: {e}", original.display()))?;
     let changed = meta.modified().ok();
-    let copy = folder.join(mo_sounds::trimmed::part_name(&original.to_string_lossy(), from, to));
-    if fresh(&copy, changed) {
+    let name = mo_sounds::trimmed::part_name(&original.to_string_lossy(), from, to);
+    let place = || {
+        place(folder.join(&name), changed, || {
+            folder.join(mo_sounds::trimmed::later_name(&name, &version_of(meta.len(), changed)))
+        })
+    };
+    if let (copy, true) = place() {
         return Ok(copy);
     }
     let _making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Another drag may have made it while this one waited.
-    if fresh(&copy, changed) {
+    let (copy, there) = place();
+    if there {
         return Ok(copy);
     }
     let part = read_part(original, from, to).map_err(|e| format!("Couldn't read {}: {e}", original.display()))?;
@@ -378,8 +405,8 @@ pub fn read_part(path: &Path, from: f64, to: f64) -> Result<mo_audio::AudioData,
 
 /// Writes `audio` to `copy` (its folder made if need be), dated `changed` (the original's date): 24-bit, or 32-bit
 /// float when it goes over full scale (so nothing is clipped). Written under a name of this program's own and then
-/// renamed, so two programs making the same copy never write into one file, and a half-made copy never takes the
-/// copy's name.
+/// given its own ([`name_copy`]), so two programs making the same copy never write into one file, a half-made copy
+/// never takes the copy's name, and no copy is written over.
 fn write_new(audio: &mo_audio::AudioData, copy: &Path, changed: Option<SystemTime>) -> Result<(), String> {
     if let Some(folder) = copy.parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
@@ -390,7 +417,7 @@ fn write_new(audio: &mo_audio::AudioData, copy: &Path, changed: Option<SystemTim
         .map_err(|e| e.to_string())
         .and_then(|()| check(&mine, audio))
         .and_then(|()| stamp(&mine, changed).map_err(|e| e.to_string()))
-        .and_then(|()| std::fs::rename(&mine, copy).map_err(|e| e.to_string()));
+        .and_then(|()| name_copy(&mine, copy).map_err(|e| e.to_string()));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&mine);
         format!("Couldn't write {}: {e}", copy.display())
@@ -432,25 +459,60 @@ pub struct Hits {
     pub seconds: f64,
 }
 
-/// The hits of the sound at `path` ([`mo_audio::hits`]), reading the whole file, a part at a time into one channel:
-/// never on the window's thread. None for a sound longer than [`HITS_MOST_SECONDS`].
+/// A sound's channels as one, to find its hits in: their mix, or the first channel where they cancel out in it (one
+/// side is the other upside down, as a widener leaves it: the mix is silent, and no hit was found in a sound full of
+/// them, AE-3 of 19 Dec 2026).
+#[derive(Default)]
+struct OneChannel {
+    mix: Vec<f32>,
+    /// The first of more than one.
+    first: Vec<f32>,
+    /// How loud the mix is, and the channels are on average: their squares added up.
+    of_mix: f64,
+    of_channels: f64,
+}
+
+impl OneChannel {
+    /// The next part of the sound, a list for each channel.
+    fn push(&mut self, part: &[Vec<f32>]) {
+        let frames = part.iter().map(Vec::len).min().unwrap_or(0);
+        let share = 1.0 / part.len().max(1) as f32;
+        self.mix.reserve(frames);
+        for i in 0..frames {
+            let mix = part.iter().map(|c| c[i]).sum::<f32>() * share;
+            self.mix.push(mix);
+            self.of_mix += f64::from(mix).powi(2);
+            self.of_channels += part.iter().map(|c| f64::from(c[i]).powi(2)).sum::<f64>() * f64::from(share);
+        }
+        if let [first, _, ..] = part {
+            self.first.extend_from_slice(&first[..frames]);
+        }
+    }
+
+    fn channel(self) -> Vec<f32> {
+        // Two sides that have nothing to do with each other come to half in the mix.
+        if self.of_mix < self.of_channels * 0.1 && !self.first.is_empty() { self.first } else { self.mix }
+    }
+}
+
+/// The hits of the sound at `path` ([`mo_audio::hits`]), reading the whole file, a part at a time into one channel
+/// ([`OneChannel`]): never on the window's thread. None for a sound longer than [`HITS_MOST_SECONDS`].
 pub fn hits_of(path: &Path) -> Result<Hits, String> {
-    let mut mono: Vec<f32> = Vec::new();
+    let mut one = OneChannel::default();
     let mut rate = 0u32;
     let mut too_long = false;
     let seconds = mo_audio::read_parts(path, 1.0, &mut |r, part| {
         rate = r;
-        let frames = part.iter().map(Vec::len).min().unwrap_or(0);
-        let share = 1.0 / part.len().max(1) as f32;
-        mono.extend((0..frames).map(|i| part.iter().map(|c| c[i]).sum::<f32>() * share));
-        too_long = mono.len() as f64 > HITS_MOST_SECONDS * f64::from(r);
+        one.push(part);
+        too_long = one.mix.len() as f64 > HITS_MOST_SECONDS * f64::from(r);
         !too_long
     })
     .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
     if too_long || rate == 0 {
         return Ok(Hits { at: Vec::new(), seconds });
     }
-    Ok(Hits { at: hits_of_mono(&mono, rate), seconds: mono.len() as f64 / f64::from(rate) })
+    let one = one.channel();
+    Ok(Hits { at: hits_of_mono(&one, rate), seconds: one.len() as f64 / f64::from(rate) })
 }
 
 /// The hits of a sound read whole (an edit in the Edit strip), as [`hits_of`] finds them: each one's place in seconds
@@ -460,9 +522,9 @@ pub fn hits_in(audio: &mo_audio::AudioData) -> Vec<(f64, f32)> {
     if audio.sample_rate == 0 || frames as f64 > HITS_MOST_SECONDS * f64::from(audio.sample_rate) {
         return Vec::new();
     }
-    let share = 1.0 / audio.channels.len().max(1) as f32;
-    let mono: Vec<f32> = (0..frames).map(|i| audio.channels.iter().map(|c| c[i]).sum::<f32>() * share).collect();
-    hits_of_mono(&mono, audio.sample_rate)
+    let mut one = OneChannel::default();
+    one.push(&audio.channels);
+    hits_of_mono(&one.channel(), audio.sample_rate)
 }
 
 fn hits_of_mono(mono: &[f32], rate: u32) -> Vec<(f64, f32)> {
@@ -618,6 +680,7 @@ mod tests {
         assert!((back.channels[0][0] - 0.999).abs() < 1e-4, "played backwards: {}", back.channels[0][0]);
         // The same edits again: the copy made before, as it is (not written again).
         std::fs::write(&copy, b"kept").unwrap();
+        stamp(&copy, changed).unwrap();
         assert_eq!(edit_in(&source, &audio, changed, &edits, &copies).unwrap(), copy);
         assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
         // Other edits, or the same edits of a part: other copies.
@@ -645,6 +708,64 @@ mod tests {
             .filter(|n| is_half_made(n))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ZV-0 of 22 Dec 2026 and ES-3 of 19 Dec: another file under the sound's name, newer or older, gets copies of its
+    /// own. The ones made of the first stay as they were (a song may play them) and aren't handed out for the new one.
+    #[test]
+    fn a_copy_of_a_sound_replaced_since_is_neither_used_nor_written_over() {
+        use mo_audio::edit::{Edit, Span};
+        let dir = folder("replaced");
+        let original = dir.join("Loop 128.wav");
+        let source = Source { path: original.clone(), span: None };
+        let copies = dir.join("Edited sounds");
+        let date = |days: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(days * 24 * 60 * 60));
+        let edits = [Edit::Reverse(None)];
+        let spans = [Span::new(0, 500), Span::new(500, 1_000)];
+        let make = |days: u64, level: f32| {
+            mo_audio::write_wav(&original, &[vec![level; 1_000]], 1_000, 24).unwrap();
+            stamp(&original, date(days)).unwrap();
+            let ToEdit { audio, changed } = read_to_edit(&source).unwrap();
+            let mut made = slices_in(&source, &audio, changed, "[]", &spans, &copies, &|_| {}).unwrap();
+            made.push(edit_in(&source, &audio, changed, &edits, &copies).unwrap());
+            made.push(part_in(&original, 0.25, 0.75, &copies).unwrap());
+            made
+        };
+        let level = |copy: &PathBuf| mo_audio::read(copy, 60.0).unwrap().channels[0][250];
+        let first = make(20_000, 0.25);
+        for (days, loud) in [(20_100, 0.5), (19_000, 0.75)] {
+            let made = make(days, loud);
+            assert!(made.iter().zip(&first).all(|(new, old)| new != old), "{made:?}");
+            assert_eq!(made[0].parent(), made[1].parent());
+            for copy in &made {
+                assert!((level(copy) - loud).abs() < 1e-4, "{}", copy.display());
+                let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+                let mark = mo_sounds::trimmed::mark(&original.to_string_lossy());
+                assert_eq!(mo_sounds::trimmed::mark_in(&name), Some(mark.as_str()), "{name}");
+            }
+            assert_eq!(make(days, loud), made, "made once");
+            assert!(first.iter().all(|copy| (level(copy) - 0.25).abs() < 1e-4), "the first ones stay");
+        }
+        assert_eq!(make(20_000, 0.25), first, "the first file back: its own copies");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sound_whose_sides_cancel_out_has_its_hits() {
+        let mut left = vec![0.0f32; 48_000];
+        for at in [12_000, 36_000] {
+            for (i, s) in left[at..at + 4_800].iter_mut().enumerate() {
+                *s = (-(i as f32) / 800.0).exp() * if i % 2 == 0 { 0.8 } else { -0.8 };
+            }
+        }
+        let right: Vec<f32> = left.iter().map(|s| -s).collect();
+        let dir = folder("cancels");
+        let path = dir.join("Wide.wav");
+        mo_audio::write_wav(&path, &[left, right], 48_000, 24).unwrap();
+        let hits = hits_of(&path).unwrap().at;
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits_in(&mo_audio::read(&path, 60.0).unwrap()), hits);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -721,6 +842,7 @@ mod tests {
         assert_eq!(lengths, [250, 350, 400]);
         // The same slicing again: the slices made before, as they are.
         std::fs::write(&made[1], b"kept").unwrap();
+        stamp(&made[1], changed).unwrap();
         assert_eq!(slices_in(&source, &audio, changed, "[]", &spans, &copies, &|_| {}).unwrap(), made);
         assert_eq!(std::fs::read(&made[1]).unwrap(), b"kept");
         // Other cuts, or the same cuts of other edits: another folder, and the first one's slices stay as they were.
@@ -767,6 +889,14 @@ mod tests {
         assert!(Unread::TooLong.to_string().contains("longer than 2 minutes"));
         let part = read_to_edit(&Source { path: long.clone(), span: Some((10.0, 20.0)) }).unwrap().audio;
         assert_eq!(part.len(), 10_000);
+        // An AIFF that ends before it says it does (1,000 frames said at 1,000 Hz, 600 there): all there is of it.
+        let mut aiff = b"FORM\0\0\x07\xFEAIFFCOMM\0\0\0\x12\0\x01\0\0\x03\xE8\0\x10\x40\x08\xFA\0\0\0\0\0\0\0".to_vec();
+        aiff.extend(b"SSND\0\0\x07\xD8\0\0\0\0\0\0\0\0");
+        aiff.extend([0x20, 0].repeat(600));
+        let cut_short = dir.join("Cut short.aif");
+        std::fs::write(&cut_short, aiff).unwrap();
+        let read = read_to_edit(&Source { path: cut_short, span: None }).unwrap().audio;
+        assert_eq!((read.len(), read.channels[0][599]), (600, 0.25));
         assert!(read_to_edit(&Source { path: long, span: Some((0.0, 124.0)) }).is_err(), "a part too long");
         let empty = dir.join("Empty.wav");
         mo_audio::write_wav(&empty, &[Vec::new()], 1_000, 16).unwrap();

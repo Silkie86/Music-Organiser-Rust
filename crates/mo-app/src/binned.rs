@@ -25,9 +25,11 @@ use mo_space::in_bin::{self, InBin};
 use mo_space::key;
 use serde::{Deserialize, Serialize};
 
-use crate::app_settings::write_checked;
+use crate::app_settings::{keep_unreadable, list_entries, write_checked};
 use crate::log;
+use crate::plugins::went::Went;
 use crate::space_bin::{BIN, when_words};
+use crate::space_bitwig::BITWIG_COPIES_FREED;
 
 /// The file, in the app's folder.
 pub const FILE: &str = "space-binned.json";
@@ -64,6 +66,11 @@ pub struct Binned {
     /// card after a restart too (review X1-3). None for Space's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<(String, String)>,
+    /// For Free the space ([`BITWIG_COPIES_FREED`]): the copies it sent that are neither in the bin any more nor back
+    /// in their place, by path. A Put back can't return these, so a fixed project whose save used one stays marked as
+    /// the one that plays ([`crate::space_fix_note::put_back`]; the whole-app review of 19 Dec, SF-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<String>,
 }
 
 impl Binned {
@@ -80,7 +87,12 @@ impl Binned {
         let went_with =
             self.done.went_with.iter().filter(|(_, with)| removed.iter().any(|r| &r.path == with)).cloned().collect();
         let done = Done { removed, problems: self.done.problems.clone(), went_with };
-        Binned { kind: self.kind.clone(), when: self.when, done, plugin: self.plugin.clone() }
+        let mut lost = self.lost.clone();
+        if self.kind == BITWIG_COPIES_FREED {
+            let dropped = self.done.removed.iter().zip(keep).filter(|(_, keep)| !**keep).map(|(r, _)| &r.path);
+            lost.extend(dropped.filter(|path| fs::symlink_metadata(path).is_err()).cloned());
+        }
+        Binned { kind: self.kind.clone(), when: self.when, done, plugin: self.plugin.clone(), lost }
     }
 }
 
@@ -383,6 +395,7 @@ fn take_in(list: &mut Vec<Binned>, notes: &[(PathBuf, Vec<NoteLine>)]) {
                 when: *when,
                 done: Done { removed: new, ..Done::default() },
                 plugin: plugin.clone(),
+                lost: Vec::new(),
             }),
         }
     }
@@ -393,12 +406,12 @@ fn take_in(list: &mut Vec<Binned>, notes: &[(PathBuf, Vec<NoteLine>)]) {
     }
 }
 
-/// Where the plugin files the app's clean-ups put in the bin were, as kept in `folder` and in the notes of clean-ups
-/// cut short ([`Going`]): those that aren't back in their place. The Plugins page leaves them out of what it counts, as
-/// the Space page does, even before the Space page has looked in the bin this run (the whole-app review of 6 Nov,
-/// E1-4). Reads the list and the notes and looks at each place on the disk, but not in the bin: call it off the
-/// window's thread.
-pub fn plugin_files(folder: &Path) -> Vec<String> {
+/// Where the plugin files the app's clean-ups put in the bin were and when they went, as kept in `folder` and in the
+/// notes of clean-ups cut short ([`Going`]): those that aren't back in their place. The Plugins page leaves them out of
+/// what it counts, as the Space page does, even before the Space page has looked in the bin this run (the whole-app
+/// review of 6 Nov, E1-4). Reads the list and the notes and looks at each place on the disk, but not in the bin: call
+/// it off the window's thread.
+pub fn plugin_files(folder: &Path) -> Vec<Went> {
     let kept = read(folder).unwrap_or_else(|e| {
         log::warning("Space", &format!("Couldn't read what the app put in the {BIN} ({FILE}): {e}"));
         Vec::new()
@@ -409,23 +422,45 @@ pub fn plugin_files(folder: &Path) -> Vec<String> {
     kept.chain(noted)
         .filter(|r| matches!(r.what, What::Plugin(_)))
         .filter(|r| fs::symlink_metadata(&r.path).is_err() && seen.insert(key(&r.path)))
-        .map(|r| r.path)
+        .map(|r| Went::of(&r))
         .collect()
 }
 
-/// The clean-ups kept in `folder`, oldest first: none when there's no file yet, and none from a damaged one (said in
-/// the log), which the next clean-up writes over. Err when it's there but can't be read (another program has it open,
-/// say): then it mustn't be written over.
+/// The clean-ups kept in `folder`, oldest first: none when there's no file yet, and of a damaged one, those that can
+/// still be read (said in the log). Err when it's there but can't be read (another program has it open, say): then it
+/// mustn't be written over.
 pub fn read(folder: &Path) -> io::Result<Vec<Binned>> {
-    let text = match fs::read_to_string(folder.join(FILE)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+    read_all(folder).map(|(list, _)| list)
+}
+
+/// [`read`], and whether some of it (or all) couldn't be understood.
+fn read_all(folder: &Path) -> io::Result<(Vec<Binned>, bool)> {
+    let bytes = match fs::read(folder.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
         Err(e) => return Err(e),
     };
-    Ok(serde_json::from_str(&text).unwrap_or_else(|e| {
-        log::warning("Space", &format!("What the app put in the {BIN} ({FILE}) couldn't be read: {e}"));
-        Vec::new()
-    }))
+    let (list, why) = list_entries(&bytes);
+    if let Some(why) = &why {
+        log::warning(
+            "Space",
+            &format!("Some of what the app put in the {BIN} ({FILE}) couldn't be read ({} could): {why}", list.len()),
+        );
+    }
+    Ok((list, why.is_some()))
+}
+
+/// [`read`], for a list that's written back: a damaged file is kept beside it first ([`keep_unreadable`]), as the next
+/// write leaves only what could be read of it. Before, one that couldn't be understood was taken for an empty list and
+/// written over (the whole-app review of 22 Dec, ZV-1). What the file holds then: `None` once it's to be written anew.
+fn read_to_change(folder: &Path) -> io::Result<(Option<Vec<Binned>>, Vec<Binned>)> {
+    let (list, damaged) = read_all(folder)?;
+    if !damaged {
+        return Ok((Some(list.clone()), list));
+    }
+    let aside = keep_unreadable(&folder.join(FILE))?;
+    log::warning("Space", &format!("The damaged list of what went to the {BIN} is kept as {}", aside.display()));
+    Ok((None, list))
 }
 
 /// Keeps `list` in `folder`, as the app's settings are kept ([`write_checked`]: written whole beside the file first,
@@ -469,7 +504,7 @@ fn add_for(list: &mut Vec<Binned>, kind: &str, when: i64, done: &Done, plugin: O
     let when = free_time(list, kind, when);
     if !done.removed.is_empty() {
         let done = Done { removed: done.removed.clone(), problems: Vec::new(), went_with: done.went_with.clone() };
-        list.push(Binned { kind: kind.to_owned(), when, done, plugin });
+        list.push(Binned { kind: kind.to_owned(), when, done, plugin, lost: Vec::new() });
     }
     when
 }
@@ -603,19 +638,19 @@ fn update(folder: &Path, bin: &dyn Bin, change: impl FnOnce(&mut Vec<Binned>)) -
     changes.seq += 1;
     let seq = changes.seq;
     let behind = changes.behind.as_mut().and_then(|b| b.remove(folder));
-    // What the file holds, as far as this run knows (none when the list here is ahead of it), and the list to change.
+    // What the file holds, as far as this run knows (none when the list here is ahead of it, or it's damaged), and the
+    // list to change.
     let (file, mut list) = match behind {
         Some(Behind::Unwritten(list)) => (None, list),
-        unread => match read(folder) {
-            Ok(file) => {
-                let mut list = file.clone();
+        unread => match read_to_change(folder) {
+            Ok((file, mut list)) => {
                 if let Some(Behind::Unread(since)) = unread {
                     for b in since {
                         let when = free_time(&list, &b.kind, b.when);
                         list.push(Binned { when, ..b });
                     }
                 }
-                (Some(file), list)
+                (file, list)
             }
             Err(e) => {
                 log::warning("Space", &format!("Couldn't read what the app put in the {BIN} ({FILE}): {e}"));
@@ -798,18 +833,60 @@ mod tests {
         assert_eq!(back[0].plugin, None);
     }
 
+    /// The whole-app review of 19 Dec, SF-2: Windows makes room in the bin by itself, and a Put back of what's left
+    /// then counted as all of it.
     #[test]
-    fn a_damaged_file_counts_as_none() {
+    fn a_freed_copy_the_bin_lost_is_kept_as_lost_unless_its_back() {
+        let dir = folder("mo-app-binned-lost");
+        let back = dir.join("Kicks-2.multisample").to_string_lossy().into_owned();
+        fs::write(&back, b"put back").unwrap();
+        let mut list = Vec::new();
+        add(&mut list, BITWIG_COPIES_FREED, 5, &done(&["C:/S/samples/a.wav", "C:/S/samples/b.wav", &back]));
+        add(&mut list, "spare-copies", 6, &done(&["C:/a.dll", "C:/b.dll"]));
+        let looked = look(list, &holding(Some(vec!["C:/S/samples/a.wav", "C:/a.dll"])));
+        for list in [&looked.shown, &looked.keep] {
+            assert_eq!(list[0].done.removed.len(), 1);
+            assert_eq!(list[0].lost, ["C:/S/samples/b.wav"]);
+            assert!(list[1].lost.is_empty(), "only Free the space needs it");
+        }
+        // Kept in the file, and through the next look.
+        write(&dir, &looked.keep).unwrap();
+        let again = look(read(&dir).unwrap(), &holding(Some(vec!["C:/S/samples/a.wav", "C:/a.dll"])));
+        assert_eq!(again.shown[0].lost, ["C:/S/samples/b.wav"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_beside_the_new_one() {
         let dir = folder("mo-app-binned-damaged");
+        let aside = |n: &str| dir.join(format!("{FILE}.unreadable{n}"));
         fs::write(dir.join(FILE), "[{\"kind\": 3").unwrap();
-        assert!(read(&dir).unwrap().is_empty());
-        // A look doesn't write over it; a clean-up does.
-        let bin = holding(Some(vec!["C:/a.dll"]));
-        assert_eq!(refresh(&dir, &bin).list, []);
+        // Only reading it leaves it as it is.
+        assert!(read(&dir).unwrap().is_empty() && plugin_files(&dir).is_empty());
         assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap(), "[{\"kind\": 3");
+        let bin = holding(Some(vec!["C:/a.dll", "C:/b.dll"]));
         let (kept, when) = record(&dir, &bin, "spare-copies", 1, &done(&["C:/a.dll"]));
         assert!(kept.noted && kept.list.len() == 1 && when == 1);
         assert_eq!(read(&dir).unwrap(), kept.list);
+        assert_eq!(fs::read_to_string(aside("")).unwrap(), "[{\"kind\": 3");
+        // One clean-up in it that can't be understood (a newer version's, or damaged): the others stay, and the file as
+        // it was is kept too. The next look finds nothing wrong.
+        let text = fs::read_to_string(dir.join(FILE)).unwrap();
+        let odd = text.replacen('[', "[{\"kind\":\"newer\",\"when\":\"tomorrow\"},", 1);
+        fs::write(dir.join(FILE), &odd).unwrap();
+        for _ in 0..2 {
+            let now = refresh(&dir, &bin);
+            assert!(now.noted);
+            assert_eq!(now.list, kept.list);
+        }
+        assert_eq!(read(&dir).unwrap(), kept.list);
+        assert_eq!(fs::read_to_string(aside("-2")).unwrap(), odd);
+        assert!(!aside("-3").exists());
+        // Not even text.
+        fs::write(dir.join(FILE), [0xFF, 0xFE, 0x00]).unwrap();
+        assert_eq!(refresh(&dir, &bin).list, []);
+        assert_eq!(fs::read(aside("-3")).unwrap(), [0xFF, 0xFE, 0x00]);
+        assert!(!dir.join(FILE).exists(), "nothing to keep");
     }
 
     #[test]
@@ -1244,7 +1321,8 @@ mod tests {
         note.went(&going("C:/a.dll", 3));
         drop(note);
         // What's back where it was, and what isn't a plugin's, is left out.
-        assert_eq!(plugin_files(&dir), ["C:/a.dll", "C:/b.dll"]);
+        let files = plugin_files(&dir);
+        assert_eq!(files.iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), ["C:/a.dll", "C:/b.dll"]);
         // Nothing is changed: the note waits for a look.
         assert_eq!(notes(&dir).len(), 1);
         assert_eq!(read(&dir).unwrap(), list);

@@ -1568,6 +1568,7 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
     data.set_busy("Looking for new and changed projects and MIDI files…".into());
     data.set_done(0.0);
     let job = feed.start("Reading MIDI", "Looking for new and changed projects and MIDI files");
+    let feed_too = feed.clone();
     let weak = app.as_weak();
     let started = background::spawn("MIDI reading", move || {
         let progress_weak = weak.clone();
@@ -1597,7 +1598,9 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
         // goes and "Read again" works. Left to end this thread, the page said "reading" until the app was started
         // again, and after every start too when it was notes kept in the index that tripped it (the 14 November 2026
         // review's MI-15; the indexer now passes such notes over as well, and they keep what they had).
-        let ran = background::guarded(|| read_into_index(&library, retry, &stop, &progress)).and_then(|ran| ran);
+        let made_again = |line: &str| feed_too.notice(page::MADE_AGAIN, line);
+        let ran =
+            background::guarded(|| read_into_index(&library, retry, &stop, &progress, &made_again)).and_then(|ran| ran);
         match &ran {
             Ok(s) => {
                 let (title, detail) = page::read_done_text(s);
@@ -1657,12 +1660,14 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
     }
 }
 
-/// The reading itself, on its own thread: what to read, then the indexer on a pool of low-priority threads.
+/// The reading itself, on its own thread: what to read, then the indexer on a pool of low-priority threads. An index
+/// found damaged is put aside and all of it read again into a new one, once: `made_again` is given the words for it.
 fn read_into_index(
     library: &Path,
     retry: bool,
     stop: &AtomicBool,
     progress: &(dyn Fn(usize, usize, &str) + Sync),
+    made_again: &dyn Fn(&str),
 ) -> Result<indexer::Summary, String> {
     let lib = Library::open_read_only(library).map_err(|e| e.to_string())?;
     let saves = lib.saves().map_err(|e| e.to_string())?;
@@ -1687,13 +1692,6 @@ fn read_into_index(
     // A folder that couldn't be read this time keeps what was read from it, as an unplugged drive does.
     let away: Vec<String> = away.into_iter().chain(found.unreadable).collect();
     let wanted = page::wanted(saves, &pending, &choices, older, &found.files);
-    let mut store = MidiStore::open(&MidiStore::path_beside(library)).map_err(|e| e.to_string())?;
-    let stamps = store.stamps().map_err(|e| e.to_string())?;
-    let plan = indexer::plan(&wanted, &stamps, &away, retry);
-    log::info(
-        "MIDI",
-        &format!("{} files wanted, {} to read, {} to forget", wanted.len(), plan.todo.len(), plan.forget.len()),
-    );
     let own;
     // The readers on a pool of their own: they hold every thread they're given until the list is read, and the bulk
     // pool's other jobs (a song's waveforms) would wait for all of it (RA-3). The folder walk above gives its threads
@@ -1711,10 +1709,29 @@ fn read_into_index(
         }
     };
     let threads = pool.current_num_threads();
-    let started = std::time::Instant::now();
-    let summary = indexer::run(&mut store, &plan, &folders, pool, threads, stop, progress).map_err(|e| e.to_string());
-    log::info("MIDI", &format!("read with {threads} readers in {:.1} s", started.elapsed().as_secs_f64()));
-    summary
+    let index = MidiStore::path_beside(library);
+    let read = || {
+        let mut store = MidiStore::open(&index)?;
+        let plan = indexer::plan(&wanted, &store.stamps()?, &away, retry);
+        log::info(
+            "MIDI",
+            &format!("{} files wanted, {} to read, {} to forget", wanted.len(), plan.todo.len(), plan.forget.len()),
+        );
+        let started = std::time::Instant::now();
+        let summary = indexer::run(&mut store, &plan, &folders, pool, threads, stop, progress);
+        log::info("MIDI", &format!("read with {threads} readers in {:.1} s", started.elapsed().as_secs_f64()));
+        summary
+    };
+    read()
+        .or_else(|e| {
+            if !e.is_damaged() {
+                return Err(e);
+            }
+            log::warning("MIDI", &format!("The MIDI index is damaged: {e}"));
+            made_again(&page::made_again_text(&MidiStore::make_again(&index)?));
+            read()
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Stops the reading at the next file; what's been read is kept, and the next reading carries on from there.
@@ -6091,12 +6108,12 @@ mod tests {
         drop(c);
 
         let stop = AtomicBool::new(false);
-        let ran = read_into_index(&library, false, &stop, &|_, _, _| {});
+        let ran = read_into_index(&library, false, &stop, &|_, _, _| {}, &|_| {});
         let Ok(summary) = ran else { panic!("reading failed: {ran:?}") };
         assert_eq!((summary.read, summary.failed), (1, 0));
         assert!(summary.parts >= 1);
         // Nothing new the second time.
-        let again = read_into_index(&library, false, &stop, &|_, _, _| {});
+        let again = read_into_index(&library, false, &stop, &|_, _, _| {}, &|_| {});
         assert!(again.is_ok_and(|s| s.read == 0));
 
         let Ok(loaded) = load(&library) else { panic!("the Rust index should read") };
@@ -6114,6 +6131,20 @@ mod tests {
             page::key_text(e)
         );
         drop(open);
+
+        // A damaged index (the whole-app review of 19 Dec, MX-2): said on a card, and everything read into a new one.
+        let index = MidiStore::path_beside(&library);
+        assert!(std::fs::write(&index, vec![b'x'; 9000]).is_ok());
+        let _ = std::fs::remove_file(dir.join("midi-index.db-wal"));
+        let told = RefCell::new(Vec::new());
+        let healed = read_into_index(&library, false, &stop, &|_, _, _| {}, &|line| {
+            told.borrow_mut().push(line.to_owned());
+        });
+        assert!(healed.as_ref().is_ok_and(|s| s.read == 1), "{healed:?}");
+        assert!(told.borrow().len() == 1 && told.borrow()[0].contains("read again"), "{told:?}");
+        assert!(MidiStore::put_aside_path(&index).is_file());
+        let Ok(loaded) = load(&library) else { panic!("the new index should read") };
+        let (id, hash) = loaded.cat.entries.first().map(|e| (e.phrase.id, e.phrase.hash.clone())).unwrap_or_default();
 
         // An index of an older layout (as one another copy of the app held open when it was to be copied) is read as
         // it is, and not kept open between parts, so reading your MIDI can copy it.
@@ -6304,7 +6335,7 @@ mod tests {
         assert!(made.is_ok(), "{made:?}");
         assert!(c.execute("INSERT INTO settings (key, value) VALUES ('midi_folders', ?1)", [&folders]).is_ok());
         drop(c);
-        let ran = read_into_index(&library, false, &AtomicBool::new(false), &|_, _, _| {});
+        let ran = read_into_index(&library, false, &AtomicBool::new(false), &|_, _, _| {}, &|_| {});
         assert!(ran.is_ok_and(|s| s.read == 1), "the scale should be read");
         let Ok(loaded) = load(&library) else { panic!("the index should read") };
 

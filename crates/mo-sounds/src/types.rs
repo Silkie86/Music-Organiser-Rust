@@ -77,7 +77,9 @@ static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| re(r"[_\-\.\(\)\[\]&+]+", 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| re(r"([a-z])(\d)", false));
 static ONE_SHOT_WORDS: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bone ?shots?\b|\boneshots?\b|\bhits?\b|\bshots?\b", false));
-static LOOP_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"\bloops?\b|\bbpm\b|\b\d{2,3} ?bpm", false));
+static LOOP_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\bloops?\b", false));
+/// A tempo makes a loop of a sound too, unless its name says one-shot.
+static TEMPO_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"\bbpm\b|\b\d{2,3} ?bpm", false));
 static BPM_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(\d{2,3}(?:\.\d+)?)\s*-?bpm", true));
 static BARE_NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[_\s-])(\d{2,3})(?:[_\s-]|$)", false));
 /// A key in a name: a note, then "maj", "major", "min" or "minor" in any case ("C Minor", "F#MAJ"), or a lone small
@@ -85,6 +87,19 @@ static BARE_NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[_\s-])(\d{2,3}
 static KEY_TAG: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?:^|[_\s\-\(\[])([A-G])([#b♯♭]?)\s?((?i:maj(?:or)?|min(?:or)?)|m)?(?:[_\s\-\)\]]|$)", false)
 });
+/// What a lone capital letter is when these come straight before it ("Take B", "Part A"): which one, not a key.
+static LETTERED: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"\b(?:takes?|part|pt|version|ver|v|side|section|verse|variation|var|pattern|group|bank|set|type|layer|mic)[_\s\-]*$",
+        true,
+    )
+});
+/// What it is when these come straight after it: the name of an instrument or a style ("E-Piano", "E Guitar", "G-Funk").
+static ELECTRIC: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[_\s\-]*(?:piano|guitar|gtr|bass|drum|kit|perc|organ|violin)", true));
+static FUNK: LazyLock<Regex> = LazyLock::new(|| re(r"^[_\s\-]*funk", true));
+/// "A Night Pad": the word, not the key ("A_Pad" and "A - Pad" may well be in A).
+static ARTICLE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s+[A-Za-z]", false));
 
 /// Every type, in the order they're tried.
 pub fn all() -> impl Iterator<Item = &'static str> {
@@ -122,15 +137,37 @@ pub fn all_named(text: &str) -> Vec<&'static str> {
     PATTERNS.iter().filter(|(_, p)| p.is_match(&text)).map(|(t, _)| *t).collect()
 }
 
-/// `Some(true)` when the path says it's a loop, `Some(false)` when it says one-shot, else `None`.
+/// `Some(true)` when the path says it's a loop, `Some(false)` when it says one-shot, else `None`. The file's own name is
+/// asked first, then its folders from the innermost out, and the first that says one of the two is taken: a name that
+/// says both ("Loops & One Shots") says neither. (The C# app looked at the whole path as one, one-shot words first, so
+/// every loop of a pack whose folder says both, or "Drum Hits and Loops", was a one-shot: ZH-3, the review of 22 Dec
+/// 2026.)
 pub fn loop_from_path(path: &str) -> Option<bool> {
-    let t = normalise(path);
-    if ONE_SHOT_WORDS.is_match(&t) {
-        Some(false)
-    } else if LOOP_WORDS.is_match(&t) {
-        Some(true)
-    } else {
-        None
+    let mut names = path.rsplit(['\\', '/']).filter(|p| !p.is_empty());
+    let file = names.next()?;
+    std::iter::once(stem(file)).chain(names).find_map(|name| {
+        let t = normalise(name);
+        match (ONE_SHOT_WORDS.is_match(&t), LOOP_WORD.is_match(&t)) {
+            (true, true) => None,
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            (false, false) => TEMPO_WORDS.is_match(&t).then_some(true),
+        }
+    })
+}
+
+/// Whether a sound listened to before says something else by its name and folders now that they're read better
+/// (`READS` 5: [`loop_from_path`] and [`key_from_name`]): what the library has of it is `is_loop`, and its `key`
+/// (tonic, minor) when that came from its name. It's then listened to again, once, as its tempo and key need the sound.
+/// A file that says itself whether it loops may answer yes for nothing: it only costs listening to it once more.
+pub fn says_otherwise(path: &str, is_loop: bool, key: Option<(i32, bool)>) -> bool {
+    if key.is_some_and(|key| key_from_name(path) != Some(key)) {
+        return true;
+    }
+    match loop_from_path(path) {
+        Some(says) => says != is_loop,
+        // It says nothing now, but its path as one did: one-shot, whatever else was in it.
+        None => !is_loop && ONE_SHOT_WORDS.is_match(&normalise(path)),
     }
 }
 
@@ -163,12 +200,39 @@ pub fn tempo_from_folders(path: &str) -> Option<f64> {
     })
 }
 
-/// A key written in the file name ("Am", "F# minor", "_Cmaj_") as (tonic, minor), if any.
+/// A key written in the file name ("Am", "F# minor", "_Cmaj_") as (tonic, minor), if any. The surest in the name: one
+/// that says major or minor, then one with a sharp or flat, then a lone letter, the first of each. A lone letter that
+/// is part of a name ("E-Piano", "G-Funk", "A Night Pad") or says which one ("Take B") is no key. (The C# app took the
+/// first letter whatever it was, so "E-Piano Loop 120 Am" was in E major: ZH-4, the review of 22 Dec 2026.)
 pub fn key_from_name(path: &str) -> Option<(i32, bool)> {
     let name = stem(file_name(path));
-    let c = KEY_TAG.captures(name)?;
-    let part = |i| c.get(i).map_or("", |m| m.as_str());
-    music::parse_key(&format!("{}{} {}", part(1), part(2), part(3)))
+    let mut best: Option<(u8, String)> = None;
+    let mut at = 0;
+    while let Some(c) = KEY_TAG.captures_at(name, at) {
+        let Some(letter) = c.get(1) else { break };
+        let part = |i| c.get(i).map_or("", |m| m.as_str());
+        // What ends one may start the next ("E Am"), so it's looked at again.
+        let end = [2, 3].into_iter().filter_map(|i| c.get(i)).map(|m| m.end()).fold(letter.end(), usize::max);
+        at = end;
+        let sure = match (part(2), part(3)) {
+            (_, mode) if !mode.is_empty() => 2,
+            (sharp, _) if !sharp.is_empty() => 1,
+            _ if is_no_key(letter.as_str(), &name[..letter.start()], &name[letter.end()..]) => continue,
+            _ => 0,
+        };
+        if best.as_ref().is_none_or(|(was, _)| sure > *was) {
+            best = Some((sure, format!("{}{} {}", part(1), part(2), part(3))));
+        }
+    }
+    music::parse_key(&best?.1)
+}
+
+/// Whether a lone capital letter in a name, with what comes `before` and `after` it, is something else than a key.
+fn is_no_key(letter: &str, before: &str, after: &str) -> bool {
+    LETTERED.is_match(before)
+        || (letter == "A" && before.is_empty() && ARTICLE.is_match(after))
+        || (letter == "E" && ELECTRIC.is_match(after))
+        || (letter == "G" && FUNK.is_match(after))
 }
 
 /// Small letters with separators turned into spaces, and camelCase and letters-then-digits split, so "KickHard_01"
@@ -223,6 +287,25 @@ mod tests {
         assert_eq!(loop_from_path(r"D:\Loops\Kick One Shot.wav"), Some(false));
         assert_eq!(loop_from_path(r"D:\Stuff\Groove_128bpm.wav"), Some(true));
         assert_eq!(loop_from_path(r"D:\Stuff\Thing.wav"), None);
+        // The nearest name that says one of the two, and one that says both says nothing (ZH-3).
+        assert_eq!(loop_from_path(r"D:\Loops & One Shots\Drum Loop 128bpm.wav"), Some(true));
+        assert_eq!(loop_from_path(r"D:\Drum Hits and Loops\Loops\Break 140bpm.wav"), Some(true));
+        assert_eq!(loop_from_path(r"D:\Drum Hits and Loops\One Shots\Kick 01.wav"), Some(false));
+        assert_eq!(loop_from_path(r"D:\Loops\Big Hits & Loops\Kick 01.wav"), Some(true));
+        assert_eq!(loop_from_path(r"D:\Loops & One Shots\Kick 01.wav"), None);
+        // A tempo beside "one shot" doesn't make a loop of it; on its own it does.
+        assert_eq!(loop_from_path(r"D:\Loops\Stab One Shot 128bpm.wav"), Some(false));
+        assert_eq!(loop_from_path(r"D:\One Shots\Synth 128 BPM.wav"), Some(true));
+        // What the library has of a sound that its path says otherwise of now: listened to again.
+        let (pack, kick) = (r"D:\Loops & One Shots\Drum Loop 128bpm.wav", r"D:\Loops & One Shots\Kick 01.wav");
+        assert!(says_otherwise(pack, false, None) && says_otherwise(kick, false, None));
+        assert!(!says_otherwise(pack, true, None) && !says_otherwise(kick, true, None));
+        assert!(
+            !says_otherwise(r"D:\Kicks\Kick 01.wav", false, None) && !says_otherwise(r"D:\Pads\Pad.wav", true, None)
+        );
+        assert!(says_otherwise(r"D:\x\E-Piano Loop 120 Am.wav", true, Some((4, false))));
+        assert!(!says_otherwise(r"D:\x\E-Piano Loop 120 Am.wav", true, Some((9, true))));
+        assert!(says_otherwise(r"D:\x\Vocal Take B.wav", false, Some((11, false))));
 
         assert_eq!(tempo_from_name(r"D:\x\Loop_128bpm.wav"), Some(128.0));
         assert_eq!(tempo_from_name(r"D:\x\Loop 92.5 BPM.wav"), Some(92.5));
@@ -240,6 +323,22 @@ mod tests {
         assert_eq!(key_from_name(r"D:\x\Keys Bb MIN.wav"), Some((10, true)));
         assert_eq!(key_from_name(r"D:\x\Lead F#Major.wav"), Some((6, false)));
         assert_eq!(key_from_name(r"D:\x\Pad G Maj.wav"), Some((7, false)));
+        // The surest in the name, not the first letter (ZH-4).
+        assert_eq!(key_from_name(r"D:\x\E-Piano Loop 120 Am.wav"), Some((9, true)));
+        assert_eq!(key_from_name(r"D:\x\E Guitar Riff Fm.wav"), Some((5, true)));
+        assert_eq!(key_from_name(r"D:\x\A Night Pad C minor.wav"), Some((0, true)));
+        assert_eq!(key_from_name(r"D:\x\Bb Horns D min.wav"), Some((2, true)));
+        assert_eq!(key_from_name(r"D:\x\Take C Eb.wav"), Some((3, false)));
+        assert_eq!(key_from_name(r"D:\x\C Am.wav"), Some((9, true)));
+        // A letter that's no key at all.
+        for name in ["G-Funk Bass 95", "Vocal Take B", "E-Piano 01", "Part_A", "A Night Pad", "Verse A 120"] {
+            assert_eq!(key_from_name(&format!(r"D:\x\{name}.wav")), None, "{name}");
+        }
+        // A lone one that may well be.
+        assert_eq!(key_from_name(r"D:\x\Reese C Bass.wav"), Some((0, false)));
+        assert_eq!(key_from_name(r"D:\x\A_Pad_01.wav"), Some((9, false)));
+        assert_eq!(key_from_name(r"D:\x\Loop 120 E.wav"), Some((4, false)));
+        assert_eq!(key_from_name(r"D:\x\G.wav"), Some((7, false)));
     }
 
     #[test]

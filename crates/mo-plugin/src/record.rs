@@ -208,7 +208,9 @@ impl Recorder {
             }
             Err(why) => {
                 crate::log::line("Record", &format!("Not saved ({seconds:.1} s from {from}): {why}"));
-                let hint = if card.is_none() {
+                // A take that couldn't be written, or given its name, was heard all the same: its input is right.
+                let kept = matches!(why, mo_audio::AudioError::Io(_));
+                let hint = if card.is_none() && !kept {
                     ". In Bitwig, pick the sound card's input in the plugin's sidechain, and keep the track on"
                 } else {
                     ""

@@ -61,7 +61,34 @@ pub fn is_full(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
 }
 
+/// Whether SQLite found the file damaged (one cut short, a page spoilt, something that isn't a database), or the disk
+/// couldn't read part of it (a bad sector): reading it again won't help. As the sound library has it.
+pub fn is_damage(e: &rusqlite::Error) -> bool {
+    use rusqlite::{ErrorCode, ffi};
+    match e {
+        rusqlite::Error::SqliteFailure(e, _) => {
+            matches!(e.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                || matches!(e.extended_code, ffi::SQLITE_IOERR_READ | ffi::SQLITE_IOERR_SHORT_READ)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `why` has SQLite's own words for a damaged file, or for something that isn't a database.
+pub fn says_damage(why: &str) -> bool {
+    why.contains("database disk image is malformed") || why.contains("file is not a database")
+}
+
 impl LibraryError {
+    /// Whether the library is damaged ([`is_damage`]), so trying again won't help.
+    pub fn is_damaged(&self) -> bool {
+        match self {
+            LibraryError::Read(e) => is_damage(e),
+            LibraryError::Open { why, .. } | LibraryError::Write { why, .. } => says_damage(why),
+            LibraryError::Setting { .. } | LibraryError::Busy { .. } => false,
+        }
+    }
+
     /// Whether trying again in a moment could work: the library was busy.
     pub fn is_busy(&self) -> bool {
         matches!(self, LibraryError::Busy { .. })
@@ -584,8 +611,9 @@ impl Library {
         Ok(st.query_map([], |r| Ok(text(r, "path")))?.collect::<Result<_, _>>()?)
     }
 
-    /// Fix's copies still waiting for Keep or Delete. Until Keep, a song opens its original, so the Songs list leaves
-    /// these out.
+    /// The copies the old C# app's Fix made and still asked about (its Keep or Delete) when the app took its library
+    /// over: until Keep, a song opened its original, so the Songs list leaves these out. Nothing here adds to them:
+    /// Space's own "(fixed)" projects are kept on a note of their own (`mo_app::space_fix_note`).
     pub fn pending_fixes(&self) -> Result<PathSet, LibraryError> {
         if !self.has("settings") {
             return Ok(PathSet::default());

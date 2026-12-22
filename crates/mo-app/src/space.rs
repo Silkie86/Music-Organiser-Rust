@@ -350,17 +350,24 @@ const CACHE_FILES: [&str; 9] = [
 /// What the App files card measures in the app's data folder `data`, as parts (each file counts once, in the first
 /// part that names it): the song library the app reads (`library`: its own `songs.db` once it's made, or `library.db`
 /// till then), the sound library and the MIDI index, then `songs.db` while it isn't read yet, the old app's databases
-/// it doesn't read any more, the sound library's backup copy and a damaged one set aside (or kept), the Presets page's
-/// own databases, and the caches. The rest goes by what's at the top of the folder ([`app_files::part_of`]): before,
+/// it doesn't read any more, both libraries' backup copies and damaged ones set aside (or kept), the Presets page's own
+/// databases, and the caches. The rest goes by what's at the top of the folder ([`app_files::part_of`]): before,
 /// the backup copy and the caches were "Your Bitwig template and the rest" (the whole-app review of 10 Nov, T-4), and
 /// so were the Presets page's databases (the whole-app review of 14 Nov, AP-14).
 pub fn app_databases(data: &Path, library: PathBuf) -> Vec<AppDatabase> {
     let midi = mo_midi::store::MidiStore::path_beside(&library);
     let own_sounds = mo_sounds::compact::copy_of(&data.join("sounds.db"));
+    let damaged_midi = mo_midi::store::MidiStore::put_aside_path(&midi);
     let mut databases = app_files::databases(library, crate::sound_library::database_in(data), midi);
+    databases.push(app_files::damaged_midi_index(damaged_midi));
     // Made from library.db while the app still reads that: from the run it's made in to the next start, or longer when
     // it can't be taken yet (mo_library::songs_db::at_start).
     databases.push(app_files::new_song_library(data.join(mo_library::songs_db::FILE_NAME)));
+    let songs = data.join(mo_library::songs_db::FILE_NAME);
+    databases.extend(app_files::song_library_copies(
+        mo_library::songs_backup::backup_of(&songs),
+        mo_library::songs_backup::damaged_ones(&songs),
+    ));
     databases.extend(app_files::old_databases(data));
     databases.extend(app_files::sound_lab_copies(
         mo_sounds::compact::backup::backup_of(&own_sounds),
