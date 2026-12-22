@@ -26,7 +26,8 @@
 //! For steps 2 to 4 a sample is written to the data folder's [`UNPACK_FOLDER`] for a moment (never the system's Temp
 //! on C:, which may be full: review SN-19), under a name of the app's own ([`temp_name`]), and removed once read; the
 //! start-up sweep removes one a crash left ([`is_temp_file`], rule 28). One that can't be written says so
-//! ([`Why::NoRoom`]) and isn't offered to Save as sounds.
+//! ([`Why::NoRoom`]) and isn't offered to Save as sounds; nor is one that may be a sound of yours whose own file can't
+//! be opened, its drive unplugged ([`Why::Away`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -172,6 +173,10 @@ pub enum Why {
     /// The sample couldn't be unpacked to be looked at (no room on the disk, say), so only the same file under its
     /// own name could be looked for (review SN-19, 19 Nov 2026): it may well be in the library.
     NoRoom,
+    /// A sound of yours with its name, or as long as it, couldn't be opened to be compared (its drive unplugged, say),
+    /// and no other sound is it: it may well be that one (ZJ-2 of 22 Dec 2026: it was called different audio, and
+    /// saved again beside it).
+    Away,
 }
 
 impl Why {
@@ -190,6 +195,7 @@ impl Why {
             Why::OtherAudio => "same name, different audio",
             Why::Unplayable => "its audio couldn't be read",
             Why::NoRoom => "no room to unpack it and look",
+            Why::Away => "it may be a sound whose drive isn't connected",
         }
     }
 }
@@ -382,11 +388,12 @@ fn find(library: &Library, name: &str, bytes: &[u8], temp: &Path) -> Result<(Vec
 }
 
 /// [`find`]'s steps: `Err` when the sample couldn't be unpacked, or its audio couldn't be read (only step 1 was tried,
-/// and found nothing).
+/// and found nothing), or a sound it may be couldn't be opened.
 fn find_all(library: &Library, name: &str, bytes: &[u8], temp: &Path) -> Result<(Vec<usize>, bool), Why> {
     let path_of = |i: usize| Path::new(&library.sounds[i].path).to_owned();
     // 1: the same file under its own name. Every copy of it in the library is found, not just the first.
     let named = library.named(name);
+    let every_named = named;
     let mut found: Vec<usize> = named.iter().copied().filter(|&i| same_bytes(&path_of(i), bytes)).collect();
     if !found.is_empty() {
         // Copies of it under other names are left: Hide duplicates keeps a favourite first.
@@ -436,6 +443,9 @@ fn find_all(library: &Library, name: &str, bytes: &[u8], temp: &Path) -> Result<
         && let Some(sample) = unpadded(&in_temp.0)
     {
         found = named.into_iter().filter(|&i| library.unpadded(i) == Some(sample)).collect();
+    }
+    if found.is_empty() && every_named.iter().chain(&shaped).any(|&i| File::open(path_of(i)).is_err()) {
+        return Err(Why::Away);
     }
     let trimmed = !found.is_empty();
     Ok((found, trimmed))
@@ -686,6 +696,11 @@ pub fn summary(found: &Found, marked: Marked) -> String {
                     "couldn't be looked at: there was no room on the disk to unpack it",
                     "couldn't be looked at: there was no room on the disk to unpack them",
                 ),
+                (
+                    Why::Away,
+                    "may be a sound of yours that couldn't be opened: connect its drive and mark again",
+                    "may be sounds of yours that couldn't be opened: connect their drive and mark again",
+                ),
             ]
             .into_iter()
             .filter_map(|(why, one, more)| match count(why) {
@@ -793,6 +808,27 @@ pub fn safe_name(name: &str) -> String {
     mo_formats::textscan::safe_file_name(name)
 }
 
+/// [`safe_name`] for a sample's file: one too long loses the end of its name, never its ending. Without ".wav" no scan
+/// takes the file for a sound, so it never became one, nor a favourite (ZJ-3 of 22 Dec 2026).
+fn safe_sample_name(sample: &str) -> String {
+    let name = safe_name(sample);
+    let Some((stem, kind)) = sample.rsplit_once('.') else { return name };
+    let known = !stem.is_empty() && (1..=10).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !known || name.ends_with(&format!(".{kind}")) {
+        return name;
+    }
+    let mut room = mo_formats::textscan::LONGEST_FILE_NAME - kind.len() - 1;
+    let kept: String = safe_name(stem)
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= room;
+            room = room.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    format!("{}.{kind}", kept.trim_end_matches([' ', '.']))
+}
+
 /// Where a sample saved from `multisample` goes in the sample folder `into`.
 pub fn saved_folder(into: &Path, multisample: &str) -> PathBuf {
     into.join(FROM_BITWIG).join(safe_name(multisample))
@@ -870,7 +906,7 @@ pub fn save_missing(missing: &[Missing], into: &Path, stop: &AtomicBool) -> Save
 /// Writes `bytes` as `sample` in `folder`, never over another file: (its path, whether it was written now, rather
 /// than found there with these very bytes).
 fn save_one(folder: &Path, sample: &str, bytes: &[u8]) -> Result<(PathBuf, bool), String> {
-    let name = safe_name(sample);
+    let name = safe_sample_name(sample);
     let (stem, kind) = match name.rsplit_once('.') {
         Some((stem, kind)) if !stem.is_empty() => (stem.to_owned(), format!(".{kind}")),
         _ => (name.clone(), String::new()),
@@ -1037,6 +1073,13 @@ mod tests {
         assert_eq!(safe_name("Kick. "), "Kick");
         assert_eq!(safe_name(".."), "untitled");
         assert_eq!(safe_name("Aux"), "_Aux");
+        assert_eq!(safe_sample_name("Snare: 2?.wav"), "Snare_ 2_.wav");
+        // Too long: cut, with its ending kept.
+        let long = safe_sample_name(&format!("{}.wav", "Vinyl Snare 7 - ".repeat(10)));
+        assert!(long.starts_with("Vinyl Snare 7 - Vinyl") && long.ends_with(".wav"), "{long}");
+        assert!((100..=120).contains(&long.chars().count()), "{long}");
+        let wide = safe_sample_name(&format!("{}.aiff", "🥁".repeat(100)));
+        assert!(wide.ends_with("🥁.aiff") && wide.encode_utf16().count() <= 120, "{wide}");
         assert!(is_half_saved(&temp_name("x.part")));
         assert!(!is_half_saved(&temp_name("x.wav")));
     }

@@ -113,8 +113,9 @@ impl RollAsk {
         let mut slots = self.slots;
         let hidden = self.list.hidden_by_folders(&self.hidden);
         let left_out = |i: usize| hidden.as_ref().is_some_and(|h| h(i));
+        let copies = |i: usize| self.list.copy_group(i);
         let seed = background::on_pool(|| {
-            kits::roll(self.list.sounds(), usage, &self.index, &mut slots, &self.options, left_out)
+            kits::roll(self.list.sounds(), usage, &self.index, &mut slots, &self.options, left_out, copies)
         });
         let sounds = self.pads.iter().zip(&slots).filter_map(|(pad, s)| pad.map(|id| (id, s.sound))).collect();
         Rolled { id: self.id, sounds, seed, full: false }

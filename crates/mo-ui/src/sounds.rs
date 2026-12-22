@@ -3319,7 +3319,8 @@ struct RediscoverAnswer {
 impl RediscoverAsk {
     /// Scoring every unused sound takes a while on a big library: it's spread over the low-priority pool's threads.
     /// The sounds in folders hidden on the folder tree are left out before digging, so the count is made up from the
-    /// others and the forgotten folders' places go to folders that show (the whole-app review of 26 Nov, ST-1).
+    /// others and the forgotten folders' places go to folders that show (the whole-app review of 26 Nov, ST-1). So are
+    /// copies ([`SoundList::copy_not_rediscovered`]).
     fn answer(self) -> RediscoverAnswer {
         let empty = HashMap::new();
         let usage = self.list.usage_map().unwrap_or(&empty);
@@ -3329,7 +3330,8 @@ impl RediscoverAsk {
         let left_out = |i: usize| hidden.as_ref().is_some_and(|h| h(i));
         let o = &self.options;
         background::on_pool(|| {
-            let suggested = rediscover::suggest(sounds, usage, &self.index, o, left_out);
+            let copy = |i: usize| self.list.copy_not_rediscovered(i, o.max_uses, &left_out);
+            let suggested = rediscover::suggest(sounds, usage, &self.index, o, |i| left_out(i) || copy(i));
             let likes = suggested.iter().filter_map(|s| Some((s.id, s.like?))).collect();
             let found: Vec<(usize, String)> =
                 suggested.into_iter().filter_map(|s| self.places.get(&s.id).map(|&i| (i, s.reason))).collect();
