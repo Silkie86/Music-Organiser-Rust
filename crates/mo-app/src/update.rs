@@ -317,6 +317,8 @@ pub struct Offer {
     pub sha_url: String,
     /// The release's own page, for "What's new".
     pub page_url: String,
+    /// The setup's size, when GitHub's list says it.
+    pub setup_size: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -336,6 +338,8 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 /// The newest release newer than `current` in GitHub's list of releases (`/repos/…/releases`), when it has a setup
@@ -370,6 +374,7 @@ pub fn newest(json: &str, current: &str) -> Result<Option<Offer>, String> {
                 setup_url: setup.browser_download_url.clone(),
                 sha_url: sha.browser_download_url.clone(),
                 page_url: r.html_url,
+                setup_size: setup.size,
             },
         ));
     }
@@ -398,9 +403,15 @@ fn protocols(url: &str) -> &'static str {
     if url.starts_with("http://127.0.0.1:") { "=http" } else { "=https" }
 }
 
-/// Fetches `url`: into `to` when given (and nothing back), else its words back. A page that isn't there or doesn't
-/// answer in time is a [`Failed::Connection`]; a stop since `since` ([`stop_mark`]) ends it at once.
-pub fn fetch(url: &str, to: Option<&Path>, seconds: u32, since: u64) -> Result<String, Failed> {
+/// curl's exit when it can't write the file it's fetching: the drive is full, or the folder can't be written in.
+const CURL_COULDNT_WRITE: i32 = 23;
+
+/// Fetches `url`: into `to` when given (and nothing back), else its words back, which have 30 seconds in all. A file
+/// may take as long as the line needs: it's only given up when nothing to speak of has come for a minute (under 1000
+/// bytes a second), so a slow line gets a big setup too. A page that isn't there (a release's file being replaced, say)
+/// or doesn't answer in time is a [`Failed::Connection`]; a file that can't be written is a [`Failed::Other`]; a stop
+/// since `since` ([`stop_mark`]) ends it at once.
+pub fn fetch(url: &str, to: Option<&Path>, since: u64) -> Result<String, Failed> {
     if stopped(since) {
         return Err(Failed::Stopped);
     }
@@ -416,7 +427,11 @@ pub fn fetch(url: &str, to: Option<&Path>, seconds: u32, since: u64) -> Result<S
             "--proto-redir",
             "=https",
         ])
-        .args(["--max-time", &seconds.to_string()])
+        .args(if to.is_some() {
+            &["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"][..]
+        } else {
+            &["--max-time", "30"][..]
+        })
         .args(["--user-agent", &format!("{}-update-check", crate::product::NAME)])
         .args(["--header", "Accept: application/vnd.github+json"])
         .stdin(Stdio::null())
@@ -437,7 +452,12 @@ pub fn fetch(url: &str, to: Option<&Path>, seconds: u32, since: u64) -> Result<S
     RUNNING.fetch_sub(1, Atomic::Relaxed);
     let (status, out, err) = ran?;
     if !status.success() {
-        return Err(Failed::Connection(String::from_utf8_lossy(&err).trim().to_owned()));
+        let why = String::from_utf8_lossy(&err).trim().to_owned();
+        return Err(if status.code() == Some(CURL_COULDNT_WRITE) {
+            Failed::Other(why)
+        } else {
+            Failed::Connection(why)
+        });
     }
     String::from_utf8(out).map_err(|_| Failed::Other("the answer wasn't text".to_owned()))
 }
@@ -487,14 +507,14 @@ fn run_curl(mut command: Command, since: u64) -> Result<(std::process::ExitStatu
 
 /// Asks `api` (GitHub's, or a test's stand-in) for the releases and picks what's newer than `current`.
 pub fn look(api: &str, current: &str, since: u64) -> Result<Option<Offer>, Failed> {
-    let json = fetch(&format!("{api}/repos/{REPO}/releases?per_page=20"), None, 30, since)?;
+    let json = fetch(&format!("{api}/repos/{REPO}/releases?per_page=20"), None, since)?;
     newest(&json, current).map_err(Failed::Other)
 }
 
 /// The SHA-256 the release lists for the offer's setup, asked for every time, so a setup replaced on the release is
 /// fetched again.
 pub fn release_sha(offer: &Offer, since: u64) -> Result<String, Failed> {
-    sha_in(&fetch(&offer.sha_url, None, 30, since)?)
+    sha_in(&fetch(&offer.sha_url, None, since)?)
         .ok_or_else(|| Failed::Other("the release's SHA-256 can't be read".to_owned()))
 }
 
@@ -521,8 +541,15 @@ pub fn fetch_setup(offer: &Offer, folder: &Path, want: &str, since: u64) -> Resu
     }
     let file = folder.join(&offer.setup_name);
     fs::create_dir_all(folder).map_err(|e| Failed::Other(format!("couldn't make {}: {e}", folder.display())))?;
+    // A drive without room for it is said before anything is fetched, rather than filled to its last byte first.
+    if let (Some(size), Ok(free)) = (offer.setup_size, fs4::available_space(folder))
+        && free < size
+    {
+        let (size, free) = (crate::data_move::size_text(size), crate::data_move::size_text(free));
+        return Err(Failed::Other(format!("the data folder's drive has {free} free, and the setup is {size}")));
+    }
     let part = folder.join(format!("{}.mo-part", offer.setup_name));
-    let fetched = fetch(&offer.setup_url, Some(&part), 900, since).and_then(|_| {
+    let fetched = fetch(&offer.setup_url, Some(&part), since).and_then(|_| {
         let got = sha_of(&part).map_err(|e| Failed::Other(format!("couldn't read the fetched setup: {e}")))?;
         if stopped(since) {
             Err(Failed::Stopped)
@@ -710,6 +737,7 @@ mod tests {
             setup_url: String::new(),
             sha_url: String::new(),
             page_url: String::new(),
+            setup_size: None,
         };
         let named = fetch_setup(&offer, Path::new("unused"), "", stop_mark()).unwrap_err();
         assert!(named.to_string().contains("isn't the one"), "{named}");
@@ -839,7 +867,7 @@ mod tests {
             })
         };
         let started = std::time::Instant::now();
-        assert_eq!(fetch(&url, None, 30, stop_mark()), Err(Failed::Stopped));
+        assert_eq!(fetch(&url, None, stop_mark()), Err(Failed::Stopped));
         done.store(true, Atomic::Relaxed);
         assert!(started.elapsed() < Duration::from_secs(10));
         stopper.join().unwrap();
@@ -960,6 +988,16 @@ mod tests {
             matches!(fetch_setup(&wrong, &dir, &want, stop_mark()), Err(Failed::Other(e)) if e.contains("SHA-256"))
         );
         assert!(fs::read_dir(&dir).unwrap().next().is_none(), "nothing left behind");
+
+        // A drive without room for it: said so, never as a dropped connection, which is tried again within the hour
+        // (ZT-1 of the 21 Dec review). Before fetching when the release says the size, else by curl's own exit.
+        let huge = Offer { setup_size: Some(u64::MAX), ..offer.clone() };
+        assert!(
+            matches!(fetch_setup(&huge, &dir, &hex, stop_mark()), Err(Failed::Other(e)) if e.contains("free, and the setup is"))
+        );
+        assert!(fs::read_dir(&dir).unwrap().next().is_none(), "nothing fetched");
+        let nowhere = dir.join("no such folder").join("setup.mo-part");
+        assert!(matches!(fetch(&offer.setup_url, Some(&nowhere), stop_mark()), Err(Failed::Other(_))));
 
         // GitHub not answering is an error, not an offer.
         assert!(matches!(look(&format!("{files}/nowhere"), "1.0.0", stop_mark()), Err(Failed::Connection(_))));

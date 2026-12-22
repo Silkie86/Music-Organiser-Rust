@@ -274,8 +274,8 @@ fn tell(job: mo_app::activity::Job, why: &update::Failed, title: &str, retry_soo
         ),
         update::Failed::Other(_) => job.failed_as(
             title,
-            "The download didn't match the release, or couldn't be saved in the data folder. Nothing has changed: the \
-             app tries again tomorrow, and its log says more.",
+            "The download didn't match the release, or couldn't be saved in the data folder (is its drive full?). \
+             Nothing has changed: the app tries again tomorrow, and its log says more.",
         ),
     }
 }
