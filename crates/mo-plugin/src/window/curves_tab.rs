@@ -179,6 +179,11 @@ impl CurvesTab {
         });
     }
 
+    /// The window closes: the tone Hear plays ends with the editor.
+    pub(super) fn stop_hearing(&self, panel: &Panel) {
+        self.bench.stop(panel);
+    }
+
     /// The row showing the curve at place `at` (-1 for none): the one being carried.
     pub(super) fn row_of(&self, at: usize) -> i32 {
         self.shown.lines.row_of(at)

@@ -3,8 +3,9 @@
 //! Its picture is worked out and drawn on a background thread, newest ask first; Hear plays the tone through the
 //! track, at the song's speed when the DAW says it.
 
+use super::hearing::{Settled, tempo_moved};
 use super::{Carried, Slots};
-use crate::audition::{MadeLoop, Played, Player};
+use crate::audition::{MadeLoop, Played, Player, Stands};
 use crate::curves::Saved;
 use crate::threads::{background, lock};
 use crate::{ClipTile, CurveEditorData, EditorDot, MenuItem, Panel, RulerMark, Theme};
@@ -109,6 +110,11 @@ impl Drop for Answer {
     }
 }
 
+/// Whether a tone can be heard at the song's tempo `bpm`: at any other it's heard at its own.
+fn can_hear(bpm: &f64) -> bool {
+    (curve_hear::BPM_LOW..=curve_hear::BPM_HIGH).contains(bpm)
+}
+
 pub(super) struct Bench {
     card: RefCell<Card>,
     /// The curve open in the editor: its place in the list as read, and the curve as found.
@@ -125,6 +131,8 @@ pub(super) struct Bench {
     /// The tone playing, as the player numbers it, and what it was made from.
     tone: Cell<Option<u64>>,
     heard: RefCell<Option<Heard>>,
+    /// The DAW's tempo: the tone is made again once a new one has stayed a moment.
+    tempo: Settled,
     /// The song as Bitwig shows it, watched only while the editor is in sight (for "Swing as the song"); what of it
     /// the button last went by; since when the editor is out of sight; and the swing the button would give.
     watch: RefCell<Option<Watch>>,
@@ -150,6 +158,7 @@ impl Bench {
             making: Cell::new(None),
             tone: Cell::new(None),
             heard: RefCell::new(None),
+            tempo: Settled::default(),
             watch: RefCell::new(None),
             seen: RefCell::new(None),
             unwatched: Cell::new(None),
@@ -248,7 +257,9 @@ impl Bench {
         let (me, weak) = (Rc::clone(self), panel.as_weak());
         data.on_hear(move || {
             let Some(panel) = weak.upgrade() else { return };
-            if me.tone.get().is_some() || me.making.get().is_some() {
+            // One kept for the DAW's next play isn't heard now: the click plays it.
+            let plays = me.tone.get().is_some_and(|n| me.player.stands(n) == Stands::Plays);
+            if plays || me.making.get().is_some() {
                 me.stop(&panel);
             } else {
                 me.play(&panel, false);
@@ -474,7 +485,7 @@ impl Bench {
     /// the tone playing is, not from its start.
     fn play(&self, panel: &Panel, again: bool) {
         let Some((points, length, hear)) = self.card.borrow().to_hear() else { return };
-        let song = self.player.tempo().filter(|bpm| (curve_hear::BPM_LOW..=curve_hear::BPM_HIGH).contains(bpm));
+        let song = self.player.tempo().filter(can_hear);
         let hear = Hear { bpm: song.unwrap_or(hear.bpm), ..hear };
         // The same place only means the same thing in a curve of the same length: another length starts afresh.
         let again = again && self.heard.borrow().as_ref().is_some_and(|(_, was, _)| (was - length).abs() < 1e-9);
@@ -492,10 +503,10 @@ impl Bench {
         }
     }
 
-    /// Stops the tone, if it's this editor's and may still be playing (or is being made): never another sound that
-    /// has taken its place since.
-    fn stop(&self, panel: &Panel) {
-        let ours = self.tone.take().is_some_and(|n| self.player.still_playing(n));
+    /// Stops the tone, if it's this editor's and may still be playing (or is being made, or kept for the DAW's next
+    /// play): never another sound that has taken its place since.
+    pub(super) fn stop(&self, panel: &Panel) {
+        let ours = self.tone.take().is_some_and(|n| self.player.stands(n) != Stands::Over);
         if self.making.take().is_some() || ours {
             self.player.stop();
         }
@@ -538,8 +549,10 @@ impl Bench {
     }
 
     /// Takes in a picture worked out, and moves the play line. A curve edited while its tone plays has the tone made
-    /// again once the mouse lets go (Solomon, 14 Nov 2026: what's heard follows the edits).
+    /// again once the mouse lets go (Solomon, 14 Nov 2026: what's heard follows the edits), and so has one whose song
+    /// changed its tempo (as a MIDI part is made again: Solomon, 23 Nov 2026).
     pub(super) fn tick(&self, panel: &Panel, in_sight: bool) {
+        let tempo = self.tempo.tempo(self.player.tempo().filter(can_hear));
         self.watch_song(panel, in_sight && panel.get_curve_editing() && panel.get_in_bitwig());
         let data = panel.global::<CurveEditorData>();
         if let Some(drawn) = lock(&self.drawn).take()
@@ -579,13 +592,22 @@ impl Bench {
             }
         }
         let Some(n) = self.tone.get() else { return };
-        if !self.player.still_playing(n) {
+        match self.player.stands(n) {
+            Stands::Plays => data.set_playing(true),
+            // The DAW stopped: the tone plays again with its next play, and is made again then if it's stale.
+            Stands::Kept => {
+                data.set_playing(false);
+                data.set_playhead(-1.0);
+                return;
+            }
             // It ended, or another sound took its place.
-            self.tone.set(None);
-            *self.heard.borrow_mut() = None;
-            data.set_playing(false);
-            data.set_playhead(-1.0);
-            return;
+            Stands::Over => {
+                self.tone.set(None);
+                *self.heard.borrow_mut() = None;
+                data.set_playing(false);
+                data.set_playhead(-1.0);
+                return;
+            }
         }
         let card = self.card.borrow();
         if let (Some(place), Some((_, length, _))) = (self.player.place(n), self.heard.borrow().as_ref()) {
@@ -599,10 +621,12 @@ impl Bench {
         if card.in_hand() {
             return;
         }
-        // Edited, or the metronome turned over, since the tone was made: made again, once nothing is in hand.
+        // Edited, the metronome turned over, or the song's tempo changed since the tone was made: made again, once
+        // nothing is in hand.
         let stale = match (card.to_hear(), self.heard.borrow().as_ref()) {
             (Some((points, length, hear)), Some(heard)) => {
-                !curve_card::same_heard(&(points, length, Hear { bpm: heard.2.bpm, ..hear }), heard)
+                tempo.is_some_and(|now| tempo_moved(Some(heard.2.bpm), now))
+                    || !curve_card::same_heard(&(points, length, Hear { bpm: heard.2.bpm, ..hear }), heard)
             }
             _ => false,
         };
