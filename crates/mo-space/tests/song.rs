@@ -159,6 +159,38 @@ fn an_ableton_song_with_lives_backups_has_its_folder_to_itself() {
     }
 }
 
+/// The whole-app review of 19 Dec, ZC-4: the "(fixed)" project Fix wrote beside a song's save made its folder look
+/// shared, so nothing in it was counted or offered.
+#[test]
+fn a_fixed_project_beside_a_songs_save_leaves_the_folder_its_own() {
+    let root = fixtures("mo-space-fixed-beside");
+    let song = root.join("Glass Harbor");
+    let v1 = write(&song, "Glass Harbor v1.bwproject", b"notes", 0);
+    for n in 0..7 {
+        write(&song, &format!("auto-backups/Glass Harbor {n}.bwproject"), b"auto", n);
+    }
+    write(&song, "Bounce.wav", &[0; 100], 0);
+    let saves = [save(&v1, 0)];
+    let look = || measure(&saves, &[s(&root)], &[], CompactSettings::default(), None, &AtomicBool::new(false)).unwrap();
+    let kinds = || look().items.iter().map(|i| i.kind).collect::<Vec<_>>();
+    assert_eq!(kinds(), [CompactKind::Backup, CompactKind::Backup, CompactKind::UnusedAudio]);
+
+    // Counted, never offered; and while what it uses isn't known, no audio is called unused.
+    write(&song, "Glass Harbor v1 (fixed 2).bwproject", b"notes, fixed", 1);
+    let report = look();
+    assert!(report.own_folder);
+    assert_eq!((report.saves, report.backups, report.audio, report.other), (5, 28, 100, 12));
+    assert_eq!(kinds(), [CompactKind::Backup, CompactKind::Backup]);
+
+    // One of a save that isn't the song's, or in another DAW, is another project: the folder is shared.
+    let other = write(&song, "Pale Arch (fixed).bwproject", b"another's", 1);
+    assert!(!look().own_folder);
+    fs::remove_file(&other).unwrap();
+    assert!(look().own_folder);
+    write(&song, "Glass Harbor v1 (fixed).flp", b"another's", 1);
+    assert!(!look().own_folder);
+}
+
 /// A song's folder walked already (the backup's plan walks every folder in the backup first: the whole-app review of
 /// 19 Nov, SB-3) is measured from that walk, by the same rules: the same as from a walk of its own, and another song's
 /// save in it, even one that's only online, still makes it not the song's own. A folder that walk can't speak for is

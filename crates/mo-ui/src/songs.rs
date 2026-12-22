@@ -286,6 +286,7 @@ fn load(path: &Path, details: LiveDetails, own: bool) -> Result<Loaded, String> 
         .and_then(|lib| Live::load(&lib, DEFAULT_RUN_GAP_MONTHS, details))
         // Missing samples are looked for in the Sounds library beside it last (rule 13).
         .map(|live| live.with_sounds(sound_library::database_beside(path)))
+        .map(|live| live.with_fix_note(mo_app::space_fix_note::file()))
         // What's read is kept in the app's own songs.db, as the app found at its start: asked again here, a songs.db
         // held by another write just then left the whole run unable to keep anything (review SG-2). library.db is
         // never written.
@@ -533,6 +534,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     // The start-up catch-up found saves songs.db didn't have, and the pages that took their saves from it before
     // (Presets, Curves, MIDI) haven't been told yet: they are once it's kept.
     let mut tell_pages = false;
+    // Saves the folder watch saw were read, and the curves haven't been told yet: they are once it's kept.
+    let mut tell_curves = false;
     // Until when a save the catch-up couldn't read first time (still being written, locked), read by a later try,
     // still counts as the catch-up's: the pages are told of it too.
     let mut catch_up_tries_until: Option<Instant> = None;
@@ -736,11 +739,16 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 None => None,
             };
         }
+        tell_curves |= updated.for_card();
+        if kept_now && !closing && !tell_pages && std::mem::take(&mut tell_curves) {
+            let _ = weak.upgrade_in_event_loop(|app| crate::presets::songs_saved(&app));
+        }
         // Presets, Curves and MIDI read their saves from songs.db, and since they're read just after the start that's
         // before this catch-up: saves made as new files while the app was closed were missing from them for the whole
         // run (the 19 November 2026 review's RA-1 and RA-2). Told once, and only when songs.db has them.
         if tell_pages && kept_now && !closing {
             tell_pages = false;
+            tell_curves = false;
             let _ = weak.upgrade_in_event_loop(|app| {
                 crate::midi::songs_caught_up(&app);
                 crate::presets::songs_caught_up(&app);

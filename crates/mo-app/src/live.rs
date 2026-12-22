@@ -12,7 +12,7 @@
 //! while the app was closed are read, and ones gone are marked missing, as the C# app's scan at its start did.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -32,7 +32,8 @@ use mo_library::{plugin_writes, sample_writes};
 use rayon::prelude::*;
 
 use crate::background::{on_bulk_pool, on_pool};
-use crate::songs::{ASK_DOUBTS, DOUBTS_ACROSS_FOLDERS, RUN_GAP, Songs, run_gap, shown_tags, shown_todos};
+use crate::songs::{RUN_GAP, Songs, run_gap, shown_tags, shown_todos};
+use crate::space_fix_note;
 
 /// The details of the saves read here, by their ids, shared with the song panel's reader.
 pub type LiveDetails = Arc<Mutex<HashMap<i64, SaveDetail>>>;
@@ -58,6 +59,10 @@ pub struct Live {
     choices: SongChoices,
     tags: Vec<String>,
     gap_months: u32,
+    /// Whether to ask which songs may be saves of one ([`Songs::from_saves`]), and across folders. Not yet: the card
+    /// has no way to answer (join them, keep them apart, split a save off), and a question that can't be answered or
+    /// turned off is only noise (the whole-app review of 19 Dec, ZD-2). Once it has, the C# app's settings say
+    /// ([`crate::songs::ASK_DOUBTS`]).
     asking: Option<bool>,
     roots: Vec<String>,
     /// The export folder Open in Bitwig writes its copies into, as it was when the list was loaded: never listed, even
@@ -123,6 +128,19 @@ pub struct Live {
     /// Notes that a song is shown from a save that moved before the library had it ([`Batch::moved_notes`], review
     /// SS-1): kept with the next batch.
     moved_notes: Vec<(String, String)>,
+    /// The old C# app's fixed copies its Keep or Delete never answered ([`Listed`]): the library has them, and the list
+    /// leaves them out, however they're found.
+    pending: mo_library::PathSet,
+    /// The app's note of the "(fixed)" projects Space's Fix wrote ([`Live::with_fix_note`]); none in tests.
+    fix_note: Option<PathBuf>,
+    /// The "(fixed)" projects found that are still as Fix left them, by key ([`case::key`]): left out until you save in
+    /// one, or Free the space sends its song's copies away ([`Live::still_as_fixed`]).
+    as_fixed: HashMap<String, String>,
+    /// How many times Free the space had marked a fixed project when those were last looked at
+    /// ([`space_fix_note::marks_made`]).
+    marks_seen: u64,
+    /// Whether this run's walk of every project folder ended ([`Live::catch_up`]).
+    walked: bool,
     /// Set as the app closes ([`Live::stopper`]): a walk of the project folders, or a batch of saves being read, stops
     /// part way (review SS-3).
     stop: Arc<AtomicBool>,
@@ -188,8 +206,10 @@ pub struct Updated {
     /// Whether this was the first look at a folder (one just added, or a new library's): saves it found are "found",
     /// not "updated". A new save the watch sees later (Save new version) is still an update.
     pub first_look: bool,
-    /// The saves found in a new folder, by name.
+    /// The saves found in a new folder, or under a new name in their own, by name.
     pub moved: Vec<String>,
+    /// How many of [`Updated::moved`] are in the folder they were in: their file was renamed.
+    pub renamed: usize,
     /// How many saves' files have gone (moved somewhere the app doesn't watch, or deleted).
     pub gone: usize,
     /// How many unchanged saves were read again for their "muted" sample marks ([`song_writes::to_mend`]): kept, but
@@ -212,6 +232,7 @@ impl Updated {
         self.new += more.new;
         self.first_look |= more.first_look;
         self.moved.extend(more.moved);
+        self.renamed += more.renamed;
         self.gone += more.gone;
         self.mended += more.mended;
         self.rechecked += more.rechecked;
@@ -250,9 +271,10 @@ impl Updated {
         let line = match (r, m, g) {
             (1, 0, 0) => "Saved in its folder, so the app read it again".to_owned(),
             (_, 0, 0) => "Saved in their folders, so the app read them again".to_owned(),
+            (0, 1, 0) if self.renamed == 1 => "Found under its new name".to_owned(),
             (0, 1, 0) => "Found in its new folder".to_owned(),
             (0, 0, 1) => "Missing: moved or deleted".to_owned(),
-            _ => [(r, "saved"), (m, "moved"), (g, "missing")]
+            _ => [(r, "saved"), (m - self.renamed.min(m), "moved"), (self.renamed, "renamed"), (g, "missing")]
                 .iter()
                 .filter(|(n, _)| *n > 0)
                 .map(|(n, what)| format!("{n} {what}"))
@@ -282,11 +304,21 @@ fn made_for_tests(path: &str) -> bool {
     songs::made_for_tests(paths::stem(paths::file_name(path)))
 }
 
-/// Which of the saves the library keeps the Songs page lists: not Fix's copies still waiting for Keep (until Keep, a
-/// song opens its original), not a DAW's autosave copies the C# app's scan let in ("sly_17 (autosaved at 4h10).flp")
-/// or saves in a folder the scan leaves out (a project folder inside one was taken off, FL's Backup), not Open in
-/// Bitwig's copies in the export folder, and not the saves made for trying the app out ("MO Recipe…", "MO Live
-/// Test…"). The Sounds page counts the songs a sound is used in from the same saves.
+/// Whether every project folder has been walked this run and what the walk found is in the app's own songs.db, so the
+/// library can say which saves use a file: a save made while the app was closed isn't in it before then. Free the space
+/// waits for it (rule 2).
+pub fn caught_up() -> bool {
+    CAUGHT_UP.load(Ordering::Acquire)
+}
+
+static CAUGHT_UP: AtomicBool = AtomicBool::new(false);
+
+/// Which of the saves the library keeps the Songs page lists: not the copies the old C# app's own Fix made and never
+/// had an answer for (its Keep or Delete; Space's "(fixed)" projects are another thing, [`Live::still_as_fixed`]), not
+/// a DAW's autosave copies the C# app's scan let in ("sly_17 (autosaved at 4h10).flp") or saves in a folder the scan
+/// leaves out (a project folder inside one was taken off, FL's Backup), not Open in Bitwig's copies in the export
+/// folder, and not the saves made for trying the app out ("MO Recipe…", "MO Live Test…"). The Sounds page counts the
+/// songs a sound is used in from the same saves.
 pub struct Listed {
     pending: mo_library::PathSet,
     roots: Vec<String>,
@@ -341,9 +373,12 @@ fn copies_to_keep(song: &songs::Song, choices: &SongChoices, changes: &[Change])
         s
     };
     let mut keep = Vec::new();
-    for shown in song.saves() {
-        let Some(file) = songs::file_id(shown) else { continue };
-        let copies: Vec<&Save> = song.copies.iter().filter(|c| songs::file_id(c).as_ref() == Some(&file)).collect();
+    let all: Vec<&Save> = song.saves().chain(&song.copies).collect();
+    let files = songs::file_ids(&all);
+    let (of_saves, of_copies) = files.split_at(song.save_count());
+    for (shown, file) in song.saves().zip(of_saves) {
+        let copies: Vec<&Save> =
+            song.copies.iter().zip(of_copies).filter(|(_, f)| f.is_some() && *f == file).map(|(c, _)| c).collect();
         if copies.is_empty() {
             continue;
         }
@@ -361,21 +396,16 @@ fn copies_to_keep(song: &songs::Song, choices: &SongChoices, changes: &[Change])
 }
 
 impl Live {
-    /// Reads what the list is made from. Fix's copies still waiting for Keep or Delete are left out: until Keep, a
-    /// song opens its original. Runs of saves split at the gap picked in Settings (`version_gap_months`, shared with
-    /// the C# app), or at `gap_months` when none is picked.
+    /// Reads what the list is made from, leaving out what [`Listed`] does. Runs of saves split at the gap picked in
+    /// Settings (`version_gap_months`, shared with the C# app), or at `gap_months` when none is picked.
     pub fn load(library: &Library, gap_months: u32, details: LiveDetails) -> Result<Live, LibraryError> {
         let listed = Listed::read(library)?;
         let (mut saves, source) = library.saves_and_source()?;
-        // After every row of the library, Fix's copies left out below included, so no two saves share an id.
+        // After every row of the library, the ones left out below included, so no two saves share an id.
         let next_id = saves.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         // The saves the list leaves out stay in the library.
         saves.retain(|s| listed.follows(&s.path));
-        let Listed { roots, export, .. } = listed;
-        // As the C# app: asked unless Settings turned it off; across folders only when turned on.
-        let asking = (library.setting(ASK_DOUBTS)?.as_deref() != Some("0"))
-            .then(|| library.setting(DOUBTS_ACROSS_FOLDERS).map(|v| v.as_deref() == Some("1")))
-            .transpose()?;
+        let Listed { pending, roots, export } = listed;
         let gap_months = run_gap(library.setting(RUN_GAP)?.as_deref(), gap_months);
         let kept_as = saves.iter().map(|s| (s.id, s.path.clone())).collect();
         Ok(Live {
@@ -383,7 +413,7 @@ impl Live {
             choices: library.song_choices()?,
             tags: library.all_tags()?.into_iter().map(|(t, _)| t).collect(),
             gap_months,
-            asking,
+            asking: None,
             roots,
             export,
             installed: library.installed()?,
@@ -408,6 +438,11 @@ impl Live {
             reread: HashSet::new(),
             reread_put: HashSet::new(),
             moved_notes: Vec::new(),
+            pending,
+            fix_note: None,
+            as_fixed: HashMap::new(),
+            marks_seen: space_fix_note::marks_made(),
+            walked: false,
             stop: Arc::default(),
             later: mo_library::dust_off::read(library)?,
             minutes_asked: HashSet::new(),
@@ -433,6 +468,13 @@ impl Live {
     /// Looks for missing samples in the Sounds library at `sounds_db` too (rule 13).
     pub fn with_sounds(mut self, sounds_db: PathBuf) -> Live {
         self.sounds_db = Some(sounds_db);
+        self
+    }
+
+    /// Goes by the app's note at `note` of the "(fixed)" projects Space's Fix wrote ([`space_fix_note::file`]) to leave
+    /// out the ones nothing has come of yet. Without it every "(fixed)" save is listed.
+    pub fn with_fix_note(mut self, note: PathBuf) -> Live {
+        self.fix_note = Some(note);
         self
     }
 
@@ -758,12 +800,14 @@ impl Live {
 
     /// The saves whose read failed last time, to read again a moment later; None when there are none.
     /// Also Some (with nothing in it) when the Plugins page measured your plugins since the last look, so
-    /// [`Live::update`] looks again at which are installed while no project file changes (review G-3).
+    /// [`Live::update`] looks again at which are installed while no project file changes (review G-3); and when Free
+    /// the space marked a fixed project, which is then the one that plays, though its file didn't change.
     pub fn retries(&mut self) -> Option<Changes> {
         let files: Vec<String> = self.retry.keys().cloned().collect();
         (!files.is_empty()
             || (self.measures_seen != plugin_writes::measures_kept() && !self.recheck_waits())
-            || self.samples_due())
+            || self.samples_due()
+            || self.fixed_due())
         .then_some(Changes { files, ..Changes::default() })
     }
 
@@ -772,6 +816,29 @@ impl Live {
     fn samples_due(&self) -> bool {
         self.sounds_seen != crate::sound_scan::sounds_changed()
             && self.samples_after.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// Whether Free the space marked a fixed project since the ones left out were last looked at.
+    fn fixed_due(&self) -> bool {
+        !self.as_fixed.is_empty() && self.marks_seen != space_fix_note::marks_made()
+    }
+
+    /// Whether the save at `path` is a "(fixed)" project just as Space's Fix wrote it, its save beside it: exactly what
+    /// Space's button for every fixed project would send to the Recycle Bin. The list leaves such a one out, so the
+    /// song still opens the save you know, and clearing them away leaves no missing saves behind; what it uses, its
+    /// save uses too, or it's an original outside every project. It's a save like any other from the moment you save in
+    /// it, or Free the space sends its song's copies away and it's the one that plays. So is one the note can't answer
+    /// for (its save gone, the note damaged): listed, never lost sight of (rule 2).
+    fn still_as_fixed(path: &str, note: &space_fix_note::Check) -> bool {
+        mo_space::bitwig::still_as_fixed(Path::new(path), &|p, meta| note.as_fix_left(p, meta))
+    }
+
+    /// Notes that the library has every save there is ([`caught_up`]), once the walk of the project folders ended and
+    /// nothing it found is still to be kept.
+    fn note_caught_up(&self) {
+        if self.walked && self.writes.is_some() && self.to_put.is_empty() && self.to_mark.is_empty() {
+            CAUGHT_UP.store(true, Ordering::Release);
+        }
     }
 
     /// Whether a look again at which plugins are installed failed a moment ago, so it waits a while.
@@ -808,6 +875,8 @@ impl Live {
         let roots = self.roots.clone();
         if roots.is_empty() {
             self.mend = Mend::Done;
+            self.walked = true;
+            self.note_caught_up();
             return Updated { rechecked: rechecked + self.recheck_samples(), ..Updated::default() };
         }
         let mut done = self.update(&Changes { overflowed: roots, ..Changes::default() });
@@ -816,6 +885,8 @@ impl Live {
         if done.stopped {
             return done;
         }
+        self.walked = true;
+        self.note_caught_up();
         // Samples marked missing, looked for again when the Sounds library changed since the last look (a folder
         // added and scanned, in this run or an earlier one): after the walk, so new and changed saves list first.
         done.rechecked += self.recheck_samples();
@@ -1083,6 +1154,7 @@ impl Live {
         if batch.is_empty() {
             self.to_put.clear();
             self.to_mark.clear();
+            self.note_caught_up();
             return None;
         }
         let kept = match song_writes::write(&songs_db, &batch) {
@@ -1112,6 +1184,7 @@ impl Live {
         self.to_put.clear();
         self.to_mark.clear();
         self.moved_notes.clear();
+        self.note_caught_up();
         // Saves read again for a plugin that isn't found now, kept: off the library's note of them (review P-2). One
         // not taken off is only read again at the next start.
         let read_again: Vec<i64> = self
@@ -1277,6 +1350,11 @@ impl Live {
             done.rechecked += self.recheck_samples();
         }
         let mut paths: Vec<String> = changes.files.clone();
+        // Free the space marked a fixed project left out so far: it's its song's one that plays now.
+        if self.fixed_due() {
+            self.marks_seen = space_fix_note::marks_made();
+            paths.extend(self.as_fixed.values().cloned());
+        }
         // Saves naming a plugin that isn't found now are read again, changed or not (review P-2). One in a folder
         // walked now is the walk's, which holds back one whose folder can't be read. Any other only once its folder
         // can be looked at (review SG-6): one on a drive that's away, or in a folder busy or denied, isn't marked
@@ -1337,6 +1415,7 @@ impl Live {
         // Gone files first, so a file moved in the same moment is found below as the save it was.
         let mut here = Vec::new();
         let mut marked = HashSet::new();
+        let mut gone_from = HashSet::new();
         for path in paths {
             // A file on a drive that's away can take seconds to answer.
             if self.stopping() {
@@ -1347,6 +1426,8 @@ impl Live {
                 Ok(meta) => here.push((path, at, meta)),
                 Err(_) => {
                     self.retry.remove(&path);
+                    self.as_fixed.remove(&case::key(&path));
+                    gone_from.insert(folder_key(&path));
                     // It stays listed, marked missing, as in the C# app.
                     if let Some(i) = at
                         && let Some(s) = self.saves.get_mut(i).filter(|s| !s.file_missing)
@@ -1367,8 +1448,26 @@ impl Live {
             done.stopped = true;
             return done;
         }
+        // A "(fixed)" project left out so far beside a save that went may be all there is of its song now.
+        if !gone_from.is_empty() {
+            for (key, path) in &self.as_fixed {
+                if gone_from.contains(&folder_key(path))
+                    && !seen.contains(key)
+                    && let Ok(meta) = std::fs::metadata(path)
+                {
+                    here.push((path.clone(), None, meta));
+                }
+            }
+        }
         // Unchanged saves read again only to mend their muted samples, by path: not on the card.
         let mut mends = HashSet::new();
+        let new_fixed = |path: &str, at: &Option<usize>| at.is_none() && songs::is_fixed_copy(paths::stem(path));
+        // Read once, and only when a "(fixed)" save the list hasn't got is among them.
+        let fix_note = self
+            .fix_note
+            .as_ref()
+            .filter(|_| here.iter().any(|(path, at, _)| new_fixed(path, at)))
+            .map(|note| space_fix_note::Check::new(note));
         here.retain(|(path, at, meta)| {
             let listed = at.and_then(|i| self.saves.get(i));
             let unchanged = listed.is_some_and(|s| {
@@ -1381,8 +1480,19 @@ impl Live {
                 mends.insert(path.clone());
                 return true;
             }
-            // A new "(fixed)" copy is Fix's, waiting for Keep or Delete: left out, as when the list is loaded.
-            !unchanged && !(at.is_none() && songs::is_fixed_copy(paths::stem(path)))
+            // Left out as when the list is loaded.
+            if unchanged || (at.is_none() && self.pending.contains(path)) {
+                return false;
+            }
+            if new_fixed(path, at) {
+                let key = case::key(path);
+                if fix_note.as_ref().is_some_and(|note| Self::still_as_fixed(path, note)) {
+                    self.as_fixed.insert(key, path.clone());
+                    return false;
+                }
+                self.as_fixed.remove(&key);
+            }
+            true
         });
         if here.is_empty() {
             return done;
@@ -1402,6 +1512,7 @@ impl Live {
                 .collect()
         });
         done.stopped = self.stopping();
+        let mut renamed = HashSet::new();
         for (path, at, detail) in read {
             let Some(mut detail) = detail else { continue };
             // Still being written, or locked: tried again in a moment, and a good save read before stays meanwhile.
@@ -1425,7 +1536,7 @@ impl Live {
             } else {
                 self.retry.remove(&path);
             }
-            let moved = at.is_none().then(|| self.moved_from(&detail.save)).flatten();
+            let moved = at.is_none().then(|| self.moved_from(&detail.save, &renamed)).flatten();
             match at.or(moved) {
                 Some(i) => {
                     // Read again, or the same file moved here: it carries on as that save, with what you gave it.
@@ -1448,9 +1559,14 @@ impl Live {
                         if marked.remove(&i) {
                             done.gone -= 1;
                         }
+                        let in_place = case::eq_ignore_case(&old.folder, &detail.save.folder);
+                        if in_place {
+                            renamed.insert(i);
+                        }
                         if songs::made_for_tests(&detail.save.name) {
                             done.quiet += 1;
                         } else {
+                            done.renamed += usize::from(in_place);
                             done.moved.push(detail.save.name.clone());
                         }
                     } else if mends.contains(&path) {
@@ -1561,23 +1677,37 @@ impl Live {
     }
 
     /// The save marked missing that this new file is, moved: the one missing save of the same DAW with the same file
-    /// name, size and modified time (a move keeps those). None when there's none, or more than one to choose from.
-    /// As the C# library's MovedFrom.
-    fn moved_from(&self, new: &Save) -> Option<usize> {
-        let name = case::key(&new.name);
-        let mut found = self.saves.iter().enumerate().filter(|(_, s)| {
-            s.file_missing
-                && s.daw == new.daw
-                && s.size == new.size
-                && s.mtime == new.mtime
-                && case::key(&s.name) == name
-        });
-        let first = found.next().map(|(i, _)| i);
-        if found.next().is_some() { None } else { first }
+    /// name, size and modified time (a move keeps those), as the C# library's MovedFrom. When none has its name, the
+    /// file was renamed where it is: the one missing save in its folder that's the same in the rest (the whole-app
+    /// review of 19 Dec, ZD-5: a song renamed in Explorer lost its stars, notes and to-dos). None when there's none, or
+    /// more than one to choose from.
+    ///
+    /// Nor when the new name makes it a save of another song the list has: it takes that song's fields then, as any new
+    /// save of it does ([`Live::inherit`]), rather than putting its old song's over them. The saves `renamed` in this
+    /// batch don't count, as they're the same song's, renamed with it.
+    fn moved_from(&self, new: &Save, renamed: &HashSet<usize>) -> Option<usize> {
+        let alike: Vec<(usize, &Save)> = self
+            .saves
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.file_missing && s.daw == new.daw && s.size == new.size && s.mtime == new.mtime)
+            .collect();
+        let named: Vec<usize> =
+            alike.iter().filter(|(_, s)| case::eq_ignore_case(&s.name, &new.name)).map(|&(i, _)| i).collect();
+        if !named.is_empty() {
+            return if let [i] = named[..] { Some(i) } else { None };
+        }
+        let here: Vec<_> = alike.iter().filter(|(_, s)| case::eq_ignore_case(&s.folder, &new.folder)).collect();
+        let [&(i, old)] = here[..] else { return None };
+        let song = |s: &Save| self.choices.key_of(&s.path, &s.folder, &s.daw, &s.name);
+        let to = song(new);
+        let anothers = || self.saves.iter().enumerate().any(|(n, s)| !renamed.contains(&n) && song(s) == to);
+        (song(old) == to || !anothers()).then_some(i)
     }
 
     /// A new save of a song (Song_12 next to Song_11) takes over the status, rating, notes and tags you gave the song,
-    /// from the save just before it: the highest number below its own, else the last one saved. Tags the scan put on
+    /// from the save just before it: the highest number below its own, else the last one saved. A "(fixed)" save takes
+    /// them from the save it was made from. Tags the scan put on
     /// for that save's hardware aren't carried over. As the C# library's InheritFromEarlierSave, but a save dated still
     /// to come, or with no date, isn't taken for the last one saved (mo_formats::dates): one with a real date is.
     ///
@@ -1599,10 +1729,14 @@ impl Live {
             .collect();
         let real = RealDates::now();
         let saved = |s: &Save| (real.seconds(s.mtime), s.mtime);
-        let before = candidates
-            .iter()
-            .filter(|s| songs::split(&s.name).1 < number)
-            .max_by_key(|s| (songs::split(&s.name).1, saved(s)));
+        let made_from = songs::is_fixed_copy(&new.name).then(|| case::key(&songs::without_fixed(&new.name)));
+        let made_from = candidates.iter().filter(|s| made_from.as_ref() == Some(&case::key(&s.name)));
+        let before = made_from.max_by_key(|s| saved(s)).or_else(|| {
+            candidates
+                .iter()
+                .filter(|s| songs::split(&s.name).1 < number)
+                .max_by_key(|s| (songs::split(&s.name).1, saved(s)))
+        });
         let Some(from) = before.or_else(|| candidates.iter().max_by_key(|s| saved(s))) else { return Vec::new() };
         copy_song_fields(new, from);
         let hardware: HashSet<String> = from.hardware.iter().map(|h| case::to_lower(h)).collect();
@@ -1688,7 +1822,7 @@ fn one_by_one(songs_db: &std::path::Path, batch: Batch) -> Result<Kept, LibraryE
 /// Whether the folder of the file at `path` can be looked at now, to tell whether the file is there: it can be looked
 /// in, or it has gone from a drive that's there. Not while its drive is away (not plugged in, a network place that
 /// can't be reached) or the folder is busy or denied: a file that isn't found then may be back when they are.
-fn can_look_in(path: &str) -> bool {
+pub(crate) fn can_look_in(path: &str) -> bool {
     let Some(folder) = std::path::Path::new(path).parent() else { return true };
     match std::fs::read_dir(folder) {
         Ok(_) => true,
@@ -1701,16 +1835,19 @@ fn folder_key(path: &str) -> String {
     case::key(&std::path::Path::new(path).parent().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-/// A save read again keeps what you gave it, and what the library worked out that isn't read here yet (its key
-/// from the notes): they belong to the save, not to the file's bytes.
+/// A save read again keeps what you gave it: that belongs to the save, not to the file's bytes. What the old C# app
+/// worked out from its notes (its key, its counts of notes and bars), which isn't read here yet, it keeps only while
+/// the file is the one they were worked out from: saved again since, they'd be wrong for good.
 fn keep_your_fields(new: &mut Save, old: &Save) {
     copy_song_fields(new, old);
     new.tags = old.tags.clone();
     add_hardware_tags(new, &old.hardware);
     new.last_opened = old.last_opened;
-    new.detected_key = old.detected_key.clone();
-    new.note_count = old.note_count;
-    new.length_bars = old.length_bars;
+    if new.size == old.size && new.mtime == old.mtime {
+        new.detected_key = old.detected_key.clone();
+        new.note_count = old.note_count;
+        new.length_bars = old.length_bars;
+    }
     new.created = new.created.or(old.created);
 }
 
@@ -1772,6 +1909,11 @@ mod tests {
             reread: HashSet::new(),
             reread_put: HashSet::new(),
             moved_notes: Vec::new(),
+            pending: mo_library::PathSet::default(),
+            fix_note: None,
+            as_fixed: HashMap::new(),
+            marks_seen: space_fix_note::marks_made(),
+            walked: false,
             stop: Arc::default(),
             later: Vec::new(),
             minutes_asked: HashSet::new(),
@@ -2221,6 +2363,8 @@ mod tests {
         assert_eq!(gone.card(), ("Updated 1 project".into(), "Missing: moved or deleted".into()));
         let moved = Updated { moved: vec!["Night_11".into()], ..Updated::default() };
         assert_eq!(moved.card(), ("Updated Night_11".into(), "Found in its new folder".into()));
+        let renamed = Updated { renamed: 1, ..moved };
+        assert_eq!(renamed.card(), ("Updated Night_11".into(), "Found under its new name".into()));
         // A first look at a folder: every save read is new, so they're found, not updated.
         let found = Updated { read: vec!["a".into(), "b".into()], new: 2, first_look: true, ..Updated::default() };
         assert_eq!(found.card(), ("Found 2 projects".into(), "New in your project folders, now listed".into()));
@@ -2250,6 +2394,29 @@ mod tests {
         keep_your_fields(&mut new, &old);
         assert_eq!((new.status.as_str(), new.rating, new.favourite, new.note_count), ("Mixing", 4, true, 512));
         assert_eq!((new.tags.len(), new.tempo), (1, Some(140.0)));
+    }
+
+    /// The whole-app review of 19 Dec, ZD-1: the key and counts of notes and bars the C# app worked out stayed on a
+    /// file that had been saved over, wrong for good.
+    #[test]
+    fn what_was_worked_out_from_the_old_file_goes_once_its_saved_over() {
+        let old = Save {
+            note_count: 512,
+            length_bars: 64,
+            detected_key: "F min".into(),
+            size: 10,
+            mtime: 5,
+            ..Save::default()
+        };
+        let read = |size, mtime| {
+            let mut new = Save { size, mtime, ..Save::default() };
+            keep_your_fields(&mut new, &old);
+            (new.note_count, new.length_bars, new.detected_key)
+        };
+        assert_eq!(read(10, 5), (512, 64, "F min".to_owned()));
+        for changed in [read(11, 5), read(10, 6)] {
+            assert_eq!(changed, (-1, -1, String::new()));
+        }
     }
 
     #[test]
@@ -2292,11 +2459,233 @@ mod tests {
         old.file_missing = true;
         let live = live(vec![old.clone(), save(8, "C:\\Music\\Old", "Night_10")]);
         let moved = Save { path: "D:\\Night_11.flp".into(), folder: "D:".into(), ..old.clone() };
-        assert_eq!(live.moved_from(&moved), Some(0));
-        assert_eq!(live.moved_from(&Save { size: 2, ..moved.clone() }), None);
+        assert_eq!(live.moved_from(&moved, &HashSet::new()), Some(0));
+        assert_eq!(live.moved_from(&Save { size: 2, ..moved.clone() }, &HashSet::new()), None);
         // Two to choose from: neither.
         let twice = self::live(vec![old.clone(), Save { id: 9, ..old }]);
-        assert_eq!(twice.moved_from(&moved), None);
+        assert_eq!(twice.moved_from(&moved, &HashSet::new()), None);
+    }
+
+    /// The whole-app review of 19 Dec, ZD-5.
+    #[test]
+    fn a_file_renamed_in_place_is_the_missing_save_it_was() {
+        let none = HashSet::new();
+        let old = Save { file_missing: true, ..save(7, "C:\\Music", "Untitled_5") };
+        let renamed = Save { mtime: old.mtime, ..save(0, "C:\\Music", "Sunset") };
+        let other = save(8, "C:\\Music", "Day_2");
+        assert_eq!(live(vec![other.clone(), old.clone()]).moved_from(&renamed, &none), Some(1));
+        // In another folder under another name, or changed since: nothing says it's the same.
+        let elsewhere = Save { mtime: old.mtime, ..save(0, "D:\\Music", "Sunset") };
+        assert_eq!(live(vec![old.clone()]).moved_from(&elsewhere, &none), None);
+        assert_eq!(live(vec![old.clone()]).moved_from(&Save { mtime: 1, ..renamed.clone() }, &none), None);
+        // Two it could be: neither.
+        let twin = Save { mtime: old.mtime, file_missing: true, ..save(9, "C:\\Music", "Untitled_6") };
+        assert_eq!(live(vec![old.clone(), twin]).moved_from(&renamed, &none), None);
+        // The new name makes it a save of a song that's there: that song's fields stand, not the old one's. A save
+        // of the same song renamed with it is no other song.
+        let day = Save { mtime: old.mtime, ..save(0, "C:\\Music", "Day_3") };
+        let both = live(vec![other, old.clone()]);
+        assert_eq!(both.moved_from(&day, &none), None);
+        assert_eq!(both.moved_from(&day, &HashSet::from([0])), Some(1));
+        // A new number for the same song is the same save.
+        let six = Save { mtime: old.mtime, ..save(0, "C:\\Music", "Untitled_6") };
+        assert_eq!(live(vec![old, save(3, "C:\\Music", "Untitled_4")]).moved_from(&six, &none), Some(0));
+    }
+
+    /// Writes a file, last changed at `at` (Unix seconds, from 1,700,000,000 on).
+    fn write_at(path: &Path, bytes: &[u8], at: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + at);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    /// A songs.db of a test's own, with one project folder ("Projects", beside it) and these settings.
+    fn library_in(name: &str, settings: &[(&str, String)]) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = dir.join("Projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let old = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+        old.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE roots (path TEXT PRIMARY KEY);
+             CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL COLLATE NOCASE,
+                 name TEXT NOT NULL, daw TEXT NOT NULL, folder TEXT, size INTEGER, mtime INTEGER, info TEXT);",
+        )
+        .unwrap();
+        old.execute("INSERT INTO roots VALUES (?1)", [projects.display().to_string()]).unwrap();
+        for (key, value) in settings {
+            old.execute("INSERT INTO settings VALUES (?1, ?2)", [*key, value]).unwrap();
+        }
+        drop(old);
+        let songs = dir.join(mo_library::songs_db::FILE_NAME);
+        mo_library::songs_db::make(&dir.join("library.db"), &songs, &mut |_| {}).unwrap();
+        assert!(mo_library::songs_db::at_start(&dir, "test").is_songs_db());
+        (dir, projects, songs)
+    }
+
+    fn open(songs: &Path) -> Live {
+        let lib = Library::open_read_only(songs).unwrap();
+        let note = songs.with_file_name(space_fix_note::FILE_NAME);
+        Live::load(&lib, 6, LiveDetails::default()).unwrap().with_writes(songs.to_owned()).with_fix_note(note)
+    }
+
+    fn names(live: &Live) -> Vec<&str> {
+        let mut names: Vec<&str> = live.saves.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The whole-app review of 19 Dec, ZD-0 and ZC-1 to ZC-3: a "(fixed)" project never got in the library, so Free the
+    /// space could bin a sample it used, Backup left its sounds out and the Songs page kept opening the old save.
+    #[test]
+    fn a_fixed_project_joins_its_song_once_its_more_than_what_fix_wrote() {
+        let (dir, projects, songs) = library_in("mo-live-fixed", &[]);
+        let note = dir.join(space_fix_note::FILE_NAME);
+        space_fix_note::begin(&note);
+        let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mo-formats/tests/fixtures/recipe/bitwig/MO Recipe 02 notes.bwproject");
+        let bitwig = std::fs::read(recipe).unwrap();
+        let at = |name: &str| projects.join(name);
+        // Three songs, each fixed: "(fixed)" projects just as Fix wrote them, on its note.
+        for (n, song) in ["Dawn", "Dusk", "Night"].iter().enumerate() {
+            write_at(&at(&format!("{song}_2.bwproject")), &bitwig, n as u64);
+            write_at(&at(&format!("{song}_2 (fixed).bwproject")), &bitwig, 100 + n as u64);
+            space_fix_note::wrote(&note, &at(&format!("{song}_2 (fixed).bwproject")));
+        }
+        // One you named so yourself in another DAW, and one the note doesn't have (saved in, or its note lost).
+        write_at(&at("Loop (fixed).flp"), &tiny_flp(), 5);
+        write_at(&at("Mist.bwproject"), &bitwig, 6);
+        write_at(&at("Mist (fixed 2).bwproject"), &bitwig, 7);
+        std::fs::File::options()
+            .write(true)
+            .open(at("Mist (fixed 2).bwproject"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+
+        // The first start with this: the walk finds them all, and reads the ones that are more than Fix's own.
+        let mut live = open(&songs);
+        assert_eq!(live.catch_up().new, 6);
+        let listed = ["Dawn_2", "Dusk_2", "Loop (fixed)", "Mist", "Mist (fixed 2)", "Night_2"];
+        assert_eq!(names(&live), listed);
+        live.keep().unwrap().unwrap();
+        assert!(caught_up(), "and the library has every save now");
+        let key = |live: &Live, song: &str| {
+            live.songs().rows.iter().find(|r| r.song.name == song).map(|r| r.song.key.clone()).unwrap()
+        };
+        let night = key(&live, "Night");
+        live.give(&night, &[], &Change::Rating(4)).unwrap();
+        assert_eq!(live.songs().rows.len(), 5, "each with its song");
+
+        // Free the space marks Night's: nothing changed its file, and it's read, with what you gave its song.
+        let fixed = at("Night_2 (fixed).bwproject");
+        space_fix_note::freed(&note, &fixed, 100).unwrap();
+        let woke = live.retries().expect("the watch is woken for it");
+        assert_eq!(live.update(&woke).read, ["Night_2 (fixed)"]);
+        // You save in Dusk's.
+        let dusk = at("Dusk_2 (fixed).bwproject");
+        write_at(&dusk, &bitwig, 500);
+        let saved = Changes { files: vec![dusk.to_string_lossy().into_owned()], ..Changes::default() };
+        assert_eq!(live.update(&saved).read, ["Dusk_2 (fixed)"]);
+        // Dawn's save goes: its fixed project is all there is of it.
+        std::fs::remove_file(at("Dawn_2.bwproject")).unwrap();
+        let gone = at("Dawn_2.bwproject").to_string_lossy().into_owned();
+        let done = live.update(&Changes { files: vec![gone], ..Changes::default() });
+        assert_eq!((done.read, done.gone), (vec!["Dawn_2 (fixed)".to_owned()], 1));
+        assert!(live.as_fixed.is_empty());
+        live.keep().unwrap().unwrap();
+
+        // Each song opens it now, at the next start too, and it's followed like any other save.
+        let mut live = open(&songs);
+        assert!(live.catch_up().is_empty());
+        let rows = live.songs().rows;
+        assert_eq!(rows.len(), 5);
+        for song in ["Dawn", "Dusk", "Night", "Mist"] {
+            let row = rows.iter().find(|r| r.song.name == song).unwrap();
+            assert!(row.song.latest.name.contains("(fixed"), "{song} opens {}", row.song.latest.name);
+            assert_eq!(row.song.save_count(), 2);
+        }
+        let row = rows.iter().find(|r| r.song.name == "Night").unwrap();
+        assert_eq!(row.song.latest.rating, 4);
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old C# app's own fixed copies still waiting for its Keep or Delete stay off the list, as they were, though
+    /// the walk finds them again each time.
+    #[test]
+    fn the_old_apps_unanswered_fixed_copies_stay_out() {
+        let dir = std::env::temp_dir().join(format!("mo-live-pending-{}", std::process::id()));
+        let copy = dir.join("Projects").join("Night (fixed).flp");
+        let (dir, projects, songs) =
+            library_in("mo-live-pending", &[("fix_check:1", copy.to_string_lossy().into_owned())]);
+        write_at(&projects.join("Night.flp"), &tiny_flp(), 1);
+        write_at(&copy, &tiny_flp(), 2);
+        let mut live = open(&songs);
+        live.catch_up();
+        assert_eq!(names(&live), ["Night"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixed_save_takes_over_from_the_save_it_was_made_from() {
+        let two = Save { rating: 2, ..save(1, "C:\\Music", "Night_2") };
+        let three = Save { rating: 3, ..save(2, "C:\\Music", "Night_3") };
+        let live = live(vec![two, three]);
+        for (name, rating) in [("Night_2 (fixed)", 2), ("Night_3 (fixed 2)", 3), ("Night_4 (fixed)", 3)] {
+            let mut new = save(9, "C:\\Music", name);
+            live.inherit(&mut new);
+            assert_eq!(new.rating, rating, "{name}");
+        }
+    }
+
+    /// The whole-app review of 19 Dec, ZD-1, ZD-2 and ZD-5, with saves as the app reads them.
+    #[test]
+    fn a_copied_folder_is_one_song_and_a_renamed_one_keeps_what_you_gave_it() {
+        let (dir, projects, songs) = library_in("mo-live-copied", &[]);
+        for folder in ["Songs", "Copy"] {
+            std::fs::create_dir_all(projects.join(folder)).unwrap();
+            for (n, name) in ["Dub_1.flp", "Dub_2.flp", "Dubb_1.flp"].iter().enumerate() {
+                write_at(&projects.join(folder).join(name), &tiny_flp(), n as u64);
+            }
+        }
+        let mut live = open(&songs);
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let list = live.songs();
+        assert_eq!(list.rows.len(), 2, "each song once");
+        for row in &list.rows {
+            assert_eq!(row.song.copies.len(), row.song.save_count());
+        }
+        // "Dub" and "Dubb" are close, but nothing on the card could answer, so it isn't asked.
+        assert!(list.doubts.is_empty());
+
+        // Stars for Dub, and both its saves renamed in Explorer (and the copy of the folder removed).
+        std::fs::remove_dir_all(projects.join("Copy")).unwrap();
+        assert_eq!(live.catch_up().gone, 3);
+        // (The folder removed leaves a row of its own, missing.)
+        let rows = live.songs().rows;
+        let dub = rows.iter().find(|r| r.song.name == "Dub" && !r.song.latest.file_missing).unwrap();
+        let key = dub.song.key.clone();
+        assert!(live.give(&key, &[], &Change::Rating(5)).unwrap().differs);
+        let mut files = Vec::new();
+        for n in [1, 2] {
+            let (from, to) = (format!("Dub_{n}.flp"), format!("Sunset_{n}.flp"));
+            let (from, to) = (projects.join("Songs").join(from), projects.join("Songs").join(to));
+            std::fs::rename(&from, &to).unwrap();
+            files.extend([to, from].map(|p| p.to_string_lossy().into_owned()));
+        }
+        let done = live.update(&Changes { files, ..Changes::default() });
+        assert_eq!((done.moved.len(), done.renamed, done.gone, done.new), (2, 2, 0, 0), "{done:?}");
+        assert_eq!(done.card().1, "2 renamed");
+        live.keep().unwrap().unwrap();
+        for live in [live, open(&songs)] {
+            let rows = live.songs().rows;
+            let sunset = rows.iter().find(|r| r.song.name == "Sunset").unwrap();
+            assert_eq!((sunset.song.save_count(), sunset.song.latest.rating), (2, 5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The smallest FL Studio project there is: its header and no events.
@@ -2426,7 +2815,7 @@ mod tests {
         };
         // The same file in two folders: one song, shown from one of them, the other its copy.
         for folder in ["Old", "Music"] {
-            std::fs::write(projects.join(folder).join("Night.flp"), tiny_flp()).unwrap();
+            write_at(&projects.join(folder).join("Night.flp"), &tiny_flp(), 100);
         }
         let mut live = open();
         live.catch_up();
@@ -2437,14 +2826,12 @@ mod tests {
             assert_eq!(rows[0].song.copies.len(), 1);
             (rows[0].song.latest.id, rows[0].song.latest.path.clone())
         };
-        // Stars only the copy the library found second has (given before this app, say): it's the one shown. (These
-        // tiny saves have no notes to count; a real one's are, and two files are only told to be one by them.)
+        // Stars only the copy the library found second has (given before this app, say): it's the one shown.
         let ids: Vec<i64> = live.saves.iter().map(|s| s.id).collect();
         assert_eq!(ids.len(), 2);
         let second = *ids.iter().max().unwrap();
         drop(live);
         let db = rusqlite::Connection::open(&songs).unwrap();
-        db.execute_batch("UPDATE projects SET note_count = 0;").unwrap();
         db.execute("UPDATE projects SET rating = 4 WHERE id = ?1", [second]).unwrap();
         let mut live = open();
         let (id, path) = shown(&live);
@@ -2674,7 +3061,8 @@ mod tests {
         // one the library got before is left off the list.
         let exports = projects.join("Exports");
         std::fs::create_dir_all(exports.join("Night_2")).unwrap();
-        std::fs::write(projects.join("Night_2.flp"), tiny_flp()).unwrap();
+        // Saved at another moment than Night_1, or it'd be Night_1 renamed.
+        write_at(&projects.join("Night_2.flp"), &tiny_flp(), 2);
         std::fs::write(exports.join("Night_2").join("Night_2.flp"), tiny_flp()).unwrap();
         let copy = exports.join("Night_0.flp").display().to_string();
         let exported = Save { path: copy, name: "Night_0".into(), ..self::save(51, "x", "y") };
@@ -2797,7 +3185,7 @@ mod tests {
                  INSERT INTO roots VALUES ('{projects}');
                  INSERT INTO projects (id, path, name, daw, folder, size, mtime) VALUES
                      (1, '{night}', 'Night_1', 'FL Studio', '{projects}', {size}, {old}),
-                     (2, '{gone}', 'Gone_1', 'FL Studio', '{projects}', {size}, {mtime});",
+                     (2, '{gone}', 'Gone_1', 'FL Studio', '{projects}', {size}, {old});",
                 projects = projects.display(),
                 night = night.display(),
                 gone = projects.join("Gone_1.flp").display(),

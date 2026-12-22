@@ -6,6 +6,8 @@
 //! ([`mo_formats::shape`], [`mo_library::stage`]): only when that's a later stage than yours, and not once you've said
 //! "not for this save". Shapes are read once a save, in the background, and kept in songs.db.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,6 +18,7 @@ use mo_library::songs::Song;
 use mo_library::{STATUSES, Save};
 use rayon::prelude::*;
 
+use crate::plugins::folder_fixes;
 use crate::songs::{Entry, Songs, View};
 
 /// An idea saved longer ago than this (days) is behind the Idea column's "Show all".
@@ -58,20 +61,56 @@ pub fn has_shape(daw: &str) -> bool {
 /// [`READ_BATCH`] on to `found` as it's done. Stops between batches once `stop` is set (the app closing). A file that
 /// can't be read is left out, to be tried again at the next start; one whose reader trips over it is kept as having
 /// no shape, so it isn't tried again until it changes.
+///
+/// Each folder is asked first whether it can be looked in, here on the caller's own thread: a network place that
+/// doesn't answer holds that up, never the pool the pages' other long work shares (the whole-app review of 19 Dec,
+/// BG-9).
 pub fn read_shapes(list: Vec<ToRead>, stop: &Arc<AtomicBool>, mut found: impl FnMut(Vec<ShapeRead>)) {
+    let mut places = Places::default();
     for batch in list.chunks(READ_BATCH) {
+        let there: Vec<&ToRead> =
+            batch.iter().filter(|s| !stop.load(Ordering::Relaxed) && places.there(&s.path)).collect();
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let read: Vec<ShapeRead> = crate::background::on_bulk_pool(|| batch.par_iter().filter_map(read_one).collect());
+        let read: Vec<ShapeRead> =
+            crate::background::on_bulk_pool(|| there.par_iter().filter_map(|s| read_one(s)).collect());
         if !read.is_empty() {
             found(read);
         }
     }
 }
 
+/// Which folders can be looked in, each asked once; and the drives and network places found away, so no other folder on
+/// one is asked (each can take many seconds not to answer).
+#[derive(Default)]
+struct Places {
+    folders: HashMap<PathBuf, bool>,
+    away: HashSet<Option<PathBuf>>,
+}
+
+impl Places {
+    /// Whether the folder of the file at `path` can be looked in.
+    fn there(&mut self, path: &str) -> bool {
+        let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+        if let Some(&there) = self.folders.get(folder) {
+            return there;
+        }
+        let drive = folder_fixes::drive_root(folder);
+        if self.away.contains(&drive) {
+            return false;
+        }
+        let there = crate::live::can_look_in(path);
+        if !there && !folder_fixes::drive_there(folder) {
+            self.away.insert(drive);
+        }
+        self.folders.insert(folder.to_owned(), there);
+        there
+    }
+}
+
 fn read_one(save: &ToRead) -> Option<ShapeRead> {
-    let path = std::path::Path::new(&save.path);
+    let path = Path::new(&save.path);
     let raw = std::fs::read(path).ok()?;
     // Read only as the file the library knows: one written since is read for its shape once the library has it.
     if i64::try_from(raw.len()).ok()? != save.size {
@@ -125,6 +164,22 @@ mod tests {
         assert!(has_shape("FL Studio"));
         assert!(has_shape("Bitwig Studio"));
         assert!(!has_shape("Studio One"));
+    }
+
+    /// The whole-app review of 19 Dec, BG-9.
+    #[test]
+    fn a_folder_is_asked_once_and_none_on_a_drive_found_away() {
+        let mut places = Places::default();
+        let here = env!("CARGO_MANIFEST_DIR");
+        assert!(places.there(&format!("{here}/a.flp")) && places.there(&format!("{here}/b.flp")));
+        assert_eq!((places.folders.len(), places.away.len()), (1, 0));
+        // A folder that's gone from a drive that's here can be told: its files aren't there.
+        assert!(places.there(&format!("{here}/no such folder/a.flp")));
+        let away = if cfg!(windows) { r"\\mo-no-such-place\Music" } else { "/mnt/mo-no-such-drive/Music" };
+        assert!(!places.there(&format!("{away}/One/a.flp")));
+        let asked = places.folders.len();
+        assert!(!places.there(&format!("{away}/Two/b.flp")));
+        assert_eq!((places.folders.len(), places.away.len()), (asked, 1), "the second isn't asked");
     }
 
     #[test]

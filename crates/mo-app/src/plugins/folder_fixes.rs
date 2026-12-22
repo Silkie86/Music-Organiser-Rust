@@ -212,11 +212,16 @@ fn is_gone(path: &str, moved: &std::collections::HashSet<String>) -> bool {
     }
 }
 
-/// Whether the drive a path is on is there: its drive letter or network place on Windows; elsewhere a drive mounted
-/// in /Volumes, /media, /run/media or /mnt, or the system's own.
+/// Whether the drive a path is on ([`drive_root`]) is there.
 pub(crate) fn drive_there(path: &std::path::Path) -> bool {
+    drive_root(path).is_some_and(|r| r.as_os_str().is_empty() || r.is_dir())
+}
+
+/// The top of the drive a path is on: its drive letter or network place on Windows; elsewhere a drive mounted in
+/// /Volumes, /media, /run/media or /mnt, or the system's own. Only from the path: nothing on disk is looked at.
+pub(crate) fn drive_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::path::Component;
-    let root = if cfg!(windows) {
+    if cfg!(windows) {
         path.ancestors().last().map(std::path::Path::to_path_buf)
     } else {
         let names: Vec<&std::ffi::OsStr> =
@@ -232,8 +237,7 @@ pub(crate) fn drive_there(path: &std::path::Path) -> bool {
         let mut root = std::path::PathBuf::from("/");
         root.extend(&names[..depth.min(names.len())]);
         Some(root)
-    };
-    root.is_some_and(|r| r.as_os_str().is_empty() || r.is_dir())
+    }
 }
 
 /// Each stored folder and plugin file (and each folder added since) that has gone from where it was measured
