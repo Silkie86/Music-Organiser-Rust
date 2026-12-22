@@ -1162,6 +1162,7 @@ impl Player {
         let Some(pick) = lock(&self.next).take() else { return };
         let name = crate::library::name(&pick.path.to_string_lossy()).to_owned();
         crate::log::line("Play", &format!("{name}: the system wouldn't make its thread"));
+        self.stop_for(pick.number);
         (pick.told)(Played::Not(format!("Couldn't play {name}: the system wouldn't make its thread")));
     }
 
@@ -1220,9 +1221,22 @@ impl Player {
         };
         match &played {
             Played::Playing(..) => crate::log::took_if_slow("Play", &format!("Read {}", pick.path.display()), started),
-            Played::Not(why) => crate::log::took("Play", &format!("{}: {why}", pick.path.display()), started),
+            Played::Not(why) => {
+                crate::log::took("Play", &format!("{}: {why}", pick.path.display()), started);
+                self.stop_for(pick.number);
+            }
         }
         (pick.told)(played);
+    }
+
+    /// The pick numbered `number` can't be played: what it was to take the place of stops, as in the app. The panel
+    /// says why the pick doesn't play and knows of nothing playing, so a loop would go round with nothing on show to
+    /// stop it. Not when a newer pick has come since: what plays is that one's to replace.
+    fn stop_for(&self, number: u64) {
+        let _handing = lock(&self.shared);
+        if self.picks.load(Ordering::Acquire) == number {
+            let _ = self.ask(Ask::Stop);
+        }
     }
 
     /// Plays the sound `make` makes (named `name`) as a loop. It's made on a thread of its own at low priority, so a
@@ -1286,7 +1300,13 @@ impl Player {
         };
         match &played {
             Played::Playing(..) => crate::log::took_if_slow("Play", &format!("Made {name}"), started),
-            Played::Not(why) => crate::log::took("Play", &format!("{name}: {why}"), started),
+            Played::Not(why) => {
+                crate::log::took("Play", &format!("{name}: {why}"), started);
+                // One made again: the old one goes on.
+                if !swap {
+                    self.stop_for(number);
+                }
+            }
         }
         Some(played)
     }
@@ -2288,6 +2308,41 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         player.play_made("x".into(), Box::new(|| Err("No SoundFont".into())), move |p| tx.send(p).unwrap());
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), Played::Not("No SoundFont".into()));
+    }
+
+    #[test]
+    fn a_pick_that_cant_be_played_stops_what_plays_unless_a_newer_one_came() {
+        let player = Arc::new(Player::default());
+        let mut playing = player.start(4);
+        let (mut l, mut r) = (vec![0.0; 2], vec![0.0; 2]);
+        let fails = |swap: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let make: Made = Box::new(|| Err("Its notes couldn't be read".into()));
+            let told = move |played| tx.send(played).unwrap();
+            if swap {
+                player.swap_made("part".into(), make, told);
+            } else {
+                player.play_made("part".into(), make, told);
+            }
+            let told = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(told, Played::Not("Its notes couldn't be read".into()));
+        };
+        let part = || Box::new(Voice::new(&[vec![0.5; 2]], 4, 4).always_looped());
+        let n = number(player.click(part(), "loop".into()));
+        // The part playing couldn't be made again: it goes on as it was.
+        fails(true);
+        playing.fill(&mut l, &mut r);
+        assert_eq!((l.clone(), player.stands(n)), (vec![0.5 * LEVEL; 2], Stands::Plays));
+        // Another part clicked, which can't be made: nothing plays.
+        fails(false);
+        playing.fill(&mut l, &mut r);
+        assert_eq!((l.clone(), player.stands(n)), (vec![0.0; 2], Stands::Over));
+        // One that fails after a newer click leaves that one be.
+        let old = player.picks.fetch_add(1, Ordering::AcqRel) + 1;
+        let n = number(player.click(part(), "loop".into()));
+        player.stop_for(old);
+        playing.fill(&mut l, &mut r);
+        assert_eq!((l, player.stands(n)), (vec![0.5 * LEVEL; 2], Stands::Plays));
     }
 
     #[test]

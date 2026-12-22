@@ -89,6 +89,7 @@ impl Hearing {
                 self.heard.set(self.heard.get().map(|(what, _)| (what, true)));
                 self.say(panel, format!("{PLAYING}{name}"));
             }
+            // The player stopped what played before it.
             Played::Not(why) => {
                 self.playing.set(None);
                 self.heard.set(None);

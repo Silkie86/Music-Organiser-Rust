@@ -137,6 +137,11 @@ pub fn soundfont() -> Option<PathBuf> {
 /// What's said when there's no SoundFont to play parts with.
 pub const NO_SOUNDFONT: &str = "No SoundFont to play MIDI with: pick one on the app's MIDI page";
 
+/// What's said of a part whose notes have gone from the index since the list was read (the app read its file again):
+/// not that they're muted, which sent you looking for a mute (the app says the same: the 19 December 2026 review's
+/// ZL-2).
+pub const NOTES_GONE: &str = "Its notes aren't in the index any more: press Read MIDI again on the app's MIDI page";
+
 /// The parts in the MIDI index at `index`.
 pub fn read_from(index: &Path, smallest: usize) -> Read {
     if !index.is_file() {
@@ -306,10 +311,12 @@ impl Parts {
         })
     }
 
-    /// A part's notes, read from the index (opened, read and let go again).
+    /// A part's notes, read from the index (opened, read and let go again): never none, as a part has some while the
+    /// index has it ([`NOTES_GONE`]).
     fn notes(&self, e: &Entry) -> Result<Vec<mo_formats::NoteEvent>, String> {
         let store = MidiStore::open_read_only(&self.index).map_err(|e| format!("Couldn't open the MIDI index: {e}"))?;
-        store.notes(e.phrase.id, &e.phrase.hash).map_err(|e| format!("Its notes couldn't be read: {e}"))
+        let notes = store.notes(e.phrase.id, &e.phrase.hash).map_err(|e| format!("Its notes couldn't be read: {e}"))?;
+        if notes.is_empty() { Err(NOTES_GONE.to_owned()) } else { Ok(notes) }
     }
 
     /// The part at `at` as one MIDI file in a new drag folder in `temp` (the system's Temp), as the app's own drag
