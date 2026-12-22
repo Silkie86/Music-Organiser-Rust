@@ -418,6 +418,9 @@ pub(crate) fn go_to(app: &AppWindow, index: i32) {
     if matches!(place, Place::Sounds | Place::Space) {
         sounds::wanted();
     }
+    if place == Place::Sounds && before != place.index() {
+        sounds::came_on_show(app);
+    }
     if place == Place::Backup {
         backup::shown();
     }

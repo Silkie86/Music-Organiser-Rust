@@ -205,6 +205,8 @@ export global SoundsData {
     in property <bool> re-cant-dig;
     // What it learned your taste from, over the list; and instead of the list when there's nothing.
     in property <string> re-intro;
+    // History with nothing played yet: it says what would show there, whatever the filters are.
+    in property <bool> nothing-played;
     in property <string> re-empty-title;
     in property <string> re-empty-text;
     // Sample folders by how little of them your songs use; a click lists that folder's sounds.
@@ -1838,10 +1840,13 @@ export component SoundsPage inherits Rectangle {
                             // On top of the galaxy, whose picture from the graphics card covers whatever is under it.
                             z: 1;
                             title: SoundsData.empty-title != "" ? SoundsData.empty-title
-                                : SoundsData.view == 4 ? SoundsData.re-empty-title : "No sounds match";
+                                : SoundsData.view == 4 ? SoundsData.re-empty-title
+                                : SoundsData.nothing-played ? "Nothing played yet" : "No sounds match";
                             text: SoundsData.empty-title != "" ? SoundsData.empty-text
-                                : SoundsData.view == 4 ? SoundsData.re-empty-text : "Try fewer filters or other words.";
-                            action: SoundsData.empty-title != "" ? ""
+                                : SoundsData.view == 4 ? SoundsData.re-empty-text
+                                : SoundsData.nothing-played ? "Sounds you double-click or play show here, the newest first."
+                                : "Try fewer filters or other words.";
+                            action: SoundsData.empty-title != "" || SoundsData.nothing-played ? ""
                                 : SoundsData.view == 4 ? (SoundsData.re-busy || SoundsData.re-cant-dig ? "" : "Shuffle")
                                 : SoundsData.any-filter ? "Clear the filters" : "";
                             act => {

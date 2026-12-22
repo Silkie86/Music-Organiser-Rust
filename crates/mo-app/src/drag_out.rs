@@ -114,12 +114,13 @@ pub struct SoundItem {
 /// The most peaks a card's waveform keeps: the card draws it about 44 points wide.
 const THUMB_PEAKS: usize = 96;
 
-/// A sound's line on the card: its name, the facts its tile shows ("Kick · C · 0.4 s"), its waveform (`wave`: the
-/// page's list may come without them, [`mo_sounds::SoundsDb::waves_apart`]), in its type's colour (`tint`, 0xRRGGBB).
-pub fn sound_card(s: &mo_sounds::Sound, wave: &mo_sounds::Peaks, tint: u32) -> Card {
+/// A sound's line on the card: its name, the facts its tile shows ("Kick · C · 0.4 s"; as it is `now`, with the type
+/// you gave it), its waveform (`wave`: the page's list may come without them,
+/// [`mo_sounds::SoundsDb::waves_apart`]), in its type's colour (`tint`, 0xRRGGBB).
+pub fn sound_card(now: &crate::sounds::Now, wave: &mo_sounds::Peaks, tint: u32) -> Card {
     Card {
-        title: s.name().to_owned(),
-        detail: crate::sounds::facts_line(s),
+        title: now.sound.name().to_owned(),
+        detail: crate::sounds::facts_line_now(now),
         kind: Kind::Audio,
         tint,
         thumb: wave_thumb(wave),
@@ -942,6 +943,15 @@ mod tests {
 
     fn card(title: &str) -> Card {
         Card { title: title.into(), ..Card::default() }
+    }
+
+    #[test]
+    fn a_sounds_card_says_the_type_you_gave_it() {
+        use crate::sounds::{Now, YourSay};
+        let sound = mo_sounds::Sound { sound_type: "Kick".into(), ..mo_sounds::Sound::new(1, "Pack/hit.wav") };
+        let say = YourSay { own_type: Some(Some("Snare".into())), ..YourSay::default() };
+        let card = |say| sound_card(&Now::of(&sound, say), &mo_sounds::Peaks::default(), 0).detail;
+        assert_eq!((card(None), card(Some(&say))), ("Kick".to_owned(), "Snare".to_owned()));
     }
 
     #[test]
