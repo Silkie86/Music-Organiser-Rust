@@ -491,7 +491,26 @@ impl Live {
     /// out the ones nothing has come of yet. Without it every "(fixed)" save is listed.
     pub fn with_fix_note(mut self, note: PathBuf) -> Live {
         self.fix_note = Some(note);
+        self.let_go_of_fixed();
         self
+    }
+
+    /// Takes off the list the "(fixed)" projects that have gone as Fix wrote them: ones that were listed once Free the
+    /// space marked them, then had all its copies put back, and went with Space's button for every fixed project.
+    /// Nothing of yours went with one, so its song isn't left with a save that's missing. The library keeps it, marked
+    /// missing; back on the disk, it's left out like any other ([`Live::still_as_fixed`]).
+    fn let_go_of_fixed(&mut self) {
+        let went = |s: &Save| s.file_missing && songs::is_fixed_copy(&s.name);
+        let Some(note) = self.fix_note.as_ref().filter(|_| self.saves.iter().any(went)) else { return };
+        let note = space_fix_note::Check::new(note);
+        let mut details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
+        self.saves.retain(|s| {
+            let goes = went(s) && note.was_as_fix_wrote(Path::new(&s.path), s.size, s.mtime);
+            if goes {
+                details.remove(&s.id);
+            }
+            !goes
+        });
     }
 
     /// Where the list came from when it was loaded ("from the app's copy"...), for the log.
@@ -1257,6 +1276,8 @@ impl Live {
             );
             self.note_after = Some(Instant::now() + REFUSED_AGAIN_AFTER);
         }
+        // Once the library has them marked missing: at the next start they're left out by it.
+        self.let_go_of_fixed();
         Some(Ok(kept))
     }
 
@@ -2869,9 +2890,18 @@ mod tests {
         live.give(&night, &[], &Change::Rating(4)).unwrap();
         assert_eq!(live.songs().rows.len(), 5, "each with its song");
 
-        // Free the space marks Night's: nothing changed its file, and it's read, with what you gave its song.
+        // Free the space marks Night's before the first copy goes: it isn't listed until Free knows the mark stays, as
+        // it comes off again when nothing went.
         let fixed = at("Night_2 (fixed).bwproject");
         space_fix_note::freed(&note, &fixed, 100).unwrap();
+        assert!(!live.fixed_due());
+        space_fix_note::unfreed(&note, std::slice::from_ref(&fixed), 100);
+        space_fix_note::marks_changed();
+        assert!(live.fixed_due() && live.update(&Changes::default()).is_empty());
+        assert_eq!(names(&live), listed);
+        // This time copies went. Nothing changed its file, and it's read, with what you gave its song.
+        space_fix_note::freed(&note, &fixed, 100).unwrap();
+        space_fix_note::marks_changed();
         let woke = live.retries().expect("the watch is woken for it");
         assert_eq!(live.update(&woke).read, ["Night_2 (fixed)"]);
         // You save in Dusk's.
@@ -2899,7 +2929,26 @@ mod tests {
         }
         let row = rows.iter().find(|r| r.song.name == "Night").unwrap();
         assert_eq!(row.song.latest.rating, 4);
-        drop(live);
+
+        // All Night's copies are put back, and the button for every fixed project takes its fixed project, still as Fix
+        // wrote it: its song is left with no missing save, at the next start neither. Dusk's, which you saved in, is one
+        // of yours, so it's shown as missing.
+        space_fix_note::unfreed(&note, std::slice::from_ref(&fixed), 100);
+        let went = [fixed, dusk].map(|f| {
+            std::fs::remove_file(&f).unwrap();
+            f.to_string_lossy().into_owned()
+        });
+        assert_eq!(live.update(&Changes { files: went.to_vec(), ..Changes::default() }).gone, 2);
+        live.keep().unwrap().unwrap();
+        for live in [live, open(&songs)] {
+            let rows = live.songs().rows;
+            let saves = |song: &str| -> Vec<(String, bool)> {
+                let song = &rows.iter().find(|r| r.song.name == song).unwrap().song;
+                song.saves().map(|s| (s.name.clone(), s.file_missing)).collect()
+            };
+            assert_eq!(saves("Night"), [("Night_2".to_owned(), false)]);
+            assert_eq!(saves("Dusk"), [("Dusk_2".to_owned(), false), ("Dusk_2 (fixed)".to_owned(), true)]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

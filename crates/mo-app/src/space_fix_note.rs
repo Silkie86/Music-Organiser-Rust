@@ -136,16 +136,21 @@ pub fn freed(file: &Path, fixed: &Path, when: i64) -> Result<(), String> {
             w.freed_by.push(when);
         }
         w.freed = true;
-    })?;
-    MARKS.fetch_add(1, Ordering::AcqRel);
-    Ok(())
+    })
 }
 
-/// How many times Free the space has marked a fixed project while the app runs ([`freed`]).
+/// How many times Free the space was done with its marks on fixed projects while the app runs ([`marks_changed`]).
 static MARKS: AtomicU64 = AtomicU64::new(0);
 
-/// A count that goes up each time Free the space marks a fixed project ([`freed`]): the Songs list takes that project
-/// in then, as it's the one that plays from now on (`crate::live`), though its file hasn't changed.
+/// Free the space is done with a project, its marks as they stay: on each fixed project whose song's copies went
+/// ([`freed`]), off again where none did ([`unfreed`]). Only now, not as each is marked before the first copy goes: a
+/// save the Songs list takes in stays on it, though the mark comes off a moment later.
+pub fn marks_changed() {
+    MARKS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// A count that goes up each time Free the space has marked fixed projects ([`marks_changed`]): the Songs list takes
+/// those in then, as they're the ones that play from now on (`crate::live`), though their files haven't changed.
 pub fn marks_made() -> u64 {
     MARKS.load(Ordering::Acquire)
 }
@@ -547,6 +552,21 @@ impl Check {
         })
     }
 
+    /// Whether the "(fixed)" project last seen at `path` with this size and modified time (Unix seconds), which has gone
+    /// since, was as Fix wrote it, with no Free the space's mark on it. No when the note can't be read, or only Free put
+    /// it on ([`as_noted`]).
+    pub fn was_as_fix_wrote(&self, path: &Path, bytes: i64, modified: i64) -> bool {
+        let Ok(noted) = &self.noted else { return false };
+        let key = mo_space::key(&path.to_string_lossy());
+        let (Ok(bytes), Ok(modified)) = (u64::try_from(bytes), u64::try_from(modified)) else { return false };
+        !noted.freed.contains(&key)
+            && !noted.by_free.contains(&key)
+            && noted
+                .by_path
+                .get(&key)
+                .is_some_and(|&(was, at)| was == bytes && near(modified.saturating_mul(1_000_000_000), at, SAME_TIME))
+    }
+
     /// Why each one that stayed did, by its path as Space compares paths (`mo_space::key`).
     pub fn stayed(&self) -> HashMap<String, Stays> {
         self.stayed.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -803,10 +823,8 @@ mod tests {
         fs::write(&yours, b"BtWg worked in").unwrap();
         fs::write(&fixes, b"BtWg").unwrap();
         wrote(&file, &fixes);
-        let marks = marks_made();
         assert_eq!(freed(&file, &yours, 100), Ok(()));
         assert_eq!(freed(&file, &fixes, 100), Ok(()));
-        assert!(marks_made() >= marks + 2, "the Songs list hears of each");
         assert!(!as_noted(&file, &yours));
         assert!(as_noted(&file, &fixes));
         let both = [&yours, &fixes].map(|f| mo_space::key(&f.to_string_lossy()));
