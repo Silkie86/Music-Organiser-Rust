@@ -129,6 +129,27 @@ fn lists_filters_and_writes_a_part_out() {
 }
 
 #[test]
+fn a_part_gone_from_the_index_says_so_not_that_its_muted() {
+    let db = index("mo-plugin-midi-gone");
+    let parts = parts(&db, 1);
+    let at = parts.view(&Asked::default()).0[0];
+    assert!(parts.notes_out(at, None).is_ok());
+    // The app reads its folders again with the files gone, while the plugin's list still has their parts.
+    let mut store = MidiStore::open(&db).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let folders = vec![db.parent().unwrap().to_string_lossy().into_owned()];
+    let plan = indexer::plan(&[], &store.stamps().unwrap(), &[], false);
+    indexer::run(&mut store, &plan, &folders, &pool, 2, &AtomicBool::new(false), &|_, _, _| {}).unwrap();
+    drop(store);
+    assert_eq!(parts.notes_out(at, None).err().as_deref(), Some(midi::NOTES_GONE));
+    let font = db.with_file_name("none.sf2");
+    assert_eq!(parts.sound(at, Some(&font), None).unwrap_err(), midi::NOTES_GONE);
+    assert_eq!(parts.file(at, &db.with_file_name("Temp")).unwrap_err(), midi::NOTES_GONE);
+    let colours = mo_app::piano_roll::Colours::default();
+    assert_eq!(parts.roll(at, (200.0, 60.0, 1.0), &colours, false).err().as_deref(), Some(midi::NOTES_GONE));
+}
+
+#[test]
 fn smallest_part_hides_short_ones() {
     let db = index("mo-plugin-midi-smallest");
     let parts = parts(&db, 9);

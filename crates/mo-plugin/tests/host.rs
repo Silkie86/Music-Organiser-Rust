@@ -77,7 +77,7 @@ fn a_stereo_output_and_input_a_note_input_and_output_and_a_window() {
     assert_eq!(gui.get_size(&handle), Some(bigger));
 }
 
-/// The DAW can say it's exporting (nothing plays into the file: `audition.rs` tests that), and that it's done.
+/// The DAW can say it's exporting (nothing starts by itself in the file: `audition.rs` tests that), and that it's done.
 #[test]
 fn takes_the_daws_word_that_its_exporting() {
     let entry = entry();

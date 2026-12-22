@@ -122,6 +122,6 @@ pub use words::Words;
 /// moves from, and a 9 carried in costs nothing for passing by); version 4 has the first fitted weights, the hand-set
 /// ones moved a fifth of the way to the fit ([`FITTED`]); version 5 has the calibration's fit: how sharp the chances
 /// are, by how much music is heard and its texture ([`CALIBRATION`]), and the thresholds the answers are graded by
-/// ([`THRESHOLDS`]); version 6 hears a chord held for a whole bar of 2/4, 6/8 or 6/4 to its end (its second half was
-/// taken for a chord ringing on).
+/// ([`THRESHOLDS`]); version 6 hears a chord held for a whole bar of 2/4, 6/8 or 6/4 to its end, let go a little before
+/// the bar line or not (its second half was taken for a chord ringing on).
 pub const CHORD_READER_VERSION: u32 = 6;
