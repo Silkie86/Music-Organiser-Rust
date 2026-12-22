@@ -746,6 +746,11 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 crate::presets::songs_caught_up(&app);
             });
         }
+        // The Plugins page counts which songs use what, and which plugins are missing: read again when new saves are
+        // kept or the plugins installed were looked at again (the whole-app review of 22 Dec, ZB-2 and ZB-4).
+        if (kept_now || updated.rechecked > 0) && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::plugins::songs_changed(&app));
+        }
         // A first look that found no projects: the page stops saying it's looking, and says where folders are added
         // (it said "Looking through your project folders" for ever: the whole-app review of 19 Dec, BG-2).
         if updated.first_look && live.is_empty() && !closing {
@@ -1422,9 +1427,13 @@ fn change(weak: &slint::Weak<AppWindow>, f: impl FnOnce(&mut Filters)) {
     refresh(&app);
 }
 
-/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`. The other
-/// filters go, archived songs included, so every song counted on the plugin's card is there.
+/// Shows only the songs with one of `saves` (the Plugins page's Show in Songs), under a chip called `label`: in the
+/// list, as Next up only has those with a to-do and the board folds older ideas away (the whole-app review of 22 Dec,
+/// ZE-0). The other filters go, except Hide archived.
 pub fn show_only(app: &AppWindow, label: &str, saves: HashSet<i64>) {
+    let data = app.global::<SongsData>();
+    data.set_next_up(false);
+    data.set_board(false);
     // Every other filter goes, but "hide archived" is a choice the user keeps.
     PAGE.with(|p| {
         let mut p = p.borrow_mut();

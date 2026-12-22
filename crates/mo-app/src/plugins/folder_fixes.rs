@@ -44,10 +44,12 @@ impl FolderFix {
 /// hasn't got, added this run (with the size it had then). One added in an earlier run that the last measure hasn't got
 /// (added since, or its drive wasn't plugged in then) shows once the plugins are measured again, which it asks for
 /// ([`measure_asked`]): it isn't walked here, inside the read, which kept the Plugins page empty for minutes on a big
-/// library and Space's look waiting (the whole-app review of 14 Nov, AP-12). One the measure left out as it is, holds
-/// or is inside a project, sample or MIDI folder of yours stays out, as the measure has it (rule 2, review P-4). A list
-/// that can't be read is an error, never no say: a ruled-out folder read as the plugin's could be ticked in Clean up.
-/// Looks at the disk for an added folder: call it away from the window.
+/// library and Space's look waiting (the whole-app review of 14 Nov, AP-12). One on both lists is the plugin's, as the
+/// measure has it: you ruled it out, then added it back (the whole-app review of 22 Dec, ZB-0: it went again at every
+/// read, and other plugins that share it no longer said so, which Clean up goes by). One the measure left out as it
+/// is, holds or is inside a project, sample or MIDI folder of yours stays out, as the measure has it (rule 2, review
+/// P-4). A list that can't be read is an error, never no say: a ruled-out folder read as the plugin's could be ticked
+/// in Clean up. Looks at the disk for an added folder: call it away from the window.
 pub fn saved(lib: &mo_library::Library, spaces: &[StoredSpace]) -> Result<Vec<FolderFix>, mo_library::LibraryError> {
     let mut fixes = Vec::new();
     let mut protected: Option<Vec<String>> = None;
@@ -55,7 +57,7 @@ pub fn saved(lib: &mo_library::Library, spaces: &[StoredSpace]) -> Result<Vec<Fo
         let not = lib.strict_list_setting(&ruled_out_key(&s.key))?;
         let added = lib.strict_list_setting(&added_folders_key(&s.key))?;
         let on_list = |path: &str| added.iter().any(|a| same(a, path));
-        for path in not.iter().filter(|p| !p.trim().is_empty()) {
+        for path in not.iter().filter(|p| !p.trim().is_empty() && !on_list(p)) {
             fixes.push(FolderFix::Removed { key: s.key.clone(), path: path.clone(), measured: s.measured });
         }
         for f in s.folders.iter().filter(|f| f.added && !on_list(&f.path)) {
@@ -621,6 +623,41 @@ mod tests {
         assert!(folder.bytes < 100);
         // Only stored plugins are looked at: no say, no fixes.
         assert!(saved(&lib, &[stored("other", Vec::new())]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The whole-app review of 22 Dec, ZB-0: a folder you ruled out and then added back is the plugin's, before the next
+    /// measure (which had it as a guess, or not at all) and after it (as added); and the other plugin that has it still
+    /// says it's shared, so Clean up doesn't offer it there while this one is used. Once taken off again it's out.
+    #[test]
+    fn a_folder_ruled_out_and_added_back_stays() {
+        let d = std::env::temp_dir().join(format!("mo-app-folder-fixes-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let both = [(ruled_out_key("kontakt8"), r#"["D:\\NI"]"#), (added_folders_key("kontakt8"), r#"["d:/ni/"]"#)];
+        let lib = library_with(&d, &both);
+        for added in [false, true] {
+            let shared = |with: &str, added| mo_library::plugins::StoredFolder {
+                shared_with: vec![with.into()],
+                ..stored_folder("D:\\NI", 100, added)
+            };
+            let spaces = [
+                stored("kontakt7", vec![shared("kontakt8", false)]),
+                stored("kontakt8", vec![shared("kontakt7", added)]),
+            ];
+            let fixes = saved(&lib, &spaces).unwrap();
+            assert!(fixes.is_empty(), "{fixes:?}");
+            let read = super::super::Read { spaces: spaces.to_vec(), saved_fixes: fixes, ..Default::default() };
+            let page = Plugins::new(read, NaiveDateTime::default());
+            for s in &page.spaces {
+                assert_eq!((s.folders.len(), s.folders[0].shared_with.len()), (1, 1), "{s:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let lib = library_with(&d, &[both[0].clone(), (added_folders_key("kontakt8"), "[]")]);
+        let fixes = saved(&lib, &[stored("kontakt8", vec![stored_folder("D:\\NI", 100, true)])]).unwrap();
+        assert!(!fixes.is_empty() && fixes.iter().all(|f| matches!(f, FolderFix::Removed { .. })), "{fixes:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -293,7 +293,9 @@ fn expand(text: &str) -> String {
 }
 
 /// An uninstall command split into the program and what's passed to it: `"C:\Program Files\UVI\unins000.exe" /x`,
-/// `MsiExec.exe /X{GUID}`, or a path with spaces and no quotes (some installers write them like that).
+/// `MsiExec.exe /X{GUID}`, or a path with spaces and no quotes (some installers write them like that). One run by
+/// Windows' `RunDll32` (old InstallShield installers) is split after that name: the `.exe` further on is what it's
+/// passed (the whole-app review of 22 Dec, ZB-3: the program was taken to be all the text up to there).
 pub fn split(command: &str) -> (String, String) {
     let c = command.trim();
     if let Some(rest) = c.strip_prefix('"') {
@@ -302,6 +304,9 @@ pub fn split(command: &str) -> (String, String) {
             None => (c.trim_matches('"').to_owned(), String::new()),
         };
     }
+    if let Some((program, passed)) = c.split_once(' ').filter(|(p, _)| is_program(p, "rundll32")) {
+        return (program.to_owned(), passed.trim().to_owned());
+    }
     // ASCII small letters keep every byte where it was.
     if let Some(exe) = c.to_ascii_lowercase().find(".exe").filter(|&at| at > 0) {
         return (c[..exe + 4].to_owned(), c[exe + 4..].trim().to_owned());
@@ -309,6 +314,29 @@ pub fn split(command: &str) -> (String, String) {
     match c.find(' ').filter(|&at| at > 0) {
         Some(space) => (c[..space].to_owned(), c[space + 1..].trim().to_owned()),
         None => (c.to_owned(), String::new()),
+    }
+}
+
+/// Whether `program` (as a command names it, with or without its folder and `.exe`) is Windows' own `name`.
+fn is_program(program: &str, name: &str) -> bool {
+    let file = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
+    file.strip_suffix(".exe").unwrap_or(&file) == name
+}
+
+/// What's passed to the program as it's run: `/I{number}` to Windows Installer becomes `/X{number}`. Windows Installer
+/// writes `/I` (install or change) as the uninstall command of a program it can change too, and Settings, Apps
+/// uninstalls those by their number; run as it's written, it asks whether to change or repair the program, or only
+/// sets it up again (the whole-app review of 22 Dec, ZB-3). Anything else is passed as it is.
+fn to_uninstall(program: &str, args: String) -> String {
+    let number = |rest: &str| {
+        let hex = |c: char| c.is_ascii_hexdigit() || c == '-';
+        rest.strip_prefix('{').and_then(|r| r.split_once('}')).is_some_and(|(n, _)| !n.is_empty() && n.chars().all(hex))
+    };
+    match args.get(..2) {
+        Some("/I" | "/i" | "-I" | "-i") if is_program(program, "msiexec") && number(args[2..].trim_start()) => {
+            format!("/X{}", args[2..].trim_start())
+        }
+        _ => args,
     }
 }
 
@@ -330,6 +358,7 @@ fn command_for(u: &Uninstaller) -> Command {
         $e = $e.InnerException }; \
         if ($no) { 'said no' } else { 'not started: ' + $_.Exception.Message } }";
     let (file, args) = split(&u.command);
+    let args = to_uninstall(&file, args);
     // Windows' own PowerShell, never one that happens to sit beside the app or earlier on the PATH.
     let windows = std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
     let mut cmd = Command::new(windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
@@ -465,6 +494,26 @@ mod tests {
             .collect();
         assert!(envs.contains(&("MO_UNINSTALL_FILE".into(), r"C:\Program Files\X\unins000.exe".into())));
         assert!(envs.contains(&("MO_UNINSTALL_ARGS".into(), r"/SILENT; Remove-Item C:\".into())));
+    }
+
+    /// The whole-app review of 22 Dec, ZB-3: Windows Installer's "install or change" is run as an uninstall of the same
+    /// program, as Settings runs it; nothing else passed to any program changes.
+    #[test]
+    fn windows_installers_change_command_uninstalls() {
+        const NUMBER: &str = "{0A1B2C3D-4E5F-6789-ABCD-EF0123456789}";
+        let passed = |command: &str| {
+            let u = Uninstaller { name: "X".into(), publisher: String::new(), command: command.into(), bytes: 0 };
+            let cmd = command_for(&u);
+            let args = cmd.get_envs().find(|(k, _)| *k == "MO_UNINSTALL_ARGS").and_then(|(_, v)| v);
+            args.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        for start in ["MsiExec.exe /I", "msiexec /i ", r"C:\Windows\System32\msiexec.exe /I"] {
+            assert_eq!(passed(&format!("{start}{NUMBER}")), format!("/X{NUMBER}"), "{start}");
+        }
+        assert_eq!(passed(&format!("MsiExec.exe /I{NUMBER} /qb")), format!("/X{NUMBER} /qb"));
+        assert_eq!(passed(&format!("MsiExec.exe /X{NUMBER}")), format!("/X{NUMBER}"));
+        assert_eq!(passed(r"MsiExec.exe /I C:\Setup\Synth.msi"), r"/I C:\Setup\Synth.msi");
+        assert_eq!(passed(&format!(r"C:\Synth\unins000.exe /I{NUMBER}")), format!("/I{NUMBER}"));
     }
 
     #[test]

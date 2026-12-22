@@ -1446,6 +1446,7 @@ pub mod measure;
 pub mod moves_under_way;
 pub mod moving;
 pub mod uninstall;
+pub mod went;
 
 #[cfg(test)]
 mod tests;

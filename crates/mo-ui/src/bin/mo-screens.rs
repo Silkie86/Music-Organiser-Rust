@@ -506,8 +506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &app,
         "Uninstall Kontakt 7?",
         "12 projects use it. They'll open with Kontakt 7 missing.",
-        "This runs its own uninstaller, the same one Windows Settings, Apps uses. It opens in its own window and may \
-         ask questions.",
+        "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo it. It \
+         opens in its own window and may ask questions.",
         &[
             ("Native Instruments · 1.20 GB", "Native Instruments Kontakt 7", "", "", true, true),
             ("Native Instruments · 1.31 GB", "Native Instruments Kontakt 8", "", "", true, false),

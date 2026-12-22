@@ -304,7 +304,10 @@ pub fn measure(
                 cache = Some(dir.join(folders.first().map_or("Cache", |d| d.as_str())).to_string_lossy().into_owned());
             } else if is_audio_path(&path) {
                 add(&mut report.audio, f.size);
-                if !used_full.contains(&path_key) && !used_names.contains(&case::key(name)) {
+                if !used_full.contains(&path_key)
+                    && !used_names.contains(&case::key(name))
+                    && !is_lives_frozen_audio(folders)
+                {
                     unused_audio.push((path, f.size));
                 }
             } else {
@@ -544,14 +547,37 @@ fn own_folder_files(
 
 /// Whether a project file in the song's folder (in `folders` below it, called `name`) is one its DAW made by itself,
 /// by the DAW's own way of naming them: FL Studio's "(autosave)" and "(overwritten at …)" copies, Bitwig's
-/// auto-backups folder, Studio One's History folder. Any other project file is yours, even in a folder called "Backup"
-/// (the C# app took every project file in a Backup(s), History or Autosave(s) folder for an autosave).
+/// auto-backups folder, Studio One's History folder, and the sets Live keeps in its Backup folder with their time in
+/// the name ([`lives_backup_name`]; the whole-app review of 19 Dec, AB-3: with them taken for another song's, nearly no
+/// Ableton song had its folder to itself). Any other project file is yours, even in a folder called "Backup" (the C#
+/// app took every project file in a Backup(s), History or Autosave(s) folder for an autosave).
 pub(crate) fn is_daws_autosave(folders: &[String], name: &str) -> bool {
     let in_folder = |want: &str| folders.iter().any(|d| case::eq_ignore_case(d, want));
     let ext = case::to_lower(extension(name));
     is_autosave_file(name)
         || (ext == ".bwproject" && in_folder("auto-backups"))
         || (ext == ".song" && in_folder("History"))
+        || (ext == ".als"
+            && folders.last().is_some_and(|d| case::eq_ignore_case(d, "Backup"))
+            && lives_backup_name(stem(name)))
+}
+
+/// Whether a set's name (without its ending) ends as Live names the ones it keeps in its Backup folder each time you
+/// save: "Song [2026-12-01 101500]". A set of yours you put in a folder called Backup has no such mark.
+fn lives_backup_name(stem: &str) -> bool {
+    let Some((song, mark)) = stem.rsplit_once(" [") else { return false };
+    const MARK: &[u8] = b"0000-00-00 000000]";
+    !song.is_empty()
+        && mark.len() == MARK.len()
+        && mark.bytes().zip(MARK).all(|(c, m)| if *m == b'0' { c.is_ascii_digit() } else { c == *m })
+}
+
+/// Whether audio in the song's folder (in `folders` below it) is what Live made of a frozen track: it keeps those in
+/// `Samples/Processed/Freeze`. The set plays them, but the reader leaves them out of the samples it says a set uses
+/// (mo_formats::ableton), so they're never offered as audio no save uses.
+fn is_lives_frozen_audio(folders: &[String]) -> bool {
+    matches!(folders, [.., processed, freeze]
+        if case::eq_ignore_case(processed, "Processed") && case::eq_ignore_case(freeze, "Freeze"))
 }
 
 /// FL Studio's autosaves of the song: "Song (autosave).flp" and "Song (overwritten at 2213h05).flp" in a Backup folder

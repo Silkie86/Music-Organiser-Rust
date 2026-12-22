@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_settings::write_checked;
 use crate::log;
+use crate::plugins::went::Went;
 use crate::space_bin::{BIN, when_words};
 
 /// The file, in the app's folder.
@@ -393,12 +394,12 @@ fn take_in(list: &mut Vec<Binned>, notes: &[(PathBuf, Vec<NoteLine>)]) {
     }
 }
 
-/// Where the plugin files the app's clean-ups put in the bin were, as kept in `folder` and in the notes of clean-ups
-/// cut short ([`Going`]): those that aren't back in their place. The Plugins page leaves them out of what it counts, as
-/// the Space page does, even before the Space page has looked in the bin this run (the whole-app review of 6 Nov,
-/// E1-4). Reads the list and the notes and looks at each place on the disk, but not in the bin: call it off the
-/// window's thread.
-pub fn plugin_files(folder: &Path) -> Vec<String> {
+/// Where the plugin files the app's clean-ups put in the bin were and when they went, as kept in `folder` and in the
+/// notes of clean-ups cut short ([`Going`]): those that aren't back in their place. The Plugins page leaves them out of
+/// what it counts, as the Space page does, even before the Space page has looked in the bin this run (the whole-app
+/// review of 6 Nov, E1-4). Reads the list and the notes and looks at each place on the disk, but not in the bin: call
+/// it off the window's thread.
+pub fn plugin_files(folder: &Path) -> Vec<Went> {
     let kept = read(folder).unwrap_or_else(|e| {
         log::warning("Space", &format!("Couldn't read what the app put in the {BIN} ({FILE}): {e}"));
         Vec::new()
@@ -409,7 +410,7 @@ pub fn plugin_files(folder: &Path) -> Vec<String> {
     kept.chain(noted)
         .filter(|r| matches!(r.what, What::Plugin(_)))
         .filter(|r| fs::symlink_metadata(&r.path).is_err() && seen.insert(key(&r.path)))
-        .map(|r| r.path)
+        .map(|r| Went::of(&r))
         .collect()
 }
 
@@ -1244,7 +1245,8 @@ mod tests {
         note.went(&going("C:/a.dll", 3));
         drop(note);
         // What's back where it was, and what isn't a plugin's, is left out.
-        assert_eq!(plugin_files(&dir), ["C:/a.dll", "C:/b.dll"]);
+        let files = plugin_files(&dir);
+        assert_eq!(files.iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), ["C:/a.dll", "C:/b.dll"]);
         // Nothing is changed: the note waits for a look.
         assert_eq!(notes(&dir).len(), 1);
         assert_eq!(read(&dir).unwrap(), list);

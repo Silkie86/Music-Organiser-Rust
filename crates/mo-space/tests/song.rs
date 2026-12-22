@@ -114,6 +114,51 @@ fn a_song_with_its_own_folder_lists_copies_old_autosaves_and_unused_audio() {
     assert!(copy.ticked_at_first() && !report.items[3].ticked_at_first());
 }
 
+/// The whole-app review of 19 Dec, AB-3: the sets Live keeps in its Backup folder are its autosaves, not another song's
+/// project, so an Ableton song has its folder to itself: its recordings are measured and its older backups offered. A
+/// set of yours in that folder (no time from Live in its name) still makes the folder shared.
+#[test]
+fn an_ableton_song_with_lives_backups_has_its_folder_to_itself() {
+    let root = fixtures("mo-space-ableton-backups");
+    let song = root.join("Night Project");
+    let set = write(&song, "Night.als", b"the set", 9);
+    for n in 0..7 {
+        write(&song, &format!("Backup/Night [2026-03-14 1{n}1500].als"), b"auto", n);
+    }
+    write(&song, "Samples/Recorded/0001 Vocal.wav", &[0; 100], 0);
+    write(&song, "Samples/Recorded/0002 Used.wav", &[0; 50], 0);
+    // What Live made of a frozen track, which the set plays though its samples don't name it: never offered.
+    write(&song, "Samples/Processed/Freeze/Freeze Bass.wav", &[0; 30], 0);
+    write(&song, "Ableton Project Info/Project8_1.cfg", &[0; 3], 0);
+    let look = || {
+        let used = vec!["Samples/Recorded/0002 Used.wav".to_owned()];
+        let stop = AtomicBool::new(false);
+        measure(&[save(&set, 9)], &[s(&root)], &used, CompactSettings::default(), None, &stop).unwrap()
+    };
+    let report = look();
+    assert!(report.own_folder);
+    assert_eq!((report.saves, report.backups, report.audio, report.other), (7, 7 * 4, 180, 3));
+    let listed: Vec<(CompactKind, String)> = report
+        .items
+        .iter()
+        .map(|i| (i.kind, Path::new(&i.path).file_name().unwrap().to_string_lossy().into()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (CompactKind::Backup, "Night [2026-03-14 111500].als".into()),
+            (CompactKind::Backup, "Night [2026-03-14 101500].als".into()),
+            (CompactKind::UnusedAudio, "0001 Vocal.wav".into()),
+        ]
+    );
+    for yours in ["Backup/Night old.als", "Backup/Night [2026-03-14].als", "Ideas/Night [2026-03-14 101500].als"] {
+        let at = write(&song, yours, b"mine", 0);
+        let report = look();
+        assert!(!report.own_folder && report.audio == 0 && report.items.is_empty(), "{yours}: {report:?}");
+        fs::remove_file(at).unwrap();
+    }
+}
+
 /// A song's folder walked already (the backup's plan walks every folder in the backup first: the whole-app review of
 /// 19 Nov, SB-3) is measured from that walk, by the same rules: the same as from a walk of its own, and another song's
 /// save in it, even one that's only online, still makes it not the song's own. A folder that walk can't speak for is

@@ -27,7 +27,7 @@ tester.midi | Open MIDI, pick a part and press Play | The notes draw at once and
 tester.presets | Open Presets and look through your presets | Your synths' presets from your songs and preset files are listed | Click Presets and scroll through: presets from your songs and from preset files should be there, and the filters narrow them
 
 == Space
-tester.space | Open Space and wait for the cards to fill | The sizes look about right and nothing is removed unless you ask | Click Space and wait a little: each card says how much room something takes. Nothing goes anywhere until you tick it and press a button, and what goes can be put back
+tester.space | Open Space and wait for the cards to fill | The sizes look about right and nothing is removed unless you ask | Click Space and wait a little: each card says how much room something takes. Much of what can go starts ticked: untick what you want to keep. Nothing goes until you press a card's button, and Put back returns what went
 
 == DAWs
 tester.daw-link | If you use Bitwig or FL Studio, link it in Settings > DAWs | Its row says it's linked once the DAW is open | 1) Click Settings, then DAWs. 2) Press Install on Bitwig's or FL Studio's row (Studio One needs no link). 3) Open (or restart) the DAW. 4) Back in DAWmate the row says Linked or installed

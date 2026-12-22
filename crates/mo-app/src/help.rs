@@ -57,7 +57,7 @@ pub fn for_place(place: Place) -> PageHelp {
             ],
         },
         Place::Midi => PageHelp {
-            what: "Every MIDI file in your MIDI folders, with its key and chords.",
+            what: "Every part in your MIDI folders and your songs, with its key and chords.",
             tips: &[
                 "Pick a part and play it; change the BPM or add the metronome as it plays.",
                 "Fits my song finds parts that suit one of your songs, and plays them with it.",
@@ -68,13 +68,15 @@ pub fn for_place(place: Place) -> PageHelp {
             what: "Every plugin you have, and how much room its sounds and presets take.",
             tips: &[
                 "Move to another drive moves a big library and leaves a link, so the plugin still finds it.",
-                "Clean up and Uninstall send files to the Recycle Bin, with Put back.",
+                "Clean up sends what you tick to the Recycle Bin, with Put back.",
+                "Uninstall runs the plugin's own uninstaller when it has one: Put back can't undo that.",
             ],
         },
         Place::Space => PageHelp {
             what: "Where your drives' room goes, and spare copies you could let go.",
             tips: &[
-                "Only what you tick goes, to the Recycle Bin. Put back returns it.",
+                "Much of what can go starts ticked: untick what you want to keep.",
+                "Nothing goes until you press a card's button, and then to the Recycle Bin: Put back returns it.",
                 "Fix writes a \"(fixed)\" project beside a Bitwig song. The original is never changed.",
             ],
         },

@@ -14,6 +14,7 @@ use mo_app::plugins::clean::{
     Inputs, Watched, binned_text, check_failed_text, done_text, freed_text, in_the_bin, intro, joined, picked,
     removed_for_good, rows, still_binned, undone_text,
 };
+use mo_app::plugins::went::Went;
 use mo_app::plugins::{Plugins, Read, SaveBrief, SongBrief};
 use mo_library::PluginKind;
 use mo_library::plugins::{PluginUse, SampleIndex, ScanCounts, StoredFolder, StoredSpace};
@@ -195,7 +196,20 @@ fn clean_up_sends_what_may_go_to_the_bin_and_puts_it_back() {
     assert!(docs.join("Arcade Kits/kick.wav").exists());
     assert!(done_text(&done).0.starts_with("Sent "), "{}", done_text(&done).0);
 
-    // The page forgets them until the old app measures again: only the kits are left on its card.
+    // Read again before the next measure, the page leaves them out; after it, what's there again (installed again,
+    // say) shows (the whole-app review of 22 Dec, ZB-1).
+    let went: Vec<Went> = Went::all(&done).collect();
+    assert_eq!(went.len(), 2);
+    let folders_shown = |measured: NaiveDateTime| {
+        let mut again = plugins.clone();
+        again.measured = Some(measured);
+        again.forget_went(&went);
+        again.rows[arcade].room.as_ref().unwrap().folders.len()
+    };
+    assert_eq!(folders_shown(went[0].at - chrono::TimeDelta::days(1)), 1);
+    assert_eq!(folders_shown(went[1].at + chrono::TimeDelta::days(1)), 3);
+
+    // The page forgets what it just sent: only the kits are left on its card.
     plugins.forget_removed(&done);
     let left = &plugins.rows[arcade].room.as_ref().unwrap().folders;
     assert_eq!(left.len(), 1);
@@ -208,6 +222,68 @@ fn clean_up_sends_what_may_go_to_the_bin_and_puts_it_back() {
     assert!(docs.join("Arcade Library/loop.wav").exists() && docs.join("Arcade Presets/a.fxp").exists());
     assert_eq!(undone_text(&done, &problems).0, "Put back 2 folders.");
     assert!(still_binned(&done, &problems).is_none());
+}
+
+/// The whole-app review of 22 Dec, ZB-2: the page was read while no song used Arcade, then a save that uses it came in.
+/// Its sounds stay, both when the card opens and when they were ticked before the save came in.
+#[test]
+fn a_song_that_came_in_since_the_page_was_read_keeps_the_plugins_sounds() {
+    let dir = fixtures("mo-app-plugins-clean-new-song");
+    let sounds = dir.join("Documents/Arcade Library");
+    write(&sounds, "loop.wav", 5000);
+    let path = dir.join("library.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r"CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL COLLATE NOCASE,
+              name TEXT NOT NULL, daw TEXT NOT NULL, folder TEXT, size INTEGER, mtime INTEGER,
+              file_missing INTEGER DEFAULT 0);
+          CREATE TABLE plugins (project_id INTEGER, name TEXT, name_key TEXT, vendor TEXT, kind INTEGER,
+              format TEXT, path TEXT, installed INTEGER);
+          CREATE TABLE installed_plugins (name TEXT);
+          CREATE TABLE plugin_space (name_key TEXT PRIMARY KEY, name TEXT, vendor TEXT, folders TEXT, measured INTEGER);
+          INSERT INTO installed_plugins VALUES ('Arcade');",
+    )
+    .unwrap();
+    let folders = serde_json::json!([
+        { "Path": s(&sounds), "Kind": 2, "Bytes": 5000, "SharedWith": [], "Added": false }
+    ]);
+    conn.execute("INSERT INTO plugin_space VALUES ('arcade', 'Arcade', '', ?1, 1790000000)", [folders.to_string()])
+        .unwrap();
+    let lib = mo_library::Library::open_read_only(&path).unwrap();
+    let plugins = Plugins::new(mo_app::plugins::read(&lib).unwrap(), at(2026, 12));
+    let arcade = plugins.rows.iter().position(|r| r.name == "Arcade").unwrap();
+    let ask = plugins.clean_ask(arcade).unwrap();
+    let stop = AtomicBool::new(false);
+    let look = |inputs: &Inputs| inputs.with(|lib| lines(&inputs.ask.space, &inputs.ask.all, lib, &stop)).unwrap();
+
+    // No song uses it: its sounds may go, and are ticked.
+    let inputs = ask.clone().read(&lib, vec![]).unwrap();
+    let found = look(&inputs);
+    let ticked = picked(&found, &[true]);
+    assert_eq!((found.len(), ticked.len(), inputs.ask.songs), (1, 1, 0));
+
+    // The new save.
+    conn.execute_batch(
+        r"INSERT INTO projects VALUES (1, 'C:\beats\New.flp', 'New', 'FL Studio', 'C:\beats', 1, 1796000000, 0);
+          INSERT INTO plugins VALUES (1, 'Arcade', 'arcade', 'Output', 1, 'VST3', '', 1);",
+    )
+    .unwrap();
+    let inputs = ask.read(&lib, vec![]).unwrap();
+    assert_eq!(inputs.ask.songs, 1);
+    let shown = rows(&look(&inputs), &inputs);
+    assert!(!shown[0].can && shown[0].why.contains("Sounds stay while a project uses Arcade"), "{}", shown[0].why);
+    // Ticked before the save came in: checked again just before, so it stays.
+    let bin = FolderBin { dir: dir.join("bin"), held: RefCell::new(Vec::new()) };
+    let done = inputs.with(|lib| apply(&ticked, &inputs.ask.space, &inputs.ask.all, lib, &bin, &stop));
+    assert!(done.removed.is_empty() && done.problems.len() == 1, "{done:?}");
+    assert!(sounds.join("loop.wav").exists());
+
+    // Uninstall's card says it too.
+    let mut ask = plugins.uninstall_ask(arcade).unwrap();
+    assert_eq!(ask.warning(), "");
+    ask.look_again(&lib).unwrap();
+    assert_eq!(ask.warning(), "1 song uses it. It'll open with Arcade missing.");
 }
 
 #[test]
@@ -255,7 +331,7 @@ fn what_didnt_come_back_stays_to_try_again() {
     let in_bin = in_the_bin(&gone_b);
     assert_eq!(in_bin.removed.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["D:/A"]);
     assert!(in_bin.went_with.is_empty() && in_bin.problems.is_empty());
-    assert_eq!(removed_for_good(&gone_b), ["D:/B"]);
+    assert_eq!(removed_for_good(&gone_b).iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), ["D:/B"]);
     assert_eq!(in_the_bin(&both).removed.len(), 2);
     assert!(removed_for_good(&both).is_empty());
 

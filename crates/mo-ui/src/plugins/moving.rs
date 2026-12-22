@@ -12,6 +12,7 @@ use std::time::Duration;
 use mo_app::log;
 use mo_app::plugins::moves_under_way;
 use mo_app::plugins::moving::{self, Ask};
+use mo_app::plugins::went::Went;
 use mo_library::Library;
 use mo_library::moves::{MOVED_FOLDERS, add_moved_folder};
 use mo_space::folder_move::{CantMove, SystemDrives, move_folder, problem};
@@ -373,7 +374,7 @@ fn moved_done(app: &AppWindow, id: u64, head: String, gone: Option<String>) {
             if let Some(pl) = p.plugins.as_mut() {
                 pl.forget_paths(std::slice::from_ref(&gone));
             }
-            p.moved.push(gone);
+            p.moved.push(Went::now(gone));
         }
         if let Some(c) = p.clean.as_mut().filter(|c| c.id == id) {
             c.stage = Stage::done(head);
@@ -484,7 +485,7 @@ pub(super) fn look_for_half_copies(app: &AppWindow) {
                         if let Some(pl) = p.plugins.as_mut() {
                             pl.forget_paths(&froms);
                         }
-                        p.moved.extend(froms);
+                        p.moved.extend(froms.into_iter().map(Went::now));
                         // Said for the rest of the run.
                         for m in kept {
                             if !p.kept_cut_off.iter().any(|k| k.from == m.from) {

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mo_app::log;
 use mo_app::plugins::uninstall::{self, Plan, Waited};
+use mo_app::plugins::went::Went;
+use mo_library::Library;
 use mo_space::Stopped;
 use mo_space::plugin_files::{self, FileLine};
 use mo_space::uninstallers;
@@ -46,13 +48,20 @@ pub(super) fn start(app: &AppWindow) {
             stop: stop.clone(),
             stage: Stage::Finding,
         });
-        Some((ask, p.clean_asked, stop))
+        Some((ask, p.clean_asked, stop, p.library.clone()))
     });
-    let Some((ask, id, stop)) = started else { return };
+    let Some((mut ask, id, stop, library)) = started else { return };
     app.global::<PluginsData>().set_tab(1);
     fill(app);
     let weak = app.as_weak();
     let spawned = mo_app::background::spawn("Plugins uninstall look", move || {
+        // Only for the card's words: when the library can't be read, they stay as the page had them.
+        let looked = mo_app::background::guarded(|| {
+            Library::open_read_only(&library).and_then(|lib| ask.look_again(&lib)).map_err(|e| e.to_string())
+        });
+        if let Err(why) = looked.and_then(|r| r) {
+            log::warning("Plugins", &format!("Couldn't look again at which songs use {}: {why}", ask.name));
+        }
         let plan =
             mo_app::background::guarded(|| mo_app::background::on_bulk_pool(|| ask.plan(&uninstallers::all(), &stop)));
         back(&weak, move |app| found(app, id, ask, plan));
@@ -68,7 +77,7 @@ fn found(app: &AppWindow, id: u64, ask: uninstall::Ask, plan: Result<Result<Plan
     PAGE.with(|p| {
         let mut p = p.borrow_mut();
         let Some(c) = p.clean.as_mut().filter(|c| c.id == id) else { return };
-        let ask = Arc::new(ask);
+        c.warning = ask.warning();
         c.stage = match plan {
             Ok(Ok(plan)) => {
                 let intro = ask.intro(&plan);
@@ -253,7 +262,7 @@ fn ran_done(
         if let Some(pl) = p.plugins.as_mut() {
             pl.forget_paths(&gone);
         }
-        p.uninstalled.extend(gone);
+        p.uninstalled.extend(gone.into_iter().map(Went::now));
         let offer = waited == Waited::Gone
             && p.plugins.as_ref().is_some_and(|pl| pl.row_of(&row_key).is_some_and(|r| pl.can_clean(r)));
         if let Some(c) = p.clean.as_mut().filter(|c| c.id == id) {
