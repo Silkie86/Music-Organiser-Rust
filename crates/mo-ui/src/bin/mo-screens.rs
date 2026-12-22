@@ -1607,8 +1607,10 @@ fn note_checks(
 }
 
 /// The Songs card's to-do box keeps the keys as the to-dos added push it down the card in a short window, as the
-/// Sounds card's tag box does (the 22 Dec review's ZE#2); an arrow on the board says what it moved (songs-board-moved.png)
-/// and Undo puts it back (BG-12); and the empty page's button goes to Settings, Folders (songs-empty.png, ZX#12).
+/// Sounds card's tag box does (the 22 Dec review's ZE#2), and a tag longer than its box slides along with the cursor
+/// (songs-long-tag.png, ZU#6); an arrow on the board says what it moved (songs-board-moved.png) and Undo puts it back
+/// (BG-8); the empty page's button goes to Settings, Folders (songs-empty.png, ZX#12); and a theme's tooltip shows
+/// there (tip-theme.png, MM-1).
 fn songs_boxes_and_board(
     app: &mo_ui::AppWindow,
     window: &MinimalSoftwareWindow,
@@ -1623,8 +1625,31 @@ fn songs_boxes_and_board(
     };
     start_on_songs(app);
     songs.invoke_clear();
-    window.set_size(PhysicalSize::new(WIDTH, SHORT));
+    // Two more letters at the end of words too long for the box move all of them along; Home brings their start back.
     mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    capture(window);
+    press(app, "t", true);
+    let typed = |words: &str| {
+        for c in words.chars() {
+            press(app, c.to_string(), false);
+        }
+        capture(window)
+    };
+    let long = typed("for the long drive home with the windows do");
+    let longer = typed("wn");
+    saved("songs-long-tag.png", &longer)?;
+    let slid = changed_box(&long, &longer);
+    let end = {
+        press(app, slint::platform::Key::Home, false);
+        changed_box(&longer, &capture(window))
+    };
+    songs.set_tag_typed("".into());
+    for moved in [slid, end] {
+        if moved.is_none_or(|(_, _, width, _)| !(100..170).contains(&width)) {
+            return Err(format!("tag box: long words didn't slide inside it: {slid:?}, then with Home {end:?}").into());
+        }
+    }
+    window.set_size(PhysicalSize::new(WIDTH, SHORT));
     capture(window);
     capture(window);
     let (x, y) = TODO_BOX;
@@ -1682,6 +1707,16 @@ fn songs_boxes_and_board(
     let tab = settings.get_tab();
     if app.get_place() != Place::Settings.index() as i32 || tab != mo_app::settings::Tab::Folders.index() as i32 {
         return Err(format!("empty page: Add folders\u{2026} went to place {}, tab {tab}", app.get_place()).into());
+    }
+    settings.invoke_tab_picked(mo_app::settings::Tab::General.index() as i32);
+    capture(window);
+    hover(window, 490.0, 260.0);
+    let before = capture_after(window, Duration::from_millis(150));
+    let tip = capture_after(window, Duration::from_millis(750));
+    hover(window, -1.0, -1.0);
+    saved("tip-theme.png", &tip)?;
+    if changed_box(&before, &tip).is_none_or(|(_, _, width, _)| width < 60) {
+        return Err("tip-theme.png: no tooltip came up on the Studio theme".into());
     }
     start_on_songs(app);
     capture(window);
