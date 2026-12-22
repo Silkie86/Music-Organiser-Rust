@@ -1020,7 +1020,13 @@ mod tests {
     }
 
     fn listed(when: i64, paths: &[&str]) -> mo_app::binned::Binned {
-        mo_app::binned::Binned { kind: PLUGIN_CLEAN.to_owned(), when, done: done(paths), plugin: Some(row()) }
+        mo_app::binned::Binned {
+            kind: PLUGIN_CLEAN.to_owned(),
+            when,
+            done: done(paths),
+            plugin: Some(row()),
+            lost: Vec::new(),
+        }
     }
 
     fn paths(b: &Binned) -> Vec<&str> {

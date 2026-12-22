@@ -200,7 +200,8 @@ enum Step {
     BitwigLooking(u64, (usize, usize)),
     /// What the last run's look found and when, read back while this run's first look begins.
     BitwigKept(u64, Box<Copies>, SystemTime),
-    Bitwig(u64, Copies),
+    // With the fixed projects Free the space marked whose saves were saved again since.
+    Bitwig(u64, Copies, HashSet<PathBuf>),
     BitwigCrashed(u64),
     Old(u64, Found),
     OldCrashed(u64),
@@ -1212,7 +1213,9 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
         let ran = catch_crash(AssertUnwindSafe(|| {
             let card = card_ref;
             // Your say on which saves are one song, and the saves in other folders that use a copy: from the library,
-            // here off the window's thread. Unread, nothing goes.
+            // here off the window's thread. Unread, nothing goes; nor before the library has every save there is (asked
+            // first, as it may get there meanwhile).
+            let caught_up = mo_app::live::caught_up();
             let lib = open_library(&library);
             let choices = lib.as_ref().map(|l| l.song_choices().map_err(|e| e.to_string()));
             // The library's samples are read once for every project, not once each (the whole-app review of 19 Nov,
@@ -1224,6 +1227,11 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                 }
                 _ => None,
             };
+            let export_folder = lib.as_ref().map(|l| {
+                l.setting(mo_app::bitwig_convert::EXPORT_FOLDER_KEY)
+                    .map_err(|e| e.to_string())
+                    .map(|set| (set, mo_app::bitwig_convert::documents()))
+            });
             drop(lib);
             for job in &mut jobs {
                 match &choices {
@@ -1233,6 +1241,16 @@ fn free_bitwig(app: &AppWindow, feed: Feed) {
                 }
                 if let Some(using) = &using {
                     job.elsewhere = using.as_ref().map(|rows| space_bitwig::rows_for(job, rows)).map_err(Clone::clone);
+                }
+                if !caught_up {
+                    job.elsewhere = Err(space_bitwig::STILL_LOOKING.to_owned());
+                }
+                // And the copies the app made of its songs for another DAW, which the library doesn't have.
+                if let (Ok(using), Some(folder)) = (&job.elsewhere, &export_folder) {
+                    let made = folder.as_ref().map_err(Clone::clone).and_then(|(set, documents)| {
+                        space_bitwig::exports_using(job, set.as_deref(), documents.as_deref())
+                    });
+                    job.elsewhere = made.map(|more| [using.clone(), more].concat());
                 }
             }
             let reread = mo_library::song_writes::bitwig_reread(&library);
@@ -1771,10 +1789,14 @@ fn put_back_kept(app: &AppWindow, feed: Feed, kind: &str, when: i64) {
 /// activity card saying how it went; then the bin is looked in again, so what came back leaves its line. One at a
 /// time, and not while something is being removed.
 fn put_back(app: &AppWindow, feed: Feed, kind: String, when: i64, done: Done) {
+    let mut lost = Vec::new();
     let started = PAGE.with(|p| {
         let mut p = p.borrow_mut();
         if busy(&p) || done.removed.is_empty() {
             return false;
+        }
+        if let Some(b) = p.kept.as_ref().and_then(|k| k.list.iter().find(|b| b.kind == kind && b.when == when)) {
+            lost.clone_from(&b.lost);
         }
         p.put_backs.start(&kind, when);
         match kind.as_str() {
@@ -1809,7 +1831,9 @@ fn put_back(app: &AppWindow, feed: Feed, kind: String, when: i64, done: Done) {
         // Free's stay until that one comes back too: the whole-app review of 19 Nov, FS-1).
         if kind == space_bitwig::BITWIG_COPIES_FREED {
             let back: Vec<&str> = done.removed.iter().map(|r| r.path.as_str()).collect();
-            let missed: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+            // Not with a copy that was gone from the bin before this (Windows makes room in it by itself): SF-2.
+            let missed: Vec<&str> =
+                problems.iter().map(|p| p.path.as_str()).chain(lost.iter().map(String::as_str)).collect();
             space_fix_note::put_back(&space_fix_note::file(), when, &back, &missed);
         }
         match space_bin::put_back_words(done.removed.len(), &problems) {
@@ -1966,12 +1990,16 @@ fn look_for_copies_now(ask: BitwigAsk, index: &mut Option<LibraryIndex>, weak: &
     }
     let prints = data.join(mo_space::prints::FILE_NAME);
     // The Sounds library finds the originals of the single sample copies in each project's samples folder.
-    let sounds = mo_app::sound_library::shared(&mo_app::sound_library::database_in(&data));
+    let sounds_db = mo_app::sound_library::database_in(&data);
+    let sounds = mo_app::sound_library::shared(&sounds_db);
     let named = |name: &str| sounds.named(name);
     // An empty Sounds library (not read yet, or none) has no originals to give: the samples folders aren't walked.
     let named: Option<&mo_space::bitwig::Named<'_>> = (!sounds.is_empty()).then_some(&named);
+    // One that's there but couldn't be read whole just now names too few originals: this look can't see everything.
+    let sounds_whole = sounds.is_complete() || sounds_db.try_exists().is_ok_and(|there| !there);
     let found = background::on_bulk_pool(|| {
-        space_bitwig::look(&roots, &studios, &ask.libraries, index, Some(&prints), named, &ask.stop, |done, of| {
+        let sounds = space_bitwig::Originals { named, whole: sounds_whole };
+        space_bitwig::look(&roots, &studios, &ask.libraries, index, Some(&prints), sounds, &ask.stop, |done, of| {
             if of > 0 {
                 job.progress(done as f32 / of as f32, Some(&space_bitwig::progress_words(done, of)));
             }
@@ -1987,12 +2015,13 @@ fn look_for_copies_now(ask: BitwigAsk, index: &mut Option<LibraryIndex>, weak: &
             job.done_as(headline, &words);
             // Kept for the next start, in place of the last look's; not a look that couldn't see everything (a
             // drive away, the library unread), whose finds may be a part of what's there, or none of it.
-            if space_bitwig::whole(&copies, &roots)
+            if space_bitwig::whole(&copies, &roots, sounds_whole)
                 && let Err(e) = mo_app::space_bitwig_kept::keep(&data, &copies, SystemTime::now())
             {
                 log::warning("Space", &format!("Couldn't keep what the look for Bitwig copies found: {e}"));
             }
-            arrive(weak, Step::Bitwig(ask.id, copies));
+            let freed = space_bitwig::freed_since_saved(&copies, &space_fix_note::file());
+            arrive(weak, Step::Bitwig(ask.id, copies, freed));
         }
         // Stopped for a newer look, whose own card follows.
         Err(_) => job.done_as(space_bitwig::LOOK_STOPPED.0, space_bitwig::LOOK_STOPPED.1),
@@ -2488,8 +2517,8 @@ fn arrive(weak: &slint::Weak<AppWindow>, step: Step) {
                         Changed::Nothing
                     }
                 }
-                Step::Bitwig(id, copies) if id == p.bitwig_look.asked => {
-                    p.fixes.looked();
+                Step::Bitwig(id, copies, freed) if id == p.bitwig_look.asked => {
+                    p.fixes.looked(freed);
                     p.bitwig_from = None;
                     if let Some(old) = p.bitwig.replace(copies) {
                         // Freed off the window's thread: a big result took tens of ms to free here (FS-14).

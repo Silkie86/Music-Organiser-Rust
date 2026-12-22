@@ -294,7 +294,13 @@ mod tests {
                 stamp: None,
             })
             .collect();
-        Binned { kind: SPARE_COPIES.to_owned(), when, done: Done { removed, ..Done::default() }, plugin: None }
+        Binned {
+            kind: SPARE_COPIES.to_owned(),
+            when,
+            done: Done { removed, ..Done::default() },
+            plugin: None,
+            lost: Vec::new(),
+        }
     }
 
     fn kept(list: Vec<Binned>, looked: bool) -> Kept {

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_settings::write_checked;
 use crate::log;
 use crate::space_bin::{BIN, when_words};
+use crate::space_bitwig::BITWIG_COPIES_FREED;
 
 /// The file, in the app's folder.
 pub const FILE: &str = "space-binned.json";
@@ -64,6 +65,11 @@ pub struct Binned {
     /// card after a restart too (review X1-3). None for Space's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<(String, String)>,
+    /// For Free the space ([`BITWIG_COPIES_FREED`]): the copies it sent that are neither in the bin any more nor back
+    /// in their place, by path. A Put back can't return these, so a fixed project whose save used one stays marked as
+    /// the one that plays ([`crate::space_fix_note::put_back`]; the whole-app review of 19 Dec, SF-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<String>,
 }
 
 impl Binned {
@@ -80,7 +86,12 @@ impl Binned {
         let went_with =
             self.done.went_with.iter().filter(|(_, with)| removed.iter().any(|r| &r.path == with)).cloned().collect();
         let done = Done { removed, problems: self.done.problems.clone(), went_with };
-        Binned { kind: self.kind.clone(), when: self.when, done, plugin: self.plugin.clone() }
+        let mut lost = self.lost.clone();
+        if self.kind == BITWIG_COPIES_FREED {
+            let dropped = self.done.removed.iter().zip(keep).filter(|(_, keep)| !**keep).map(|(r, _)| &r.path);
+            lost.extend(dropped.filter(|path| fs::symlink_metadata(path).is_err()).cloned());
+        }
+        Binned { kind: self.kind.clone(), when: self.when, done, plugin: self.plugin.clone(), lost }
     }
 }
 
@@ -383,6 +394,7 @@ fn take_in(list: &mut Vec<Binned>, notes: &[(PathBuf, Vec<NoteLine>)]) {
                 when: *when,
                 done: Done { removed: new, ..Done::default() },
                 plugin: plugin.clone(),
+                lost: Vec::new(),
             }),
         }
     }
@@ -469,7 +481,7 @@ fn add_for(list: &mut Vec<Binned>, kind: &str, when: i64, done: &Done, plugin: O
     let when = free_time(list, kind, when);
     if !done.removed.is_empty() {
         let done = Done { removed: done.removed.clone(), problems: Vec::new(), went_with: done.went_with.clone() };
-        list.push(Binned { kind: kind.to_owned(), when, done, plugin });
+        list.push(Binned { kind: kind.to_owned(), when, done, plugin, lost: Vec::new() });
     }
     when
 }
@@ -796,6 +808,29 @@ mod tests {
         assert_eq!(back, list);
         assert_eq!(back[1].plugin, plugin);
         assert_eq!(back[0].plugin, None);
+    }
+
+    /// The whole-app review of 19 Dec, SF-2: Windows makes room in the bin by itself, and a Put back of what's left
+    /// then counted as all of it.
+    #[test]
+    fn a_freed_copy_the_bin_lost_is_kept_as_lost_unless_its_back() {
+        let dir = folder("mo-app-binned-lost");
+        let back = dir.join("Kicks-2.multisample").to_string_lossy().into_owned();
+        fs::write(&back, b"put back").unwrap();
+        let mut list = Vec::new();
+        add(&mut list, BITWIG_COPIES_FREED, 5, &done(&["C:/S/samples/a.wav", "C:/S/samples/b.wav", &back]));
+        add(&mut list, "spare-copies", 6, &done(&["C:/a.dll", "C:/b.dll"]));
+        let looked = look(list, &holding(Some(vec!["C:/S/samples/a.wav", "C:/a.dll"])));
+        for list in [&looked.shown, &looked.keep] {
+            assert_eq!(list[0].done.removed.len(), 1);
+            assert_eq!(list[0].lost, ["C:/S/samples/b.wav"]);
+            assert!(list[1].lost.is_empty(), "only Free the space needs it");
+        }
+        // Kept in the file, and through the next look.
+        write(&dir, &looked.keep).unwrap();
+        let again = look(read(&dir).unwrap(), &holding(Some(vec!["C:/S/samples/a.wav", "C:/a.dll"])));
+        assert_eq!(again.shown[0].lost, ["C:/S/samples/b.wav"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

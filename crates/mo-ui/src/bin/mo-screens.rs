@@ -3642,6 +3642,7 @@ fn sample_songs_removed(
             when: WHEN,
             done: Done { problems: Vec::new(), ..done },
             plugin: None,
+            lost: Vec::new(),
         }],
     )
 }
@@ -3764,8 +3765,14 @@ fn sample_removed(found: &mo_app::space_spare::Found) -> (mo_app::space_spare::R
     };
     let spare = mo_app::space_spare::SPARE_COPIES;
     let list = vec![
-        Binned { kind: spare.to_owned(), when: BEFORE, done: older, plugin: None },
-        Binned { kind: spare.to_owned(), when: WHEN, done: Done { problems: Vec::new(), ..done }, plugin: None },
+        Binned { kind: spare.to_owned(), when: BEFORE, done: older, plugin: None, lost: Vec::new() },
+        Binned {
+            kind: spare.to_owned(),
+            when: WHEN,
+            done: Done { problems: Vec::new(), ..done },
+            plugin: None,
+            lost: Vec::new(),
+        },
     ];
     (removing, list)
 }
@@ -3806,7 +3813,13 @@ fn sample_old_removed(found: &mo_app::space_old::Found) -> (mo_app::space_old::R
     let old = mo_app::space_old::OLD_COPIES;
     (
         removing,
-        vec![Binned { kind: old.to_owned(), when: WHEN, done: Done { problems: Vec::new(), ..done }, plugin: None }],
+        vec![Binned {
+            kind: old.to_owned(),
+            when: WHEN,
+            done: Done { problems: Vec::new(), ..done },
+            plugin: None,
+            lost: Vec::new(),
+        }],
     )
 }
 
