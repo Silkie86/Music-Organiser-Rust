@@ -63,6 +63,17 @@ impl<T> Kept<T> {
         }
     }
 
+    /// Puts `new` (worked out from `old`, of the same files) in `old`'s place, with its stamp, when `old` is still
+    /// the one kept.
+    pub fn swap(&self, old: &Arc<T>, new: &Arc<T>) {
+        let mut slot = lock(&self.slot);
+        if let Some((_, kept)) = slot.as_mut()
+            && Arc::ptr_eq(kept, old)
+        {
+            *kept = Arc::clone(new);
+        }
+    }
+
     fn clear(&self) {
         *lock(&self.slot) = None;
     }
