@@ -90,13 +90,15 @@ fn run() -> Result<(), String> {
                 let out_mono: Vec<f32> =
                     (0..stretched[0].len()).map(|i| stretched.iter().map(|c| c[i]).sum::<f32>()).collect();
                 let s = mo_stretch::score::score(&mono, &out_mono, rate as f32);
+                // Blank when no hit was scored: the numbers it gives then are those of a perfect stretch.
+                let of_hits = match s.hits {
+                    0 => ",,".to_owned(),
+                    _ => format!("{:.1},{:.2},{:.1}", s.ghost_db, s.sharpness, s.timing_ms),
+                };
                 let _ = writeln!(
                     key,
-                    "\"{}\",{speed},{letter},{method},{:.1},{:.2},{:.1},{:.2},{}",
+                    "\"{}\",{speed},{letter},{method},{of_hits},{:.2},{}",
                     folder_name.replace('"', "'"),
-                    s.ghost_db,
-                    s.sharpness,
-                    s.timing_ms,
                     s.distance_db,
                     s.hits
                 );

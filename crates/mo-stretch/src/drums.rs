@@ -103,7 +103,7 @@ fn attack_start(sound: &[f32], from: usize, to: usize, more: usize, rate: usize)
 
 /// A two-pole filter (one biquad), run forward.
 #[derive(Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b: [f32; 3],
     a: [f32; 2],
 }
@@ -111,7 +111,7 @@ struct Biquad {
 impl Biquad {
     /// A Butterworth low or high pass at `freq` Hz (Q = 1/√2): two in a row make a Linkwitz-Riley crossover, whose
     /// low and high parts add back up to the sound with every frequency as loud as it was.
-    fn butterworth(freq: f32, rate: f32, high: bool) -> Self {
+    pub(crate) fn butterworth(freq: f32, rate: f32, high: bool) -> Self {
         let w = 2.0 * std::f32::consts::PI * (freq / rate).clamp(1e-5, 0.49);
         let (sin, cos) = w.sin_cos();
         let alpha = sin / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
@@ -124,7 +124,7 @@ impl Biquad {
         Self { b: [b[0] / a0, b[1] / a0, b[2] / a0], a: [-2.0 * cos / a0, (1.0 - alpha) / a0] }
     }
 
-    fn run(&self, sound: &[f32]) -> Vec<f32> {
+    pub(crate) fn run(&self, sound: &[f32]) -> Vec<f32> {
         let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         sound
             .iter()
@@ -450,7 +450,7 @@ mod tests {
             assert!(b.ghost_db < a.ghost_db - 0.5 || b.ghost_db < 0.5, "{ratio}x ghost: {b:?} vs {a:?}");
             // Sharpness is a rough measure (the steepest 1 ms climb): close to the original's is what counts.
             assert!((0.75..1.35).contains(&b.sharpness), "{ratio}x sharpness: {b:?} vs {a:?}");
-            assert!(b.timing_ms <= a.timing_ms + 0.5, "{ratio}x timing: {b:?} vs {a:?}");
+            assert!(b.timing_ms <= a.timing_ms + 0.5 && b.timing_ms < 1.0, "{ratio}x timing: {b:?} vs {a:?}");
             assert!(b.distance_db < a.distance_db + 0.5, "{ratio}x distance: {b:?} vs {a:?}");
             assert!(ours[0].iter().all(|s| s.is_finite() && s.abs() < 3.0));
         }
