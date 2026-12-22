@@ -1375,6 +1375,10 @@ fn edit_folder(app: &AppWindow, list: FolderList, folder: String, add: bool) {
                 if list == FolderList::Projects {
                     scanning = crate::songs::project_folders_changed();
                 }
+                // And MIDI reads its folders again, added or taken off (the 19 December 2026 review's ZL-1).
+                if list == FolderList::Midi {
+                    scanning = crate::midi::midi_folders_changed(weak.clone());
+                }
             }
             Ok(folders::Changed::AsItWas) => {}
             Err(e) => log::warning("Settings", &format!("Couldn't change the {list:?} folders: {e}")),

@@ -273,6 +273,7 @@ pub const MIDI_ACTIONS: &[Action] = &[
     action("midi.showInSongs", "Show the song the picked part is from on the Songs page", "Ctrl+O"),
     action("midi.source", "Show the picked part's file in its folder", "Ctrl+Shift+E"),
     action("midi.copyPath", "Copy where the picked part's file is", "Ctrl+Shift+C"),
+    action("midi.soundfont", "Choose the SoundFont (.sf2) parts play with", ""),
     action("midi.readAgain", "Read MIDI again; again to stop", "F5"),
 ];
 
