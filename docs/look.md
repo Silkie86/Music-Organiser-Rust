@@ -157,6 +157,17 @@ light that means something. It should feel like a rack unit on a desk, not a web
   it senses it itself (`own-mouse`). A filter's `TickLine` shows its words the same way, the mouse anywhere on the
   line, and follows words that change ("Hide duplicates · checking 40%"). A line's own tooltip gives way to one put
   up from inside the line. A tooltip too long for one line goes on over more lines (560 px at most).
+- One state at a time (Backup, Solomon's mock-ups of 22 Dec 2026: "at a glance"): a page about how one thing stands
+  opens on a card across its top: a round light (`StateLamp`: green all well, amber needs a look, red won't work, the
+  accent while it's going, grey nothing yet) with a sign in it, one line of words, the one lit button, and a `Meter`
+  that shows what's there, what's coming (`coming`, amber) and what won't fit (`over`, red). Explanations are in
+  tooltips (`InfoTip` beside a heading, `tips` on a `Segmented`), never lines of text on the page.
+- A small sign on a line says what's odd about it (`Icons.away` not plugged in, `Icons.warn` look at this,
+  `Icons.clock` an older version, `Icons.tick` there already), in amber only when you may want to do something, and
+  the line's tooltip says why.
+- A column with no heading can still be dragged: its `Seam` is `quiet`, so its line shows only under the mouse.
+- A side card in a very wide window puts its parts side by side (Backup's choices, the song's saves), each at most
+  480 px across, so no number stands far from its words. A number is never spread to a far edge to fill a screen.
 
 ## Next steps
 

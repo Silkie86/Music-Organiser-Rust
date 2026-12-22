@@ -508,10 +508,12 @@ export global Widths {
     in-out property <length> songs-time: 40px;
     // The track names in a song's arrangement (0 for the usual width, which depends on the view's width).
     in-out property <length> songs-tracks: 0px;
-    // The Backup page's song list: its height, and its columns.
-    in-out property <length> backup-songs: 320px;
-    in-out property <length> backup-saved: 90px;
-    in-out property <length> backup-size: 72px;
+    // The Backup page's folders and songs.
+    in-out property <length> backup-new: 164px;
+    in-out property <length> backup-goes: 74px;
+    in-out property <length> backup-saved: 132px;
+    in-out property <length> backup-size: 76px;
+    in-out property <length> backup-state: 104px;
     // 0 until it's dragged: the Curves list takes about a fifth of the room then.
     in-out property <length> curves-list: 0px;
     // The CLAP plugin's (its window sets them from its own file).
@@ -547,6 +549,9 @@ export component Seam inherits Rectangle {
     in property <int> grows: 1;
     // Off where the page sets the width itself: the seam is only a gap then.
     in property <bool> enabled: true;
+    // No grip until the mouse is on it: for the edges between the columns of a list without headings, where a row of
+    // grips over the lines would say something they don't mean.
+    in property <bool> quiet;
     // The new width while dragging.
     callback resizing(length);
     out property <bool> dragging;
@@ -565,7 +570,8 @@ export component Seam inherits Rectangle {
         y: (parent.height - self.height) / 2;
         border-radius: 1px;
         // A short grip you can always see where it can be dragged; the whole edge lights under the mouse.
-        background: touch.pressed ? Theme.accent : touch.has-hover ? Theme.muted : root.enabled ? Theme.stroke.brighter(40%) : transparent;
+        background: touch.pressed ? Theme.accent : touch.has-hover ? Theme.muted
+            : root.enabled && !root.quiet ? Theme.stroke.brighter(40%) : transparent;
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -897,6 +903,8 @@ export component StudioButton inherits Rectangle {
     in property <string> icon;
     // A drawn sign before its words, for a button that keeps its word (the plugin's Edit).
     in property <string> sign;
+    // What it's about needs a look (the backup drive isn't plugged in): its sign and its outline in amber.
+    in property <bool> warning;
     // Words wider than this (less the room either side of them) go onto more lines, and it grows taller to hold them,
     // instead of running past its edges: for a button as wide as a card (`CardActions` gives it the card's room), as a
     // long one's words can be wider than a narrow card (Solomon's F12 note, 17 Nov 2026: "Send every fixed Bitwig
@@ -926,7 +934,8 @@ export component StudioButton inherits Rectangle {
     height: root.folded ? max(Heights.button, label.preferred-height + 12px) : Heights.button;
     border-radius: Theme.radius;
     border-width: 1px;
-    border-color: root.lit-done ? Theme.accent : root.flat ? Theme.stroke : Theme.edge;
+    border-color: root.lit-done ? Theme.accent : root.warning ? Theme.warning.transparentize(45%)
+        : root.flat ? Theme.stroke : Theme.edge;
     property <bool> flat: quiet && !main;
     background: root.lit-done ? (touch.pressed ? Theme.well : Theme.lit-face) : !enabled ? Theme.surface : main
         ? (touch.pressed ? Theme.accent.darker(15%) : @linear-gradient(180deg, Theme.accent.brighter(12%) 0%, Theme.accent.darker(6%) 100%))
@@ -986,8 +995,9 @@ export component StudioButton inherits Rectangle {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: root.sign;
-        stroke: label.color;
+        stroke: root.warning ? Theme.warning : label.color;
         stroke-width: 1.5px;
+        fill: root.sign == Icons.stop ? label.color : transparent;
     }
     if root.done && root.icon == "": Path {
         x: label.x + label.width + 8px;
@@ -1385,6 +1395,9 @@ export component SearchBox inherits Rectangle {
     }
     Text {
         x: 34px;
+        // Cut short in a narrow box, never over what's beside it.
+        width: parent.width - self.x - 10px;
+        overflow: elide;
         text: root.hint;
         visible: input.text == "";
         color: Theme.faint;
@@ -2594,6 +2607,8 @@ export component ListLine inherits Rectangle {
     // Where across the line the mouse was last pressed: a line with parts that mean something by where they're
     // clicked (a waveform that plays from that spot) reads it in `clicked`.
     out property <length> pressed-x: touch.pressed-x;
+    // That was at its start, where a list of ticks has its tick: a small thing to hit, so a click there does the same.
+    out property <bool> at-tick: touch.pressed-x < 40px;
     // It can be dragged out of the app (a sound to a DAW): `drag-out` once the left button is down and the mouse has
     // moved a few points, then `drag-let-go` if the button comes up before the drag has got going (mo-ui's drag.rs).
     // `lifted` dims the line while it's carried, and `landed` glows round it for a moment once it has landed.
@@ -3385,6 +3400,12 @@ export global Icons {
     out property <string> unlinked: "M 6 11.3 L 4.7 11.3 A 3.3 3.3 0 0 1 4.7 4.7 M 10 4.7 L 11.3 4.7 A 3.3 3.3 0 0 1 14 10 M 5.3 8 L 8 8 M 1.5 1.5 L 14.5 14.5";
     // A drive struck through: what a link leads to isn't there (its drive unplugged, or the folder moved off it).
     out property <string> away: "M 1.5 9 L 14.5 9 L 14.5 13.5 L 1.5 13.5 Z M 1.5 9 L 3.5 4 L 12.5 4 L 14.5 9 M 4 11.25 L 4.5 11.25 M 1.5 1.5 L 14.5 14.5";
+    // A drive: where the backup is.
+    out property <string> drive: "M 1.5 9 L 14.5 9 L 14.5 13.5 L 1.5 13.5 Z M 1.5 9 L 3.5 4 L 12.5 4 L 14.5 9 M 4 11.25 L 4.5 11.25";
+    // The Backup sign turned round, an arrow coming down out of the drive: get it back.
+    out property <string> get-back: "M 2 10 L 14 10 L 14 14.5 L 2 14.5 Z M 8 1.5 L 8 8 M 5 5 L 8 8 L 11 5";
+    // A mark in a triangle: something needs a look.
+    out property <string> warn: "M 8 2 L 14.8 13.8 L 1.2 13.8 Z M 8 6.4 L 8 9.8 M 8 11.6 L 8 11.8";
     // The Sounds Edit strip's signs (the 1.1 plan's light sample edits).
     // Two corners crossing: keep only the part picked (a crop).
     out property <string> trim: "M 4.5 1.5 L 4.5 11.5 L 14.5 11.5 M 1.5 4.5 L 11.5 4.5 L 11.5 14.5";
@@ -3434,6 +3455,10 @@ export global Icons {
         if (name == "clear") { return clear; }
         if (name == "unlinked") { return unlinked; }
         if (name == "away") { return away; }
+        if (name == "drive") { return drive; }
+        if (name == "warn") { return warn; }
+        if (name == "tick") { return tick; }
+        if (name == "backup") { return backup; }
         return "";
     }
     // The rail's places, one each.
@@ -3885,17 +3910,62 @@ export component Meter inherits Rectangle {
     // The lit colour; `warn-from` turns the segments past it amber, like a meter going into the red.
     in property <color> tint: Theme.accent;
     in property <float> warn-from: 2;
+    // Two more parts of the whole after `level`, for a level that's about to change (the Backup page's: what's on the
+    // backup, what's new in amber, and what of that doesn't fit in red). However small, each lights a segment.
+    in property <float> coming;
+    in property <float> over;
     property <int> segments: max(1, floor((self.width + 2px) / 6px));
+    property <int> red: root.over <= 0 ? 0 : clamp(round(root.over * root.segments), 1, root.segments);
+    property <int> amber: root.coming <= 0 ? 0 : clamp(round(root.coming * root.segments), 1, root.segments - root.red);
     // A start shows at least one lit segment, and only a finished job lights the last one.
     property <int> lit: root.level <= 0 ? 0 : root.level >= 1 ? root.segments
+        : root.amber + root.red > 0 && root.level + root.coming + root.over > 0.999 ? root.segments - root.amber - root.red
         : clamp(ceil(root.level * root.segments), 1, root.segments - 1);
     for i in root.segments: Rectangle {
         x: i * 6px;
         width: 4px;
         height: root.height;
         border-radius: 1px;
-        background: i >= root.lit ? Theme.stroke
-            : (i + 1) / root.segments > root.warn-from ? Theme.warning : root.tint;
+        background: i >= root.lit + root.amber + root.red ? Theme.stroke : i >= root.lit + root.amber ? Theme.missing
+            : i >= root.lit || (i + 1) / root.segments > root.warn-from ? Theme.warning : root.tint;
+    }
+}
+
+// A round light that says how things stand at a glance (the Backup page's top card): a sign in a sunken ring, both in
+// the state's colour, with its light spilling round it. `lit` off is a state that says nothing yet: grey, no light.
+export component StateLamp inherits Rectangle {
+    // One of the `Icons`.
+    in property <string> icon;
+    in property <color> tint: Theme.ok;
+    in property <bool> lit: true;
+    // Something is under way: the ring steps back behind its sign.
+    in property <bool> working;
+    property <color> shown: root.lit ? root.tint : Theme.faint;
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    border-width: 2px;
+    border-color: root.working ? root.shown.transparentize(65%) : root.shown;
+    background: Theme.well;
+    if root.lit: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: parent.width + 8px;
+        height: parent.height + 8px;
+        border-radius: 26px;
+        border-width: 4px;
+        border-color: Theme.spill-of(root.tint);
+    }
+    Path {
+        x: 11px;
+        y: 11px;
+        width: 22px;
+        height: 22px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon;
+        stroke: root.shown;
+        stroke-width: 1.7px;
     }
 }
 
@@ -4056,6 +4126,8 @@ export component Segmented inherits Rectangle {
     in property <[string]> choices;
     // Each choice's tooltip key, from the shortcut list, if it has one.
     in property <[string]> keys;
+    // What each choice means, for its tooltip, where its name alone doesn't say.
+    in property <[string]> tips;
     // The picked one. The page sets it when told of a pick, so a key that changes the view moves it too.
     in property <int> current;
     // The room either side of each label: less where many choices share a narrow row (Ctrl+K's kinds).
@@ -4134,7 +4206,7 @@ export component Segmented inherits Rectangle {
                 clicked => { root.picked(i); }
             }
             Tip {
-                text: name;
+                text: root.tips[i] != "" ? root.tips[i] : name;
                 key: root.keys[i];
                 hovering: touch.has-hover && !touch.pressed;
                 at-y: root.height + Space.xs;
@@ -4395,8 +4467,10 @@ export component SidePanel inherits Panel {
     callback close;
     // Whether it has something to close: an empty card ("Pick a part") shows no ×.
     in property <bool> closable: true;
+    // The room between its edge and what's in it.
+    in property <length> edge: Space.xl;
     // The width its parts get: for a part that sets widths inside itself (`CardActions`' columns).
-    out property <length> inside: self.width - 2 * Space.xl;
+    out property <length> inside: self.width - 2 * root.edge;
     // Back to its top: for a page whose one panel shows another card (it would open scrolled as far as the last one).
     public function to-top() {
         flick.content-y = 0;
@@ -4424,7 +4498,7 @@ export component SidePanel inherits Panel {
     flick := Flickable {
         content-width: flick.width;
         // To where what it holds really ends: `end`, less the gap before it (see `end` below).
-        content-height: max(flick.height, end.y - Space.md + Space.xl);
+        content-height: max(flick.height, end.y - Space.md + root.edge);
         // The wheel scrolls it (and a finger on a touch screen); a drag with the mouse is for what's in it, such as a
         // sound dragged out to a DAW, as in the app's lists.
         mouse-drag-pan-enabled: false;
@@ -4436,7 +4510,7 @@ export component SidePanel inherits Panel {
             // Taller than the panel by the gap before `end`: so what's above `end` gets the same room as without it
             // (a "Pick a plugin" note in the middle stays in the middle).
             height: max(flick.height + Space.md, self.preferred-height);
-            padding: Space.xl;
+            padding: root.edge;
             spacing: Space.md;
             @children
             // Where what the panel holds really ends, a gap below its last part. Slint measures a part inside an `if`
@@ -5540,13 +5614,27 @@ export component FolderRow inherits Rectangle {
 // A checklist's tick (CheckLine, a song's to-dos): a square, filled with a tick once it's done.
 export component TickSquare inherits Rectangle {
     in property <bool> done;
+    // Some of what it's for are ticked, but not all: a dash instead of the tick.
+    in property <bool> partly;
+    // It can't be changed; `tip` says why.
+    in property <bool> fixed;
+    in property <string> tip;
     callback clicked;
+    property <color> filled: root.fixed ? Theme.accent.transparentize(50%) : Theme.accent;
     width: 16px;
     height: 16px;
     border-radius: 3px;
     border-width: 1.5px;
-    border-color: root.done ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted.transparentize(30%);
-    background: root.done ? Theme.accent : transparent;
+    border-color: root.done || root.partly ? root.filled
+        : touch.has-hover && !root.fixed ? Theme.text : Theme.muted.transparentize(30%);
+    background: root.done || root.partly ? root.filled : transparent;
+    if root.partly && !root.done: Rectangle {
+        x: 4px;
+        y: 7px;
+        width: 8px;
+        height: 2px;
+        background: Theme.accent-text;
+    }
     if root.done: Path {
         x: 2px;
         y: 3px;
@@ -5559,8 +5647,17 @@ export component TickSquare inherits Rectangle {
         stroke-width: 2px;
     }
     touch := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
+        mouse-cursor: root.fixed ? MouseCursor.default : MouseCursor.pointer;
+        clicked => {
+            if !root.fixed {
+                root.clicked();
+            }
+        }
+    }
+    Tip {
+        text: root.tip;
+        hovering: touch.has-hover && !touch.pressed;
+        at-y: root.height + Space.xs;
     }
 }
 

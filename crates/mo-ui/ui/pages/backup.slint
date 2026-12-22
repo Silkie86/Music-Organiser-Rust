@@ -1,20 +1,69 @@
-// The Backup page, a page of its own in the rail (Solomon, 1 Nov 2026: different enough from Space, and room to
-// grow): the backup drive and its last run, How much, the format, the list of folders (each whole or slimmed), and
-// what goes and what's left out, and why. Only shared parts from studio.slint; mo-app decides every word
-// (mo_app::backup), mo-ui/src/backup.rs fills it.
-import { ListView } from "std-widgets.slint";
-import { Fit } from "../list.slint";
-import { Theme, AppKeys, Type, Space, StudioButton, ActionKey, MenuButton, MenuItem, Segmented, FolderRow, PageHeader, Caps, Well, Panel, Groove, ProgressLine, EmptyState, NoticeStrip, ListLine, CutText, Icons, InfoTip, SearchBox, ToggleChip, TickBox, TickSquare, ColumnHead, RowSeam, Widths } from "../studio.slint";
+// The Backup page, as the second round of mock-ups has it (Solomon, 22 Dec 2026: "at a glance"). A card across the top
+// says where the backup stands: a round light, one line of words, how much is on the backup (green), what's new (amber)
+// and what won't fit (red), the drive and the one button. Under it on the left, what goes, by folder or by song, each
+// with its tick, what's new in it and, while a backup runs, how far it is. On the right, the choices; a song's saves on
+// the backup when one is picked, to get one back; or the files behind a count. Explanations are in tooltips.
+//
+// Words and numbers come from mo-app's `backup`, on `mo-ui`'s threads; nothing here asks a drive.
+import { Fit, ListBox, ListView } from "../list.slint";
+import { ActionKey, AppKeys, Caps, CloseButton, ColumnHead, CutText, EmptyState, Groove, HoverSense, Icons, InfoTip, LinkText, ListLine, MenuButton, MenuItem, Meter, NoticeStrip, PageHeader, Panel, PanelDivider, ProgressLine, Seam, SearchBox, Segmented, SidePanel, Space, StateLamp, StudioButton, Theme, TickSquare, Tip, ToggleChip, Type, Well, Widths } from "../studio.slint";
 
-export struct BackupFolderLine {
-    path: string,
-    // Its size, or "Not plugged in" when its drive isn't there.
-    size: string,
-    // 0 Whole, 1 Slimmed.
-    mode: int,
+// The card across the top.
+export struct BackupTop {
+    // Its round light: one of the `Icons` by name, and its colour: 0 grey, 1 green, 2 the accent (a backup is going),
+    // 3 amber, 4 red.
+    sign: string,
+    tone: int,
+    head: string,
+    line: string,
+    // What isn't on the backup though nothing's new, and what went wrong last: a line each, in amber, or none.
+    stays-out: string,
+    trouble: string,
+    // A click on the line lists what's new; on the trouble, what couldn't go.
+    lists-new: bool,
+    lists-trouble: bool,
+    // The bar's parts, one after the other, each 0 to 1 of the whole: on the backup, new, and new but too much.
+    done: float,
+    coming: float,
+    over: float,
+    left-number: string,
+    left-words: string,
+    right-number: string,
+    right-words: string,
+    // "273 GB free".
+    free: string,
+    // The backup's folder ("" until one is picked), as its button names it, and whether its drive is unplugged.
+    place: string,
+    short-place: string,
+    away: bool,
+    running: bool,
+    no-room: bool,
+    // Whether Back up now does anything, and when it doesn't, why.
+    can-run: bool,
+    why-not: string,
 }
 
-// A song on the song list (Solomon, 8 Dec 2026: pick which songs are backed up).
+// A line of what goes: a folder on the list (`kind` 0), the heading over the folders outside it (1), or one of those (2).
+export struct BackupRow {
+    kind: int,
+    path: string,
+    on: bool,
+    // 0 Whole, 1 Slimmed.
+    mode: int,
+    size: string,
+    // What's new in it: waiting to be copied (1), being copied (2, `part` of it so far) or done (3). None: 0.
+    fresh: string,
+    state: int,
+    part: float,
+    // All that goes of it is on the backup.
+    there: bool,
+    note: string,
+    // 1 not plugged in, 2 on the backup's own drive, 3 inside the backup.
+    mark: int,
+    tip: string,
+}
+
+// A song (Solomon, 8 Dec 2026: pick which songs are backed up).
 export struct BackupSongLine {
     title: string,
     // When its newest save was written.
@@ -23,10 +72,15 @@ export struct BackupSongLine {
     size: string,
     // Ticked: it goes.
     on: bool,
+    // In a Whole folder: it always goes, so there's nothing to tick.
+    always: bool,
+    // Its newest save: 1 isn't on the backup yet, 2 is, 0 not known or left out.
+    state: int,
 }
 
+// One of the reasons files are left out.
 export struct LeftOutLine {
-    why: string,
+    title: string,
     note: string,
     size: string,
 }
@@ -39,630 +93,1599 @@ export struct GoneLine {
     note: string,
 }
 
+// The picked song's card.
+export struct BackupSongCard {
+    title: string,
+    line: string,
+    // In the saves' place while there are none to show: why.
+    note: string,
+    // Where the save picked goes: the folder, and the new folder in it. Empty until it's known, or none is there.
+    goes-folder: string,
+    goes-name: string,
+    // Whether Get it back does anything, and when it doesn't, why.
+    can-get: bool,
+    why-not: string,
+    // It's being got back: how far.
+    getting: bool,
+    part: float,
+    getting-line: string,
+    // What came of it: `got-shows` when there's a folder to show.
+    got: string,
+    got-bad: bool,
+    got-shows: bool,
+}
+
+// A save of it on the backup.
+export struct BackupSave {
+    name: string,
+    when: string,
+    // From Older versions: a copy a later backup replaced.
+    older: bool,
+    tip: string,
+}
+
+// A file behind a count.
+export struct BackupFile {
+    name: string,
+    note: string,
+    size: string,
+    tip: string,
+}
+
 export global BackupData {
-    // The backup drive's folder; empty until one is picked.
-    in property <string> drive;
-    // How full the drive is, 0 to 1, and in words.
-    in property <float> drive-fill;
-    // How full the backup drive is, by Space's rule: 0 roomy, 1 nearly full, 2 almost full.
-    in property <int> drive-state;
-    in property <string> drive-line;
-    in property <string> last-line;
-    // The run working now, in words; empty when none runs.
-    in property <string> busy;
-    in property <float> done;
-    in property <int> level: 1;
-    in property <string> level-note;
-    in property <int> format;
-    in property <string> format-note;
-    in property <[BackupFolderLine]> folders;
-    // What goes, of everything in the folders, once worked out.
-    in property <string> goes;
-    in property <string> of-all;
-    in property <float> goes-part;
-    in property <[LeftOutLine]> left-out;
-    // The song list: the songs in the folders, as the search and the Unticked chip show them; how many go of all of
-    // them ("212 of 230 songs go"), empty until what goes is worked out; and whether every song shown is ticked, or
-    // some are.
+    in property <BackupTop> top;
+    // The menu on the drive's button, and the one under Add a folder.
+    in property <[MenuItem]> drive-menu;
+    in property <[MenuItem]> add-menu;
+    callback menu-chosen(string);
+
+    // What goes: by folder (0) or by song (1).
+    in property <int> view;
+    in property <[string]> view-keys;
+    callback view-picked(int);
+    in property <[BackupRow]> rows;
+    // Everything that goes ("71.6 GB"), empty until it's worked out; and whether what's shown is from before your last
+    // change, while it's worked out again.
+    in property <string> total;
+    in property <bool> updating;
+    // The lists' places, kept while another page is on show.
+    in-out property <length> rows-y;
+    in-out property <length> songs-y;
+    callback row-ticked(int);
+    callback mode-picked(int, int);
+    callback row-removed(int);
+
+    // The songs in the folders, as the search and the chips show them; whether every one shown is ticked, or some are;
+    // and why there are none.
     in property <[BackupSongLine]> songs;
-    in property <string> songs-line;
+    in property <string> songs-none;
     in property <bool> songs-all-on;
     in property <bool> songs-some-on;
+    in property <string> songs-hint: "Search songs";
     in-out property <string> songs-search;
+    in property <int> songs-new;
+    in property <int> songs-off;
+    in property <bool> songs-only-new;
     in property <bool> songs-only-off;
-    // The column the list goes by ("Song", "Saved", "Size"), and whether the other way round.
-    in property <string> songs-sort: "Song";
+    // The column the list goes by ("Saved"), and whether it's turned round.
+    in property <string> songs-sort;
     in property <bool> songs-reversed;
-    // A line ticked or unticked (its number in `songs`); every song shown ticked (true) or unticked.
+    // The picked one's line, or -1.
+    in property <int> songs-picked: -1;
+    // The line to bring into sight, a count that goes up each time it's asked, and the last ask the list turned to.
+    in property <int> show-row;
+    in-out property <int> show-ask;
+    in-out property <int> show-done;
+    callback songs-searched(string);
+    callback songs-chip(string);
+    callback songs-sort-picked(string);
     callback song-ticked(int);
     callback songs-all(bool);
-    callback songs-searched(string);
-    callback songs-only-off-toggled();
-    callback songs-sort-picked(string);
-    // Shown instead of the totals while they're worked out, or when they can't be.
-    in property <string> plan-note: "Add a folder to see what goes";
-    // The backup drive's older versions (Solomon, 3 Nov 2026: kept for ever, with a way to remove them): the room they
-    // take and how many, or empty; the words under them; and the Remove menu, empty when there's nothing to remove.
+    callback song-picked(int);
+    callback step(int);
+
+    // The card on the right: the choices (0), the picked song (1) or a list of files (2). `closed` puts the last two
+    // away.
+    in property <int> side;
+    callback closed();
+    // Its width once you've dragged it, else 0.
+    in-out property <length> panel-width;
+    // 0 Full, 1 Slim, 2 Essentials.
+    in property <int> level: 1;
+    in property <string> level-tip;
+    callback level-picked(int);
+    // 0 Plain folders, 1 Zip per song.
+    in property <int> format;
+    in property <string> format-tip;
+    callback format-picked(int);
+    in property <[LeftOutLine]> left-out;
+    callback left-out-picked(int);
+    // The older versions the backup keeps: their size and count, or in their place why there's none, and what they are.
     in property <string> older-size;
     in property <string> older-count;
-    in property <string> older-note: "Pick a backup drive to see the older versions it keeps.";
+    in property <string> older-note;
+    in property <string> older-tip;
     in property <[MenuItem]> older-choices;
-    // The question asked before older versions are removed, with what goes; empty when nothing is asked.
+    // Whether they can be shown and removed now.
+    in property <bool> older-ready;
+    // The question asked before any go, what the last removal did, and how far one is that's running.
     in property <string> older-ask;
-    // What the last removal did.
     in property <string> older-done;
-    // Files the backup keeps that are gone from your folders (Solomon, 3 Nov 2026: a file deleted from your music stays
-    // on the backup, with a warning): the strip's line, empty when there are none; quiet when they're only autosaves
-    // your DAWs cleared away; what it means; and each file.
+    in property <string> older-busy;
+    in property <float> older-part;
+    callback older-picked(string);
+    callback older-remove();
+    callback older-cancel();
+
+    // The picked song, and its saves on the backup.
+    in property <BackupSongCard> song;
+    in property <[BackupSave]> saves;
+    in property <int> save;
+    in-out property <length> saves-y;
+    callback save-picked(int);
+    callback pick-place();
+    callback get-back();
+    callback got-shown();
+
+    // The files behind a count.
+    in property <string> files-title;
+    in property <string> files-line;
+    in property <string> files-more;
+    in property <[BackupFile]> files;
+    in-out property <length> files-y;
+    callback list-new();
+    callback list-trouble();
+    callback file-shown(int);
+
+    // The files gone from your folders that the backup keeps: one line about them (empty hides the strip), and, when
+    // it's opened, what it means and each file.
     in property <string> gone-line;
     in property <bool> gone-quiet;
     in property <string> gone-note;
     in property <[GoneLine]> gone;
     in-out property <bool> gone-open;
-    callback pick-drive();
-    callback run();
-    callback stop();
-    // Back up now's and Stop's tooltips: what each does and its key, from the one shortcut list (rule 15).
+    callback gone-show(int);
+
+    // What the buttons do and their keys, from the shortcut list.
     in property <ActionKey> run-key;
     in property <ActionKey> stop-key;
-    callback level-picked(int);
-    callback format-picked(int);
-    callback add-folder();
-    callback add-library-folders();
-    callback mode-picked(int, int);
-    callback remove-folder(int);
-    // A line of the Remove older versions menu (its id): the page asks before anything goes.
-    callback older-picked(string);
-    // Yes to the question: they're removed.
-    callback older-remove();
-    callback older-cancel();
-    // Show on the backup: the copy of that file (its line's number), or the song zip it's in.
-    callback gone-show(int);
+    in property <ActionKey> reveal-key;
+    in property <ActionKey> pick-key;
+    in property <ActionKey> older-reveal-key;
+    in property <ActionKey> get-back-key;
+    callback run();
+    callback stop();
+    callback reveal();
+    callback pick-drive();
+    callback older-reveal();
+}
+
+// One of the drawn signs, on a line.
+component Sign inherits Path {
+    in property <string> sign;
+    in property <color> tint: Theme.muted;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    commands: root.sign;
+    stroke: root.tint;
+    stroke-width: 1.5px;
+}
+
+// A button that may be off, and says why while the mouse rests on it then.
+component WhyNot inherits HoverSense {
+    in property <string> why;
+    HorizontalLayout {
+        @children
+    }
+    Tip {
+        text: root.why;
+        hovering: root.resting && root.why != "";
+        at-y: root.height + Space.xs;
+    }
+}
+
+// A card's heading, with what it means behind its "i".
+component Heading inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> tip;
+    alignment: start;
+    spacing: Space.xs;
+    min-height: 20px;
+    Caps {
+        text: root.text;
+        vertical-alignment: center;
+    }
+    if root.tip != "": VerticalLayout {
+        alignment: center;
+        InfoTip { text: root.tip; }
+    }
+}
+
+// The top card's buttons: the drive, its folder, and the one that starts or stops a backup.
+component DriveButtons inherits HorizontalLayout {
+    property <BackupTop> top: BackupData.top;
+    // Each as wide as its words: the room left is the headline's.
+    alignment: end;
+    horizontal-stretch: 0;
+    spacing: Space.sm;
+    if root.top.free != "": Text {
+        text: root.top.free;
+        color: Theme.muted;
+        font-size: Type.meta;
+        vertical-alignment: center;
+    }
+    if root.top.no-room: MenuButton {
+        text: "Remove older versions";
+        items: BackupData.older-choices;
+        enabled: BackupData.older-ready && BackupData.older-choices.length > 0;
+        chosen(id) => { BackupData.older-picked(id); }
+    }
+    if root.top.place != "": MenuButton {
+        text: root.top.short-place;
+        sign: root.top.away ? Icons.away : Icons.drive;
+        warning: root.top.away;
+        tip: root.top.place;
+        enabled: !root.top.running;
+        items: BackupData.drive-menu;
+        chosen(id) => { BackupData.menu-chosen(id); }
+    }
+    // The first thing to do, so it's the lit button until it's done.
+    if root.top.place == "": StudioButton {
+        text: "Pick a drive…";
+        sign: Icons.drive;
+        main: true;
+        tip: BackupData.pick-key.what;
+        key: BackupData.pick-key.key;
+        clicked => { BackupData.pick-drive(); }
+    }
+    StudioButton {
+        icon: Icons.folder;
+        tip: BackupData.reveal-key.what;
+        key: BackupData.reveal-key.key;
+        enabled: root.top.place != "" && !root.top.away;
+        clicked => { BackupData.reveal(); }
+    }
+    Rectangle { width: Space.xs; }
+    if !root.top.running: WhyNot {
+        why: root.top.can-run ? "" : root.top.why-not;
+        StudioButton {
+            text: "Back up now";
+            main: true;
+            tip: BackupData.run-key.what;
+            key: BackupData.run-key.key;
+            enabled: root.top.can-run;
+            clicked => { BackupData.run(); }
+        }
+    }
+    if root.top.running: StudioButton {
+        text: "Stop";
+        sign: Icons.stop;
+        min-width: 112px;
+        tip: BackupData.stop-key.what;
+        key: BackupData.stop-key.key;
+        clicked => { BackupData.stop(); }
+    }
+}
+
+// A line under the top card's words; a click on one that lists files opens the list.
+component TopLine inherits Rectangle {
+    in property <string> text;
+    in property <color> tint: Theme.muted;
+    in property <bool> lists;
+    callback clicked;
+    height: 20px;
+    if !root.lists: CutText {
+        width: parent.width;
+        height: parent.height;
+        own-mouse: true;
+        live: true;
+        text: root.text;
+        color: root.tint;
+        font-size: Type.body;
+        vertical-alignment: center;
+    }
+    if root.lists: LinkText {
+        x: 0;
+        text: root.text;
+        tint: root.tint;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Where the backup stands.
+component TopCard inherits Panel {
+    property <BackupTop> top: BackupData.top;
+    // In a narrow window the buttons get a row of their own.
+    property <bool> stacked: self.width < (self.top.no-room ? 1040px : 820px);
+    height: held.preferred-height;
+    held := VerticalLayout {
+        padding: Space.lg;
+        spacing: Space.lg;
+        HorizontalLayout {
+            spacing: Space.lg;
+            VerticalLayout {
+                alignment: center;
+                StateLamp {
+                    icon: Icons.named(root.top.sign);
+                    lit: root.top.tone != 0;
+                    working: root.top.tone == 2;
+                    tint: root.top.tone == 2 ? Theme.accent : root.top.tone == 3 ? Theme.warning
+                        : root.top.tone == 4 ? Theme.missing : Theme.ok;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                CutText {
+                    own-mouse: true;
+                    live: true;
+                    text: root.top.head;
+                    color: Theme.text;
+                    font-size: Type.panel-title;
+                    font-weight: 600;
+                }
+                TopLine {
+                    text: root.top.line;
+                    lists: root.top.lists-new;
+                    clicked => { BackupData.list-new(); }
+                }
+                if root.top.stays-out != "": TopLine {
+                    text: root.top.stays-out;
+                    tint: Theme.warning;
+                }
+                if root.top.trouble != "": TopLine {
+                    text: root.top.trouble;
+                    tint: Theme.warning;
+                    lists: root.top.lists-trouble;
+                    clicked => { BackupData.list-trouble(); }
+                }
+            }
+            if !root.stacked: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DriveButtons { }
+            }
+        }
+        if root.stacked: DriveButtons { }
+        VerticalLayout {
+            spacing: Space.sm;
+            Meter {
+                height: 8px;
+                level: root.top.done;
+                coming: root.top.coming;
+                over: root.top.over;
+                tint: root.top.running ? Theme.accent : Theme.ok;
+            }
+            HorizontalLayout {
+                // "69.4 GB on the backup" is one thing; an amount and the file being copied are two.
+                spacing: root.top.running ? Space.md : Space.xs;
+                Text {
+                    text: root.top.left-number;
+                    color: Theme.text;
+                    font-family: Theme.number-font;
+                    font-size: Type.meta;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                CutText {
+                    own-mouse: true;
+                    live: true;
+                    text: root.top.left-words;
+                    color: Theme.muted;
+                    font-size: Type.meta;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.top.right-number;
+                    color: Theme.warning;
+                    font-family: Theme.number-font;
+                    font-size: Type.meta;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.top.right-words;
+                    color: Theme.muted;
+                    font-size: Type.meta;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// A file's line: its name, and where it is under it.
+component TwoLines inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> note;
+    in property <string> size;
+    in property <bool> over;
+    in property <Point> mouse;
+    width: 100%;
+    height: 100%;
+    padding-left: Space.sm;
+    padding-right: Space.lg;
+    spacing: Space.md;
+    VerticalLayout {
+        alignment: center;
+        spacing: Space.xs;
+        horizontal-stretch: 1;
+        CutText {
+            over: root.over;
+            mouse: root.mouse;
+            text: root.name;
+            color: Theme.text;
+            font-size: Type.body;
+        }
+        CutText {
+            over: root.over;
+            mouse: root.mouse;
+            text: root.note;
+            color: Theme.muted;
+            font-size: Type.meta;
+        }
+    }
+    if root.size != "": Text {
+        text: root.size;
+        color: Theme.muted;
+        font-family: Theme.number-font;
+        font-size: Type.meta;
+        vertical-alignment: center;
+    }
+}
+
+// The files gone from your folders that the backup still keeps (Solomon, 3 Nov 2026), folded to a line.
+component GoneStrip inherits NoticeStrip {
+    text: BackupData.gone-line;
+    quiet: BackupData.gone-quiet;
+    open <=> BackupData.gone-open;
+    if BackupData.gone-open: Text {
+        text: BackupData.gone-note;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    if BackupData.gone-open && BackupData.gone.length > 0: gone-list := ListView {
+        // Up to four lines show; the rest scroll. A click on a line shows that file on the backup.
+        row-height: 48px;
+        rows: BackupData.gone.length;
+        height: min(BackupData.gone.length, 4) * 48px;
+        for g[i] in BackupData.gone: gone-file := ListLine {
+            height: gone-list.row-height;
+            tip: "Show it on the backup";
+            // A right press picks the line for a menu (it has none): no showing then.
+            clicked => {
+                if !AppKeys.picking-for-menu {
+                    BackupData.gone-show(i);
+                }
+            }
+            TwoLines {
+                name: g.was;
+                note: g.note;
+                over: gone-file.resting;
+                mouse: gone-file.mouse;
+            }
+        }
+    }
+}
+
+// The room on a folder's line right of what's new and how much goes: its switch (or its note), and its ×.
+global FolderLines {
+    out property <length> height: 44px;
+    out property <length> switch-room: 176px;
+    out property <length> close-room: 20px;
+}
+
+// One folder: its tick, where it is, what's new in it, how much of it goes, and how.
+component FolderLine inherits ListLine {
+    in property <BackupRow> folder;
+    // Not much room: what's being copied shows as its bar only.
+    in property <bool> tight;
+    callback ticked;
+    callback mode-picked(int);
+    callback removed;
+    property <color> words: root.folder.on ? Theme.text : Theme.faint;
+    tip: root.folder.tip;
+    // The tick's own edge is small to hit: a click anywhere at the line's start does the same.
+    clicked => {
+        if !AppKeys.picking-for-menu && self.at-tick {
+            root.ticked();
+        }
+    }
+    HorizontalLayout {
+        padding-left: Space.sm;
+        padding-right: Space.sm;
+        spacing: Space.md;
+        VerticalLayout {
+            alignment: center;
+            TickSquare {
+                done: root.folder.on;
+                clicked => { root.ticked(); }
+            }
+        }
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: Space.sm;
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.folder.path;
+                color: root.words;
+                font-size: Type.body;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            if root.folder.mark != 0: VerticalLayout {
+                alignment: center;
+                Sign {
+                    sign: root.folder.mark == 1 ? Icons.away : Icons.warn;
+                    tint: root.folder.mark == 1 ? Theme.muted : Theme.warning;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            width: root.tight ? 72px : Widths.backup-new;
+            alignment: end;
+            spacing: Space.sm;
+            if root.folder.state == 2: VerticalLayout {
+                alignment: center;
+                Meter {
+                    width: 46px;
+                    height: 6px;
+                    level: root.folder.part;
+                }
+            }
+            if root.folder.fresh != "" && !(root.tight && root.folder.state == 2): Text {
+                text: root.folder.fresh;
+                color: root.folder.state == 1 ? Theme.warning : root.folder.state == 3 ? Theme.ok : Theme.text;
+                font-family: Theme.number-font;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            if root.folder.there: VerticalLayout {
+                alignment: center;
+                Sign {
+                    sign: Icons.tick;
+                    tint: Theme.ok;
+                }
+            }
+        }
+        Text {
+            width: Widths.backup-goes;
+            text: root.folder.size;
+            color: BackupData.updating ? Theme.faint : root.words;
+            font-family: Theme.number-font;
+            font-size: Type.meta;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+        Rectangle {
+            width: FolderLines.switch-room;
+            if root.folder.kind == 0 && root.folder.on: Segmented {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                choices: ["Whole", "Slimmed"];
+                tips: [
+                    "Whole: every file in it goes, whatever How much says",
+                    "Slimmed: only what How much lets through goes",
+                ];
+                current: root.folder.mode;
+                picked(i) => { root.mode-picked(i); }
+            }
+            if root.folder.kind == 2 || !root.folder.on: CutText {
+                x: Space.lg;
+                width: parent.width - self.x;
+                height: parent.height;
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.folder.note;
+                color: root.folder.on ? Theme.muted : Theme.faint;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: FolderLines.close-room;
+            if root.folder.kind == 0: CloseButton {
+                tip: "Take this folder off the list (nothing on disk changes)";
+                clicked => { root.removed(); }
+            }
+        }
+    }
+}
+
+// What goes, by folder.
+component FolderList inherits ListBox {
+    property <bool> tight: self.width < 700px;
+    property <length> shown-height: min(self.height, folders.rows * folders.row-height);
+    // Where the two columns you can drag start, from the right.
+    property <length> goes-from: Space.sm + FolderLines.close-room + FolderLines.switch-room + 2 * Space.md + Widths.backup-goes;
+    property <length> new-from: root.goes-from + Space.md + Widths.backup-new;
+    // The folder's own column, which gives and takes the room: never under 160 px.
+    property <length> spare: max(0px, root.width - root.new-from - Space.sm - 16px - 2 * Space.md - 160px);
+    turned: folders.content-y;
+    after: folders.row-height;
+    to-top => { folders.to-top(); }
+    whole: folders.rows * folders.row-height;
+    seen: folders.visible-height;
+    scroll-to(y) => { folders.scroll-to(y); }
+    folders := ListView {
+        own-bar: true;
+        row-height: FolderLines.height;
+        rows: BackupData.rows.length;
+        kept-y <=> BackupData.rows-y;
+        for row[i] in BackupData.rows: Rectangle {
+            height: folders.row-height;
+            if row.kind == 1: VerticalLayout {
+                width: 100%;
+                height: 100%;
+                padding-left: Space.sm;
+                padding-right: Space.sm;
+                padding-top: Space.sm;
+                Groove { }
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: Space.sm;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Sign { sign: Icons.link; }
+                    }
+                    Heading {
+                        text: "SAMPLES YOUR SONGS USE FROM ELSEWHERE";
+                        tip: "Folders that aren't on your list, with samples your songs use. Only those samples go. Untick one and they stay out.";
+                    }
+                }
+            }
+            if row.kind != 1: FolderLine {
+                width: 100%;
+                height: 100%;
+                folder: row;
+                tight: root.tight;
+                ticked => { BackupData.row-ticked(i); }
+                mode-picked(m) => { BackupData.mode-picked(i, m); }
+                removed => { BackupData.row-removed(i); }
+            }
+        }
+    }
+    if !root.tight: Seam {
+        x: root.width - root.new-from - self.width;
+        y: 0;
+        width: Space.md;
+        height: root.shown-height;
+        quiet: true;
+        part: "backup.new";
+        now: Widths.backup-new;
+        most: min(Widths.most("backup.new"), Widths.backup-new + root.spare);
+        grows: -1;
+        resizing(w) => { Widths.backup-new = w; }
+    }
+    if !root.tight: Seam {
+        x: root.width - root.goes-from - self.width;
+        y: 0;
+        width: Space.md;
+        height: root.shown-height;
+        quiet: true;
+        part: "backup.goes";
+        now: Widths.backup-goes;
+        most: min(Widths.most("backup.goes"), Widths.backup-goes + root.spare);
+        grows: -1;
+        resizing(w) => { Widths.backup-goes = w; }
+    }
+}
+
+// What goes, by song: each one's tick, its newest save, the room it takes and whether that save is on the backup.
+component SongList inherits ListBox {
+    callback take-keys;
+    turned: songs.content-y;
+    after: songs.row-height;
+    to-top => { songs.to-top(); }
+    whole: songs.rows * songs.row-height;
+    seen: songs.visible-height;
+    scroll-to(y) => { songs.scroll-to(y); }
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: Space.sm;
+            padding-right: Space.lg;
+            spacing: Space.md;
+            VerticalLayout {
+                alignment: center;
+                TickSquare {
+                    done: BackupData.songs-all-on;
+                    partly: BackupData.songs-some-on;
+                    tip: BackupData.songs-all-on ? "Untick every song shown" : "Tick every song shown";
+                    clicked => { BackupData.songs-all(!BackupData.songs-all-on); }
+                }
+            }
+            name-head := ColumnHead {
+                horizontal-stretch: 1;
+                text: "SONG";
+                on: BackupData.songs-sort == "Song";
+                // A to Z first.
+                up: !BackupData.songs-reversed;
+                clicked => { BackupData.songs-sort-picked("Song"); }
+            }
+            ColumnHead {
+                width: Widths.backup-saved;
+                part: "backup.saved";
+                resizing(w) => { Widths.backup-saved = w; }
+                // Never so wide the song's own column gets under 120 px.
+                most: self.width + max(0px, name-head.width - 120px);
+                right: true;
+                text: "SAVED";
+                tip: "When its newest save was written";
+                on: BackupData.songs-sort == "Saved";
+                up: BackupData.songs-reversed;
+                clicked => { BackupData.songs-sort-picked("Saved"); }
+            }
+            ColumnHead {
+                width: Widths.backup-size;
+                part: "backup.size";
+                resizing(w) => { Widths.backup-size = w; }
+                most: self.width + max(0px, name-head.width - 120px);
+                right: true;
+                text: "SIZE";
+                tip: "The room it takes on its own: what unticking it saves";
+                on: BackupData.songs-sort == "Size";
+                up: BackupData.songs-reversed;
+                clicked => { BackupData.songs-sort-picked("Size"); }
+            }
+            ColumnHead {
+                width: Widths.backup-state;
+                part: "backup.state";
+                resizing(w) => { Widths.backup-state = w; }
+                most: self.width + max(0px, name-head.width - 120px);
+                right: true;
+                text: "BACKED UP";
+                tip: "Whether its newest save is on the backup";
+                on: BackupData.songs-sort == "Backed up";
+                up: BackupData.songs-reversed;
+                clicked => { BackupData.songs-sort-picked("Backed up"); }
+            }
+            // Over the lines' own sign.
+            Rectangle { width: 20px; }
+        }
+        songs := ListView {
+            own-bar: true;
+            row-height: 32px;
+            rows: BackupData.songs.length;
+            show-top: BackupData.show-row * self.row-height;
+            show-ask: BackupData.show-ask;
+            show-done <=> BackupData.show-done;
+            kept-y <=> BackupData.songs-y;
+            for song[i] in BackupData.songs: song-line := ListLine {
+                height: songs.row-height;
+                property <color> words: song.on ? Theme.muted : Theme.faint;
+                selected: i == BackupData.songs-picked;
+                tip: "See its saves on the backup, and get one back";
+                tip-from: self.width - 56px;
+                clicked => {
+                    root.take-keys();
+                    // The tick's own edge is small to hit: a click anywhere at the line's start does the same.
+                    if !AppKeys.picking-for-menu && !song.always && self.at-tick {
+                        BackupData.song-ticked(i);
+                    } else {
+                        BackupData.song-picked(i);
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: Space.sm;
+                    padding-right: Space.lg;
+                    spacing: Space.md;
+                    VerticalLayout {
+                        alignment: center;
+                        TickSquare {
+                            done: song.on;
+                            fixed: song.always;
+                            tip: song.always ? "Always goes: it's in a Whole folder" : "";
+                            clicked => { BackupData.song-ticked(i); }
+                        }
+                    }
+                    CutText {
+                        over: song-line.resting;
+                        mouse: song-line.mouse;
+                        text: song.title;
+                        color: song.on ? Theme.text : Theme.faint;
+                        font-size: Type.body;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    CutText {
+                        width: Widths.backup-saved;
+                        over: song-line.resting;
+                        mouse: song-line.mouse;
+                        text: song.saved;
+                        color: song-line.words;
+                        font-family: Theme.number-font;
+                        font-size: Type.meta;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                    CutText {
+                        width: Widths.backup-size;
+                        over: song-line.resting;
+                        mouse: song-line.mouse;
+                        text: song.size;
+                        color: song-line.words;
+                        font-family: Theme.number-font;
+                        font-size: Type.meta;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                    HorizontalLayout {
+                        width: Widths.backup-state;
+                        alignment: end;
+                        if song.state == 1: Text {
+                            text: "New save";
+                            color: Theme.warning;
+                            font-size: Type.meta;
+                            vertical-alignment: center;
+                        }
+                        if song.state == 2: VerticalLayout {
+                            alignment: center;
+                            Sign {
+                                sign: Icons.tick;
+                                tint: Theme.ok;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 20px;
+                        alignment: center;
+                        if song-line.selected || song-line.hovered: Sign {
+                            sign: Icons.get-back;
+                            tint: song-line.selected ? Theme.text : Theme.muted;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The card on the left: what goes, by folder or by song.
+component WhatGoes inherits Panel {
+    // Ctrl+F: the app has put Songs on show by then.
+    property <int> search-asked: AppKeys.search;
+    changed search-asked => { search.focus-all(); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (BackupData.view != 1 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+                return reject;
+            }
+            if (event.text == Key.UpArrow) {
+                BackupData.step(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                BackupData.step(1);
+                return accept;
+            }
+            reject
+        }
+    }
+    VerticalLayout {
+        padding: Space.sm;
+        padding-top: Space.md;
+        spacing: Space.sm;
+        HorizontalLayout {
+            padding-left: Space.sm;
+            padding-right: Space.sm;
+            spacing: Space.md;
+            vertical-stretch: 0;
+            Caps {
+                text: "WHAT GOES";
+                vertical-alignment: center;
+            }
+            Segmented {
+                choices: ["Folders", "Songs"];
+                keys: BackupData.view-keys;
+                current: BackupData.view;
+                picked(i) => { BackupData.view-picked(i); }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                height: 32px;
+                search := SearchBox {
+                    width: parent.width;
+                    visible: BackupData.view == 1;
+                    page-search: true;
+                    hint: BackupData.songs-hint;
+                    text <=> BackupData.songs-search;
+                    edited(text) => { BackupData.songs-searched(text); }
+                    // Down or Enter goes into the list.
+                    key(k) => {
+                        if (k == Key.Escape || BackupData.songs.length == 0) {
+                            return false;
+                        }
+                        keys.focus();
+                        BackupData.step(1);
+                        true
+                    }
+                }
+            }
+            if BackupData.view == 1: VerticalLayout {
+                alignment: center;
+                ToggleChip {
+                    text: "New save " + BackupData.songs-new;
+                    on: BackupData.songs-only-new;
+                    dim: BackupData.songs-new == 0;
+                    clicked => { BackupData.songs-chip("new"); }
+                }
+            }
+            if BackupData.view == 1: VerticalLayout {
+                alignment: center;
+                ToggleChip {
+                    text: "Left out " + BackupData.songs-off;
+                    on: BackupData.songs-only-off;
+                    dim: BackupData.songs-off == 0;
+                    clicked => { BackupData.songs-chip("off"); }
+                }
+            }
+            if BackupData.view == 0: Text {
+                text: BackupData.total;
+                color: BackupData.updating ? Theme.faint : Theme.text;
+                font-family: Theme.number-font;
+                font-size: Type.row-title;
+                vertical-alignment: center;
+            }
+            if BackupData.view == 0: MenuButton {
+                horizontal-stretch: 0;
+                text: "Add a folder";
+                sign: Icons.add;
+                menu-at-right: true;
+                items: BackupData.add-menu;
+                chosen(id) => { BackupData.menu-chosen(id); }
+            }
+        }
+        if BackupData.view == 0 && BackupData.rows.length > 0: FolderList {
+            vertical-stretch: 1;
+        }
+        if BackupData.view == 0 && BackupData.rows.length == 0: Rectangle {
+            vertical-stretch: 1;
+            EmptyState {
+                x: Space.xl;
+                width: parent.width - 2 * Space.xl;
+                title: "No folders yet";
+                text: "Add the folders your songs and your sounds are in.";
+                action: "Add my DAW and sample folders";
+                act => { BackupData.menu-chosen("backup.addFound"); }
+            }
+        }
+        if BackupData.view == 1 && BackupData.songs-none == "": SongList {
+            vertical-stretch: 1;
+            take-keys => { keys.focus(); }
+        }
+        if BackupData.view == 1 && BackupData.songs-none != "": Rectangle {
+            vertical-stretch: 1;
+            EmptyState {
+                x: Space.xl;
+                width: parent.width - 2 * Space.xl;
+                title: BackupData.songs-none;
+            }
+        }
+    }
+}
+
+// How much goes, and as what.
+component HowMuch inherits VerticalLayout {
+    // Its first heading's room: as tall as Older versions' buttons when the two are side by side.
+    in property <length> head;
+    vertical-stretch: 0;
+    spacing: Space.lg;
+    alignment: start;
+    VerticalLayout {
+        spacing: Space.sm;
+        Heading {
+            min-height: max(20px, root.head);
+            text: "HOW MUCH";
+            tip: BackupData.level-tip;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Segmented {
+                choices: ["Full", "Slim", "Essentials"];
+                current: BackupData.level;
+                picked(i) => { BackupData.level-picked(i); }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: Space.sm;
+        Heading {
+            text: "FORMAT";
+            tip: BackupData.format-tip;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Segmented {
+                choices: ["Plain folders", "Zip per song"];
+                current: BackupData.format;
+                picked(i) => { BackupData.format-picked(i); }
+            }
+        }
+    }
+}
+
+// What's left out, by why. A click on a line lists its files.
+component LeftOut inherits VerticalLayout {
+    in property <length> head;
+    vertical-stretch: 0;
+    alignment: start;
+    Heading {
+        min-height: max(20px, root.head);
+        text: "LEFT OUT";
+        tip: "What a backup leaves out, and the room that saves. Click a line to see its files.";
+    }
+    Rectangle { height: Space.xs; }
+    if BackupData.left-out.length == 0: Text {
+        text: BackupData.total == "" ? "" : "Nothing";
+        color: Theme.muted;
+        font-size: Type.body;
+    }
+    for line[i] in BackupData.left-out: Rectangle {
+        height: 26px;
+        // Its light reaches past the words either side, which line up with the heading.
+        left-line := ListLine {
+            x: -Space.sm;
+            width: parent.width + 2 * Space.sm;
+            height: parent.height;
+            tip: line.note;
+            clicked => {
+                if !AppKeys.picking-for-menu {
+                    BackupData.left-out-picked(i);
+                }
+            }
+            HorizontalLayout {
+                padding-left: Space.sm;
+                padding-right: Space.sm;
+                spacing: Space.md;
+                CutText {
+                    over: left-line.resting;
+                    mouse: left-line.mouse;
+                    text: line.title;
+                    color: Theme.text;
+                    font-size: Type.body;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: line.size;
+                    color: BackupData.updating ? Theme.faint : Theme.muted;
+                    font-family: Theme.number-font;
+                    font-size: Type.meta;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// The older versions the backup keeps, and the way to let some go.
+component OlderVersions inherits VerticalLayout {
+    vertical-stretch: 0;
+    spacing: Space.sm;
+    alignment: start;
+    HorizontalLayout {
+        spacing: Space.sm;
+        height: 32px;
+        Heading {
+            text: "OLDER VERSIONS";
+            tip: BackupData.older-tip;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if BackupData.older-size != "": StudioButton {
+            horizontal-stretch: 0;
+            icon: Icons.folder;
+            tip: BackupData.older-reveal-key.what;
+            key: BackupData.older-reveal-key.key;
+            clicked => { BackupData.older-reveal(); }
+        }
+        if BackupData.older-size != "": MenuButton {
+            horizontal-stretch: 0;
+            text: "Remove";
+            menu-at-right: true;
+            enabled: BackupData.older-ready;
+            items: BackupData.older-choices;
+            chosen(id) => { BackupData.older-picked(id); }
+        }
+    }
+    if BackupData.older-size != "": HorizontalLayout {
+        alignment: start;
+        spacing: Space.xs;
+        Text {
+            text: BackupData.older-size;
+            color: Theme.text;
+            font-size: Type.heading;
+            font-weight: 600;
+        }
+        VerticalLayout {
+            alignment: end;
+            Text {
+                text: BackupData.older-count;
+                color: Theme.muted;
+                font-size: Type.meta;
+            }
+            // The smaller words stand on the same line as the size.
+            Rectangle { height: 2px; }
+        }
+    }
+    if BackupData.older-size == "" && BackupData.older-note != "": Text {
+        text: BackupData.older-note;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    // Asked with the exact numbers before any go; only the yes removes them.
+    if BackupData.older-ask != "": Text {
+        text: BackupData.older-ask;
+        color: Theme.text;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    if BackupData.older-ask != "": HorizontalLayout {
+        alignment: start;
+        spacing: Space.sm;
+        StudioButton {
+            text: "Remove them";
+            danger: true;
+            clicked => { BackupData.older-remove(); }
+        }
+        StudioButton {
+            text: "Cancel";
+            clicked => { BackupData.older-cancel(); }
+        }
+    }
+    if BackupData.older-busy != "": Text {
+        text: BackupData.older-busy;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    if BackupData.older-busy != "": HorizontalLayout {
+        spacing: Space.sm;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Meter {
+                height: 6px;
+                level: BackupData.older-part;
+            }
+        }
+        StudioButton {
+            horizontal-stretch: 0;
+            icon: Icons.stop;
+            tip: "Stop: the rest stay";
+            clicked => { BackupData.stop(); }
+        }
+    }
+    if BackupData.older-done != "": Text {
+        text: BackupData.older-done;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+}
+
+// How wide the card on the right is before its parts go side by side, and how wide each gets then.
+global Wide {
+    out property <length> from: 900px;
+    out property <length> column: 480px;
+}
+
+// The card on the right while nothing is picked: the choices.
+component Choices inherits SidePanel {
+    closable: false;
+    edge: Space.lg;
+    if self.width < Wide.from: VerticalLayout {
+        vertical-stretch: 0;
+        spacing: Space.lg;
+        HowMuch { }
+        Groove { }
+        LeftOut { }
+        Groove { }
+        OlderVersions { }
+    }
+    // A wide window: one beside the other, so nothing stands far from its words.
+    if self.width >= Wide.from: HorizontalLayout {
+        vertical-stretch: 0;
+        spacing: Space.xl + Space.xl;
+        VerticalLayout {
+            max-width: Wide.column;
+            horizontal-stretch: 1;
+            HowMuch { head: 32px; }
+        }
+        VerticalLayout {
+            max-width: Wide.column;
+            horizontal-stretch: 1;
+            LeftOut { head: 32px; }
+        }
+        VerticalLayout {
+            max-width: Wide.column;
+            horizontal-stretch: 1;
+            OlderVersions { }
+        }
+        Rectangle { horizontal-stretch: 0.001; }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+// The picked song's saves on the backup.
+component Saves inherits VerticalLayout {
+    // The most room the list may take.
+    in property <length> most;
+    vertical-stretch: 0;
+    spacing: Space.sm;
+    alignment: start;
+    Heading { text: "SAVES ON THE BACKUP"; }
+    if BackupData.saves.length == 0: Text {
+        text: BackupData.song.note;
+        color: Theme.muted;
+        font-size: Type.body;
+        wrap: word-wrap;
+    }
+    if BackupData.saves.length > 0: Rectangle {
+        height: min(BackupData.saves.length * save-list.row-height, max(3 * save-list.row-height, root.most));
+        save-list := ListView {
+            x: -Space.sm;
+            width: parent.width + 2 * Space.sm;
+            row-height: 32px;
+            rows: BackupData.saves.length;
+            kept-y <=> BackupData.saves-y;
+            for save[i] in BackupData.saves: save-line := ListLine {
+                height: save-list.row-height;
+                selected: i == BackupData.save;
+                tip: save.tip;
+                clicked => { BackupData.save-picked(i); }
+                HorizontalLayout {
+                    padding-left: Space.sm;
+                    padding-right: Space.sm;
+                    spacing: Space.sm;
+                    CutText {
+                        over: save-line.resting;
+                        mouse: save-line.mouse;
+                        text: save.name;
+                        color: Theme.text;
+                        font-size: Type.body;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+                    if save.older: VerticalLayout {
+                        alignment: center;
+                        Sign { sign: Icons.clock; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: save.when;
+                        color: Theme.muted;
+                        font-family: Theme.number-font;
+                        font-size: Type.meta;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Where the picked save goes, and the button that gets it.
+component GetBack inherits VerticalLayout {
+    property <BackupSongCard> song: BackupData.song;
+    vertical-stretch: 0;
+    spacing: Space.sm;
+    alignment: start;
+    Heading {
+        text: "GOES TO";
+        tip: "Always a new folder, never over your own. The song comes back with the samples it uses that are on the backup.";
+    }
+    HorizontalLayout {
+        spacing: Space.sm;
+        Well {
+            horizontal-stretch: 1;
+            height: 56px;
+            VerticalLayout {
+                padding-left: Space.md;
+                padding-right: Space.md;
+                alignment: center;
+                CutText {
+                    own-mouse: true;
+                    text: root.song.goes-name == "" ? "Pick a folder" : root.song.goes-folder;
+                    color: root.song.goes-name == "" ? Theme.muted : Theme.text;
+                    font-family: Theme.number-font;
+                    font-size: Type.small;
+                }
+                if root.song.goes-name != "": CutText {
+                    own-mouse: true;
+                    text: root.song.goes-name;
+                    color: Theme.text;
+                    font-family: Theme.number-font;
+                    font-size: Type.small;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            StudioButton {
+                icon: Icons.folder;
+                tip: "Pick another folder for it to go in";
+                enabled: !root.song.getting;
+                clicked => { BackupData.pick-place(); }
+            }
+        }
+    }
+    Rectangle { height: Space.xs; }
+    if !root.song.getting: WhyNot {
+        why: root.song.can-get ? "" : root.song.why-not;
+        StudioButton {
+            horizontal-stretch: 1;
+            text: "Get it back";
+            sign: Icons.get-back;
+            tip: BackupData.get-back-key.what;
+            key: BackupData.get-back-key.key;
+            enabled: root.song.can-get;
+            clicked => { BackupData.get-back(); }
+        }
+    }
+    if root.song.getting: HorizontalLayout {
+        spacing: Space.sm;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Space.xs;
+            Meter {
+                height: 6px;
+                level: root.song.part;
+            }
+            CutText {
+                own-mouse: true;
+                live: true;
+                text: root.song.getting-line;
+                color: Theme.muted;
+                font-size: Type.meta;
+            }
+        }
+        StudioButton {
+            horizontal-stretch: 0;
+            icon: Icons.stop;
+            tip: "Stop: nothing of it stays";
+            clicked => { BackupData.stop(); }
+        }
+    }
+    if root.song.got != "": HorizontalLayout {
+        spacing: Space.sm;
+        if !root.song.got-bad: VerticalLayout {
+            alignment: start;
+            Rectangle { height: 2px; }
+            Sign {
+                sign: Icons.tick;
+                tint: Theme.ok;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.song.got;
+            color: root.song.got-bad ? Theme.warning : Theme.text;
+            font-size: Type.meta;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        if root.song.got-shows: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            StudioButton {
+                icon: Icons.folder;
+                tip: "Show it in its folder";
+                clicked => { BackupData.got-shown(); }
+            }
+        }
+    }
+}
+
+// The card on the right for the picked song.
+component SongCard inherits SidePanel {
+    property <bool> wide: self.width >= Wide.from;
+    close => { BackupData.closed(); }
+    VerticalLayout {
+        vertical-stretch: 0;
+        CutText {
+            // Short of the card's ×.
+            max-width: root.inside - Space.lg;
+            own-mouse: true;
+            text: BackupData.song.title;
+            color: Theme.text;
+            font-family: Theme.title-font;
+            font-size: Type.panel-title;
+            font-weight: 600;
+        }
+        if BackupData.song.line != "": CutText {
+            own-mouse: true;
+            text: BackupData.song.line;
+            color: Theme.muted;
+            font-size: Type.body;
+        }
+    }
+    if !root.wide: VerticalLayout {
+        vertical-stretch: 0;
+        padding-top: Space.sm;
+        spacing: Space.xl;
+        Saves { most: root.height - 380px; }
+        GetBack { }
+    }
+    if root.wide: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-top: Space.sm;
+        spacing: Space.xl + Space.xl;
+        VerticalLayout {
+            max-width: 1.4 * Wide.column;
+            horizontal-stretch: 1;
+            Saves { most: root.height - 200px; }
+        }
+        VerticalLayout {
+            max-width: Wide.column;
+            horizontal-stretch: 1;
+            GetBack { }
+        }
+        Rectangle { horizontal-stretch: 0.001; }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+// The card on the right for the files behind a count, the biggest first. A click on one shows it in its folder.
+component FilesCard inherits Panel {
+    VerticalLayout {
+        padding: Space.lg;
+        padding-top: Space.xl;
+        spacing: Space.xs;
+        CutText {
+            max-width: root.width - 2 * Space.xl - Space.lg;
+            own-mouse: true;
+            text: BackupData.files-title;
+            color: Theme.text;
+            font-family: Theme.title-font;
+            font-size: Type.heading;
+            font-weight: 600;
+        }
+        Text {
+            text: BackupData.files-line;
+            color: Theme.muted;
+            font-size: Type.meta;
+            wrap: word-wrap;
+        }
+        Rectangle { height: Space.sm; }
+        ListBox {
+            vertical-stretch: 1;
+            turned: file-list.content-y;
+            after: file-list.row-height;
+            to-top => { file-list.to-top(); }
+            whole: file-list.rows * file-list.row-height;
+            seen: file-list.visible-height;
+            scroll-to(y) => { file-list.scroll-to(y); }
+            file-list := ListView {
+                x: -Space.sm;
+                width: parent.width + Space.sm;
+                own-bar: true;
+                row-height: 48px;
+                rows: BackupData.files.length;
+                kept-y <=> BackupData.files-y;
+                for file[i] in BackupData.files: file-line := ListLine {
+                    height: file-list.row-height;
+                    tip: file.tip;
+                    clicked => {
+                        if !AppKeys.picking-for-menu {
+                            BackupData.file-shown(i);
+                        }
+                    }
+                    TwoLines {
+                        name: file.name;
+                        note: file.note;
+                        size: file.size;
+                        over: file-line.resting;
+                        mouse: file-line.mouse;
+                    }
+                }
+            }
+        }
+        if BackupData.files-more != "": Text {
+            text: BackupData.files-more;
+            color: Theme.muted;
+            font-size: Type.meta;
+        }
+    }
+    CloseButton {
+        x: parent.width - self.width - Space.md;
+        y: Space.md;
+        clicked => { BackupData.closed(); }
+    }
 }
 
 export component BackupPage inherits Rectangle {
-    // Whether the window is wider than the choices at their widest and the narrow right column together. Set when
-    // the width changes, not bound to it: the page's width hangs on what its columns ask for, and a binding would
-    // go round in a circle.
-    property <bool> wide;
-    function fit() { self.wide = self.width > Fit.list-max + 440px + 3 * Space.xl; }
-    init => { self.fit(); }
-    changed width => { self.fit(); }
+    // The room for the cards. When it's too little for two side by side they go one under the other and the page
+    // scrolls; a picked song (or a list of files) then takes the list's place until it's closed.
+    property <length> room: root.width - 2 * Space.xl;
+    property <bool> wide: self.room >= 944px;
+    property <bool> covered: !self.wide && BackupData.side != 0;
+    property <length> choices-height: 560px;
+    property <length> list-height: self.covered || BackupData.view == 1 ? max(480px, root.height - 330px)
+        : clamp(BackupData.rows.length * 44px + 64px, 280px, max(480px, root.height - 330px));
     Flickable {
-        content-height: page.preferred-height;
+        width: root.width;
+        height: root.height;
+        content-width: self.width;
+        content-height: root.wide ? self.height : page.preferred-height;
+        // The wheel turns it; a drag with the mouse is for what's on it (an edge of a column).
+        mouse-drag-pan-enabled: false;
         page := VerticalLayout {
             x: 0;
+            y: 0;
             width: root.width;
+            height: root.wide ? root.height : self.preferred-height;
             padding: Space.xl;
             spacing: Space.xl;
-            alignment: start;
             PageHeader {
                 title: "Backup";
                 summary: "A lean copy of your music on another drive";
-                busy: BackupData.busy;
-                done: BackupData.done;
+                job-line: false;
             }
-
-            // The drive.
-            Panel {
-                HorizontalLayout {
-                    padding: Space.lg;
-                    spacing: Space.lg;
-                    VerticalLayout {
-                        spacing: Space.xs;
-                        horizontal-stretch: 1;
-                        Caps { text: "BACKUP DRIVE"; }
-                        HorizontalLayout {
-                            spacing: Space.md;
-                            CutText {
-                                own-mouse: true;
-                                text: BackupData.drive != "" ? BackupData.drive : "No drive picked yet";
-                                color: BackupData.drive != "" ? Theme.text : Theme.muted;
-                                font-size: Type.row-title;
-                                font-weight: 600;
-                            }
-                        }
-                        if BackupData.drive != "": ProgressLine {
-                            text: BackupData.drive-line;
-                            done: BackupData.drive-fill;
-                            // The colours Space's drive bars use, never the accent: the drive isn't "on".
-                            tint: BackupData.drive-state == 2 ? Theme.missing : BackupData.drive-state == 1 ? Theme.warning : Theme.ok;
-                        }
-                        Text {
-                            text: BackupData.last-line;
-                            color: Theme.muted;
-                            font-size: Type.meta;
-                            wrap: word-wrap;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
-                        HorizontalLayout {
-                            spacing: Space.sm;
-                            alignment: end;
-                            StudioButton {
-                                text: BackupData.drive != "" ? "Change drive…" : "Pick a drive…";
-                                enabled: BackupData.busy == "";
-                                clicked => { BackupData.pick-drive(); }
-                            }
-                            if BackupData.busy == "": StudioButton {
-                                text: "Back up now";
-                                main: true;
-                                tip: BackupData.run-key.what;
-                                key: BackupData.run-key.key;
-                                // Only once what goes is worked out.
-                                enabled: BackupData.goes != "";
-                                clicked => { BackupData.run(); }
-                            }
-                            if BackupData.busy != "": StudioButton {
-                                icon: Icons.stop;
-                                text: "Stop";
-                                tip: BackupData.stop-key.what;
-                                key: BackupData.stop-key.key;
-                                clicked => { BackupData.stop(); }
-                            }
-                        }
-                    }
-                }
+            TopCard {
+                vertical-stretch: 0;
             }
-
-            // Files the backup keeps that are gone from your folders, folded to one line until opened.
-            if BackupData.gone-line != "": NoticeStrip {
-                text: BackupData.gone-line;
-                quiet: BackupData.gone-quiet;
-                open <=> BackupData.gone-open;
-                if BackupData.gone-open: Text {
-                    text: BackupData.gone-note;
-                    color: Theme.muted;
-                    font-size: Type.meta;
-                    wrap: word-wrap;
+            if BackupData.gone-line != "": GoneStrip { }
+            area := Rectangle {
+                vertical-stretch: 1;
+                min-height: root.wide ? 200px
+                    : root.list-height + (root.covered ? 0px : Space.xl + root.choices-height);
+                property <length> list-width: root.wide
+                    ? Widths.list-width("backup.card", BackupData.panel-width, self.width - divider.width, 584px, Fit.list-max)
+                    : self.width;
+                property <length> card-x: root.wide ? self.list-width + divider.width : 0px;
+                property <length> card-y: root.wide || root.covered ? 0px : root.list-height + Space.xl;
+                property <length> card-width: self.width - self.card-x;
+                property <length> card-height: root.wide ? self.height : root.covered ? root.list-height : root.choices-height;
+                WhatGoes {
+                    x: 0;
+                    y: 0;
+                    width: area.list-width;
+                    height: root.wide ? area.height : root.list-height;
+                    visible: !root.covered;
                 }
-                if BackupData.gone-open && BackupData.gone.length > 0: ListView {
-                    // Up to six lines show; the rest scroll. A click on a line shows that file on the backup.
-                    height: min(BackupData.gone.length, 6) * 48px;
-                    for g[i] in BackupData.gone: gone-file := ListLine {
-                        height: 48px;
-                        tip: "Show it on the backup";
-                        // A right press picks the line for a menu (it has none): no showing then.
-                        clicked => {
-                            if !AppKeys.picking-for-menu {
-                                BackupData.gone-show(i);
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            height: 100%;
-                            padding-left: Space.sm;
-                            padding-right: Space.sm;
-                            spacing: Space.md;
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: Space.xs;
-                                horizontal-stretch: 1;
-                                CutText {
-                                    over: gone-file.resting;
-                                    mouse: gone-file.mouse;
-                                    text: g.was;
-                                    color: Theme.text;
-                                    font-size: Type.body;
-                                }
-                                CutText {
-                                    over: gone-file.resting;
-                                    mouse: gone-file.mouse;
-                                    text: g.note;
-                                    color: Theme.muted;
-                                    font-size: Type.meta;
-                                }
-                            }
-                            Text {
-                                text: "Show on the backup";
-                                color: Theme.muted;
-                                font-size: Type.meta;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
+                divider := PanelDivider {
+                    x: area.list-width;
+                    y: 0;
+                    width: Space.xl;
+                    height: parent.height;
+                    visible: root.wide;
+                    enabled: root.wide;
+                    // The card's width as it's shown, so a drag starts from what you see.
+                    panel-width: area.card-width;
+                    room: area.width;
+                    min-list: 584px;
+                    resizing(w) => { BackupData.panel-width = w; }
+                    part: "backup.card";
                 }
-            }
-
-            HorizontalLayout {
-                spacing: Space.xl;
-                // How, and which folders. Kept to the top when the right column is the taller one.
-                VerticalLayout {
-                    spacing: Space.lg;
-                    horizontal-stretch: 3;
-                    alignment: start;
-                    // In a wide window the choices stop at a list's width and the right column takes the rest.
-                    max-width: Fit.list-max;
-                    VerticalLayout {
-                        spacing: Space.sm;
-                        HorizontalLayout {
-                            spacing: Space.xs;
-                            alignment: start;
-                            Caps { text: "HOW MUCH"; vertical-alignment: center; }
-                            // What the picked choice does, behind its "i" (Solomon, 24 Nov 2026: explanations in
-                            // tooltips).
-                            if BackupData.level-note != "": InfoTip { text: BackupData.level-note; }
-                        }
-                        HorizontalLayout {
-                            alignment: start;
-                            Segmented {
-                                choices: ["Full", "Slim", "Essentials"];
-                                current: BackupData.level;
-                                picked(i) => { BackupData.level-picked(i); }
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: Space.sm;
-                        HorizontalLayout {
-                            spacing: Space.xs;
-                            alignment: start;
-                            Caps { text: "FORMAT"; vertical-alignment: center; }
-                            // What the picked choice does, behind its "i" (Solomon, 24 Nov 2026: explanations in
-                            // tooltips).
-                            if BackupData.format-note != "": InfoTip { text: BackupData.format-note; }
-                        }
-                        HorizontalLayout {
-                            alignment: start;
-                            Segmented {
-                                choices: ["Plain folders", "Zip per song"];
-                                current: BackupData.format;
-                                picked(i) => { BackupData.format-picked(i); }
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: Space.xs;
-                        HorizontalLayout {
-                            spacing: Space.xs;
-                            Caps { text: "FOLDERS"; vertical-alignment: center; }
-                            // How the folders go, behind its "i" (Solomon, 24 Nov 2026: explanations in tooltips).
-                            VerticalLayout {
-                                alignment: center;
-                                InfoTip { text: "All backed up together. Whole: everything goes. Slimmed: How much decides. Off: stays on the list, not backed up, not even the samples your songs use from it (what the backup already has of it stays there). A change while a backup runs starts it again with the change."; }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        Panel {
-                            VerticalLayout {
-                                padding: Space.xs;
-                                if BackupData.folders.length == 0: EmptyState {
-                                    padding: Space.lg;
-                                    title: "No folders yet";
-                                    text: "Add the folders your music is in. Your DAWs' project folders and sample folders can be added in one go.";
-                                }
-                                for f[i] in BackupData.folders: FolderRow {
-                                    path: f.path;
-                                    size: f.size;
-                                    modes: ["Whole", "Slimmed", "Off"];
-                                    mode: f.mode;
-                                    mode-picked(m) => { BackupData.mode-picked(i, m); }
-                                    remove => { BackupData.remove-folder(i); }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            padding-top: Space.xs;
-                            spacing: Space.sm;
-                            alignment: start;
-                            StudioButton {
-                                text: "Add a folder…";
-                                clicked => { BackupData.add-folder(); }
-                            }
-                            StudioButton {
-                                text: "Add my DAW and sample folders";
-                                clicked => { BackupData.add-library-folders(); }
-                            }
-                        }
-                    }
-                    // The songs in the folders, each ticked to go (Solomon, 8 Dec 2026). Once what goes is worked out.
-                    if BackupData.songs-line != "": VerticalLayout {
-                        spacing: Space.xs;
-                        HorizontalLayout {
-                            spacing: Space.xs;
-                            Caps { text: "SONGS"; vertical-alignment: center; }
-                            VerticalLayout {
-                                alignment: center;
-                                InfoTip { text: "Untick a song to leave it out: its saves, the sounds in its own folder, and samples only it uses from outside your folders. A sample a ticked song uses, and everything in a Whole folder, still go. New songs are ticked. Size: the room unticking it saves. A change while a backup runs starts it again with the change."; }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: BackupData.songs-line;
-                                color: Theme.muted;
-                                font-size: Type.meta;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Panel {
-                            VerticalLayout {
-                                padding: Space.sm;
-                                spacing: Space.xs;
-                                HorizontalLayout {
-                                    spacing: Space.sm;
-                                    SearchBox {
-                                        hint: "Search songs";
-                                        text <=> BackupData.songs-search;
-                                        edited(t) => { BackupData.songs-searched(t); }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        ToggleChip {
-                                            text: "Unticked";
-                                            tip: "Show only the songs you left out";
-                                            on: BackupData.songs-only-off;
-                                            clicked => { BackupData.songs-only-off-toggled(); }
-                                        }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    padding-left: Space.sm;
-                                    padding-right: Space.sm;
-                                    spacing: Space.md;
-                                    // Every song shown, ticked or unticked in one go.
-                                    VerticalLayout {
-                                        alignment: center;
-                                        TickBox {
-                                            width: 16px;
-                                            height: 16px;
-                                            checked: BackupData.songs-all-on;
-                                            partly: BackupData.songs-some-on && !BackupData.songs-all-on;
-                                            asks: true;
-                                            tip: BackupData.songs-all-on ? "Untick every song shown" : "Tick every song shown";
-                                            toggled(on) => { BackupData.songs-all(on); }
-                                        }
-                                    }
-                                    name-head := ColumnHead {
-                                        horizontal-stretch: 1;
-                                        text: "SONG";
-                                        on: BackupData.songs-sort == "Song";
-                                        up: !BackupData.songs-reversed;
-                                        clicked => { BackupData.songs-sort-picked("Song"); }
-                                    }
-                                    ColumnHead {
-                                        width: Widths.backup-saved;
-                                        part: "backup.saved";
-                                        resizing(w) => { Widths.backup-saved = w; }
-                                        // Never so wide the name column beside it gets under 120 px.
-                                        most: self.width + max(0px, name-head.width - 120px);
-                                        right: true;
-                                        text: "SAVED";
-                                        on: BackupData.songs-sort == "Saved";
-                                        up: BackupData.songs-reversed;
-                                        clicked => { BackupData.songs-sort-picked("Saved"); }
-                                    }
-                                    ColumnHead {
-                                        width: Widths.backup-size;
-                                        part: "backup.size";
-                                        resizing(w) => { Widths.backup-size = w; }
-                                        most: self.width + max(0px, name-head.width - 120px);
-                                        right: true;
-                                        text: "SIZE";
-                                        tip: "The room it takes on its own: what unticking it saves";
-                                        on: BackupData.songs-sort == "Size";
-                                        up: BackupData.songs-reversed;
-                                        clicked => { BackupData.songs-sort-picked("Size"); }
-                                    }
-                                }
-                                if BackupData.songs.length == 0 && (BackupData.songs-search != "" || BackupData.songs-only-off): Text {
-                                    text: "No songs match";
-                                    color: Theme.muted;
-                                    font-size: Type.body;
-                                    horizontal-alignment: center;
-                                }
-                                song-list := ListView {
-                                    // As tall as you make it, and no taller than its songs.
-                                    height: min(Widths.backup-songs, BackupData.songs.length * 32px);
-                                    for song[i] in BackupData.songs: song-line := ListLine {
-                                        height: 32px;
-                                        // A right press picks the line for a menu (it has none): no tick then.
-                                        clicked => {
-                                            if !AppKeys.picking-for-menu {
-                                                BackupData.song-ticked(i);
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            height: 100%;
-                                            padding-left: Space.sm;
-                                            padding-right: Space.sm;
-                                            spacing: Space.md;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                TickSquare {
-                                                    done: song.on;
-                                                    clicked => { BackupData.song-ticked(i); }
-                                                }
-                                            }
-                                            CutText {
-                                                horizontal-stretch: 1;
-                                                over: song-line.resting;
-                                                mouse: song-line.mouse;
-                                                text: song.title;
-                                                color: song.on ? Theme.text : Theme.faint;
-                                                font-size: Type.body;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                width: Widths.backup-saved;
-                                                text: song.saved;
-                                                color: Theme.muted;
-                                                font-family: Theme.number-font;
-                                                font-size: Type.meta;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                width: Widths.backup-size;
-                                                text: song.size;
-                                                color: song.on ? Theme.muted : Theme.faint;
-                                                font-family: Theme.number-font;
-                                                font-size: Type.meta;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-                                // The list's bottom edge, while it holds more songs than it shows: drag it taller or
-                                // shorter (it's as tall as you made it then).
-                                if BackupData.songs.length * 32px > Widths.backup-songs: RowSeam {
-                                    part: "backup.songs";
-                                    below: true;
-                                    now: song-list.height;
-                                    resizing(h) => { Widths.backup-songs = h; }
-                                }
-                            }
-                        }
-                    }
+                if BackupData.side == 0: Choices {
+                    x: area.card-x;
+                    y: area.card-y;
+                    width: area.card-width;
+                    height: area.card-height;
                 }
-
-                // What goes, and the older versions the backup keeps.
-                VerticalLayout {
-                    horizontal-stretch: 2;
-                    // Narrow beside the choices, until the window is wider than they get: then it takes the rest.
-                    max-width: root.wide ? 100000px : 440px;
-                    alignment: start;
-                    spacing: Space.lg;
-                    Panel {
-                        VerticalLayout {
-                            padding: Space.lg;
-                            spacing: Space.md;
-                            alignment: start;
-                            HorizontalLayout {
-                                spacing: Space.xs;
-                                alignment: start;
-                                Caps { text: "WHAT GOES"; vertical-alignment: center; }
-                                // What never stays behind, behind its "i" (Solomon, 24 Nov 2026: explanations in
-                                // tooltips).
-                                InfoTip { text: "Your newest save of each song, and any save you mark, always go."; }
-                            }
-                            if BackupData.goes == "": Text {
-                                text: BackupData.plan-note;
-                                color: Theme.muted;
-                                font-size: Type.body;
-                                wrap: word-wrap;
-                            }
-                            if BackupData.goes != "": HorizontalLayout {
-                                spacing: Space.sm;
-                                alignment: start;
-                                Text {
-                                    text: BackupData.goes;
-                                    color: Theme.text;
-                                    font-size: Type.panel-title;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: "of " + BackupData.of-all + " in your folders";
-                                    color: Theme.muted;
-                                    font-size: Type.meta;
-                                    vertical-alignment: bottom;
-                                }
-                            }
-                            if BackupData.goes != "": ProgressLine {
-                                text: "";
-                                done: BackupData.goes-part;
-                                // A share of the folders, not something that's on.
-                                tint: Theme.muted;
-                            }
-                            if BackupData.left-out.length > 0: Groove { }
-                            if BackupData.left-out.length > 0: Caps { text: "LEFT OUT, AND WHY"; }
-                            for o in BackupData.left-out: HorizontalLayout {
-                                spacing: Space.md;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    CutText {
-                                        own-mouse: true;
-                                        text: o.why;
-                                        color: Theme.text;
-                                        font-size: Type.body;
-                                    }
-                                    CutText {
-                                        own-mouse: true;
-                                        text: o.note;
-                                        color: Theme.muted;
-                                        font-size: Type.meta;
-                                    }
-                                }
-                                Text {
-                                    text: o.size;
-                                    color: Theme.muted;
-                                    font-family: Theme.number-font;
-                                    font-size: Type.meta;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-
-                    // The older versions on the backup drive.
-                    Panel {
-                        VerticalLayout {
-                            padding: Space.lg;
-                            spacing: Space.md;
-                            alignment: start;
-                            Caps { text: "OLDER VERSIONS"; }
-                            if BackupData.older-size != "": HorizontalLayout {
-                                spacing: Space.sm;
-                                alignment: start;
-                                Text {
-                                    text: BackupData.older-size;
-                                    color: Theme.text;
-                                    font-size: Type.panel-title;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: BackupData.older-count;
-                                    color: Theme.muted;
-                                    font-size: Type.meta;
-                                    vertical-alignment: bottom;
-                                }
-                            }
-                            Text {
-                                text: BackupData.older-note;
-                                color: Theme.muted;
-                                font-size: Type.meta;
-                                wrap: word-wrap;
-                            }
-                            if BackupData.older-ask == "" && BackupData.older-choices.length > 0: HorizontalLayout {
-                                alignment: start;
-                                MenuButton {
-                                    text: "Remove older versions…";
-                                    // Not while a backup (or a removal) runs.
-                                    enabled: BackupData.busy == "";
-                                    items: BackupData.older-choices;
-                                    chosen(id) => { BackupData.older-picked(id); }
-                                }
-                            }
-                            if BackupData.older-ask != "": Text {
-                                text: BackupData.older-ask;
-                                color: Theme.text;
-                                font-size: Type.body;
-                                wrap: word-wrap;
-                            }
-                            if BackupData.older-ask != "": HorizontalLayout {
-                                spacing: Space.sm;
-                                alignment: start;
-                                StudioButton {
-                                    text: "Remove them";
-                                    danger: true;
-                                    enabled: BackupData.busy == "";
-                                    clicked => { BackupData.older-remove(); }
-                                }
-                                StudioButton {
-                                    text: "Cancel";
-                                    clicked => { BackupData.older-cancel(); }
-                                }
-                            }
-                            if BackupData.older-done != "": Text {
-                                text: BackupData.older-done;
-                                color: Theme.muted;
-                                font-size: Type.meta;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
+                if BackupData.side == 1: SongCard {
+                    x: area.card-x;
+                    y: area.card-y;
+                    width: area.card-width;
+                    height: area.card-height;
+                }
+                if BackupData.side == 2: FilesCard {
+                    x: area.card-x;
+                    y: area.card-y;
+                    width: area.card-width;
+                    height: area.card-height;
                 }
             }
         }

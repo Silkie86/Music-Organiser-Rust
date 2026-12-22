@@ -29,6 +29,9 @@ tester.presets | Open Presets and look through your presets | Your synths' prese
 == Space
 tester.space | Open Space and wait for the cards to fill | The sizes look about right and nothing is removed unless you ask | Click Space and wait a little: each card says how much room something takes. Much of what can go starts ticked: untick what you want to keep. Nothing goes until you press a card's button, and Put back returns what went
 
+== Backup
+tester.backup | Back up a few songs to another drive, then get one back | The round light turns green, and the song comes back in a new folder with its samples | 1) Click Backup, press Pick a drive... and pick a spare drive or a folder on it. 2) Press Add a folder and pick one with a few songs. 3) Press Back up now and wait for the green tick. 4) Click Songs beside What goes, then one of your songs. 5) On its card press Get it back: it goes into a new folder, never over your own
+
 == DAWs
 tester.daw-link | If you use Bitwig or FL Studio, link it in Settings > DAWs | Its row says it's linked once the DAW is open | 1) Click Settings, then DAWs. 2) Press Install (or Install again) on Bitwig's or FL Studio's row (Studio One needs no link). 3) Open (or restart) the DAW. 4) In Bitwig, the first time: Settings > Controllers, then add DAWmate (DAW link). 5) Back in DAWmate the row says Linked or installed
 

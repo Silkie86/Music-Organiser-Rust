@@ -84,6 +84,8 @@ pub fn for_place(place: Place) -> PageHelp {
             what: "Copies your songs and the sounds they use to a spare drive.",
             tips: &[
                 "Pick a drive, add your folders, then Back up now.",
+                "Green is on the backup and amber is new. Untick a folder or a song and it stays out.",
+                "On Songs, click a song to see its saves on the backup and get one back, into a new folder.",
                 "Older saves, and files you deleted, are kept on the backup.",
             ],
         },

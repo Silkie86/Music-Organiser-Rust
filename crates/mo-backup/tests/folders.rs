@@ -285,3 +285,66 @@ fn one_place_listed_off_and_on_still_goes() {
     let paths: Vec<PathBuf> = got.files.iter().map(|f| f.path.clone()).collect();
     assert_eq!(paths, vec![music.join("Song.flp")], "walked, and named as the folder that's on");
 }
+
+/// BK-17: a listed folder inside the backup place isn't walked (the backup would back itself up), and is said, not
+/// quietly left out.
+#[test]
+fn a_listed_folder_inside_the_backup_is_said() {
+    let root = fixtures("backup-folders-in-backup");
+    let backup = root.join("Drive");
+    fs::create_dir_all(backup.join("samples")).unwrap();
+    fs::write(backup.join("samples/Kick.wav"), b"kick").unwrap();
+    let list = [Folder { path: backup.join("samples"), mode: Mode::Whole }];
+    let got = gather(&list, &backup, &AtomicBool::new(false)).unwrap();
+    assert!(got.files.is_empty());
+    assert_eq!(got.in_backup, vec![backup.join("samples")]);
+    // Turned off, there's nothing to say.
+    let off = [Folder { path: backup.join("samples"), mode: Mode::Off }];
+    assert!(gather(&off, &backup, &AtomicBool::new(false)).unwrap().in_backup.is_empty());
+}
+
+/// ZA#1: a folder link inside a listed folder isn't followed, and is said with where it leads; one that leads into
+/// another listed folder needs no word, as that one's walked.
+#[test]
+fn links_inside_a_listed_folder_are_said() {
+    let root = fixtures("backup-folders-links-said");
+    let (music, elsewhere, listed) = (root.join("Music"), root.join("Elsewhere"), root.join("Listed"));
+    for d in [&music, &elsewhere, &listed] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(elsewhere.join("Kick.wav"), b"kick").unwrap();
+    folder_link(&elsewhere, &music.join("Link"));
+    folder_link(&listed, &music.join("Known"));
+    let list =
+        [Folder { path: music.clone(), mode: Mode::Slimmed }, Folder { path: listed.clone(), mode: Mode::Slimmed }];
+    let got = gather(&list, &root.join("Backup"), &AtomicBool::new(false)).unwrap();
+    assert!(got.files.is_empty());
+    assert_eq!(got.links.len(), 1, "{:?}", got.links);
+    assert_eq!(got.links[0].at, music.join("Link"));
+    let to = got.links[0].to.as_ref().unwrap();
+    assert_eq!(mo_space::key(&to.to_string_lossy()), mo_space::key(&elsewhere.to_string_lossy()));
+}
+
+/// ZA#1: a folder that can't be opened is said, not taken for an empty one. (Skipped for a user who can
+/// open anything.)
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cant_be_opened_is_said() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixtures("backup-folders-unread");
+    let music = root.join("Music");
+    let shut = music.join("Shut");
+    fs::create_dir_all(&shut).unwrap();
+    fs::write(music.join("Song.flp"), b"song").unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_open_anything = fs::read_dir(&shut).is_ok();
+    let got = gather(&[Folder { path: music, mode: Mode::Slimmed }], &root.join("Backup"), &AtomicBool::new(false));
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+    let got = got.unwrap();
+    assert_eq!(got.files.len(), 1);
+    if can_open_anything {
+        eprintln!("skipped: this user can open any folder");
+        return;
+    }
+    assert_eq!(got.unread, vec![shut]);
+}

@@ -366,8 +366,8 @@ fn show_places(app: &AppWindow, shortcuts: &Shortcuts) {
     app.global::<FinderData>().set_daw_key(mo_app::shortcuts::shown("Ctrl+Enter").into());
 }
 
-/// The Songs and Backup pages' buttons' tooltips, and the MIDI page's Read MIDI again's key: what each does and its
-/// key, from the one shortcut list (rule 15).
+/// The Songs and Backup pages' buttons' tooltips (and Backup's menus), and the MIDI page's Read MIDI again's key: what
+/// each does and its key, from the one shortcut list (rule 15).
 fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     let action = |id: &str| ActionKey { what: what_of(id).into(), key: shortcuts.shown_key(id).into() };
     let data = app.global::<SongsData>();
@@ -377,9 +377,7 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     data.set_copy_key(action("projects.copyPath"));
     data.set_favourite_key(action("projects.favourite"));
     data.set_tag_key(action("projects.tag"));
-    let backup = app.global::<BackupData>();
-    backup.set_run_key(action("backup.now"));
-    backup.set_stop_key(action("backup.stop"));
+    backup::show_keys(app, shortcuts);
     app.global::<MidiData>().set_read_again_key(shortcuts.shown_key("midi.readAgain").into());
     app.global::<AppKeys>().set_list_top_key(shortcuts.shown_key("app.listTop").into());
 }
@@ -578,11 +576,12 @@ fn coming(place: Place) -> &'static str {
 }
 
 /// The places with a list, which Home takes back to its top.
-const LISTED: [Place; 6] = [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins];
+const LISTED: [Place; 7] =
+    [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins, Place::Backup];
 
 /// The places with a search box, which Ctrl+F puts the keys in. Settings has one on its Shortcuts tab only
 /// ([`settings::on_shortcuts`]).
-const SEARCHED: [Place; 6] = [Place::Songs, Place::Sounds, Place::Presets, Place::Curves, Place::Midi, Place::Plugins];
+const SEARCHED: [Place; 7] = LISTED;
 
 /// Whether the page on show has its search box in sight, for Ctrl+F.
 fn searched_here() -> bool {
@@ -633,6 +632,10 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
                 return false;
             }
             app.set_sheet_open(false);
+            // Backup's searches its songs: they come on show with it.
+            if place() == Some(Place::Backup) {
+                backup::to_search(&app);
+            }
             let keys = app.global::<AppKeys>();
             keys.set_search(keys.get_search().wrapping_add(1));
         }
@@ -649,8 +652,9 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
                 Some(Place::Midi) => midi::escape(&app),
                 Some(Place::Plugins) => plugins::escape(&app),
                 Some(Place::Space) => space::escape(&app),
+                Some(Place::Backup) => backup::escape(&app),
                 Some(Place::Settings) => settings::escape(&app),
-                _ => false,
+                None => false,
             };
         }
         // Home: the list on show back to its top, as the button over its corner does (Solomon's F12 note of 11
@@ -700,6 +704,7 @@ fn step_list(app: &AppWindow, by: i32, held: bool) -> bool {
         Some(Place::Sounds) => app.global::<SoundsData>().invoke_step(by * 2, held),
         Some(Place::Midi) => app.global::<MidiData>().invoke_step(by),
         Some(Place::Plugins) => app.global::<PluginsData>().invoke_step(by),
+        Some(Place::Backup) => return backup::step(app, by),
         Some(Place::Presets | Place::Curves) => {
             let data = app.global::<PresetsData>();
             if data.get_section() == 0 {

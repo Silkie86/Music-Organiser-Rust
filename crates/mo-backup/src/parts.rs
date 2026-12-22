@@ -10,6 +10,7 @@
 //! time can't tell: a copy takes its file's old time). Only what a list names is ever removed, so nothing else on the
 //! drive is touched.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,10 @@ pub(crate) struct Parts {
     file: Option<Mutex<File>>,
     path: PathBuf,
     backup: PathBuf,
+    /// The lines of the list whose files aren't known to be done with yet: the only ones asked about when the run
+    /// ends. The list has a line for every file copied, and asking the drive about each of them again took longer
+    /// than the app waits as it closes (the whole-app review of 22 Dec, ZA#7).
+    open: Mutex<HashSet<String>>,
 }
 
 impl Parts {
@@ -43,7 +48,7 @@ impl Parts {
         sweep(backup, &folder);
         let path = folder.join(format!("{}.txt", run_name("parts")));
         let file = fs::create_dir_all(&folder).and_then(|()| File::create_new(&path)).ok().map(Mutex::new);
-        Parts { file, path, backup: backup.to_path_buf() }
+        Parts { file, path, backup: backup.to_path_buf(), open: Mutex::default() }
     }
 
     /// Notes a temporary copy, zip or drive test (`<name>.mo-part`) before it's made.
@@ -59,14 +64,28 @@ impl Parts {
         }
     }
 
+    /// A noted file is done with: a temporary copy took its real name or was cleared away, a placeholder was replaced or
+    /// was never made. (The list on the drive keeps its line: it's only read after a run that was cut off.)
+    pub(crate) fn settled(&self, path: &Path) {
+        let Some(rel) = record::rel_path(&self.backup, path) else { return };
+        // Still there though it should be gone (a program holding it): a later run clears it.
+        if rel.ends_with(PART) && fs::symlink_metadata(path).is_ok() {
+            return;
+        }
+        let mut open = lock(&self.open);
+        open.remove(&format!("part\t{rel}"));
+        open.remove(&format!("empty\t{rel}"));
+    }
+
     fn note(&self, kind: &str, path: &Path) {
         let (Some(file), Some(rel)) = (&self.file, record::rel_path(&self.backup, path)) else { return };
         if rel.contains(['\n', '\r']) {
             return;
         }
         // One write a line, not buffered: what's written is there even if the app is cut off a moment later.
-        let mut file = file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = file.write_all(format!("{kind}\t{rel}\n").as_bytes());
+        let line = format!("{kind}\t{rel}");
+        let _ = lock(file).write_all(format!("{line}\n").as_bytes());
+        lock(&self.open).insert(line);
     }
 }
 
@@ -74,12 +93,16 @@ impl Drop for Parts {
     /// The run ended: its list goes, unless something it names couldn't be cleared (a later run tries again).
     fn drop(&mut self) {
         if self.file.take().is_some() {
-            let none_left = fs::read_to_string(&self.path).is_ok_and(|text| clear(&self.backup, &text, false));
-            if none_left {
+            let open: Vec<String> = std::mem::take(&mut *lock(&self.open)).into_iter().collect();
+            if clear(&self.backup, &open.join("\n"), false) {
                 let _ = fs::remove_file(&self.path);
             }
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether a file was last written longer ago than [`QUIET_FOR`].

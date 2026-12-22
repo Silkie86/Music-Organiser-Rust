@@ -492,6 +492,20 @@ impl Library {
         Ok(out)
     }
 
+    /// [`Library::sample_paths`], for these saves only.
+    pub fn sample_paths_of(&self, saves: &[i64]) -> Result<HashMap<i64, Vec<String>>, LibraryError> {
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        if !self.has("samples") {
+            return Ok(out);
+        }
+        let mut st = self.conn.prepare("SELECT path FROM samples WHERE project_id = ?1")?;
+        for &id in saves {
+            let paths = st.query_map([id], |r| Ok(text(r, "path")))?.collect::<Result<Vec<String>, _>>()?;
+            out.insert(id, paths);
+        }
+        Ok(out)
+    }
+
     /// The saves that use one of these sample files, as the library last read them: each with the sample's path as
     /// stored and the save's path. A file matches as Clean up matches them (letter case, `/` or `\\`, and the drive
     /// letter aside: a save made when the drive was F: still counts now it's K:). A path stored relative to its save

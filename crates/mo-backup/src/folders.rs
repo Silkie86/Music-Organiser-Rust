@@ -14,7 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use mo_space::size::{FileEntry, Stopped, Walked, walked};
+use crate::gone::is_drive_top;
+use mo_formats::case;
+use mo_space::size::{FileEntry, PassedOver, Stopped, Walked, walked_and_passed};
 use rayon::prelude::*;
 
 /// How a folder in the list is backed up.
@@ -79,10 +81,29 @@ pub struct Gathered {
     /// Folders in the list that are turned off ([`Mode::Off`]), as listed: nothing in them was gathered (unless it's in
     /// a folder inside them that's on).
     pub off: Vec<PathBuf>,
+    /// Folders in the list, on, that lie inside the backup's own folder (the whole drive was picked as the backup's
+    /// place, say): nothing of them is gathered, as the backup never copies what's in it.
+    pub in_backup: Vec<PathBuf>,
+    /// Folders in them that couldn't be opened, and files that couldn't be looked at (a failing drive, another Windows
+    /// user's folder), named as `files` are: what's in one isn't known, so it isn't backed up (the whole-app review of
+    /// 22 Dec, ZA#1: it was left out without a word).
+    pub unread: Vec<PathBuf>,
+    /// Links in them to places no folder in the list covers: what's behind one isn't backed up until its real place
+    /// is on the list (the app itself leaves such a link where it moves a plugin's folder to another drive).
+    pub links: Vec<Link>,
     /// The listed folders that name their files: each as listed, and where it really is.
     named: Vec<(PathBuf, PathBuf)>,
     /// Where the backup really is: nothing in it is kept.
     backup: Option<PathBuf>,
+}
+
+/// A link met in a listed folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    /// Where the link is, named as the files beside it are.
+    pub at: PathBuf,
+    /// Where it leads; `None` when there's nothing there now (its drive isn't plugged in, say).
+    pub to: Option<PathBuf>,
 }
 
 impl Gathered {
@@ -203,6 +224,34 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
     }
 }
 
+/// The system's own folders at the top of a drive, which nobody but the system can open: they hold nothing of yours, so
+/// a drive listed whole isn't said, run after run, to have a folder that couldn't be opened.
+const SYSTEM_FOLDERS: [&str; 6] =
+    ["System Volume Information", "$RECYCLE.BIN", "Recovery", "lost+found", ".Trashes", ".Spotlight-V100"];
+
+fn is_system_folder(path: &Path) -> bool {
+    path.parent().is_some_and(is_drive_top)
+        && path
+            .file_name()
+            .is_some_and(|n| SYSTEM_FOLDERS.iter().any(|s| case::eq_ignore_case(s, &n.to_string_lossy())))
+}
+
+/// Whether a link is one of Windows' own (Documents' "My Music" and the like, hidden links it keeps for old programs):
+/// they lead back into your own folders, and nobody put them there to move anything.
+fn is_system_link(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const SYSTEM: u32 = 0x4;
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & SYSTEM != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Walks every folder in the list, leaving out anything in the backup itself. Call it inside the app's low-priority
 /// pool, never on the window's thread.
 ///
@@ -226,6 +275,8 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
     }
     let mut out = Gathered::default();
     let mut there: Vec<There<'_>> = Vec::new();
+    let backup = fs::canonicalize(backup).ok();
+    let in_backup = |real: &Path| backup.as_ref().is_some_and(|b| real.starts_with(b));
     for f in list {
         if f.mode == Mode::Off {
             out.off.push(f.path.clone());
@@ -238,6 +289,9 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
             }
             continue;
         };
+        if f.mode != Mode::Off && in_backup(&real) {
+            out.in_backup.push(f.path.clone());
+        }
         // The first of two listed folders that are the same place names its files; one that's on beats one that's
         // off (a folder Space moved, listed off by its old place and on by its new one, still goes, named as on).
         let off = f.mode == Mode::Off;
@@ -252,14 +306,15 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
     }
     // Deepest first, so the first one a file is in is the nearest.
     there.sort_by_key(|t| std::cmp::Reverse(t.real.components().count()));
-    // Walked from each folder that's on and isn't inside another that's on.
+    // Walked from each folder that's on and isn't inside another that's on (nor in the backup, all of which is left
+    // out).
     let roots: Vec<&Path> = there
         .iter()
-        .filter(|t| !t.off && !there.iter().any(|o| !o.off && o.real != t.real && t.real.starts_with(&o.real)))
+        .filter(|t| !t.off && !in_backup(&t.real))
+        .filter(|t| !there.iter().any(|o| !o.off && o.real != t.real && t.real.starts_with(&o.real)))
         .map(|t| t.real.as_path())
         .collect();
-    let backup = fs::canonicalize(backup).ok();
-    let found: Vec<Walked> = roots
+    let found: Vec<(Walked, PassedOver)> = roots
         .par_iter()
         .map(|&root| {
             let inside: Vec<&There<'_>> = there.iter().filter(|t| t.real.starts_with(root)).collect();
@@ -273,19 +328,31 @@ pub fn gather(list: &[Folder], backup: &Path, stop: &AtomicBool) -> Result<Gathe
                     if t.off {
                         return false;
                     }
-                    *path = t.listed.join(rest);
+                    // The listed folder itself, when it can't be opened: joined to nothing, it would end in a slash.
+                    *path = if rest.as_os_str().is_empty() { t.listed.to_path_buf() } else { t.listed.join(rest) };
                 }
                 true
             };
-            let mut found = walked(root, stop)?;
+            let (mut found, mut passed) = walked_and_passed(root, stop)?;
             found.files.retain_mut(|e| name(&mut e.path));
             found.online_only.retain_mut(name);
-            Ok(found)
+            passed.unread.retain_mut(|p| !is_system_folder(p) && name(p));
+            passed.links.retain_mut(|p| !is_system_link(p) && name(p));
+            Ok((found, passed))
         })
         .collect::<Result<_, _>>()?;
-    for f in found {
+    for (f, passed) in found {
         out.files.extend(f.files);
         out.online_only.extend(f.online_only);
+        out.unread.extend(passed.unread);
+        // A link to a folder that's on the list too (or in one, or in the backup) leaves nothing out you don't know of.
+        out.links.extend(passed.links.into_iter().filter_map(|at| {
+            let real = fs::canonicalize(&at).ok();
+            let known = real.is_some_and(|to| in_backup(&to) || there.iter().any(|t| to.starts_with(&t.real)));
+            // Said without Windows' long-path prefix.
+            let to = mo_space::real_path(&at.to_string_lossy()).map(PathBuf::from);
+            (!known).then_some(Link { at, to })
+        }));
     }
     // Folders that are off stay named: a song's folder in one, or holding one, is walked on its own when measured.
     out.named = there.into_iter().map(|t| (t.listed.to_path_buf(), t.real)).collect();

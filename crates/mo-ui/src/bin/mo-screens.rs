@@ -121,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // Every part at its usual width: the made-up settings keep none.
     mo_ui::widths::connect(&app);
+    // `mo-screens <folder> backup`: only the Backup page's pictures, at twice the size, for looking at it closely.
+    if std::env::args().nth(2).as_deref() == Some("backup") {
+        return backup_shots(&app, &window, &out, 2);
+    }
     // The Space page, from made-up drives: it only reads the real ones when it's shown in the app.
     mo_ui::space::connect(&app, out.join("no library.db"), feed.clone());
     mo_ui::space::show_sample(&app, sample_space(), "");
@@ -397,54 +401,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The first part picked again, as the pictures that follow have the page.
     mo_ui::midi::pick_row(&app, 0);
 
-    // The Backup page, filled with made-up folders.
-    app.set_place(Place::Backup.index() as i32);
-    mo_ui::backup::show_lines(&app, mo_ui::backup::sample_lines());
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(false));
-    mo_ui::backup::show_songs(&app, &mo_ui::backup::sample_songs(), &mo_app::backup::SongView::default());
-    shots.push(("backup.png".into(), capture(&window)));
-    // The song list, under the folders: the page turned down to it.
-    capture(&window);
-    scroll(&window, 400.0, 500.0, -PAGE_DOWN);
-    shots.push(("backup-songs.png".into(), capture(&window)));
-    scroll(&window, 400.0, 500.0, PAGE_DOWN);
-    // The Remove older versions menu, opened.
-    let before = capture(&window);
-    // The card's words above the button take two lines or three, as the made-up backups' first date (a year ago
-    // today) is shorter or longer: the button is at one of the two heights.
-    let mut after = before.clone();
-    for y in REMOVE_OLDER_BUTTON.1 {
-        click(&window, REMOVE_OLDER_BUTTON.0, y);
-        after = capture(&window);
-        if before != after {
-            break;
-        }
-    }
-    if before == after {
-        return Err("backup-older-menu.png: the menu didn't open; has the Remove older versions button moved?".into());
-    }
-    shots.push(("backup-older-menu.png".into(), after));
-    // A click beside the menu closes it. Then the question asked before any go, the page turned down to show it.
-    click(&window, 600.0, 20.0);
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(true));
-    // Drawn twice first, so the page is laid out with the question's wrapped lines before it's turned down.
-    capture(&window);
-    capture(&window);
-    scroll(&window, 700.0, 500.0, -PAGE_DOWN);
-    shots.push(("backup-remove-older.png".into(), capture(&window)));
-    scroll(&window, 700.0, 500.0, PAGE_DOWN);
-    // The warning about files gone from your folders, folded to its line, then opened.
-    mo_ui::backup::show_older(&app, mo_ui::backup::sample_older(false));
-    mo_ui::backup::show_gone(&app, &mo_ui::backup::sample_gone());
-    capture(&window);
-    shots.push(("backup-gone.png".into(), capture(&window)));
-    app.global::<mo_ui::BackupData>().set_gone_open(true);
-    capture(&window);
-    shots.push(("backup-gone-open.png".into(), capture(&window)));
-    app.global::<mo_ui::BackupData>().set_gone_open(false);
-    mo_ui::backup::show_gone(&app, &mo_app::backup_gone::Warning::default());
-    // The mouse moved away: left where Backup's clicks put it, the tip of what's under it stays up over the next page.
-    hover(&window, -1.0, -1.0);
+    // The Backup page, in each of its states.
+    backup_shots(&app, &window, &out, 1)?;
     // The Plugins page, from made-up songs: a plugin picked, on each of its card's tabs.
     mo_ui::plugins::connect(&app, out.join("no library.db"), feed.clone(), &Shortcuts::default());
     app.set_place(Place::Plugins.index() as i32);
@@ -1755,6 +1713,151 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }
+
+/// The Backup page from made-up data, in each of its states, its pictures saved `scale` times the size (nothing on them
+/// moves, they're only sharper).
+fn backup_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mo_ui::backup::{self as page, Sample};
+    let data = app.global::<mo_ui::BackupData>();
+    let sized = |(across, down): (u32, u32)| {
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+        window.set_size(PhysicalSize::new(across * scale, down * scale));
+    };
+    let shot = |(across, down): (u32, u32)| {
+        let size = (across * scale, down * scale);
+        // Once to lay the lists out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        capture_sized(window, size, Duration::from_millis(400))
+    };
+    let save = |name: &str, (across, down): (u32, u32)| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let pixels = shot((across, down));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, across * scale, down * scale, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(pixels)
+    };
+    const USUAL: (u32, u32) = (WIDTH, HEIGHT);
+    let state = |of: Sample| {
+        let (settings, overview) = page::sample(of);
+        page::show_overview(app, &overview, &settings, None, false);
+        page::show_choices(app, &settings);
+        page::show_older(
+            app,
+            match of {
+                Sample::Away => page::sample_no_older(Some(r"J:\Backup")),
+                Sample::First => page::sample_no_older(None),
+                Sample::Running => page::OlderCard { ready: false, ..page::sample_older(false) },
+                _ => page::sample_older(false),
+            },
+        );
+    };
+    sized(USUAL);
+    show_place(app, Place::Backup);
+    data.set_songs_picked(0);
+    page::show_songs(app, &page::sample_songs(), &sample_song_view(), mo_app::backup::State::New);
+    page::show_song_card(app, &page::sample_song(false));
+    page::show_files(app, &page::sample_files());
+
+    // The four pictures of the mock-up: at rest, what goes by song with a song picked, a backup going, and its drive
+    // not plugged in; then no room on it.
+    state(Sample::AtRest);
+    save("backup.png", USUAL)?;
+    (data.set_view(1), data.set_side(1));
+    save("backup-songs.png", USUAL)?;
+    // The song being got back, and back.
+    let getting = Some((0.38, "18.3 of 48.2 MB".to_owned()));
+    page::show_song_card(app, &page::SongPanel { getting, ..page::sample_song(false) });
+    save("backup-song-getting-back.png", USUAL)?;
+    page::show_song_card(app, &page::sample_song(true));
+    save("backup-song-got-back.png", USUAL)?;
+    page::show_song_card(app, &page::sample_song(false));
+    (data.set_view(0), data.set_side(0));
+    state(Sample::Running);
+    // Its line in the rail, as the run itself gives it.
+    let rail =
+        mo_ui::CardInfo { id: 1, title: "Backing up".into(), detail: "1.4 of 2.2 GB".into(), progress: 0.64, state: 0 };
+    let was = app.get_jobs();
+    app.set_jobs(slint::ModelRc::new(slint::VecModel::from(vec![rail])));
+    save("backup-running.png", USUAL)?;
+    app.set_jobs(was);
+    state(Sample::Away);
+    save("backup-not-plugged-in.png", USUAL)?;
+    state(Sample::NoRoom);
+    save("backup-no-room.png", USUAL)?;
+    // Nothing new; nothing new, but not everything goes; and the first time, with no drive and no folders.
+    state(Sample::AllBackedUp);
+    save("backup-all-there.png", USUAL)?;
+    state(Sample::NotAll);
+    save("backup-not-everything.png", USUAL)?;
+    state(Sample::First);
+    save("backup-first-time.png", USUAL)?;
+
+    // The files behind a count, and the files gone from your folders.
+    state(Sample::AtRest);
+    data.set_side(2);
+    save("backup-files.png", USUAL)?;
+    data.set_side(0);
+    page::show_gone(app, &page::sample_gone());
+    save("backup-gone.png", USUAL)?;
+    data.set_gone_open(true);
+    save("backup-gone-open.png", USUAL)?;
+    data.set_gone_open(false);
+    page::show_gone(app, &mo_app::backup_gone::Warning::default());
+
+    // The Older versions menu, opened, and the question asked before any go.
+    let before = shot(USUAL);
+    let (x, y) = OLDER_REMOVE;
+    click(window, x, y);
+    if save("backup-older-menu.png", USUAL)? == before {
+        return Err(format!("backup-older-menu.png: the click at {x}, {y} opened no menu; has Remove moved?").into());
+    }
+    // A click beside the menu closes it.
+    click(window, 600.0, 20.0);
+    page::show_older(app, page::sample_older(true));
+    save("backup-remove-older.png", USUAL)?;
+    let removing = Some((mo_app::backup_older::removing_line(412, 1_463), 0.28));
+    page::show_older(app, page::OlderCard { ready: false, removing, ..page::sample_older(false) });
+    save("backup-removing-older.png", USUAL)?;
+    page::show_older(app, page::sample_older(false));
+    // The mouse resting on a sign says why it's there.
+    let (x, y) = SAME_DRIVE_LINE;
+    hover(window, x, y);
+    capture_sized(window, (WIDTH * scale, HEIGHT * scale), Duration::from_millis(900));
+    save("backup-tip.png", USUAL)?;
+    // Moved away: left there, the tip would stay up over the next page.
+    hover(window, -1.0, -1.0);
+
+    // The narrowest window: one card under the other, and a picked song in the list's place.
+    let narrow = (NARROW, HEIGHT);
+    sized(narrow);
+    save("backup-narrow.png", narrow)?;
+    (data.set_view(1), data.set_side(0));
+    save("backup-narrow-songs.png", narrow)?;
+    data.set_side(1);
+    save("backup-narrow-song.png", narrow)?;
+    // And Solomon's own.
+    sized(WIDE);
+    save("wide-backup-songs.png", WIDE)?;
+    (data.set_view(0), data.set_side(0));
+    save("wide-backup.png", WIDE)?;
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    Ok(())
+}
+
+/// The song list as the page opens on it: the song worked on last first.
+fn sample_song_view() -> mo_app::backup::SongView {
+    mo_app::backup::SongView { order: mo_app::backup::SongOrder::Saved, ..Default::default() }
+}
+
+/// On the Backup page: its Older versions' Remove, and the folder on the backup's own drive.
+const OLDER_REMOVE: (f32, f32) = (1353.0, 661.0);
+const SAME_DRIVE_LINE: (f32, f32) = (330.0, 627.0);
 
 /// Every place once more in a window as wide as Solomon's screen (3440 x 1369, the size of his F12 notes' pictures),
 /// saved as wide-<place>.png: a page that only looks right at 1440 across stretches its lines' columns a screen
@@ -4489,8 +4592,6 @@ fn sample_plugins() -> (mo_app::plugins::Plugins, Vec<mo_library::plugins::Scann
     (Plugins::new(read, day(2026, 11)), copies)
 }
 
-/// The Backup page's Remove older versions button, and how far the page is turned down to show the question it asks.
-const REMOVE_OLDER_BUTTON: (f32, [f32; 2]) = (1150.0, [816.0, 834.0]);
 /// The Presets page's Plugin menu: the first thing in its filter column.
 const PLUGIN_CHIP: (f32, f32) = (288.0, 152.0);
 /// A page's turn of the wheel: `-PAGE_DOWN` turns a page down, `PAGE_DOWN` up ([`scroll`]).
