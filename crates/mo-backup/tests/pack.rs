@@ -571,9 +571,11 @@ fn a_big_save_in_a_zip_is_kept_only_when_what_replaces_it_looks_wrong() {
     assert_eq!(fs::read(older(&backup, "2026-12-22 14.00", &save)).unwrap(), project(3));
 }
 
-/// A save the level leaves out now goes from the zip to Older versions: a run never makes a copy disappear.
+/// A save the level leaves out now just goes from the zip while you have it as it was (big ones, one for each backup
+/// made in the middle of a day, filled the drive). One you saved over since goes to Older versions, by the rule every
+/// save goes there by.
 #[test]
-fn a_file_the_zip_no_longer_lists_goes_to_older_versions() {
+fn a_save_the_zip_no_longer_lists_is_kept_when_you_dont_have_it_any_more() {
     let root = fixtures("backup-pack-dropped");
     let (music, backup) = (root.join("music"), root.join("backup"));
     fs::create_dir_all(&backup).unwrap();
@@ -584,8 +586,25 @@ fn a_file_the_zip_no_longer_lists_goes_to_older_versions() {
     let packer = Packer::new(&backup).unwrap().keeping_older(Options::new("2026-12-22 10.00"));
     packer.pack_song(&[new.clone(), old.clone()], "Song.zip", 1, &stop).unwrap();
     let again = packer.pack_telling(std::slice::from_ref(&new), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
-    assert_eq!(again.older, 1);
-    assert_eq!(fs::read(older(&backup, "2026-12-22 10.00", &old)).unwrap(), b"FLhd one");
+    assert_eq!(again.older, 0);
+    assert_eq!(names_in(&backup.join("Songs/Song.zip")).len(), 2, "the save and the list");
+    assert!(!backup.join(OLDER_VERSIONS).exists());
+    // Saved over since: small, it's kept; big, only when what's there now looks wrong.
+    let options = |small| Options { keep_older_below: small, ..Options::new("2026-12-22 10.30") };
+    for (small, now, kept) in [(5000, &b"FLhd 1b"[..], 1), (5, b"FLhd 1b", 0), (5, b"zeros??", 1), (5, b"FL", 1)] {
+        write(&old, b"FLhd one", 200);
+        packer.pack_song(&[new.clone(), old.clone()], "Song.zip", 1, &stop).unwrap();
+        write(&old, now, 150);
+        let packer = Packer::new(&backup).unwrap().keeping_older(options(small));
+        let done = packer.pack_telling(std::slice::from_ref(&new), "Song.zip", 1, &|_, _| {}, &stop).unwrap();
+        assert_eq!(done.older, kept, "{small} {}", String::from_utf8_lossy(now));
+        let there = older(&backup, "2026-12-22 10.30", &old);
+        if kept == 1 {
+            assert_eq!(fs::read(&there).unwrap(), b"FLhd one");
+            fs::remove_dir_all(backup.join(OLDER_VERSIONS)).unwrap();
+        }
+    }
+    write(&old, b"FLhd one", 200);
     // One that goes as a plain file now stays in the zip until it's there, then leaves no second copy.
     packer.pack_song(&[new.clone(), old.clone()], "Song.zip", 1, &stop).unwrap();
     let options = Options::new("2026-12-22 11.00");

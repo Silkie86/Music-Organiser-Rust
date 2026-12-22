@@ -14,15 +14,15 @@
 //!
 //! A zip holds one version of each file it lists. A save you saved over goes to "Older versions" as a plain file, at the
 //! place a plain folder backup would keep it, by the same rule ([`Packer::keeping_older`]: small ones, and any that what
-//! replaced it is empty, under half its size or looks spoilt), and so does a file the zip no longer lists that isn't on
-//! the backup as a plain file (a save the level leaves out now).
+//! replaced it is empty, under half its size or looks spoilt), and so does one the zip no longer lists that you saved
+//! over since it was packed.
 //!
 //! A file the zip holds that's gone from your folders (deleted, moved, or on a drive that isn't plugged in) stays in
 //! it when the song is packed again (Solomon, 3 Nov 2026: deleted from your music isn't deleted from the backup;
 //! [`crate::gone`] finds them for the page's warning). Its bytes are copied over exactly as they are, never unpacked
 //! and packed again, so one damaged in the zip stays as it was (and is named), never dropped. One that's still in your
-//! folders but no longer the song's (a sample swapped for another, an autosave the level leaves out) goes from the
-//! zip: you still have it. One that goes as a plain file now (a sound a zip held from before sounds went plain, a save
+//! folders as it is in the zip but no longer the song's (a sample swapped for another, a save the level leaves out) goes
+//! from the zip: you still have it. One that goes as a plain file now (a sound a zip held from before sounds went plain, a save
 //! in a folder you turned to Whole) stays until its plain copy is on the backup ([`Packer::keeping_until_placed`]). So
 //! a zip on the backup is only ever packed over when its list can be read and names this song: one that can't be read
 //! may keep files gone from your folders, and stays as it is.
@@ -62,6 +62,8 @@ const LIST: &str = "pack.txt";
 /// From this size an entry takes the zip's large-file form. Under 4 GiB by a margin, since a file that doesn't
 /// compress grows a little when deflated.
 const LARGE: u64 = 0xFFFF_FFFF - (0xFFFF_FFFF >> 4);
+/// Times this close (nanoseconds) count as the same: FAT and exFAT drives keep them in steps of up to 2 seconds.
+const SAME_TIME: i128 = 2_000_000_000;
 /// The longest song title a zip name keeps, so `<name> (12).zip.mo-part` stays under every system's 255.
 const LONGEST_TITLE: usize = 200;
 
@@ -306,8 +308,9 @@ impl<'a> Packer<'a> {
     }
 
     /// Keeps the versions a zip loses in [`crate::copy::OLDER_VERSIONS`], by the same rule as [`crate::copy::run`]'s:
-    /// one saved over when it's small, or when what replaced it is empty, under half its size or looks spoilt; and one
-    /// the zip no longer lists that isn't on the backup as a plain file.
+    /// one saved over when it's small, or when what replaced it is empty, under half its size or looks spoilt, whether
+    /// the zip still lists it or not. One it no longer lists that's still in your folders just as the zip has it isn't
+    /// kept: with big saves the level leaves out, that filled the drive with files you have.
     pub fn keeping_older(mut self, options: Options) -> Self {
         self.older = Some(options);
         self
@@ -547,42 +550,48 @@ impl<'a> Packer<'a> {
         let mut after = ZipArchive::new(File::open(part)?)?;
         let mut olds = Olds::default();
         for (size, time, inside) in &old.lines {
-            let item = now.get(&self.fold(inside)).copied();
-            let keep = match item.map(|i| (&i.source, i)) {
-                Some((Source::Kept | Source::Same, _)) => false,
-                Some((Source::File(source), item)) => {
-                    let Ok(entry) = before.by_name(inside) else { continue };
-                    let was = (entry.crc32(), entry.size());
-                    // Its beginning, to see whether the new one looks spoilt; damaged there: only the sizes tell.
-                    let head = broken::head(entry).ok();
-                    let is = after.by_name(&item.inside).map(|e| (e.crc32(), e.size())).ok();
-                    if is == Some(was) {
+            // The file in your folders that takes its place, and how big it is now.
+            let now = match now.get(&self.fold(inside)).copied() {
+                Some(Item { source: Source::Kept | Source::Same, .. }) => continue,
+                Some(item @ Item { source: Source::File(source), .. }) => {
+                    let of = |e: &mut ZipArchive<File>, name: &str| e.by_name(name).map(|e| (e.crc32(), e.size())).ok();
+                    let was = of(&mut before, inside);
+                    if was.is_none() || was == of(&mut after, &item.inside) {
                         continue;
                     }
-                    let spoilt = match (head, broken::head_of(source)) {
-                        (Some(old), Ok(new)) => broken::looks_spoilt(source, &new, &old),
-                        _ => false,
-                    };
-                    if spoilt {
-                        olds.doubtful.push(source.clone());
-                    }
-                    *size < options.keep_older_below || item.size < size / 2 || spoilt
+                    Some((source.clone(), item.size))
                 }
+                // The zip doesn't list it any more.
                 None => {
                     if before.index_for_name(inside).is_none() {
                         continue;
                     }
                     let path = from_backup(inside);
-                    let placed = path
-                        .as_ref()
-                        .is_some_and(|p| self.plain.as_ref().is_some_and(|plain| plain(p) == Plain::Placed));
-                    // On the backup as a plain file, and still the version the zip has: nothing is lost.
-                    let same_there = placed
-                        && path.and_then(|p| fs::metadata(p).ok()).is_some_and(|m| {
-                            m.len() == *size && m.modified().is_ok_and(|t| (nanos(t) - time).abs() < 2_000_000_000)
-                        });
-                    !same_there && (!placed || *size < options.keep_older_below)
+                    let there = path.and_then(|p| Some((fs::metadata(&p).ok().filter(|m| m.is_file())?, p)));
+                    let same = there.as_ref().is_some_and(|(m, _)| {
+                        m.len() == *size && m.modified().is_ok_and(|t| (nanos(t) - time).abs() < SAME_TIME)
+                    });
+                    if same {
+                        continue;
+                    }
+                    there.map(|(m, p)| (p, m.len()))
                 }
+            };
+            let keep = match now {
+                Some((source, is)) => {
+                    // Its beginning, to see whether the new one looks spoilt; damaged there: only the sizes tell.
+                    let head = before.by_name(inside).ok().and_then(|e| broken::head(e).ok());
+                    let spoilt = match (head, broken::head_of(&source)) {
+                        (Some(old), Ok(new)) => broken::looks_spoilt(&source, &new, &old),
+                        _ => false,
+                    };
+                    if spoilt {
+                        olds.doubtful.push(source);
+                    }
+                    *size < options.keep_older_below || is < size / 2 || spoilt
+                }
+                // Gone from your folders a moment ago.
+                None => true,
             };
             if !keep {
                 continue;
