@@ -23,9 +23,11 @@ fn serum(name: &str, place: &str) -> PresetBlob {
     PresetBlob { place: place.into(), ..PresetBlob::new(name, "Serum", ".fxp", data) }
 }
 
+/// What's in a folder, but for the note that says which save its presets are from.
 fn names(dir: &std::path::Path) -> Vec<String> {
     let mut n: Vec<_> =
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    n.retain(|n| n != export::FROM_FILE);
     n.sort();
     n
 }
@@ -50,12 +52,61 @@ fn exports_into_the_songs_presets_folder_and_overwrites_the_last_export() {
     assert_eq!(std::fs::read(first.folder.join("Serum - Wobble.fxp")).unwrap(), changed.data);
 }
 
+/// The 21 Dec review's ZN#3: two songs whose saves have the same name went into one folder, the second one's presets
+/// over the first one's.
+#[test]
+fn two_songs_with_the_same_name_never_replace_each_others_presets() {
+    let root = folder("same-name");
+    let settings = |n: u8| fxp::wrap_chunk(&[n], "Serum", i32::from_be_bytes(*b"XfsX"));
+    let bass = |n: u8| PresetBlob { data: settings(n), ..serum("Bass", "") };
+    let first = export::export(&[bass(1)], "/Trap/Demo.flp", &root, None).unwrap();
+    let second = export::export(&[bass(2)], "/House/Demo.flp", &root, None).unwrap();
+    assert_eq!(first.folder, root.join("Demo").join("Presets"));
+    assert_eq!(second.folder, root.join("Demo (2)").join("Presets"));
+    let read = |folder: &std::path::Path| std::fs::read(folder.join("Serum - Bass.fxp")).unwrap();
+    assert_eq!((read(&first.folder), read(&second.folder)), (settings(1), settings(2)));
+
+    // Each one's next export goes over its own, whichever comes first.
+    let again = export::export(&[bass(4)], "/House/Demo.flp", &root, None).unwrap();
+    assert_eq!(again.folder, second.folder);
+    let again = export::export(&[bass(3)], "/Trap/Demo.flp", &root, None).unwrap();
+    assert_eq!(again.folder, first.folder);
+    assert_eq!((read(&first.folder), read(&second.folder)), (settings(3), settings(4)));
+
+    // A save really called "Demo (2)" doesn't take the second song's folder either.
+    let third = export::export(&[bass(5)], "/House/Demo (2).flp", &root, None).unwrap();
+    assert_eq!(third.folder, root.join("Demo (2) (2)").join("Presets"));
+    assert_eq!(names(&root), ["Demo", "Demo (2)", "Demo (2) (2)"]);
+}
+
+/// A folder exported before folders said which song they're from: it's only gone on with while nothing in it would be
+/// replaced by other settings.
+#[test]
+fn a_folder_from_before_the_notes_is_only_taken_when_nothing_is_lost() {
+    let root = folder("no-note");
+    let old = export::folder_for(&root, "Demo.flp");
+    std::fs::create_dir_all(&old).unwrap();
+    let lead = serum("Lead", "");
+    std::fs::write(old.join("Serum - Lead.fxp"), &lead.data).unwrap();
+    // The very same sound: the same folder, now with its note.
+    let same = export::export(std::slice::from_ref(&lead), "/a/Demo.flp", &root, None).unwrap();
+    assert_eq!(same.folder, old);
+    std::fs::remove_file(old.join(export::FROM_FILE)).unwrap();
+    // Other settings under the name: they may be another song's, so they stay as they are.
+    let other = PresetBlob { data: fxp::wrap_chunk(&[9], "Serum", i32::from_be_bytes(*b"XfsX")), ..serum("Lead", "") };
+    let new = export::export(std::slice::from_ref(&other), "/b/Demo.flp", &root, None).unwrap();
+    assert_eq!(new.folder, root.join("Demo (2)").join("Presets"));
+    assert_eq!(std::fs::read(old.join("Serum - Lead.fxp")).unwrap(), lead.data);
+}
+
 #[test]
 fn a_preset_that_doesnt_read_back_isnt_put_in_place() {
     let root = folder("broken");
     let broken = PresetBlob::new("Odd", "Serum", ".fxp", b"not a preset".to_vec());
     assert!(export::export(&[broken], "Song.flp", &root, None).is_err());
-    assert!(names(&export::folder_for(&root, "Song.flp")).is_empty(), "nothing left, not even the part-written file");
+    let empty = export::folder_for(&root, "Song.flp");
+    assert!(names(&empty).is_empty(), "nothing left, not even the part-written file");
+    assert!(!empty.join(export::FROM_FILE).exists(), "nor the note: nothing here is the song's");
     // FL's own plugins' raw states have no layout to check: written as they are.
     let raw = PresetBlob::new("Fruity Limiter", "Fruity Limiter", ".flstate", vec![9, 9]);
     assert_eq!(export::export(&[raw], "Song.flp", &root, None).unwrap().files, ["Fruity Limiter.flstate"]);

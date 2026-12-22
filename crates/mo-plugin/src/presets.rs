@@ -79,7 +79,7 @@ pub fn read() -> Read {
     let started = std::time::Instant::now();
     let stamp = crate::kept::Stamp::of(&files);
     let library = library_facts(&mo_library::songs_db::to_read(&data));
-    let defaults = plib::default_folders();
+    let defaults = plib::default_folders(mo_app::bitwig_convert::documents().as_deref());
     let bitwig =
         page::bitwig_folders(chosen(&data).as_deref(), &defaults, library.saves.iter().map(|s| s.path.as_str()));
     let roots = page::preset_folders(&defaults, &bitwig);
@@ -101,7 +101,7 @@ pub fn read() -> Read {
 /// The folders the app's Presets page looks in for preset files: the plugins' and Bitwig's usual ones, and every
 /// Bitwig folder a song of the library sits in. Reads the library: off the DAW's threads.
 pub fn folders() -> Vec<PathBuf> {
-    let defaults = plib::default_folders();
+    let defaults = plib::default_folders(mo_app::bitwig_convert::documents().as_deref());
     let data = mo_app::paths::data_dir();
     let bitwig =
         page::bitwig_folders(chosen(&data).as_deref(), &defaults, bitwig_saves(&mo_library::songs_db::to_read(&data)));

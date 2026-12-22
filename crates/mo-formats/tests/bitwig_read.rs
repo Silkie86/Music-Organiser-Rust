@@ -126,6 +126,25 @@ fn extracts_plugin_states_named_by_track() {
     assert_eq!((keys.kind, limiter.kind), (PluginKind::Instrument, PluginKind::Effect));
 }
 
+/// A clip and a plugin say which track they're on by its number, so two tracks of the same name can be told apart.
+#[test]
+fn a_clip_and_a_plugin_on_one_track_have_its_number() {
+    let path = bitwig_project(&test_dir("bitwig-read-tracks"), "Loop Idea");
+    let project = decoded(&path);
+    let clips = project.midi_on_tracks();
+    let on = clips[0].0.clone().expect("the clip is on a track");
+    assert_eq!(on.name, "Keys Display");
+    let presets = project.presets_on_tracks();
+    let track = |plugin: &str| presets.iter().find(|(_, p)| p.plugin == plugin).and_then(|(on, _)| on.clone());
+    assert_eq!(track("Keyscape"), Some(on.clone()));
+    let master = track("FabFilter Pro-L 2").expect("the limiter is on the master");
+    assert_eq!(master.name, "Master");
+    assert_ne!(master.number, on.number);
+    // The same clips and presets as without the tracks.
+    assert_eq!(clips.into_iter().map(|(_, c)| c).collect::<Vec<_>>(), project.midi());
+    assert_eq!(presets.into_iter().map(|(_, p)| p).collect::<Vec<_>>(), project.presets());
+}
+
 #[test]
 fn falls_back_to_a_text_scan_when_the_file_cant_be_decoded() {
     let path = bitwig_undecodable(&test_dir("bitwig-read-scan"), "Loop Idea");

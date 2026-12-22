@@ -1572,7 +1572,7 @@ fn read_all(at: &Where) -> Result<(), String> {
     let songs = mo_library::songs::group_songs(&saves, &choices, &mo_formats::dates::RealDates::now());
     let newest = logic::newest_saves(&songs, export_root.as_deref());
     let bitwig_folders =
-        logic::bitwig_folders(at.bitwig(), &plib::default_folders(), saves.iter().map(|s| s.path.as_str()));
+        logic::bitwig_folders(at.bitwig(), &plib::default_folders(bitwig::documents().as_deref()), saves.iter().map(|s| s.path.as_str()));
     // Every song's newest save as it is now, read below or left out: Songs' link reads again only for another (U-2).
     let looked_at: HashMap<String, i64> = songs.iter().map(|s| (s.latest.path.clone(), s.latest.mtime)).collect();
     drop(songs);
@@ -1664,10 +1664,10 @@ fn read_all(at: &Where) -> Result<(), String> {
         }
     }
     // The preset files, and the Bitwig presets among them that Send to Bitwig builds from.
-    let roots = logic::preset_folders(&plib::default_folders(), &bitwig_folders);
+    let roots = logic::preset_folders(&plib::default_folders(bitwig::documents().as_deref()), &bitwig_folders);
     // Read only the preset files that are new or changed since the last run; the rest are as they were kept.
     let started = std::time::Instant::now();
-    let (kept, why) = background::on_pool(|| file_store::find_every(&roots, &at.data_dir.join(file_store::FILE_NAME)));
+    let (kept, why) = background::on_presets_pool(|| file_store::find_every(&roots, &at.data_dir.join(file_store::FILE_NAME)));
     if let Some(why) = why {
         log::warning("Presets", &format!("Every preset file is read, none kept for next time: {why}"));
     }
@@ -1953,10 +1953,10 @@ fn templates_now(
     if let Some(t) = have.filter(|t| enough(t)) {
         return t;
     }
-    let roots = logic::preset_folders(&plib::default_folders(), bitwig);
+    let roots = logic::preset_folders(&plib::default_folders(bitwig::documents().as_deref()), bitwig);
     // The same folder the page keeps the store in (`Page::data_dir` is set from it).
     let store = mo_app::paths::data_dir().join(file_store::FILE_NAME);
-    let (found, why) = background::on_pool(|| file_store::find(&roots, &store));
+    let (found, why) = background::on_presets_pool(|| file_store::find(&roots, &store));
     if let Some(why) = why.or(found.not_kept) {
         log::warning("Presets", &format!("The preset files read for Send to Bitwig weren't kept: {why}"));
     }
@@ -3060,7 +3060,7 @@ fn scan_curves(at: &Where) -> Result<Option<CurvesRead>, String> {
     drop(lib);
     let mut paths = logic::curve_saves(&saves, export_root.as_deref());
     let bitwig_folders =
-        logic::bitwig_folders(at.bitwig(), &plib::default_folders(), saves.iter().map(|s| s.path.as_str()));
+        logic::bitwig_folders(at.bitwig(), &plib::default_folders(bitwig::documents().as_deref()), saves.iter().map(|s| s.path.as_str()));
     drop(saves);
     // Where to look: Bitwig's curves library and the plugins' LFO shapes (Serum, LFOTool, Vital, Duck). Only the
     // folders that are there: the curves of one that isn't just now are kept (`curves::Folders`).

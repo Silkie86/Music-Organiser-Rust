@@ -95,7 +95,21 @@ pub fn on_convert_pool<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     install(CONVERT.as_ref(), work)
 }
 
-/// The most threads [`on_bulk_pool`] (and [`on_copy_pool`], [`on_convert_pool`] and [`midi_read_pool`]) gets.
+/// Runs the Presets page's look through the preset folders on a small pool of its own, built as the bulk pool is: from
+/// a cold disk it can take half a minute, and on [`on_pool`] every page's search and filters waited until it was
+/// nearly over (the 21 Dec review's ZN#2). On [`on_bulk_pool`] a sound sent to Bitwig could wait behind a scan. Waits
+/// for it, so never on the window's thread.
+pub fn on_presets_pool<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    static PRESETS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+        let threads = POOL_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+        let threads = if threads == 0 { cores() } else { threads };
+        build_bulk_pool("Preset files", threads.clamp(1, BULK_THREADS))
+    });
+    install(PRESETS.as_ref(), work)
+}
+
+/// The most threads [`on_bulk_pool`] (and [`on_copy_pool`], [`on_convert_pool`], [`on_presets_pool`] and
+/// [`midi_read_pool`]) gets.
 const BULK_THREADS: usize = 4;
 
 /// A pool of `threads` low-priority threads called `name 0`, `name 1`...; 0 is rayon's own choice, one per core.
