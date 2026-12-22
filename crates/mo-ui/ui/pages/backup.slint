@@ -23,6 +23,8 @@ export struct BackupSongLine {
     size: string,
     // Ticked: it goes.
     on: bool,
+    // In a Whole folder: it always goes, so there's nothing to tick.
+    always: bool,
 }
 
 export struct LeftOutLine {
@@ -476,6 +478,8 @@ export component BackupPage inherits Rectangle {
                                                 alignment: center;
                                                 TickSquare {
                                                     done: song.on;
+                                                    fixed: song.always;
+                                                    tip: song.always ? "Always goes: it's in a Whole folder" : "";
                                                     clicked => { BackupData.song-ticked(i); }
                                                 }
                                             }

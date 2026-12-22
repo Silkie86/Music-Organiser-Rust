@@ -1557,6 +1557,14 @@ pub struct SongList {
     pub left_out: usize,
 }
 
+impl SongList {
+    /// The song each line's tick is about, by its place in `rows`: `None` for one in a Whole folder, whose tick can't be
+    /// taken off. Unticking it showed nothing, but was kept, and left it out once its folder wasn't Whole any more.
+    pub fn ticks(&self) -> Vec<Option<u64>> {
+        self.rows.iter().map(|r| (!r.always).then_some(r.id)).collect()
+    }
+}
+
 /// The song list from the plan, the songs you unticked, what of it is new (`news`: none until it has been looked at),
 /// and what the list shows.
 pub fn song_list(

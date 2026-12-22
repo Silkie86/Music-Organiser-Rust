@@ -84,10 +84,10 @@ struct Section {
     gone: Option<(PathBuf, Warning)>,
     /// Where Show on the backup reports a file it couldn't show.
     feed: Feed,
-    /// What the song list shows (its search, the Unticked chip, its order), and the songs it shows now, by id, in
-    /// its order.
+    /// What the song list shows (its search, the Unticked chip, its order), and the song each line's tick is about, in
+    /// its order: none for one that always goes ([`SongList::ticks`]).
     song_view: SongView,
-    song_ids: Vec<u64>,
+    song_ids: Vec<Option<u64>>,
     /// A choice changed while a backup ran: it was stopped, and starts again with the change once it has stopped (the
     /// whole-app review of 19 Dec, BK-3: a folder turned off during a run went on being copied).
     again: bool,
@@ -382,7 +382,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
         // A backup running starts again with the change.
         let id = SECTION.with(|s| {
             let s = s.borrow();
-            usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied())
+            usize::try_from(row).ok().and_then(|i| s.song_ids.get(i).copied().flatten())
         });
         if let Some(id) = id {
             keep(|s| {
@@ -395,7 +395,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
     });
     let weak = app.as_weak();
     data.on_songs_all(move |on| {
-        let ids = SECTION.with(|s| s.borrow().song_ids.clone());
+        let ids: Vec<u64> = SECTION.with(|s| s.borrow().song_ids.iter().copied().flatten().collect());
         if !ids.is_empty() {
             keep(|s| s.set_songs(ids, on));
             run_again(&weak);
@@ -1065,7 +1065,7 @@ fn show(weak: &Weak<AppWindow>) {
             (None, true) if status.trouble.is_empty() => format!("{} · {}", status.head, status.line),
             (None, true) => format!("{} · {}\n{}", status.head, status.line, status.trouble),
         };
-        s.song_ids = songs.rows.iter().map(|r| r.id).collect();
+        s.song_ids = songs.ticks();
         (lines, older, songs, s.song_view.clone(), status.why_not)
     });
     show_lines(&app, lines);
@@ -1086,7 +1086,7 @@ fn show_song_list(weak: &Weak<AppWindow>) {
         let mut s = s.borrow_mut();
         let facts = s.facts();
         let songs = song_list(&s.settings, facts.plan, facts.news, &s.song_view, now);
-        s.song_ids = songs.rows.iter().map(|r| r.id).collect();
+        s.song_ids = songs.ticks();
         (songs, s.song_view.clone())
     });
     show_songs(&app, &songs, &view);
@@ -1201,6 +1201,7 @@ pub fn show_songs(app: &AppWindow, list: &SongList, view: &SongView) {
         saved: r.saved.as_str().into(),
         size: r.size.as_str().into(),
         on: r.on,
+        always: r.always,
     };
     let ids: Vec<u64> = list.rows.iter().map(|r| r.id).collect();
     let reused = SONG_LINES.with(|kept| {

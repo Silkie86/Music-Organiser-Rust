@@ -5540,13 +5540,17 @@ export component FolderRow inherits Rectangle {
 // A checklist's tick (CheckLine, a song's to-dos): a square, filled with a tick once it's done.
 export component TickSquare inherits Rectangle {
     in property <bool> done;
+    // It can't be changed; `tip` says why.
+    in property <bool> fixed;
+    in property <string> tip;
     callback clicked;
+    property <color> filled: root.fixed ? Theme.accent.transparentize(50%) : Theme.accent;
     width: 16px;
     height: 16px;
     border-radius: 3px;
     border-width: 1.5px;
-    border-color: root.done ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted.transparentize(30%);
-    background: root.done ? Theme.accent : transparent;
+    border-color: root.done ? root.filled : touch.has-hover && !root.fixed ? Theme.text : Theme.muted.transparentize(30%);
+    background: root.done ? root.filled : transparent;
     if root.done: Path {
         x: 2px;
         y: 3px;
@@ -5559,8 +5563,17 @@ export component TickSquare inherits Rectangle {
         stroke-width: 2px;
     }
     touch := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
+        mouse-cursor: root.fixed ? MouseCursor.default : MouseCursor.pointer;
+        clicked => {
+            if !root.fixed {
+                root.clicked();
+            }
+        }
+    }
+    Tip {
+        text: root.tip;
+        hovering: touch.has-hover && !touch.pressed;
+        at-y: root.height + Space.xs;
     }
 }
 

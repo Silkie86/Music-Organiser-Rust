@@ -744,6 +744,7 @@ fn a_song_in_a_whole_folder_always_goes_whatever_its_tick() {
     let now = chrono::Local::now().naive_local();
     let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
     assert!(list.rows[0].on && list.rows[0].always);
+    assert_eq!(list.ticks(), [None], "its tick can't be changed");
     assert_eq!(list.line, "The 1 song goes");
     assert!(song_goes(&settings, 1, &save2));
     let ran = run(&prepared, &settings, &stop, &|_| {});
@@ -752,6 +753,8 @@ fn a_song_in_a_whole_folder_always_goes_whatever_its_tick() {
     settings.folders[0].mode = Mode::Slimmed;
     let prepared = prepare(&lib, &settings, None, &stop).unwrap();
     assert!(!prepared.picks[0].always && !song_goes(&settings, 1, &save2));
+    let list = song_list(&settings, PlanState::Ready(&prepared), None, &SongView::default(), now);
+    assert_eq!(list.ticks(), [Some(1)]);
     assert_eq!(going(&prepared, &settings), [kick.as_path()]);
 }
 
