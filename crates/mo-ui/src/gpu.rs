@@ -39,6 +39,28 @@ thread_local! {
 /// A hold on the first card handed over, kept until the process ends (see `connect`).
 static LAST_HOLD: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
 
+/// Why the graphics card was lost, once it has been (see [`lost`]).
+static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why the card the window is drawn with was lost, once that has happened: its driver was reset or replaced, or the
+/// card ran out of memory in the middle of its work. Slint doesn't go on after that (it neither looks for the card
+/// again nor draws another way): its window loop ends with an error at the next frame, and the app opens again by
+/// itself ([`crate::startup::after_error`]).
+pub fn lost() -> Option<&'static str> {
+    LOST.get().map(String::as_str)
+}
+
+/// From now on the log says when card `device` is lost, and [`lost`] knows. wgpu tells nobody else: what's asked of a
+/// lost card fails without a word.
+fn watch_for_loss(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, said| {
+        // Destroyed is the app letting go of it.
+        if reason != wgpu::DeviceLostReason::Destroyed && LOST.set(said).is_ok() {
+            log::error("Graphics", &format!("The graphics card was lost: {}", lost().unwrap_or_default()));
+        }
+    });
+}
+
 /// How many frames the graphics card has drawn so far (none at all when the window isn't drawn with it).
 pub fn frames_drawn() -> u64 {
     FRAMES.with(Cell::get)
@@ -264,7 +286,8 @@ fn settle(joined: Option<std::thread::Result<Found>>, find: fn() -> Found) -> Fo
 }
 
 /// Takes the card from Slint once the window is up, and lets it go when the window does. Each time a card is handed
-/// over, the views draw again on it. It also times each frame Slint draws, for the `[Frames]` lines.
+/// over, the views draw again on it. One that's lost isn't handed over again (see [`lost`]). It also times each frame
+/// Slint draws, for the `[Frames]` lines.
 pub fn connect(app: &AppWindow) {
     let weak = app.as_weak();
     let set = app.window().set_rendering_notifier(move |state, api| match state {
@@ -272,6 +295,7 @@ pub fn connect(app: &AppWindow) {
             let GraphicsAPI::WGPU30 { device, queue, .. } = api else { return };
             let info = device.adapter_info();
             log::info("Graphics", &format!("Drawing with {} ({:?}, {:?})", info.name, info.backend, info.device_type));
+            watch_for_loss(device);
             GPU.with(|g| *g.borrow_mut() = Some(Gpu { device: device.clone(), queue: queue.clone() }));
             // The first card's device and queue are never let go: Slint lets go of its own in the window thread's
             // last tidy-up when the app closes, and in a debug build wgpu then reaches for a thread-local of its own

@@ -721,7 +721,7 @@ pub fn graphics_ready(app: &AppWindow) {
     edit_strip::graphics_ready(app);
 }
 
-/// The graphics card went (the window closed, or the card was reset): the galaxy's, the tiles' and the Edit strip's
+/// The graphics card went (the window closed): the galaxy's, the tiles' and the Edit strip's
 /// painters go too, at once, even as the window itself goes.
 pub fn card_gone() {
     galaxy::painter_gone();
