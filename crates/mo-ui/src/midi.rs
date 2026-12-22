@@ -892,6 +892,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
     let data = app.global::<MidiData>();
     data.set_empty_title("Reading your MIDI…".into());
     data.set_empty_text("".into());
+    data.set_can_add(false);
     if app.get_place() == mo_app::places::Place::Midi.index() as i32 {
         shown(app);
     } else {
@@ -1427,6 +1428,7 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
         Err(e) => {
             log::warning("MIDI", &format!("The MIDI index couldn't be read: {e}"));
             data.set_summary("".into());
+            data.set_can_add(false);
             data.set_empty_title("The MIDI couldn't be read".into());
             data.set_empty_text(format!("The index said: {e}").into());
             // Reading your MIDI makes a new index of its own, so it still starts the first time.
@@ -1494,6 +1496,7 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
     LINES.with(|l| l.notify.reset());
     data.set_shown(0);
     data.set_summary(format!("{summary}{}", loaded.hidden).into());
+    data.set_can_add(empty);
     if empty {
         data.set_empty_title("No MIDI here yet".into());
         data.set_empty_text(

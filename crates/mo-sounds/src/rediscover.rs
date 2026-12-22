@@ -358,7 +358,8 @@ pub fn why_nothing(
     let only_hidden = |left: &[(&Sound, bool)]| !left.is_empty() && left.iter().all(|&(_, out)| out);
     if visible.is_empty() {
         // The Sounds page scans the sample folders at each start.
-        return "No sounds yet. Add your sample folders in Settings and let the scan finish.".to_owned();
+        return "No sounds yet. Add your sample folders in Settings \u{203a} Folders and let the scan finish."
+            .to_owned();
     }
     if only_hidden(&visible) {
         return hidden_folders();

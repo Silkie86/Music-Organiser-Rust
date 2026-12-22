@@ -3,6 +3,7 @@
 // its piano roll, its key as the key finder reads it, its facts, and what you can do with it. Only shared parts from
 // studio.slint; mo-app decides every word (mo_app::midi), mo-ui/src/midi.rs fills it.
 import { ListView, ListBox, Fit } from "../list.slint";
+import { SettingsData } from "settings.slint";
 import { Theme, InfoTip, AppKeys, Type, Space, Well, SearchBox, ToggleChip, TempoStepper, Tip, MenuChip, FilterPicks, FilterList, FilterColumn, FilterView, RangeSlider, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, Icons, Widths } from "../studio.slint";
 
 // One part in the list.
@@ -195,6 +196,8 @@ export global MidiData {
     // Said instead of the list while there's nothing to show yet ("" once there is).
     in property <string> empty-title;
     in property <string> empty-text;
+    // Whether that's because no MIDI has been found yet: the button to add folders.
+    in property <bool> can-add;
     in property <bool> any-filter;
     callback clear();
 
@@ -1159,9 +1162,15 @@ export component MidiPage inherits Rectangle {
                             text: MidiData.empty-title != "" ? MidiData.empty-text
                                 : MidiData.fit-none-title != "" ? MidiData.fit-none-text : "Try fewer filters or other words.";
                             // Not where the filters aren't why the list is empty (a song that can't be read).
-                            action: MidiData.empty-title == "" && MidiData.any-filter
+                            action: MidiData.empty-title != "" && MidiData.can-add ? "Add folders\u{2026}" : MidiData.empty-title == "" && MidiData.any-filter
                                 && (MidiData.fit-none-title == "" || MidiData.fit-none-filters) ? "Clear the filters" : "";
-                            act => { MidiData.clear(); }
+                            act => {
+                                if (MidiData.empty-title != "") {
+                                    SettingsData.open-folders();
+                                } else {
+                                    MidiData.clear();
+                                }
+                            }
                         }
                         if MidiData.empty-title == "" && MidiData.shown > 0: ListBox {
                             turned: lines.content-y;

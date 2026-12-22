@@ -58,6 +58,11 @@ pub const OPEN_LOCK_FILE: &str = "app-open.lock";
 pub const RUNNING_LOCKS: [&str; 3] = [OPEN_LOCK_FILE, crate::tidy::NOTES_LOCK_FILE, crate::note::WRITING_FILE];
 /// Folders at the top of the data folder that are the launchers', not the app's data: never copied.
 pub const LAUNCHER_FOLDERS: [&str; 2] = ["run-latest-rust", "run-latest"];
+
+/// The launchers' folders that are in `data`: an installed copy has none, and hears nothing about them.
+pub fn launchers_in(data: &Path) -> Vec<&'static str> {
+    LAUNCHER_FOLDERS.iter().copied().filter(|f| data.join(f).is_dir()).collect()
+}
 /// The test plugin's recordings, in the data folder. A move copies them like the rest, but a DAW project a take was
 /// dragged into plays it from here by its path, so the note left behind says to keep them (DF-3, DF-4).
 pub const RECORDINGS_FOLDER: &str = "Recordings";
@@ -863,7 +868,7 @@ fn moved_out_note(from: &Path, first: &Path, to: &Path, data: &Path, when: &str,
     let mut keep = Vec::new();
     let is_first = paths_match(from, first);
     if is_first {
-        let launchers: Vec<&str> = LAUNCHER_FOLDERS.iter().copied().filter(|f| from.join(f).is_dir()).collect();
+        let launchers = launchers_in(from);
         if !launchers.is_empty() {
             keep.push(format!("{}: the launcher, which the Desktop shortcut starts", launchers.join(" and ")));
         }

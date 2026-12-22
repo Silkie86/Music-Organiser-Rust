@@ -199,8 +199,9 @@ pub fn plugin_kept_after(choice: PluginChoice, done: &PluginDone, version: &str)
     }
 }
 
-/// What a choice on the plugin row did, in words, for under the DAWs tab's cards. `folder`: where the plugin goes.
-pub fn plugin_note(choice: PluginChoice, done: &PluginDone, folder: &std::path::Path) -> String {
+/// What a choice on the plugin row did, in words, for under the DAWs tab's cards. `folder`: where the plugin goes;
+/// `mac`: on a Mac, where the folder is the user's own and nothing asks.
+pub fn plugin_note(choice: PluginChoice, done: &PluginDone, folder: &std::path::Path, mac: bool) -> String {
     let (press, verb) = match choice {
         PluginChoice::Install => ("Install", "put the plugin in"),
         PluginChoice::TakeOut => ("Take out", "take the plugin out"),
@@ -217,11 +218,18 @@ pub fn plugin_note(choice: PluginChoice, done: &PluginDone, folder: &std::path::
             folder.display()
         ),
         (_, PluginDone::SaidNo) => "You said no to Windows' question, so nothing changed.".to_owned(),
+        (_, PluginDone::InUse) if mac => format!(
+            "A program has the DAWmate plugin loaded (a DAW, or its plug-in host): close your DAWs, then press {press} \
+             again."
+        ),
         (_, PluginDone::InUse) => format!(
             "A program has the DAWmate plugin loaded (a DAW, or its plug-in host), so Windows can't let anyone change \
              it: close your DAWs, then press {press} again."
         ),
         // Only what a DAW can cause says to close the DAWs.
+        (_, PluginDone::NotChanged) if mac => {
+            format!("Couldn't {verb}: it's still as it was. Close your DAWs, then press {press} again.")
+        }
         (_, PluginDone::NotChanged) => {
             format!("Couldn't {verb}: Windows' step didn't change it. Close your DAWs, then press {press} again.")
         }
@@ -531,20 +539,20 @@ mod tests {
     #[test]
     fn a_plugin_choice_says_what_it_did() {
         let folder = PathBuf::from(r"C:\Program Files\Common Files\CLAP");
-        let note = plugin_note(PluginChoice::Install, &PluginDone::Went, &folder);
+        let note = plugin_note(PluginChoice::Install, &PluginDone::Went, &folder, false);
         assert!(note.starts_with(r"Put the DAWmate plugin in C:\Program Files\Common Files\CLAP."), "{note}");
-        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::Went, &folder);
+        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::Went, &folder, false);
         assert!(note.contains("until you press Install"), "{note}");
-        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::InUse, &folder);
+        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::InUse, &folder, false);
         assert!(note.ends_with("close your DAWs, then press Take out again."), "{note}");
         // What a DAW can cause says to close the DAWs; what it can't doesn't (the review of 27 Nov).
-        let note = plugin_note(PluginChoice::Install, &PluginDone::NotChanged, &folder);
+        let note = plugin_note(PluginChoice::Install, &PluginDone::NotChanged, &folder, false);
         assert_eq!(
             note,
             "Couldn't put the plugin in: Windows' step didn't change it. Close your DAWs, then press Install again."
         );
         let why = "Windows couldn't start the administrator step (The system cannot find the file specified).";
-        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::Failed(why.into()), &folder);
+        let note = plugin_note(PluginChoice::TakeOut, &PluginDone::Failed(why.into()), &folder, false);
         assert_eq!(
             note,
             "Couldn't take the plugin out: Windows couldn't start the administrator step (The system cannot find the \
@@ -552,9 +560,16 @@ mod tests {
         );
         assert!(!note.contains("Close your DAWs"), "{note}");
         assert_eq!(
-            plugin_note(PluginChoice::Install, &PluginDone::SaidNo, &folder),
+            plugin_note(PluginChoice::Install, &PluginDone::SaidNo, &folder, false),
             "You said no to Windows' question, so nothing changed."
         );
+        // Nothing on a Mac asks, so its words never name Windows (the 15 Dec review, MC-3).
+        for choice in [PluginChoice::Install, PluginChoice::TakeOut] {
+            for done in [PluginDone::Went, PluginDone::InUse, PluginDone::NotChanged] {
+                let note = plugin_note(choice, &done, &folder, true);
+                assert!(!note.contains("Windows"), "{note}");
+            }
+        }
     }
 
     #[test]

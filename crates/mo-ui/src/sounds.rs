@@ -863,7 +863,8 @@ pub fn came_on_show(app: &AppWindow) {
 /// What every view says in the list's place when the sound library has no sounds in it (made, but nothing scanned
 /// into it yet): the words Rediscover has for it (`rediscover::why_nothing`). The page scans the sample folders at
 /// each start, and again when one is added in Settings ([`scans`]).
-const NO_SOUNDS: (&str, &str) = ("No sounds yet", "Add your sample folders in Settings and let the scan finish.");
+const NO_SOUNDS: (&str, &str) =
+    ("No sounds yet", "Add your sample folders in Settings \u{203a} Folders and let the scan finish.");
 
 /// What stands in the list's place while the first scan goes ([`Step::Listening`]: `done` of `of` files listened to)
 /// and no sound is in yet: a tester who has just added a folder was told to add one, for minutes.
@@ -891,6 +892,7 @@ pub fn reading(app: &AppWindow) {
     let data = app.global::<SoundsData>();
     data.set_empty_title(READING.into());
     data.set_empty_text("".into());
+    data.set_can_add(false);
 }
 
 /// What every view says in the list's place while the sounds are read ([`reading`]).
@@ -2764,6 +2766,7 @@ fn none_to_show(app: &AppWindow, title: &str, text: String) {
     crate::space::sounds_changed(app);
     data.set_empty_title(title.into());
     data.set_empty_text(text.into());
+    data.set_can_add(false);
 }
 
 fn loaded(app: &AppWindow, read: Result<Box<Read>, String>) {
@@ -4008,6 +4011,7 @@ fn show_empty(app: &AppWindow) {
     });
     if let Some((title, text)) = words {
         let data = app.global::<SoundsData>();
+        data.set_can_add(title == NO_SOUNDS.0);
         data.set_empty_title(title.into());
         data.set_empty_text(text.into());
     }
