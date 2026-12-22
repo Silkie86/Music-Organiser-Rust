@@ -81,7 +81,8 @@ pub struct HeldSong {
 pub(crate) struct Whose {
     /// Each song's id, name and key.
     songs: Vec<(u64, String, String)>,
-    /// A song by its id; by each of its saves' paths; and by the keys its saves go under.
+    /// A song by its id; by each of its saves' paths (as [`mo_space::key`] writes them, however the library and the
+    /// backup do); and by the keys its saves go under.
     ids: HashMap<u64, usize>,
     paths: HashMap<String, usize>,
     keys: HashMap<String, usize>,
@@ -107,7 +108,7 @@ impl Whose {
         }
         for (n, song) in songs.iter().enumerate() {
             for v in song.saves().chain(&song.copies) {
-                whose.paths.insert(case::key(&v.path), n);
+                whose.paths.insert(mo_space::key(&v.path), n);
                 whose.keys.entry(whose.choices.key_of(&v.path, &v.folder, &v.daw, &v.name)).or_insert(n);
                 if let Ok(size) = u64::try_from(v.size) {
                     whose.stamps.entry((size, v.mtime)).or_insert(n);
@@ -136,7 +137,7 @@ impl Whose {
 
     /// The song a save is of: as the library has it, or for one the library never met, by its folder and name.
     pub fn of(&self, was: &Path) -> Option<usize> {
-        let known = self.paths.get(&case::key(&was.to_string_lossy()));
+        let known = self.paths.get(&mo_space::key(&was.to_string_lossy()));
         known.or_else(|| self.keys.get(&self.key(was)?)).copied()
     }
 
@@ -168,7 +169,7 @@ pub(super) fn local(time: i128) -> Option<NaiveDateTime> {
 
 /// A save's own name and its folder's, by one of which it's known again after a move or a rename.
 fn names_of(save: &Path) -> impl Iterator<Item = String> {
-    let folder = save.parent().map(|f| case::key(&f.to_string_lossy()));
+    let folder = save.parent().map(|f| mo_space::key(&f.to_string_lossy()));
     save.file_name().map(|n| case::key(&n.to_string_lossy())).into_iter().chain(folder)
 }
 
@@ -239,7 +240,7 @@ pub(super) fn held_songs(prepared: &Prepared, backup: &Path, holdings: &Holdings
     for f in prepared.plan.copy.iter().chain(left_out) {
         let path = f.path.to_string_lossy();
         if daw_of(&path).is_some() {
-            here.insert(case::key(&path));
+            here.insert(mo_space::key(&path));
             if let Some(saved) = Local.from_local_datetime(&f.modified).earliest() {
                 stamps.extend(names_of(&f.path).map(|name| (f.size, saved.timestamp(), name)));
             }
@@ -252,18 +253,19 @@ pub(super) fn held_songs(prepared: &Prepared, backup: &Path, holdings: &Holdings
     // drive may have its letter now.
     let off = prepared.off.iter().filter(|f| !f.is_dir());
     let missing: Vec<&Path> = prepared.missing.iter().chain(off).map(PathBuf::as_path).collect();
-    let drives: HashSet<Option<PathBuf>> = match missing.is_empty() {
+    let drive = |p: &Path| drive_root(p).map(|top| mo_space::key(&top.to_string_lossy()));
+    let drives: HashSet<Option<String>> = match missing.is_empty() {
         true => HashSet::new(),
-        false => prepared.plan.copy.iter().map(|f| drive_root(&f.path)).collect(),
+        false => prepared.plan.copy.iter().map(|f| drive(&f.path)).collect(),
     };
     let missing = Nearest::new(missing);
-    let cant_tell = |was: &Path| missing.of(was).is_some() && !drives.contains(&drive_root(was));
+    let cant_tell = |was: &Path| missing.of(was).is_some() && !drives.contains(&drive(was));
     let places = Places::default();
     let groups: Vec<(u64, Group)> = groups.into_iter().collect();
     let mut held: Vec<HeldSong> = groups
         .into_par_iter()
         .filter_map(|(id, mut group)| {
-            let is_here = |was: &Path| here.contains(&case::key(&was.to_string_lossy()));
+            let is_here = |was: &Path| here.contains(&mo_space::key(&was.to_string_lossy()));
             if stop.load(Ordering::Relaxed)
                 // In your folders, but the library hasn't read it yet.
                 || group.saves.iter().any(|s| is_here(&s.was))

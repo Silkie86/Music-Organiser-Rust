@@ -471,7 +471,7 @@ fn copy_one(
 /// Where everything goes in the new folder: the save first, then each file, in order. Only plain names, each once
 /// (letter case aside, as Windows and a Mac see them), so nothing can lead out of the folder or meet another file.
 fn layout(wanted: Wanted<'_>) -> Vec<PathBuf> {
-    let home = wanted.save.was.parent().map(|p| case::key(&p.to_string_lossy()));
+    let home = wanted.save.was.parent().map(|p| mo_space::key(&p.to_string_lossy()));
     let mut taken: HashSet<String> = HashSet::new();
     let mut take = |rel: PathBuf| -> PathBuf {
         for n in 1.. {
@@ -486,7 +486,7 @@ fn layout(wanted: Wanted<'_>) -> Vec<PathBuf> {
     let mut out = vec![take(PathBuf::from(name(&wanted.save.was)))];
     for (was, ..) in wanted.files {
         // How deep in the save's folder it was: the save's folder itself, one in it, or further.
-        let deep = was.ancestors().skip(1).position(|a| Some(case::key(&a.to_string_lossy())) == home);
+        let deep = was.ancestors().skip(1).position(|a| Some(mo_space::key(&a.to_string_lossy())) == home);
         let rel = match deep {
             Some(deep) => {
                 let names: Vec<_> = was.components().rev().take(deep + 1).collect();

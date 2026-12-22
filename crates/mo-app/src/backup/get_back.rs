@@ -123,7 +123,7 @@ enum Which {
 }
 
 fn key(path: &Path) -> String {
-    case::key(&path.to_string_lossy())
+    mo_space::key(&path.to_string_lossy())
 }
 
 impl Known {
@@ -189,7 +189,7 @@ impl Known {
         let same = |v: &&mo_library::Save| {
             // A FAT drive and a zip keep times in steps of two seconds.
             let secs = i64::try_from(save.time.div_euclid(1_000_000_000)).unwrap_or(i64::MAX);
-            case::key(&v.path) == key(&save.was)
+            mo_space::key(&v.path) == key(&save.was)
                 && u64::try_from(v.size) == Ok(save.size)
                 && v.mtime.abs_diff(secs) <= 2
         };

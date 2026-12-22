@@ -99,7 +99,8 @@ fn a_songs_zip_goes_to_older_versions_and_loses_nothing() {
     let mut holdings = Holdings::default();
     let listed = mo_backup::plan::Listed::default();
     let found = mo_backup::gone::find(&backup, &[&save, &other], &[], &listed, &mut holdings, &stop).unwrap();
-    assert_eq!(found.iter().map(|g| g.was.clone()).collect::<Vec<_>>(), [gone]);
+    // By its place on the backup: a test folder's path can be written two ways on Windows.
+    assert_eq!(found.iter().map(|g| place_on_backup(&backup, &g.was)).collect::<Vec<_>>(), [Some(place)]);
 }
 
 #[test]
@@ -186,5 +187,6 @@ fn the_newest_version_of_a_gone_save_takes_its_place_back() {
     let mut holdings = Holdings::default();
     let listed = mo_backup::plan::Listed::default();
     let found = mo_backup::gone::find(&backup, &[&back, &on], &[], &listed, &mut holdings, &stop).unwrap();
-    assert_eq!(found.iter().map(|g| (g.was.clone(), g.size)).collect::<Vec<_>>(), [(gone, 9)]);
+    let what: Vec<_> = found.iter().map(|g| (place_on_backup(&backup, &g.was), g.size)).collect();
+    assert_eq!(what, [(place_on_backup(&backup, &gone), 9)]);
 }

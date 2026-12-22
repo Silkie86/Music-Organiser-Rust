@@ -889,6 +889,9 @@ fn copy_checked(source: &Source<'_>, to: &Path, ctx: &Ctx<'_>) -> io::Result<(u6
     let mut total: u64 = 0;
     while let Some(n) = read_some(&mut src, &mut buf, stop)? {
         hash.update(&buf[..n]);
+        if let Some(room) = &mut room {
+            room.writes(n as u64);
+        }
         out.write_all(&buf[..n])?;
         total = total.saturating_add(n as u64);
         if let Some(room) = &mut room {

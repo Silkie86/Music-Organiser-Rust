@@ -50,6 +50,12 @@ fn prepare(lib: &Library, settings: &Settings, prints: Option<&Prints>, stop: &A
     prepare_on(lib, settings, prints, &Elsewhere { free: None }, stop)
 }
 
+/// The same place however it's written: a test folder's path starts with `\\?\` on Windows, and one read from the backup
+/// doesn't.
+fn same_place(a: &Path, b: &Path) -> bool {
+    mo_space::key(&a.to_string_lossy()) == mo_space::key(&b.to_string_lossy())
+}
+
 /// Where the first song's newest save is.
 fn newest_of(prepared: &Prepared) -> &Path {
     &prepared.plan.copy[prepared.picks[0].newest_at.unwrap()].path
@@ -1325,11 +1331,11 @@ fn a_song_comes_back_from_the_backup() {
             song.lines(now).into_iter().map(|l| (l.name, l.when[l.when.len() - 4..].to_owned(), l.older)).collect();
         let want = [("Song_2", "2025", false), ("Song_2", "2025", true), ("Song", "2023", false)];
         assert_eq!(lines, want.map(|(n, w, o)| (n.to_owned(), w.to_owned(), o)), "{format:?}");
-        assert_eq!(song.goes_in(&song.saves[0]), music.join("Song").parent().unwrap());
+        assert!(same_place(&song.goes_in(&song.saves[0]), &music));
         // Its folder may be gone too: then the nearest one over it that's still there.
-        assert_eq!(song.starts_in(&song.saves[0]), Some(music.clone()));
+        assert!(same_place(&song.starts_in(&song.saves[0]).unwrap(), &music));
         fs::rename(&music, root.join("music-gone")).unwrap();
-        assert_eq!(song.starts_in(&song.saves[0]), Some(root.clone()));
+        assert!(same_place(&song.starts_in(&song.saves[0]).unwrap(), &root));
         fs::rename(root.join("music-gone"), &music).unwrap();
 
         let mut back = |at: usize| {
@@ -1861,7 +1867,7 @@ fn a_song_thats_only_on_the_backup_is_on_the_list_and_comes_back() {
         assert!(lost[0].id > u64::from(u32::MAX), "none of the library's: {}", lost[0].id);
         let on = card(&newer, &lost[0]);
         assert_eq!((on.title.as_str(), on.saves.len(), on.line.as_str()), ("Song", 2, "FL Studio · 1 sample"));
-        assert_eq!(on.starts_in(&on.saves[0]), Some(music.clone()));
+        assert!(same_place(&on.starts_in(&on.saves[0]).unwrap(), &music));
         fs::rename(root.join("elsewhere"), root.join("elsewhere-gone")).unwrap();
         let at = on.saves.iter().position(|s| s.was.ends_with("Song_2.flp")).unwrap();
         let back = get_back(
@@ -1887,7 +1893,7 @@ fn a_song_thats_only_on_the_backup_is_on_the_list_and_comes_back() {
         let nowhere = if cfg!(windows) { r"Q:\No Such Drive\Song" } else { "/mnt/mo-no-such-drive/Song" };
         let mut away = on.saves[0].clone();
         away.was = Path::new(nowhere).join("Song.flp");
-        assert_eq!(on.starts_in(&away), Some(music.clone()));
+        assert!(same_place(&on.starts_in(&away).unwrap(), &music));
 
         // Moved, not gone: each of its saves is in your folders still.
         fs::rename(root.join("binned"), music.join("Moved")).unwrap();

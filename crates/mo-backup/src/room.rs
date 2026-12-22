@@ -8,7 +8,8 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use zip::result::ZipError;
 
@@ -20,34 +21,58 @@ pub struct Room<'a> {
     free: Free<'a>,
     /// Left free, whatever happens.
     leave: u64,
-    /// Bytes promised to the files being copied now that aren't written yet.
-    promised: Mutex<u64>,
+    taken: Mutex<Taken>,
+    /// A write under way ended.
+    written: Condvar,
 }
+
+/// What the files being copied now have been promised.
+#[derive(Default)]
+struct Taken {
+    /// Bytes that aren't known to be written yet.
+    promised: u64,
+    /// How many of those are being written right now: the drive may count them as used already, or not yet.
+    writing: u64,
+}
+
+/// How long a file waits for the writes under way, when only they decide whether it fits.
+const WAIT_FOR_WRITES: Duration = Duration::from_secs(2);
 
 impl<'a> Room<'a> {
     /// `free` says how much room the drive has now; `leave` bytes of it are never used.
     pub fn new(leave: u64, free: impl Fn() -> Option<u64> + Sync + 'a) -> Room<'a> {
-        Room { free: Box::new(free), leave, promised: Mutex::new(0) }
+        Room { free: Box::new(free), leave, taken: Mutex::default(), written: Condvar::new() }
     }
 
     /// How many bytes may be written now, keeping `also` bytes free beside what's always left (`None`: not known).
     pub(crate) fn left(&self, also: u64) -> Option<u64> {
-        let promised = *self.promised.lock().unwrap_or_else(PoisonError::into_inner);
+        let promised = self.taken.lock().unwrap_or_else(PoisonError::into_inner).promised;
         Some((self.free)()?.saturating_sub(promised).saturating_sub(self.leave).saturating_sub(also))
     }
 
     /// Promises a file its room, before it's begun. An error ([`is_no_room`]) when it doesn't fit.
     pub(crate) fn promise(&self, bytes: u64, also: u64) -> io::Result<Promise<'_>> {
         // Asked and promised in one go, so two files at once never both get the last of it.
-        let mut promised = self.promised.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(free) = (self.free)() {
-            let left = free.saturating_sub(*promised).saturating_sub(self.leave).saturating_sub(also);
-            if bytes > left {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(free) = (self.free)() {
+            let needed = bytes.saturating_add(self.leave).saturating_add(also).saturating_add(taken.promised);
+            if needed <= free {
+                break;
+            }
+            // Bytes being written at this moment may be counted twice, as used by the drive and as promised here: a file
+            // that would fit without them asks again once they're written. One refusal ends the run.
+            if needed - taken.writing > free {
+                return Err(no_room());
+            }
+            let (now, waited) =
+                self.written.wait_timeout(taken, WAIT_FOR_WRITES).unwrap_or_else(PoisonError::into_inner);
+            taken = now;
+            if waited.timed_out() {
                 return Err(no_room());
             }
         }
-        *promised = promised.saturating_add(bytes);
-        Ok(Promise { room: self, bytes })
+        taken.promised = taken.promised.saturating_add(bytes);
+        Ok(Promise { room: self, bytes, writing: 0 })
     }
 }
 
@@ -55,21 +80,38 @@ impl<'a> Room<'a> {
 pub(crate) struct Promise<'a> {
     room: &'a Room<'a>,
     bytes: u64,
+    /// How many of them are being written now ([`Promise::writes`]).
+    writing: u64,
 }
 
 impl Promise<'_> {
+    /// This much of it is about to be written.
+    pub(crate) fn writes(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes - self.writing);
+        self.writing += bytes;
+        self.room.taken.lock().unwrap_or_else(PoisonError::into_inner).writing += bytes;
+    }
+
     /// This much of it is written, so the drive counts it as used from now on.
     pub(crate) fn wrote(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.bytes);
+        self.give_back(bytes.min(self.bytes));
+    }
+
+    /// `bytes` of it aren't promised any more, and none are being written.
+    fn give_back(&mut self, bytes: u64) {
+        let mut taken = self.room.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.promised = taken.promised.saturating_sub(bytes);
+        taken.writing = taken.writing.saturating_sub(self.writing);
+        drop(taken);
         self.bytes -= bytes;
-        let mut promised = self.room.promised.lock().unwrap_or_else(PoisonError::into_inner);
-        *promised = promised.saturating_sub(bytes);
+        self.writing = 0;
+        self.room.written.notify_all();
     }
 }
 
 impl Drop for Promise<'_> {
     fn drop(&mut self) {
-        self.wrote(self.bytes);
+        self.give_back(self.bytes);
     }
 }
 
@@ -160,6 +202,31 @@ mod tests {
         assert_eq!(room.left(0), Some(40), "given back");
         // A drive that can't say is only written to until it says it's full.
         assert!(Room::new(10, || None).promise(u64::MAX, 0).is_ok());
+    }
+
+    /// GitHub's Linux tests of 22 Dec 2026: a file asked while another's bytes were on the drive but still promised here,
+    /// was refused though it fitted, and the run ended a file early.
+    #[test]
+    fn a_file_isnt_refused_for_bytes_that_are_being_written() {
+        let free = AtomicU64::new(100);
+        let room = Room::new(10, || Some(free.load(Ordering::Relaxed)));
+        let mut a = room.promise(50, 0).unwrap();
+        a.writes(50);
+        free.store(50, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let b = s.spawn(|| room.promise(40, 0).map(|p| p.bytes));
+            // Too big however the 50 are counted: told at once.
+            assert!(is_no_room(&room.promise(41, 0).err().unwrap()));
+            std::thread::sleep(Duration::from_millis(50));
+            a.wrote(50);
+            assert_eq!(b.join().unwrap().unwrap(), 40);
+        });
+        // A write that never ends doesn't hold the others for ever, and one that failed gives its room back.
+        let mut c = room.promise(40, 0).unwrap();
+        c.writes(40);
+        assert!(is_no_room(&room.promise(40, 0).err().unwrap()));
+        drop(c);
+        assert_eq!(room.left(0), Some(40));
     }
 
     #[test]

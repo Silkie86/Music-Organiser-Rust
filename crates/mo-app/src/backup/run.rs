@@ -560,7 +560,7 @@ impl<'a> Going<'a> {
         let copy = &self.prepared.plan.copy;
         let plain = Arc::clone(&self.plain);
         // Asked of each file an old zip held that its song no longer lists.
-        let index = Index::new(copy.iter().map(|f| case::key(&f.path.to_string_lossy())));
+        let index = Index::new(copy.iter().map(|f| mo_space::key(&f.path.to_string_lossy())));
         let packer = Packer::new(self.backup).map_err(|_| End::NotThere)?;
         Ok(packer
             // What a song's zip holds from a folder turned off stays in it.
@@ -568,8 +568,8 @@ impl<'a> Going<'a> {
             .keeping_older(self.options.clone())
             .within(self.room)
             .keeping_until_placed(move |p| {
-                let key = case::key(&p.to_string_lossy());
-                let at = index.find(&key, |i| case::key(&copy[i].path.to_string_lossy()) == key);
+                let key = mo_space::key(&p.to_string_lossy());
+                let at = index.find(&key, |i| mo_space::key(&copy[i].path.to_string_lossy()) == key);
                 match at.map(|i| plain[i].load(Ordering::Relaxed)) {
                     Some(THERE_PLAIN) => Plain::Placed,
                     Some(GOES_PLAIN) => Plain::Waiting,
