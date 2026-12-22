@@ -266,6 +266,43 @@ fn a_file_marked_as_ours_without_its_table_is_made_afresh() {
     assert_eq!(same.groups, vec![vec![7, 8]]);
 }
 
+/// The app before 22 Dec 2026 read the other kinds otherwise: only their prints go, and every WAV's stays, so what he
+/// had hidden doesn't all show again.
+#[test]
+fn prints_of_the_layout_before_stay_for_the_kinds_read_as_they_were() {
+    let dir = folder("mo-sounds-copies-layout");
+    let kept = dir.join(copies::FILE_NAME);
+    let paths = ["Kick.wav", "Kick 2.wav", "Loop.MP3", "Loop 2.mp3"].map(|name| dir.join(name));
+    for p in &paths[..2] {
+        mo_audio::write_wav(p, &[tone(800, 0.7)], 22_050, 16).unwrap();
+    }
+    for p in &paths[2..] {
+        fs::write(p, b"no sound the app can read: told by its bytes").unwrap();
+    }
+    let mut sounds: Vec<Sound> = (1..).zip(&paths).map(|(id, p)| sound(id, p, 0.036, 22_050, -6.0)).collect();
+    for s in &mut sounds {
+        s.analysis.as_mut().unwrap().channel_count = 1;
+    }
+    // The copies found, those known before any file was read, and how many were read.
+    let look = || {
+        let (same, said) = find(&sounds, &kept);
+        let Finding::Known { same: known, left } = said[0].clone() else { panic!("{said:?}") };
+        (same.groups, known.groups, left)
+    };
+    let layout = |version: i32| {
+        rusqlite::Connection::open(&kept).unwrap().pragma_update(None, "user_version", version).unwrap();
+    };
+    let all = vec![vec![1, 2], vec![3, 4]];
+    assert_eq!(look(), (all.clone(), vec![], 4));
+    assert_eq!(look(), (all.clone(), all.clone(), 0));
+    layout(1);
+    assert_eq!(look(), (all.clone(), vec![vec![1, 2]], 2));
+    assert_eq!(look(), (all.clone(), all.clone(), 0));
+    // Of a layout there never was: made afresh.
+    layout(9);
+    assert_eq!(look(), (all, vec![], 4));
+}
+
 #[test]
 fn what_is_known_reads_the_file_without_changing_it_and_leaves_out_what_changed() {
     let dir = folder("mo-sounds-copies-known");
