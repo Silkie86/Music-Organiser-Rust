@@ -38,6 +38,7 @@ use baseview::{
     WindowHandler, WindowSettings, WindowSize,
 };
 use keyboard_types::{Code, Key, KeyState, KeyboardEvent, Modifiers, NamedKey};
+use mo_app::background::on_pool;
 use mo_app::backup::thousands;
 use mo_app::edit_strip::Picked;
 use mo_app::filters::{Filter, Shown as Choice};
@@ -2043,7 +2044,7 @@ impl Shown {
             background("mo-plugin-galaxy-mini", move || {
                 let (set, started) = (picture.id, Instant::now());
                 // A fault in the drawing is noted: the mini-map keeps the picture it had.
-                let drawn = mo_catch::catch_crash(AssertUnwindSafe(|| sky_pixels(&picture.draw())));
+                let drawn = on_pool(|| mo_catch::catch_crash(AssertUnwindSafe(|| sky_pixels(&picture.draw()))));
                 crate::log::took_if_slow("Galaxy", "Drew the mini-map", started);
                 if let Some(pixels) = drawn.ok().flatten() {
                     crate::threads::newer(&slots.mini, set, pixels);
@@ -2076,7 +2077,7 @@ impl Shown {
             background("mo-plugin-galaxy-stars", move || {
                 let started = Instant::now();
                 let asked = pack.asked;
-                let packed = pack.pack();
+                let packed = on_pool(|| pack.pack());
                 crate::log::took_if_slow("Galaxy", "Made the stars ready and lit", started);
                 crate::threads::newer(&slots.packed, asked, packed);
             });
@@ -2152,10 +2153,12 @@ impl Shown {
             background("mo-plugin-galaxy-picture", move || {
                 let (id, started) = (picture.id, Instant::now());
                 // A fault in the drawing is noted, and the next picture can still be asked for.
-                let drawn = mo_catch::catch_crash(AssertUnwindSafe(|| {
-                    let drawn = picture.draw();
-                    Some((drawn.id, drawn.view, sky_pixels(&drawn)?))
-                }));
+                let drawn = on_pool(|| {
+                    mo_catch::catch_crash(AssertUnwindSafe(|| {
+                        let drawn = picture.draw();
+                        Some((drawn.id, drawn.view, sky_pixels(&drawn)?))
+                    }))
+                });
                 crate::log::took_if_slow("Galaxy", "Drew the stars", started);
                 *lock(&slots.sky) = Some(drawn.ok().flatten().ok_or(id));
             });
