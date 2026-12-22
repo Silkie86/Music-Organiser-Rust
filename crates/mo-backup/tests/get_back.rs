@@ -182,10 +182,11 @@ fn a_save_comes_back_with_its_samples_into_a_new_folder() {
     let got = back(&f.backup, &found[0], &samples, &f.to, &f.notes).unwrap();
     assert_eq!(got.folder, f.to.join("Night_ Drive (from backup)"));
     assert_eq!((got.samples, got.bytes, got.lost.len()), (3, 31, 0));
-    assert_eq!(
-        tree(&got.folder),
-        ["Samples/Snare (2).wav", "Samples/Snare.wav", "Song.bwproject", "samples/drums/Kick.wav"]
-    );
+    // In small letters: "Samples" is the project's own "samples" on a drive that ignores letter case, a folder beside it on
+    // one that doesn't.
+    let mut there: Vec<String> = tree(&got.folder).iter().map(|f| f.to_lowercase()).collect();
+    there.sort();
+    assert_eq!(there, ["samples/drums/kick.wav", "samples/snare (2).wav", "samples/snare.wav", "song.bwproject"]);
     assert_eq!(fs::read(&got.save).unwrap(), b"BtWg0001");
     assert_eq!(fs::read(got.folder.join("Samples/Snare (2).wav")).unwrap(), b"snare b!");
     let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
