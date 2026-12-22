@@ -883,7 +883,7 @@ fn a_song_in_a_whole_folder_always_goes_whatever_its_tick() {
 /// and a link to a folder that isn't on the list.
 #[test]
 fn a_folder_inside_the_backup_and_a_link_are_said() {
-    use mo_app::backup::{IN_BACKUP, PlanState, page_lines, place_for};
+    use mo_app::backup::{Facts, IN_BACKUP, PlanState, RowMark, overview, place_for};
     let root = fixtures("backup-screen-in-backup");
     let music = root.join("music");
     let backup = root.join("backup");
@@ -911,11 +911,20 @@ fn a_folder_inside_the_backup_and_a_link_are_said() {
     let prepared = prepare(&lib, &settings, None, &stop).unwrap();
     assert_eq!(prepared.in_backup, vec![backup.join("samples")]);
     let now = chrono::Local::now().naive_local();
-    let lines = page_lines(&settings, None, PlanState::Ready(&prepared), now);
-    assert_eq!(lines.folders[1].size, IN_BACKUP);
+    let shown = overview(&Facts {
+        settings: &settings,
+        there: Some(true),
+        room: None,
+        plan: PlanState::Ready(&prepared),
+        news: None,
+        look_failed: None,
+        running: None,
+        now,
+    });
+    assert_eq!((shown.folders[1].mark, shown.folders[1].tip.as_str()), (RowMark::InBackup, IN_BACKUP));
     if linked {
-        let link = lines.left_out.iter().find(|l| l.0 == "Links to other folders").unwrap();
-        assert_eq!((link.1.ends_with("· 1 link"), link.2.as_str()), (true, ""), "{link:?}");
+        let link = shown.left_out.iter().find(|l| l.title == "Links to other folders").unwrap();
+        assert_eq!((link.note.ends_with("· 1 link"), link.size.as_str()), (true, ""), "{link:?}");
     }
     let ran = run(&prepared, &settings, &stop, &|_| {});
     assert!(!ran.last.ok);
@@ -989,12 +998,13 @@ fn a_folder_outside_the_list_has_its_own_tick() {
             now: ran.last.when,
         };
         let s = overview(&facts).status;
-        (s.state, s.line)
+        (s.state, s.line, s.stays_out)
     };
-    assert_eq!(stands(&settings), (State::NotAll, format!("Everything that goes is on the backup · {out}")));
+    let of = |state, line: &str, out: &str| (state, line.to_owned(), out.to_owned());
+    assert_eq!(stands(&settings), of(State::NotAll, "Everything that goes is on the backup", &out));
     // Used only by a song that's unticked, it isn't missed by any that goes.
     settings.set_songs([1], false);
-    assert_eq!(stands(&settings), (State::AllBackedUp, "Everything is on the backup".to_owned()));
+    assert_eq!(stands(&settings), of(State::AllBackedUp, "Everything is on the backup", ""));
     settings.set_songs([1], true);
     settings.set_outside(&prepared.outside[0].path, true);
     assert!(going(&prepared, &settings).contains(&kick.as_path()));
@@ -1224,6 +1234,11 @@ fn a_song_comes_back_from_the_backup() {
         let want = [("Song_2", "2025", false), ("Song_2", "2025", true), ("Song", "2023", false)];
         assert_eq!(lines, want.map(|(n, w, o)| (n.to_owned(), w.to_owned(), o)), "{format:?}");
         assert_eq!(song.goes_in(&song.saves[0]), music.join("Song").parent().unwrap());
+        // Its folder may be gone too: then the nearest one over it that's still there.
+        assert_eq!(song.starts_in(&song.saves[0]), Some(music.clone()));
+        fs::rename(&music, root.join("music-gone")).unwrap();
+        assert_eq!(song.starts_in(&song.saves[0]), Some(root.clone()));
+        fs::rename(root.join("music-gone"), &music).unwrap();
 
         let mut back = |at: usize| {
             let save = &song.saves[at];
@@ -1256,7 +1271,7 @@ fn a_song_comes_back_from_the_backup() {
 /// new (BK-11, BK-13, BK-16).
 #[test]
 fn the_page_says_where_the_backup_stands() {
-    use mo_app::backup::{DriveRoom, Facts, PlanState, Progress, Ran, RowMark, State, look, overview};
+    use mo_app::backup::{DriveRoom, Facts, PlanState, Progress, Ran, RowMark, State, Tone, look, overview};
     use mo_backup::gone::Holdings;
     use std::sync::Mutex;
     let root = fixtures("backup-screen-status");
@@ -1306,8 +1321,8 @@ fn the_page_says_where_the_backup_stands() {
     assert_eq!(facts(&settings, Some(true)), said(State::Looking, "Not backed up yet", "Looking for what's new…", ""));
     assert_eq!(
         facts(&settings, Some(false)),
-        said(State::NotThere, "backup isn't plugged in", "Plug it in, or pick another drive", ""),
-        "a run asks again: it may be plugged in by now"
+        said(State::NotThere, "backup isn't plugged in", "Plug it in, or pick another drive", "Plug backup in first"),
+        "the page looks for it every few seconds, and the button comes on once it's there"
     );
 
     // Never backed up: everything is new. A drive too small says so, before anything is copied.
@@ -1324,6 +1339,7 @@ fn the_page_says_where_the_backup_stands() {
     assert_eq!((first.status.state, first.status.line.as_str()), (State::New, "5 files to back up"));
     assert_eq!((first.status.right.number.as_str(), first.total.as_str()), ("1.98 KB", "1.98 KB"));
     assert_eq!(first.status.free, "1 GB free");
+    assert_eq!((first.status.lamp.sign, first.status.lamp.tone), ("backup", Tone::Care), "nothing is backed up yet");
     let full = over(&settings, &prepared, Some(&news), 1 << 20, None).status;
     assert_eq!((full.state, full.head.as_str(), full.can_run), (State::NoRoom, "Not enough room on backup", true));
     assert!(full.line.ends_with(" short · songs go first") && full.bar.short > 0.0, "{full:?}");
@@ -1354,6 +1370,23 @@ fn the_page_says_where_the_backup_stands() {
     assert_eq!((running.status.head.as_str(), running.status.line.as_str()), ("Backing up, 100%", "5 of 5 new files"));
     assert_eq!((running.folders[2].new.as_str(), running.folders[2].all_there), ("1.95 KB", true));
     assert!(!running.status.can_run);
+    // Between, only where the run is changes, without counting what goes again: just as it'd be worked out whole.
+    let mut following = first.clone();
+    for p in told.iter().filter(|p| matches!(p, Progress::Going(_))) {
+        let (there, plan) = (Some(true), PlanState::Ready(&prepared));
+        let facts = Facts {
+            settings: &settings,
+            there,
+            room: room(1 << 30),
+            plan,
+            news: Some(&news),
+            look_failed: None,
+            running: Some(p),
+            now,
+        };
+        following.go_on(&facts);
+        assert_eq!(following, overview(&facts));
+    }
     settings.note_run(&backup, &Ran { last: mo_app::backup::LastRun { when: now, ..ran.last.clone() }, ..ran });
 
     // All of it there; then one folder is off, one isn't plugged in, and there's a new save.
@@ -1361,6 +1394,7 @@ fn the_page_says_where_the_backup_stands() {
     let done = over(&settings, &prepared, Some(&news), 1 << 30, None);
     assert_eq!((done.status.state, done.status.head.as_str()), (State::AllBackedUp, "Backed up today 12:00"));
     assert_eq!(done.status.bar.done, 1.0);
+    assert_eq!((done.status.lamp.sign, done.status.lamp.tone), ("tick", Tone::Good));
     assert!(done.folders.iter().chain(&done.outside).all(|r| r.all_there && r.new.is_empty()));
     fs::rename(&away, root.join("away-now")).unwrap();
     settings.folders[1].mode = Mode::Off;
@@ -1395,15 +1429,17 @@ fn the_page_says_where_the_backup_stands() {
     let news_now = look(&prepared, &settings, &mut holdings, &elsewhere, &stop).unwrap();
     let away_now = over(&settings, &prepared, Some(&news_now), 1 << 30, None).status;
     assert_eq!(
-        (away_now.state, away_now.line.as_str()),
-        (State::NotAll, "Nothing new in the folders that could be read · 1 folder not plugged in")
+        (away_now.state, away_now.line.as_str(), away_now.stays_out.as_str()),
+        (State::NotAll, "Nothing new in the folders that could be read", "1 folder not plugged in")
     );
+    assert_eq!((away_now.lamp.sign, away_now.lamp.tone), ("warn", Tone::Care), "never green while something stays out");
 
     // A try that fails is said apart from the last backup.
     settings.note_run(&backup, &Ran::not_looked(now, "Stopped"));
     let tried = over(&settings, &prepared, Some(&news), 1 << 30, None).status;
     assert_eq!(tried.head, "Backed up today 12:00");
     assert_eq!(tried.trouble, "Today 12:00: Stopped before anything was copied");
+    assert_eq!(tried.lamp.tone, Tone::Care, "a try that failed since isn't all well");
     // Unplugged, what's kept from the last look is said.
     settings.note_held(&backup, 5 << 30);
     let unplugged = Facts {
@@ -1424,7 +1460,9 @@ fn the_page_says_where_the_backup_stands() {
 /// (BK-14).
 #[test]
 fn the_song_list_says_which_songs_have_a_new_save() {
-    use mo_app::backup::{PlanState, SongOrder, SongState, SongView, left_out_files, look, new_files, song_list};
+    use mo_app::backup::{
+        FilesCard, PlanState, SongOrder, SongState, SongView, left_out_files, look, new_files, song_list,
+    };
     use mo_backup::gone::Holdings;
     let root = fixtures("backup-screen-song-states");
     let music = root.join("music");
@@ -1453,6 +1491,10 @@ fn the_song_list_says_which_songs_have_a_new_save() {
     assert!(list.rows[0].saved.ends_with(" 2025"), "{}", list.rows[0].saved);
     let (files, of) = new_files(&prepared, &settings, &news, 2);
     assert_eq!((files.len(), of, files[0].bytes), (2, 3, 5));
+    let card = FilesCard::new_since(&prepared, &settings, &news);
+    assert_eq!((card.line.as_str(), card.more.as_str()), ("3 files not on the backup yet", ""));
+    assert_eq!((card.rows[0].name.as_str(), card.rows[0].size.as_str()), ("Song.flp", "5 bytes"));
+    assert_eq!(card.rows[0].note, save1.parent().unwrap().display().to_string());
 
     settings.set_songs([1], false);
     let list = song_list(&settings, PlanState::Old(&prepared), Some(&news), &only_new, now);

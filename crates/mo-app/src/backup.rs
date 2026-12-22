@@ -7,12 +7,16 @@
 //!   databases stay read-only).
 //! - [`prepare`]: walks the folders, reads which songs and samples are in them from the library, and makes the plan.
 //!   Slow: run it on the app's low-priority pool.
-//! - [`run`]: copies the plan (or packs each song), then [`page_lines`] turns it all into the lines the page shows.
+//! - [`run`]: copies the plan (or packs each song).
+//!
+//! [`overview`] turns it all into the words the page shows, [`song_list`] its songs, [`FilesCard`] the files behind a
+//! count, and [`saves_on_backup`] a song's saves on the backup, to get one back.
 //!
 //! Your music folders are only ever read; the backup drive is only written to by `mo-backup`, with its checks.
 
 mod add;
 mod choices;
+mod files_card;
 mod get_back;
 mod live;
 mod news;
@@ -43,13 +47,14 @@ use rayon::prelude::*;
 use crate::song_room::{Others, keep_prints, song_saves};
 pub use add::{ToAdd, to_add};
 pub use choices::{Choices, listed, song_goes};
+pub use files_card::{FileRow, FilesCard, MOST_FILES};
 pub use get_back::{OnBackup, Returned, SaveLine, get_back, new_folder, saves_on_backup};
 pub use live::{Live, RowDone, RowState, Telling};
 pub use news::{Count, News, Numbers, SongState, look};
 pub use run::{Problem, Progress, Ran, not_there, run, run_on};
 pub use status::{
-    Bar, Facts, Figure, FileLine, LeftOutWords, Overview, Row, RowMark, State, Status, left_out_files, new_files,
-    overview,
+    Bar, Facts, Figure, FileLine, Lamp, LeftOutWords, Overview, Row, RowMark, State, Status, Tone, left_out_files,
+    new_files, overview,
 };
 pub use stays_out::StaysOut;
 pub use turn::turn_to_work_out;
@@ -1369,42 +1374,6 @@ pub struct DriveRoom {
 /// What a folder's line says when it lies inside the backup's own place, instead of its size.
 pub const IN_BACKUP: &str = "Inside the backup: not backed up";
 
-/// One folder's line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderLine {
-    pub path: String,
-    pub size: String,
-    /// 0 Whole, 1 Slimmed: the order of the switch.
-    pub mode: usize,
-}
-
-/// Everything the Backup section shows, in words.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageLines {
-    pub drive: String,
-    pub drive_fill: f32,
-    /// How full the backup drive is, by Space's rule (`space::fill_of`): 0 roomy, 1 nearly full, 2 almost full.
-    pub drive_state: i32,
-    pub drive_line: String,
-    pub last_line: String,
-    /// 0 Full, 1 Slim, 2 Essentials: the order of the switch.
-    pub level: usize,
-    pub level_note: String,
-    /// 0 Plain folders, 1 Zip per song.
-    pub format: usize,
-    pub format_note: String,
-    pub folders: Vec<FolderLine>,
-    /// Empty until worked out; then `plan_note` isn't shown.
-    pub goes: String,
-    pub of_all: String,
-    pub goes_part: f32,
-    /// Why, the note under it, and its size.
-    pub left_out: Vec<(String, String, String)>,
-    pub plan_note: String,
-    /// What goes is from before your last change, while it's worked out again.
-    pub updating: bool,
-}
-
 /// The words a left-out reason is shown with on the card.
 pub fn left_out_title(why: LeftOut) -> &'static str {
     match why {
@@ -1431,95 +1400,6 @@ fn left_out_count(why: LeftOut, files: usize) -> String {
         _ => "file",
     };
     crate::song_panel::count_of(files, what)
-}
-
-/// Makes the section's words from the settings, the drive's room and the plan.
-pub fn page_lines(settings: &Settings, room: Option<DriveRoom>, plan: PlanState<'_>, now: NaiveDateTime) -> PageLines {
-    let ready = plan.plan_for(settings);
-    // By its path: the plan before a change may have had other folders.
-    let bytes_of_folder = |f: &Folder| {
-        let p = ready?;
-        let at =
-            p.made_for.0.iter().position(|m| m.path == f.path && (m.mode == Mode::Off) == (f.mode == Mode::Off))?;
-        p.folder_bytes.get(at).copied()
-    };
-    let folders = settings
-        .folders
-        .iter()
-        .map(|f| FolderLine {
-            path: f.path.display().to_string(),
-            size: match bytes_of_folder(f) {
-                // Nothing of it is walked: no size to give.
-                _ if f.mode == Mode::Off => String::new(),
-                _ if ready.is_some_and(|p| p.in_backup.contains(&f.path)) => IN_BACKUP.to_owned(),
-                Some(Some(b)) => size_text(b),
-                Some(None) => "Not plugged in".to_owned(),
-                None => String::new(),
-            },
-            mode: match f.mode {
-                Mode::Whole => 0,
-                Mode::Slimmed => 1,
-                Mode::Off => 2,
-            },
-        })
-        .collect();
-    let (goes, of_all, goes_part, left_out) = match ready {
-        Some(p) => {
-            // Your ticks, laid over the plan without copying it (a tick is shown at once).
-            let choices = Choices::of(p, settings);
-            let goes = choices.going().map(|i| p.plan.copy[i].size).fold(0, u64::saturating_add);
-            let part = if p.all_bytes == 0 { 0.0 } else { (goes as f64 / p.all_bytes as f64) as f32 };
-            let lines = left_out_lines(&p.plan, &choices)
-                .into_iter()
-                .map(|l| {
-                    let note = format!("{} · {}", l.why.note(), left_out_count(l.why, l.files));
-                    // A folder that couldn't be opened, or a link: nothing's known of how much it holds.
-                    let size = if l.bytes == 0 { String::new() } else { size_text(l.bytes) };
-                    (left_out_title(l.why).to_owned(), note, size)
-                })
-                .collect();
-            (size_text(goes), size_text(p.all_bytes), part, lines)
-        }
-        None => (String::new(), String::new(), 0.0, Vec::new()),
-    };
-    let plan_note = match plan {
-        _ if settings.folders.is_empty() => "Add a folder to see what goes".to_owned(),
-        _ if !settings.any_on() => "Turn a folder on to see what goes".to_owned(),
-        _ if settings.drive.is_none() => "Pick a backup drive to see what goes".to_owned(),
-        PlanState::Failed(why) => format!("Couldn't work out what goes: {why}"),
-        _ => "Working out what goes…".to_owned(),
-    };
-    let (drive_fill, drive_state, drive_line) = match room {
-        Some(r) if r.total > 0 => (
-            (r.total.saturating_sub(r.free) as f64 / r.total as f64) as f32,
-            // The app keeps its own files on its own drive, not the backup drive.
-            crate::space::fill_of(r.free, 0).index(),
-            drive_line(r.free, r.total),
-        ),
-        _ => (0.0, 0, String::new()),
-    };
-    PageLines {
-        drive: settings.drive.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
-        drive_fill,
-        drive_state,
-        drive_line,
-        last_line: last_run_line(settings.tried_here().or(settings.last_here()), now),
-        level: match settings.level {
-            Level::Full => 0,
-            Level::Slim => 1,
-            Level::Essentials => 2,
-        },
-        level_note: level_note(settings.level).to_owned(),
-        format: usize::from(settings.format == Format::Zips),
-        format_note: format_note(settings.format).to_owned(),
-        folders,
-        goes,
-        of_all,
-        goes_part,
-        left_out,
-        plan_note,
-        updating: matches!(plan, PlanState::Old(_)),
-    }
 }
 
 /// How the song list is put in order: by the column clicked.
@@ -1730,34 +1610,38 @@ pub fn thousands(n: usize) -> String {
     crate::songs::thousands(n)
 }
 
-/// The words under How much.
-pub fn level_note(level: Level) -> &'static str {
+/// Where a level is on the How much switch ([`level_at`]).
+pub fn level_index(level: Level) -> usize {
     match level {
-        Level::Full => "Everything in your folders, every save. The biggest backup.",
-        Level::Slim => {
-            "Leaves out big audio no project uses and big saves from the middle of a sitting. Every small save goes."
-        }
-        Level::Essentials => {
-            "Only each song's milestones: the last save of each day, big changes and saves you mark. Plus the samples they use."
-        }
+        Level::Full => 0,
+        Level::Slim => 1,
+        Level::Essentials => 2,
     }
 }
 
-/// The words under Format.
-pub fn format_note(format: Format) -> &'static str {
-    match format {
-        Format::Folders => {
-            "Open it in Explorer without the app. Only new or changed files are copied, and the small files a backup replaces are kept as older versions."
-        }
-        Format::Zips => {
-            "One zip per song in Songs, with its saves and other files. Samples, multisamples and wavetables go as plain files at their own places, stored once for every song that uses them. So do whole folders and files that aren't any song's."
-        }
-    }
-}
+/// What How much means: its tooltip.
+pub const HOW_MUCH: &str = "Full: every save and sound in your folders. The biggest backup.\n\
+    Slim: leaves out big audio no song uses, and big saves from the middle of a sitting. Every small save goes.\n\
+    Essentials: each song's last save of a day, big changes and the saves you mark, with the samples they use.\n\
+    The newest save of each song always goes.";
 
-/// The drive card's second line: how full the drive is.
-pub fn drive_line(free: u64, total: u64) -> String {
-    format!("{} used of {}", size_text(total.saturating_sub(free)), size_text(total))
+/// What Format means: its tooltip.
+pub const FORMATS: &str = "Plain folders: open it in Explorer without the app. A small file that's replaced is kept \
+    as an older version.\n\
+    Zip per song: one zip per song, with its saves. The samples songs use go beside them as plain files, each stored \
+    once.";
+
+/// What stands in the song list's place when it shows no songs, or "" when it does.
+pub fn no_songs(list: &SongList, state: State) -> &'static str {
+    match state {
+        _ if !list.rows.is_empty() => "",
+        State::NoDrive => "Pick a backup drive first",
+        State::NoFolders => "Turn on a folder with songs in it",
+        _ if list.of > 0 => "No songs match",
+        State::Looking | State::Running => "Looking for your songs…",
+        State::CantLook => "Couldn't look for your songs",
+        _ => "No songs in these folders",
+    }
 }
 
 /// "1.4 of 2.2 GB", or "820 MB of 2.2 GB" when the two aren't in the same unit.
@@ -1778,12 +1662,26 @@ pub fn drive_label(backup: &Path) -> String {
     }
 }
 
-/// The drive card's last line.
-pub fn last_run_line(last: Option<&LastRun>, now: NaiveDateTime) -> String {
-    match last {
-        None => "Not backed up yet".to_owned(),
-        Some(r) => format!("Last backup {} · {}", when_text(r.when, now), r.line),
+/// The longest a backup's folder is written on its button.
+const SHORT_PLACE: usize = 26;
+
+/// A backup's folder as its button names it: whole when it's short, else its drive and its own name
+/// ("E:\\…\\Music Backup"), cut when even that's too long.
+pub fn short_place(backup: &Path) -> String {
+    let text = backup.display().to_string();
+    if text.chars().count() <= SHORT_PLACE {
+        return text;
     }
+    let slash = if text.contains('\\') { '\\' } else { '/' };
+    let mut parts = text.split(slash).filter(|p| !p.is_empty());
+    let (first, last) = (parts.next().unwrap_or_default(), parts.next_back().unwrap_or_default());
+    let room = SHORT_PLACE.saturating_sub(first.chars().count() + 3).max(8);
+    let name = match last.chars().count() {
+        n if n <= room => last.to_owned(),
+        _ => format!("{}…", last.chars().take(room - 1).collect::<String>()),
+    };
+    let start = if text.starts_with(slash) { slash.to_string() } else { String::new() };
+    format!("{start}{first}{slash}…{slash}{name}")
 }
 
 /// "today 23:40", "yesterday 09:05", "Saturday 23:40", "12 Oct 23:40", and "12 Oct 2019" for another year.
@@ -1919,41 +1817,24 @@ mod tests {
     }
 
     #[test]
-    fn the_page_says_what_to_do_next_and_what_goes() {
-        let now = NaiveDateTime::default();
-        let mut s = Settings::default();
-        let empty = page_lines(&s, None, PlanState::Waiting, now);
-        assert_eq!(empty.plan_note, "Add a folder to see what goes");
-        assert_eq!((empty.level, empty.format), (1, 0));
-        s.add_folder(PathBuf::from("/music"));
-        s.add_folder(PathBuf::from("/unplugged"));
-        assert_eq!(page_lines(&s, None, PlanState::Waiting, now).plan_note, "Pick a backup drive to see what goes");
-        s.drive = Some(PathBuf::from("/backup"));
-        let file = |p: &str, size| FileEntry { path: PathBuf::from(p), size, modified: now };
-        let prepared = Prepared {
-            plan: Plan {
-                copy: vec![file("/music/a.flp", 300)],
-                left_out: vec![plan::Skipped { file: file("/music/big.wav", 700), why: LeftOut::UnusedSound }],
-            },
-            all_bytes: 1000,
-            folder_bytes: vec![Some(1000), None],
-            made_for: (s.folders.clone(), s.level),
-            ..Prepared::default()
-        };
-        let room = Some(DriveRoom { free: 25, total: 100 });
-        let l = page_lines(&s, room, PlanState::Ready(&prepared), now);
-        assert_eq!(l.goes, "300 bytes");
-        assert!((l.goes_part - 0.3).abs() < 1e-6 && (l.drive_fill - 0.75).abs() < 1e-6);
-        // 25 bytes left is under Space's "almost full" line, so the drive line is red there and here (X3-16).
-        assert_eq!(l.drive_state, 2);
-        let roomy = Some(DriveRoom { free: 500 * 1024 * 1024 * 1024, total: 1000 * 1024 * 1024 * 1024 });
-        assert_eq!(page_lines(&s, roomy, PlanState::Ready(&prepared), now).drive_state, 0);
-        assert_eq!(l.folders[1].size, "Not plugged in");
-        assert_eq!(l.left_out[0].0, "Big unused sounds");
-        assert_eq!(l.left_out[0].1, "Big sound no project uses · 1 file");
-        // A plan made for another folder list isn't shown.
-        s.add_folder(PathBuf::from("/more"));
-        assert_eq!(page_lines(&s, room, PlanState::Ready(&prepared), now).goes, "");
+    fn a_long_place_keeps_its_drive_and_its_own_name() {
+        let short = |p: &str| short_place(Path::new(p));
+        assert_eq!(short(r"J:\Backup"), r"J:\Backup");
+        assert_eq!(short(r"E:\Things of mine\Studio\Music Backup"), r"E:\…\Music Backup");
+        assert_eq!(short("/media/someone/Big Drive/Music Backup"), "/media/…/Music Backup");
+        let cut = short(r"E:\Studio\A very long name for a backup folder");
+        assert_eq!((cut.as_str(), cut.chars().count()), (r"E:\…\A very long name for…", SHORT_PLACE));
+    }
+
+    #[test]
+    fn a_song_list_without_songs_says_why() {
+        let mut list = SongList::default();
+        assert_eq!(no_songs(&list, State::NoDrive), "Pick a backup drive first");
+        assert_eq!(no_songs(&list, State::Looking), "Looking for your songs…");
+        assert_eq!(no_songs(&list, State::New), "No songs in these folders");
+        list.of = 214;
+        assert_eq!(no_songs(&list, State::New), "No songs match");
+        assert!((0..3).all(|i| level_index(level_at(i)) == i));
     }
 
     #[test]
@@ -2048,6 +1929,5 @@ mod tests {
         assert_eq!(when_text(at("2026-10-31 23:40:00"), now), "yesterday 23:40");
         assert_eq!(when_text(at("2026-10-28 23:40:00"), now), "Wednesday 23:40");
         assert_eq!(when_text(at("2026-10-12 23:40:00"), now), "12 Oct 23:40");
-        assert_eq!(last_run_line(None, now), "Not backed up yet");
     }
 }

@@ -79,14 +79,41 @@ pub struct Bar {
     pub short: f32,
 }
 
+/// What the colour of the top card's round light says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Nothing to say yet: grey.
+    Quiet,
+    /// Green.
+    Good,
+    /// A backup is going: the accent.
+    Working,
+    /// Something needs a look: amber.
+    Care,
+    /// Red.
+    Wrong,
+}
+
+/// The top card's round light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lamp {
+    /// Its sign, by its name in the shared look's `Icons.named`.
+    pub sign: &'static str,
+    pub tone: Tone,
+}
+
 /// The top card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: State,
+    pub lamp: Lamp,
     /// "Backed up yesterday 17:53".
     pub head: String,
     /// Under it: "337 new files since then".
     pub line: String,
+    /// What isn't on the backup though nothing's new, in amber under that ([`State::NotAll`]), or empty: "1,240 samples
+    /// in J:\\samples stay out (same drive)".
+    pub stays_out: String,
     /// What went wrong last, or empty: a try that didn't get to its end ("Today 14:02: Stopped · 12 files checked"),
     /// apart from the last backup in `head` (BK-16), or what that one couldn't do.
     pub trouble: String,
@@ -191,6 +218,33 @@ pub fn overview(facts: &Facts<'_>) -> Overview {
     }
 }
 
+impl Overview {
+    /// The same, a little further on with the run. Only where the run is changes, so what goes isn't counted again: a run
+    /// says how far it is several times a second, and there can be 200,000 files.
+    pub fn go_on(&mut self, facts: &Facts<'_>) {
+        self.status = status(facts, None, None, &StaysOut::default());
+        let (Some(Progress::Going(live)), Some(plan)) = (facts.running, facts.plan.plan_for(facts.settings)) else {
+            return;
+        };
+        let on_list = plan.above.len();
+        // A run that started with other folders than are shown: its lines aren't these.
+        if live.rows.len() != on_list + plan.outside.len() || self.folders.len() != facts.settings.folders.len() {
+            return;
+        }
+        let rows = Rows { facts, plan: Some(plan), count: None };
+        for (i, row) in self.folders.iter_mut().enumerate().filter(|(_, r)| r.on && r.mark == RowMark::None) {
+            if let Some(at) = rows.at(i) {
+                rows.going(row, live, at);
+            }
+        }
+        for (n, row) in self.outside.iter_mut().enumerate().filter(|(_, r)| r.on) {
+            if let Some(at) = Some(on_list + n).filter(|&at| at < live.rows.len()) {
+                rows.going(row, live, at);
+            }
+        }
+    }
+}
+
 fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_out: &StaysOut) -> Status {
     let s = facts.settings;
     let new = count.map(|c| c.total).unwrap_or_default();
@@ -255,7 +309,7 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
             } else {
                 "Everything that goes is on the backup"
             };
-            (backed_up(), format!("{what} · {}", stays_out.words().join(" · ")))
+            (backed_up(), what.to_owned())
         }
         State::AllBackedUp => (backed_up(), "Everything is on the backup".to_owned()),
     };
@@ -297,26 +351,26 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         (_, None, Some(l)) if !l.ok => l.line.clone(),
         _ => String::new(),
     };
-    // Not for a drive that isn't plugged in or has too little room: a run asks both afresh, and what's known here may be
-    // from before you plugged it in or made room.
+    // Not for a drive with too little room: a run asks that afresh, as you may have made some. One that isn't plugged in
+    // is looked for every few seconds while the page is on show, so the button comes on by itself once it is.
     let why_not = match state {
         State::NoDrive => "Pick a backup drive first".to_owned(),
         State::NoFolders if s.folders.is_empty() => "Add a folder first".to_owned(),
         State::NoFolders => "Turn a folder on first".to_owned(),
         State::Running => "A backup is running".to_owned(),
-        State::NotThere
-        | State::Looking
-        | State::CantLook
-        | State::NoRoom
-        | State::New
-        | State::NotAll
-        | State::AllBackedUp => String::new(),
+        State::NotThere => format!("Plug {label} in first"),
+        State::Looking | State::CantLook | State::NoRoom | State::New | State::NotAll | State::AllBackedUp => {
+            String::new()
+        }
     };
     let free = facts.room.filter(|_| !matches!(state, State::NoDrive | State::NotThere));
+    let stays_out = if state == State::NotAll { stays_out.words().join(" · ") } else { String::new() };
     Status {
         state,
+        lamp: lamp(state, last.is_some(), !trouble.is_empty(), !s.folders.is_empty()),
         head,
         line,
+        stays_out,
         trouble,
         bar,
         left,
@@ -325,6 +379,26 @@ fn status(facts: &Facts<'_>, count: Option<&Count>, short: Option<u64>, stays_ou
         can_run: why_not.is_empty(),
         why_not,
     }
+}
+
+/// The round light for a state. Green only while the last backup went well: one that never ran, one that couldn't take
+/// everything and a try that failed since are amber, whatever else there is to say.
+fn lamp(state: State, backed_up: bool, trouble: bool, any_folders: bool) -> Lamp {
+    let (sign, tone) = match state {
+        State::Running => ("backup", Tone::Working),
+        State::NoDrive => ("drive", Tone::Quiet),
+        State::NotThere => ("away", Tone::Care),
+        State::NoRoom => ("warn", Tone::Wrong),
+        State::CantLook | State::NotAll => ("warn", Tone::Care),
+        State::NoFolders if any_folders => ("backup", Tone::Care),
+        State::NoFolders => ("backup", Tone::Quiet),
+        State::Looking if backed_up && !trouble => ("tick", Tone::Quiet),
+        State::Looking => ("backup", Tone::Quiet),
+        State::New if !backed_up => ("backup", Tone::Care),
+        State::New | State::AllBackedUp if trouble => ("warn", Tone::Care),
+        State::New | State::AllBackedUp => ("tick", Tone::Good),
+    };
+    Lamp { sign, tone }
 }
 
 /// What the lines are made from.

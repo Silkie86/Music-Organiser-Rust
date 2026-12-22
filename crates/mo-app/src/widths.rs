@@ -53,6 +53,7 @@ pub const PARTS: &[Part] = &[
     part("midi.card", 420.0, 320.0, 2400.0),
     part("plugins.card", 420.0, 320.0, 2400.0),
     part("space.card", 380.0, 320.0, 2400.0),
+    part("backup.card", 336.0, 300.0, 2400.0),
     // The filter column on the left of a page's list.
     part("sounds.filters", 208.0, 160.0, 360.0),
     part("presets.filters", 208.0, 160.0, 360.0),
@@ -90,10 +91,13 @@ pub const PARTS: &[Part] = &[
     part("songs.status", 150.0, 70.0, 320.0),
     part("songs.saved", 90.0, 90.0, 220.0),
     part("songs.time", 40.0, 36.0, 140.0),
-    // The Backup page's song list: its height, dragged by its bottom edge, and its columns.
-    part("backup.songs", 320.0, 160.0, 1200.0),
-    part("backup.saved", 90.0, 70.0, 220.0),
-    part("backup.size", 72.0, 48.0, 180.0),
+    // The Backup page's folders: what's new in each, and how much of it goes.
+    part("backup.new", 164.0, 84.0, 320.0),
+    part("backup.goes", 74.0, 60.0, 180.0),
+    // Its songs.
+    part("backup.saved", 132.0, 70.0, 220.0),
+    part("backup.size", 76.0, 48.0, 180.0),
+    part("backup.state", 104.0, 92.0, 220.0),
 ];
 
 /// The file in the data folder where the CLAP plugin keeps its parts' widths (`mo-plugin`'s `widths`), written whole
@@ -215,7 +219,7 @@ mod tests {
     fn a_card_dragged_to_its_usual_width_is_kept() {
         let mut w = Widths::default();
         let cards: Vec<&str> = PARTS.iter().filter(|p| p.is_card()).map(|p| p.name).collect();
-        assert_eq!(cards, ["sounds.card", "presets.card", "midi.card", "plugins.card", "space.card"]);
+        assert_eq!(cards, ["sounds.card", "presets.card", "midi.card", "plugins.card", "space.card", "backup.card"]);
         assert!(PLUGIN_PARTS.iter().all(|p| !p.is_card()));
         assert_eq!(w.width("sounds.card"), 0.0);
         assert_eq!(w.set("sounds.card", 400.2), 400.0);

@@ -74,6 +74,13 @@ impl OnBackup {
         // A drive's top reads "K:" there, which on Windows is wherever that drive was last.
         PathBuf::from(if into.ends_with(':') { format!("{into}\\") } else { into })
     }
+
+    /// Where a save goes when you haven't picked a folder: [`OnBackup::goes_in`], or the nearest folder over it that's
+    /// still there (the song's folder may be why you want it back). None when not even its drive is there. Asks the
+    /// drive.
+    pub fn starts_in(&self, save: &Saved) -> Option<PathBuf> {
+        self.goes_in(save).ancestors().find(|folder| folder.is_dir()).map(Path::to_path_buf)
+    }
 }
 
 /// A song as the library has it: its saves, and how to tell another save is its.
