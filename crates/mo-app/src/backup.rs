@@ -18,6 +18,7 @@ mod live;
 mod news;
 mod run;
 mod status;
+mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -49,6 +50,7 @@ pub use status::{
     Bar, Facts, Figure, FileLine, LeftOutWords, Overview, Row, RowMark, State, Status, left_out_files, new_files,
     overview,
 };
+pub use turn::turn_to_work_out;
 
 /// The settings file's name, in the app's folder.
 pub const SETTINGS_FILE: &str = "backup.txt";

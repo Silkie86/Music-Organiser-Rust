@@ -18,6 +18,7 @@ use mo_app::background::{self, Newest};
 use mo_app::backup::{
     self, BackedUp, DriveRoom, Facts, News, PageLines, PlanState, Prepared, Progress, Ran, Settings, SongList,
     SongOrder, SongView, level_at, library_folders, page_lines, song_list,
+    turn_to_work_out,
 };
 use mo_app::backup_gone::{self, Warning};
 use mo_app::backup_older::{self, KeptState};
@@ -104,10 +105,6 @@ struct Job {
     /// What goes, when that's still right and only the backup drive has to be looked at (after a run, say).
     plan: Option<Arc<Prepared>>,
 }
-
-/// Held while what goes is worked out, so the planner and a run never do it at once: twice the work and twice the
-/// memory, and the one done first would make the other forget the fingerprints it had just asked for (`Prints::keep`).
-static WORKING_OUT: Mutex<()> = Mutex::new(());
 
 /// How old what's shown may be before it's worked out again as the page is opened.
 const PLAN_KEEPS: Duration = Duration::from_secs(10 * 60);
@@ -239,9 +236,11 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed) {
                 // A plan that breaks says so on the page, instead of "Working out what goes…" for good; so does one whose
                 // store of prints breaks as it's opened.
                 let planned = background::guarded(|| {
-                    let _one = WORKING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
                     let prints = prints();
                     background::on_bulk_pool(|| {
+                        // Its turn only once it runs: the pool can be busy for minutes with a scan, and a backup you
+                        // ask for meanwhile would wait for that too (ZA#8).
+                        let _turn = turn_to_work_out(&stop).ok_or("Stopped")?;
                         let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
                         backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
                     })
@@ -843,13 +842,12 @@ fn start_run(weak: &Weak<AppWindow>) {
             let prints = prints();
             // On the copying pool, as the copying is: the shared one can be busy for minutes with a scan, and a
             // backup you asked for would sit there looking (ZA#8).
-            let prepared = {
-                let _one = WORKING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
-                background::on_copy_pool(|| {
-                    let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
-                    backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
-                })
-            };
+            let prepared = background::on_copy_pool(|| {
+                // The planner's work was asked to stop as this began; Stop is heard while it does.
+                let _turn = turn_to_work_out(&stop).ok_or("Stopped")?;
+                let lib = Library::open_read_only(&library).map_err(|e| e.to_string())?;
+                backup::prepare(&lib, &settings, Some(&prints), &stop).map(Arc::new)
+            });
             match prepared {
                 Ok(prepared) => {
                     let (plan, weak) = (Arc::clone(&prepared), weak.clone());
