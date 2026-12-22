@@ -22,7 +22,7 @@ use mo_formats::{PluginRef, case, paths};
 use mo_library::dust_off::PutOff;
 use mo_library::read::{Installed, read_save};
 use mo_library::samples::SampleLocator;
-use mo_library::scan::{self, Found, KnownFile};
+use mo_library::scan::{self, Found, KnownFile, Walked};
 use mo_library::song_fields::{self, Change, KeepCopy, SaveRow};
 use mo_library::song_writes::{self, Batch, Missing, Put, Written};
 use mo_library::songs;
@@ -146,6 +146,18 @@ pub struct Live {
     stop: Arc<AtomicBool>,
     /// The folder links in the project folders, as the walks found them ([`Live::links`]).
     links: Vec<String>,
+    /// Where each project folder and folder link really is, by its path, as the last walk of it found it
+    /// ([`Found::places`]).
+    places: HashMap<String, String>,
+}
+
+/// Why songs.db hasn't got a save as it is now ([`Live::lacks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    /// The library wouldn't take it ([`Kept::not_kept`]).
+    Refused,
+    /// Its file couldn't be opened, each time it was tried: another program holds it, or the app may not read it.
+    Unread,
 }
 
 /// Where reading again the saves whose "muted" sample marks were lost is (review finding A-1): looked for once a start,
@@ -454,6 +466,7 @@ impl Live {
             not_now: mo_library::stage::not_now(library)?,
             shapes_tried: HashSet::new(),
             links: Vec::new(),
+            places: HashMap::new(),
         })
     }
 
@@ -1357,12 +1370,20 @@ impl Live {
     pub fn look(&self, folders: &[String]) -> Look {
         // Links watched on their own are looked through on their own: the drive one leads to may be asleep.
         let pass_over = if mo_library::watch::LINKS_APART { self.links.clone() } else { Vec::new() };
-        Look { folders: folders.to_vec(), roots: self.roots.clone(), pass_over, stop: self.stop.clone() }
+        // Where the others are, so a link from these into one of them isn't followed, as it isn't at the start: every
+        // song there was listed a second time, for good.
+        let others = |paths: &[String]| -> Vec<String> {
+            let apart = paths.iter().filter(|p| !folders.iter().any(|f| scan::is_inside(p, f)));
+            apart.filter_map(|p| self.places.get(p).cloned()).collect()
+        };
+        let walked = Walked { folders: others(&self.roots), links: others(&self.links) };
+        Look { folders: folders.to_vec(), roots: self.roots.clone(), pass_over, walked, stop: self.stop.clone() }
     }
 
     /// Takes in what a look through some folders found, as [`Live::update`] takes in a folder it walks: only saves that
     /// differ from the list are read. One that changed since is looked at as it is now.
     pub fn looked(&mut self, mut looked: Looked) -> Updated {
+        self.links.retain(|l| !looked.leads_back.iter().any(|b| scan::is_inside(l, b)));
         // Not in a folder taken off on Settings while it was looked through.
         let asked = looked.folders.len();
         looked.folders.retain(|f| self.roots.iter().any(|r| scan::is_inside(f, r)));
@@ -1707,6 +1728,8 @@ impl Live {
                 self.links.push(link.clone());
             }
         }
+        self.places.extend(found.places.iter().cloned());
+        self.places.retain(|path, _| self.links.contains(path) || self.roots.contains(path));
         let known: Vec<KnownFile> = self
             .saves
             .iter()
@@ -1839,6 +1862,8 @@ pub struct Look {
     roots: Vec<String>,
     /// The folder links in them that aren't followed.
     pass_over: Vec<String>,
+    /// Where the other project folders and folder links are.
+    walked: Walked,
     stop: Arc<AtomicBool>,
 }
 
@@ -1846,12 +1871,32 @@ pub struct Look {
 pub struct Looked {
     pub folders: Vec<String>,
     found: Found,
+    /// The folder links among those asked for that lead to what's walked elsewhere: not looked through, nor to be
+    /// watched any more.
+    leads_back: Vec<String>,
 }
 
 impl Look {
     /// Looks through the folders. Asks the disk for each folder in them (rule 12: never on the window's thread).
     pub fn run(self) -> Looked {
-        let Look { folders, roots, pass_over, stop } = self;
+        let Look { folders, roots, pass_over, mut walked, stop } = self;
+        // A link looked through on its own may lead into another project folder, or where another link does, once the
+        // drive that's on is back: left then, as the walk of them all leaves one.
+        let (mut leads_back, mut led_to) = (Vec::new(), Vec::new());
+        let (whole, links): (Vec<String>, Vec<String>) = folders.into_iter().partition(|f| roots.contains(f));
+        let mut folders = whole;
+        if !links.is_empty() {
+            walked.folders.extend(folders.iter().filter_map(|f| scan::really_at(f)));
+        }
+        for link in links {
+            let real = scan::really_at(&link);
+            if real.as_ref().is_some_and(|r| walked.has(r) || led_to.contains(r)) {
+                leads_back.push(link);
+            } else {
+                led_to.extend(real);
+                folders.push(link);
+            }
+        }
         // The watch folds a project folder inside another into the outer one: walk the inner ones too (one inside a
         // folder the outer walk skips is only found that way), and judge what's left out by the innermost.
         let mut walk = folders.clone();
@@ -1861,8 +1906,9 @@ impl Look {
             pass_over.into_iter().filter(|l| !walk.iter().any(|w| scan::is_inside(w, l))).collect();
         // A walk waits on the disk (a cold drive takes seconds a level): on the bulk pool, so the pages' quick jobs on
         // the shared pool (search, filters, the galaxy's pictures) don't queue behind it (F-4, 2026-11-06 review).
-        let found = on_bulk_pool(|| scan::find_projects_until(&walk, &pass_over, &|| stop.load(Ordering::Relaxed)));
-        Looked { folders, found }
+        let found =
+            on_bulk_pool(|| scan::find_projects_until(&walk, &pass_over, &walked, &|| stop.load(Ordering::Relaxed)));
+        Looked { folders, found, leads_back }
     }
 }
 
@@ -2039,6 +2085,7 @@ mod tests {
             not_now: HashSet::new(),
             shapes_tried: HashSet::new(),
             links: Vec::new(),
+            places: HashMap::new(),
         }
     }
 
@@ -2459,13 +2506,13 @@ mod tests {
         assert_eq!(live.catch_up().new, 2);
         assert_eq!(live.links(), std::slice::from_ref(&link));
         // A burst Windows said nothing of: a new save, and one gone.
-        std::fs::write(songs.join("Dusk_1.flp"), tiny_flp()).unwrap();
+        // (Saved at another time than the one gone: the same time, size and folder would be that one renamed.)
+        write_at(&songs.join("Dusk_1.flp"), &tiny_flp(), 7);
         std::fs::remove_file(songs.join("Day_1.flp")).unwrap();
         std::fs::write(other.join("Night_2.flp"), tiny_flp()).unwrap();
         // The link is watched on its own, so it's passed over: nothing in it is read, nor taken for gone.
         let apart = Look { pass_over: live.links().to_vec(), ..live.look(std::slice::from_ref(&root)) };
         let looked = live.looked(apart.run());
-        // (The one gone and the new one are the same file but for the name, so it isn't a move.)
         assert_eq!((looked.read.as_slice(), looked.gone), (["Dusk_1".to_owned()].as_slice(), 1));
         assert_eq!(live.links(), std::slice::from_ref(&link));
         let behind = live.looked(live.look(std::slice::from_ref(&link)).run());
@@ -2477,6 +2524,39 @@ mod tests {
         let late = live.look(std::slice::from_ref(&root)).run();
         live.set_roots(vec![other.display().to_string()]);
         assert!(live.looked(late).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review of the 22 Dec fixes: a look through one project folder, or a walk of one just added, followed a link
+    /// into another one, and every song there was listed a second time for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_another_project_folder_isnt_followed_when_one_is_looked_through() {
+        let dir = std::env::temp_dir().join(format!("mo-live-link-into-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |name: &str| dir.join(name).display().to_string();
+        for (folder, song) in [("Bitwig", "Day_1"), ("FL", "Night_1"), ("Studio One", "Dusk_1")] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join(format!("{song}.flp")), tiny_flp()).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("FL"), dir.join("Bitwig/FL")).unwrap();
+        std::os::unix::fs::symlink(dir.join("FL"), dir.join("Studio One/FL")).unwrap();
+        let mut live = live(Vec::new());
+        live.roots = vec![at("Bitwig"), at("FL")];
+        assert_eq!(live.catch_up().new, 2);
+        assert!(live.links().is_empty());
+        // Ten minutes on, one of them alone; then when too much changed in it to say what; then one added on Settings.
+        assert!(live.looked(live.look(&[at("Bitwig")]).run()).is_empty());
+        assert!(live.update(&Changes { overflowed: vec![at("Bitwig")], ..Changes::default() }).is_empty());
+        live.set_roots(vec![at("Bitwig"), at("FL"), at("Studio One")]);
+        let added = live.update(&Changes { overflowed: vec![at("Studio One")], ..Changes::default() });
+        assert_eq!(added.read, ["Dusk_1"]);
+        assert!(live.links().is_empty(), "nor is the link watched");
+        // Links that led to a drive that was away, back now, where a project folder is and another link leads: let go.
+        live.links = vec![at("Bitwig/FL"), at("Studio One/FL")];
+        assert!(live.looked(live.look(&[at("Bitwig/FL"), at("Studio One/FL")]).run()).is_empty());
+        assert!(live.links().is_empty());
+        assert_eq!(names(&live), ["Day_1", "Dusk_1", "Night_1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
