@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use mo_formats::case;
 use mo_formats::dates::RealDates;
-use mo_library::songs::{Song, file_id, group_songs};
+use mo_library::songs::{Song, file_ids, group_songs};
 use mo_library::{Library, Save, SongChoices};
 use serde_json::Value;
 
@@ -274,9 +274,10 @@ fn linked_by_copies(all: &[&Save], cs: &HashMap<String, CsSave>, keys: &[&str]) 
     // Each save's C# song and file, worked out once.
     let marks: Vec<_> = all
         .iter()
-        .filter_map(|s| {
+        .zip(file_ids(all))
+        .filter_map(|(s, id)| {
             let key = cs.get(&case::key(&s.path)).and_then(|c| keys.iter().position(|x| *x == c.key))?;
-            Some((key, file_id(s)?))
+            Some((key, id?))
         })
         .collect();
     let mut parent: Vec<usize> = (0..keys.len()).collect();
