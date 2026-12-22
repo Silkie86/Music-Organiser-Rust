@@ -6,6 +6,7 @@
 //! The input and output are rings: the input keeps the last block of sound (and a little more), the output adds up
 //! the windows that overlap the samples still to be read.
 
+use crate::clean;
 use crate::fft::{RealFft, size_above};
 use rustfft::num_complex::Complex32;
 
@@ -158,11 +159,12 @@ impl Stft {
         self.move_output(self.interval);
     }
 
+    /// Puts `samples` into `channel`'s ring from where the next input goes, damaged ones as silence ([`clean`]).
     pub(crate) fn write_input(&mut self, channel: usize, samples: &[f32]) {
         let length = self.input_length;
         let buffer = &mut self.input.buffer[channel * length..(channel + 1) * length];
         for (i, &s) in samples.iter().enumerate() {
-            buffer[(self.input.pos + i) % length] = s;
+            buffer[(self.input.pos + i) % length] = clean(s);
         }
     }
 
