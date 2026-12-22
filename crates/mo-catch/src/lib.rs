@@ -1,4 +1,4 @@
-//! Catching a panic on purpose, in one of two ways, so the crash handler (`mo-ui`'s `main.rs`) can tell what a panic
+//! Catching a panic on purpose, in one of three ways, so the crash handler (`mo-ui`'s `main.rs`) can tell what a panic
 //! is as it starts:
 //!
 //! - [`catch`]: for work that can stop in a way the app expects. A reader that trips over a damaged file (release
@@ -6,6 +6,9 @@
 //!   work gives an error and the app goes on; the session log gets one warning line, not a crash.
 //! - [`catch_crash`]: for a bug the thread must live through (a page's worker going on to its next job). It's still a
 //!   crash, logged in full, with its backtrace and a crash log of its own.
+//! - [`catch_loop`]: only round the window's own loop, in the app's `main`. A panic that gets that far is a crash that
+//!   ends the app, as it would without this catch, and the crash handler does all it does for one; but when the
+//!   graphics card was lost, `main` closes the app properly after it and opens it again.
 //!
 //! A panic is Rust stopping what a thread is doing: it goes back out through the functions the thread was in, letting
 //! go of what each one had, until something catches it (one of these) or the thread ends. Std calls the crash handler
@@ -33,6 +36,8 @@ pub enum Catcher {
     Catch,
     /// A [`catch_crash`]: a crash, though the thread goes on.
     CatchCrash,
+    /// The [`catch_loop`] round the window's loop: a crash, and the window's end. The app's too, unless it can open again.
+    CatchLoop,
     /// No catch of the app's: a crash. The thread ends (on the window's thread, so does the app), unless a library
     /// catches the panic on its way (rayon hands a job's panic to the thread waiting for it); or std ends the app.
     Nothing,
@@ -41,12 +46,12 @@ pub enum Catcher {
 /// The innermost catch running on a thread.
 #[derive(Clone, Copy)]
 struct Innermost {
-    /// Whether it's a [`catch`], not a [`catch_crash`].
-    expected: bool,
+    /// Which of the three it is.
+    catcher: Catcher,
     /// Whether a panic the crash handler was told of ([`panic_starting`]) is on its way out to it. Another panic as it
     /// goes (in a `Drop` it runs) can't be caught by anything: std ends the app. A library's own catch inside this one
     /// would leave the mark until this one ends, and a later panic in it would be taken for a crash (no library the
-    /// app catches around has one).
+    /// app catches around has one; the one round the window's loop has winit's, which hands on what it catches).
     unwinding: bool,
 }
 
@@ -60,17 +65,24 @@ thread_local! {
 /// expects (a damaged file trips a reader). The crash handler writes such a panic as one warning line, not a crash.
 /// The work never waits for other threads' work (see the top of this file).
 pub fn catch<R>(work: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
-    run(true, work)
+    run(Catcher::Catch, work)
 }
 
 /// Runs `work`, catching a panic in it as [`std::panic::catch_unwind`] does, for a bug the thread must live through.
 /// The crash handler still writes such a panic as a crash, in full; only the thread goes on.
 pub fn catch_crash<R>(work: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
-    run(false, work)
+    run(Catcher::CatchCrash, work)
 }
 
-fn run<R>(expected: bool, work: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
-    let around = swap(Some(Innermost { expected, unwinding: false }));
+/// Runs `work`, the window's own loop, catching a panic in it as [`std::panic::catch_unwind`] does. Only for the app's
+/// `main`, which ends the app after it: what drew the window stopped part way, so it's never drawn again. The crash
+/// handler writes such a panic as a crash, in full, and works out itself whether it ends the app there and then.
+pub fn catch_loop<R>(work: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
+    run(Catcher::CatchLoop, work)
+}
+
+fn run<R>(catcher: Catcher, work: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
+    let around = swap(Some(Innermost { catcher, unwinding: false }));
     // The one place the app catches a panic (see the top of this file).
     #[allow(clippy::disallowed_methods)]
     let caught = std::panic::catch_unwind(work);
@@ -91,16 +103,12 @@ pub fn panic_starting() -> Catcher {
     if cfg!(not(panic = "unwind")) {
         return Catcher::Nothing;
     }
-    let expected = INNERMOST.try_with(|i| {
+    let catcher = INNERMOST.try_with(|i| {
         let innermost = i.get().filter(|innermost| !innermost.unwinding)?;
         i.set(Some(Innermost { unwinding: true, ..innermost }));
-        Some(innermost.expected)
+        Some(innermost.catcher)
     });
-    match expected {
-        Ok(Some(true)) => Catcher::Catch,
-        Ok(Some(false)) => Catcher::CatchCrash,
-        Ok(None) | Err(_) => Catcher::Nothing,
-    }
+    catcher.ok().flatten().unwrap_or(Catcher::Nothing)
 }
 
 #[cfg(test)]
@@ -197,6 +205,34 @@ mod tests {
                 by(Catcher::CatchCrash, "a bug inside a catch"),
                 by(Catcher::Catch, "then a damaged file"),
             ]
+        );
+    }
+
+    /// The window's loop runs for as long as the app is open: what its own work catches is that catch's, and only a
+    /// panic nothing in it catches gets to it.
+    #[test]
+    fn the_catch_round_the_window_s_loop_gets_only_what_nothing_in_it_catches() {
+        handled();
+        assert_eq!(catch_loop(|| 7).ok(), Some(7));
+        let ran = catch_loop(|| {
+            let _ = catch(|| stops("a damaged file, read on the window's thread"));
+            let _ = catch_crash(|| stops("a bug the window lives through"));
+            stops("a bug in drawing the window");
+        });
+        assert!(ran.is_err());
+        let _ = catch(|| stops("a damaged file, once the loop has ended"));
+        assert_eq!(
+            seen_here(),
+            [
+                by(Catcher::Catch, "a damaged file, read on the window's thread"),
+                by(Catcher::CatchCrash, "a bug the window lives through"),
+                by(Catcher::CatchLoop, "a bug in drawing the window"),
+                by(Catcher::Catch, "a damaged file, once the loop has ended"),
+            ]
+        );
+        assert_eq!(
+            catch_loop(|| (panic_starting(), panic_starting())).ok(),
+            Some((Catcher::CatchLoop, Catcher::Nothing))
         );
     }
 

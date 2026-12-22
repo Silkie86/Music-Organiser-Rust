@@ -1558,10 +1558,10 @@ pub(crate) fn find_links(library: &Path, chosen: Option<&str>, loaded_from: Opti
     Links { fl_folders, fl_state, bw_users, bw_folders, bw_away, bw_source, bw_state }
 }
 
-/// Keeps that this app's version wrote a DAW's link last (`key`: FL Studio's or Bitwig's), so the installed copy
-/// doesn't swap it back at its next start unless it's newer (`mo_app::daw_links`).
-fn kept_who_wrote(key: &str) {
-    if !remember(key, crate::daw_links::VERSION) {
+/// Keeps that this app's version wrote a DAW's link last, so the installed copy doesn't swap it back at its next start
+/// unless it's newer (`mo_app::daw_links`). `keep` keeps it, and says whether it could.
+fn kept_who_wrote(keep: impl FnOnce() -> bool) {
+    if !keep() {
         log::warning("Settings", "Couldn't keep which version put the DAW's link in");
     }
 }
@@ -1774,7 +1774,7 @@ fn install_fl(app: &AppWindow) {
         let wrote = mo_app::daw_links::went_everywhere(&done);
         let _ = slint::invoke_from_event_loop(move || {
             if wrote {
-                kept_who_wrote(mo_app::daw_links::FL_BY_KEY);
+                kept_who_wrote(|| remember(mo_app::daw_links::FL_BY_KEY, crate::daw_links::VERSION));
             }
             PAGE.with(|p| {
                 if let Some(p) = p.borrow_mut().as_mut() {
@@ -1899,9 +1899,9 @@ fn install_bitwig(app: &AppWindow) {
         let p = p.as_mut().filter(|p| p.live && !p.daws_installing && !p.bw_folders.is_empty())?;
         let source = p.bw_source.clone()?;
         p.daws_installing = true;
-        Some((source, p.bw_folders.clone(), p.bw_users.clone(), p.bw_state, p.bw_away.is_empty()))
+        Some((source, p.bw_folders.clone(), p.bw_users.clone(), p.bw_state, p.bw_away.clone()))
     });
-    let Some((source, folders, users, was, all_there)) = job else { return };
+    let Some((source, folders, users, was, away)) = job else { return };
     show(app);
     let weak = app.as_weak();
     let started = background::spawn("Settings Bitwig install", move || {
@@ -1910,11 +1910,11 @@ fn install_bitwig(app: &AppWindow) {
         drop(writing);
         log_bitwig_install(&done, "Settings");
         let note = page::bitwig_installed_note(&done, was);
-        // Only when every folder took it, with none left out: else the look at a later start tries the rest again (DK-1).
-        let wrote = all_there && mo_app::daw_links::went_everywhere(&done.installed);
+        // Only when every folder there took it: else the look at a later start tries the rest again (DK-1).
+        let wrote = mo_app::daw_links::went_everywhere(&done.installed);
         let _ = slint::invoke_from_event_loop(move || {
             if wrote {
-                kept_who_wrote(mo_app::daw_links::BITWIG_BY_KEY);
+                kept_who_wrote(|| crate::daw_links::keep_bitwig_written(&away));
             }
             PAGE.with(|p| {
                 if let Some(p) = p.borrow_mut().as_mut() {

@@ -37,8 +37,8 @@ thread_local! {
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     /// How many errors the card had given ([`ERRORS`]) as Slint began drawing the frame it's drawing now.
     static ERRORS_BEFORE: Cell<u32> = const { Cell::new(0) };
-    /// Since when the card has refused every frame, while it does (see [`after_frame`]).
-    static REFUSED_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The frames the card refused, while it refuses every one (see [`after_frame`]).
+    static REFUSED: Cell<Option<Refused>> = const { Cell::new(None) };
 }
 
 /// A hold on the first card handed over, kept until the process ends (see `connect`).
@@ -50,7 +50,8 @@ static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Why the card the window is drawn with was lost, once that has happened: its driver was reset or replaced, or the
 /// card ran out of memory in the middle of its work, or went on refusing every frame ([`after_frame`]). Slint doesn't
 /// go on after that (it neither looks for the card again nor draws another way): its window loop ends with an error at
-/// the next frame, and the app opens again by itself ([`crate::startup::after_error`]).
+/// the next frame, or crashes in the middle of one (its drawing library asks the card for memory and takes for granted
+/// that it's given), and either way the app opens again by itself (`main`, [`crate::startup::after_error`]).
 pub fn lost() -> Option<&'static str> {
     LOST.get().map(String::as_str)
 }
@@ -94,6 +95,18 @@ const REFUSED_FOR: Duration = Duration::from_secs(2);
 /// A frame the card refused is drawn again this much later.
 const DRAW_AGAIN: Duration = Duration::from_millis(200);
 
+/// Longer than this without a frame and those refused before don't count any more: nothing was drawn because nothing
+/// was asked for (the window was minimised, the PC slept), not because the card refused it.
+const NOT_DRAWN_FOR: Duration = Duration::from_secs(1);
+
+/// The frames the card refused one after another, with none drawn between.
+#[derive(Clone, Copy)]
+struct Refused {
+    /// When the first was refused, and the last.
+    first: Instant,
+    last: Instant,
+}
+
 /// What a frame's end asks for ([`after_frame`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Then {
@@ -105,26 +118,29 @@ enum Then {
     GiveUp,
 }
 
-/// What to do after a frame, `refused` or drawn; `since` keeps since when every one was refused. The card draws a frame
-/// whole or not at all: with one picture in it that the card had no memory for, nothing of the window is drawn, and
-/// Slint keeps that picture for as long as it's on show. So a window that stays empty is given up, and opens again,
-/// rather than standing there with nothing in it.
-fn after_frame(refused: bool, since: &mut Option<Instant>, now: Instant) -> Then {
+/// What to do after a frame, `refused` or drawn, which began at `began` and has just ended (`now`); `before` keeps the
+/// ones refused before it. The card draws a frame whole or not at all: with one picture in it that the card had no
+/// memory for, nothing of the window is drawn, and Slint keeps that picture for as long as it's on show. So a window
+/// that stays empty is given up, and opens again, rather than standing there with nothing in it.
+fn after_frame(refused: bool, before: &mut Option<Refused>, began: Instant, now: Instant) -> Then {
     if !refused {
-        *since = None;
+        *before = None;
         return Then::Nothing;
     }
-    let first = *since.get_or_insert(now);
+    // Until this one began, not until it ended: a card short of memory can take long over a frame.
+    let first = before.filter(|b| began.saturating_duration_since(b.last) <= NOT_DRAWN_FOR).map_or(now, |b| b.first);
+    *before = Some(Refused { first, last: now });
     if now.saturating_duration_since(first) >= REFUSED_FOR { Then::GiveUp } else { Then::DrawAgain }
 }
 
-/// Slint has drawn a frame: when the card refused it, it's drawn again, and after [`REFUSED_FOR`] of nothing else the
-/// card is let go of, which ends the window's loop at the next frame as a card lost by itself does ([`lost`]).
-fn frame_ended(app: &slint::Weak<AppWindow>) {
+/// Slint has drawn the frame it began at `began`: when the card refused it, it's drawn again, and after
+/// [`REFUSED_FOR`] of nothing else the card is let go of, which ends the window's loop at the next frame as a card lost
+/// by itself does ([`lost`]).
+fn frame_ended(app: &slint::Weak<AppWindow>, began: Instant) {
     let refused = ERRORS.load(Ordering::Relaxed) != ERRORS_BEFORE.with(Cell::get);
-    let mut since = REFUSED_SINCE.with(Cell::get);
-    let then = after_frame(refused, &mut since, Instant::now());
-    REFUSED_SINCE.with(|s| s.set(since));
+    let mut before = REFUSED.with(Cell::get);
+    let then = after_frame(refused, &mut before, began, Instant::now());
+    REFUSED.with(|r| r.set(before));
     let wait = match then {
         Then::Nothing => return,
         Then::DrawAgain => DRAW_AGAIN,
@@ -459,12 +475,13 @@ pub fn connect(app: &AppWindow) {
         }
         RenderingState::AfterRendering => {
             crate::watchdog::drawing(false);
-            if let Some(since) = DRAWING_SINCE.with(Cell::take) {
-                mo_app::frame_timing::drawn(since.elapsed(), crate::page_name());
+            let began = DRAWING_SINCE.with(Cell::take);
+            if let Some(began) = began {
+                mo_app::frame_timing::drawn(began.elapsed(), crate::page_name());
             }
             FRAMES.with(|f| f.set(f.get() + 1));
             crate::startup::frame_drawn();
-            frame_ended(&weak);
+            frame_ended(&weak, began.unwrap_or_else(Instant::now));
             // Not from inside Slint's drawing: at the event loop's next turn, once this frame is on screen.
             let waiting = AFTER_FRAME.with(|q| std::mem::take(&mut *q.borrow_mut()));
             if !waiting.is_empty() {
@@ -819,19 +836,52 @@ mod tests {
         assert!(matches!(look_until(|| Found::Panicked, || panic!("not asked")), Found::Panicked));
     }
 
+    /// What comes of each of `frames`, given by when it began and ended (in milliseconds) and whether the card refused it.
+    fn after_frames(frames: &[(u64, u64, bool)]) -> Vec<Then> {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut before = None;
+        frames.iter().map(|&(began, ended, no)| after_frame(no, &mut before, at(began), at(ended))).collect()
+    }
+
     // The review of 22 Dec (LINKS#0): a card with no memory left for a picture in the window draws nothing of it.
     #[test]
     fn a_card_that_refuses_every_frame_is_given_up() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut since = None;
-        assert_eq!(after_frame(false, &mut since, at(0)), Then::Nothing);
-        assert_eq!(after_frame(true, &mut since, at(1000)), Then::DrawAgain);
-        assert_eq!(after_frame(true, &mut since, at(2900)), Then::DrawAgain);
-        assert_eq!(after_frame(false, &mut since, at(2950)), Then::Nothing, "drawn after all");
-        assert_eq!(after_frame(true, &mut since, at(3100)), Then::DrawAgain, "counted from here");
-        assert_eq!(after_frame(true, &mut since, at(5000)), Then::DrawAgain);
-        assert_eq!(after_frame(true, &mut since, at(5100)), Then::GiveUp);
+        use Then::{DrawAgain, GiveUp, Nothing};
+        // The first is refused at 1010: two seconds of nothing drawn are over at 3010.
+        let frames = [
+            (0, 10, false),
+            (1000, 1010, true),
+            (1600, 1610, true),
+            (2300, 2310, true),
+            (2990, 3000, true),
+            (3000, 3010, true),
+        ];
+        assert_eq!(after_frames(&frames), [Nothing, DrawAgain, DrawAgain, DrawAgain, DrawAgain, GiveUp]);
+        // One is drawn after all: counted from the next refused one.
+        let frames = [(1000, 1010, true), (1600, 1610, false), (2300, 2310, true), (3000, 3010, true)];
+        assert_eq!(after_frames(&frames), [DrawAgain, Nothing, DrawAgain, DrawAgain]);
+        // A card short of memory can take a second and more over each frame: it's given up all the same.
+        assert_eq!(
+            after_frames(&[(0, 1500, true), (1700, 3200, true), (3400, 4900, true)]),
+            [DrawAgain, DrawAgain, GiveUp]
+        );
+    }
+
+    // The review of 22 Dec (FIXES1#2): time in which no frame was asked for isn't time the card refused them.
+    #[test]
+    fn refused_frames_far_apart_dont_count_together() {
+        use Then::{DrawAgain, GiveUp};
+        // Refused once, then minimised before it's drawn again, and brought back ten minutes later.
+        let back = 600_000;
+        let frames = [
+            (0, 10, true),
+            (back, back + 10, true),
+            (back + 700, back + 710, true),
+            (back + 1400, back + 1410, true),
+            (back + 2000, back + 2010, true),
+        ];
+        assert_eq!(after_frames(&frames), [DrawAgain, DrawAgain, DrawAgain, DrawAgain, GiveUp]);
     }
 
     /// A picture the card has no memory for is counted, where wgpu would end the app; and what's drawn along with it
