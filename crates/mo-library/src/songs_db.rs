@@ -430,8 +430,10 @@ pub fn start_new(dir: &Path, project_folders: &[PathBuf]) -> Result<AtStart, Lib
 /// Copies the new library at `from` to `to`, a file made only if none is there (AlreadyExists if one is), and
 /// flushed to the disk. One cut short is taken away again.
 fn copy_in_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Opened first: if it can't be, no empty library is left at `to` (the whole-app review of 19 Dec, BG-5).
+    let mut new = fs::File::open(from)?;
     let mut out = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
-    let copied = std::io::copy(&mut fs::File::open(from)?, &mut out).and_then(|_| out.sync_all());
+    let copied = std::io::copy(&mut new, &mut out).and_then(|_| out.sync_all());
     if copied.is_err() {
         drop(out);
         let _ = fs::remove_file(to);
@@ -977,4 +979,30 @@ pub(crate) fn inflate(blob: &[u8]) -> Result<Vec<u8>, String> {
 /// The time now, in Unix seconds.
 fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The whole-app review of 19 Dec, BG-5: an empty songs.db left here isn't a song library at the next start.
+    #[test]
+    fn a_new_library_that_cant_be_read_leaves_no_empty_one_in_its_place() {
+        let dir = std::env::temp_dir().join(format!("mo-library-copy-in-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (new, songs) = (dir.join("new"), dir.join(FILE_NAME));
+        assert!(copy_in_new(&new, &songs).is_err());
+        assert!(!songs.exists());
+        fs::write(&new, b"a library").unwrap();
+        copy_in_new(&new, &songs).unwrap();
+        assert_eq!(fs::read(&songs).unwrap(), b"a library");
+        // One that's there is never written over.
+        fs::write(&new, b"another").unwrap();
+        assert_eq!(copy_in_new(&new, &songs).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&songs).unwrap(), b"a library");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
