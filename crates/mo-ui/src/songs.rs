@@ -42,8 +42,8 @@ use slint::{
 use crate::filters::FilterModels;
 use crate::finder::How;
 use crate::{
-    AppWindow, BoardCard, BoardColumn, BounceLine, CountLine, DetailPair, DustLine, HealthLine, JoinLine, MenuItem,
-    NextLine, OlderLine, PanelSong, PluginLine, SampleLine, SaveLine, SongLine, SongTag, SongsData, TodoLine, YearBar,
+    AppWindow, BoardCard, BoardColumn, BounceLine, DetailPair, DustLine, HealthLine, JoinLine, MenuItem, NextLine,
+    PanelSong, PluginLine, SampleLine, SaveLine, SongLine, SongTag, SongsData, TodoLine, YearBar,
 };
 
 /// The page's rows, filters and what they let through, kept on the window's thread.
@@ -1812,7 +1812,6 @@ fn show(app: &AppWindow, songs: Songs, years: Vec<(i32, usize)>) {
     let _doing = crate::watchdog::doing("Songs: show the list");
     let data = app.global::<SongsData>();
     data.set_tabs(strings(Tab::ALL.iter().map(|t| t.name())));
-    data.set_saves_tab(Tab::Saves.index() as i32);
     say_empty(&data, songs.rows.is_empty());
     PAGE.with(|p| {
         let mut p = p.borrow_mut();
@@ -2794,13 +2793,14 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     // The song picked already too: you may have saved a template in Bitwig since.
     look_for_template(app);
     let Some((asked, id)) = id else { return };
-    data.set_tab(Tab::Overview.index() as i32);
+    data.set_tab(Tab::Todo.index() as i32);
     // A question shows by itself, as it's only asked here; the rest of the strip waits to be opened.
     data.set_health_open(PAGE.with(|p| {
         let p = p.borrow();
         !p.asks_folded && p.picked.is_some_and(|row| p.songs.doubts_of(row).next().is_some())
     }));
     data.set_detail_message("Reading…".into());
+    data.set_detail_failed(false);
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
@@ -2840,6 +2840,7 @@ fn arrived(app: &AppWindow, asked: u64, read: Result<Option<SaveDetail>, String>
     if PAGE.with(|p| p.borrow().asked != asked) {
         return;
     }
+    data.set_detail_failed(!matches!(read, Ok(Some(_))));
     match read {
         Ok(Some(detail)) => {
             PAGE.with(|p| p.borrow_mut().detail = Some(detail));
@@ -2872,14 +2873,7 @@ fn fill_panel(app: &AppWindow) {
         data.set_song(panel_song(r));
         fill_tags(&data, &p.filters, r);
         fill_todos(&data, r, p.now);
-        data.set_runs(model(r.runs.iter().rev().map(|run| SharedString::from(panel::run_line(run)))));
         data.set_saves_heading(panel::saves_heading(r).into());
-        let older = panel::older_saves(r, &p.songs.real);
-        data.set_older_heading(older.as_ref().map_or("", |o| o.heading).into());
-        data.set_older_see_all(older.as_ref().map(|o| o.see_all.as_str()).unwrap_or_default().into());
-        data.set_older(model(
-            older.into_iter().flat_map(|o| o.lines).map(|l| OlderLine { text: l.text.into(), path: l.path.into() }),
-        ));
         data.set_saves(model(panel::save_lines(r, &p.songs.real).into_iter().map(|l| match l {
             PanelSaveLine::Heading { label, details } => {
                 SaveLine { run: label.into(), details: details.into(), ..SaveLine::default() }
@@ -2905,6 +2899,7 @@ fn fill_sounds(app: &AppWindow) {
     let data = app.global::<SongsData>();
     with_picked(|p, r| {
         let shown = if p.all_sounds { r.bounces.len() } else { SOUNDS_SHOWN };
+        data.set_song_sounds_count(r.bounces.len() as i32);
         data.set_song_sounds(model(r.bounces.iter().take(shown).map(|b| BounceLine {
             path: b.path.as_str().into(),
             name: b.name.as_str().into(),
@@ -2932,24 +2927,19 @@ fn fill_detail(app: &AppWindow) {
             text: h.text.into(),
             why: h.why.into(),
             action: h.go.label().into(),
+            on_card: matches!(h.go, Go::Tab(_)),
             yes: h.ask.as_ref().map_or("", Ask::yes).into(),
         })));
         let p = &*p;
         let Some(r) = p.songs.rows.get(picked) else { return };
         let detail = p.detail.as_ref();
-        data.set_counts(model(panel::counts(r, detail).into_iter().map(|c| CountLine {
-            text: c.text.into(),
-            missing: c.missing.into(),
-            tab: c.tab.index() as i32,
-        })));
+        put_tab_counts(&data, r, detail);
         let empty = SaveDetail::default();
         let d = detail.unwrap_or(&empty);
-        data.set_plugins_heading(panel::plugins_heading(d).into());
         data.set_plugins(model(d.plugins.iter().map(|pl| {
             let l = panel::PluginLine::new(pl);
             PluginLine { name: l.name.into(), about: l.about.into(), installed: l.installed }
         })));
-        data.set_samples_heading(panel::samples_heading(d).into());
         data.set_samples(model(d.samples.iter().map(|sm| {
             let l = panel::SampleLine::new(sm);
             SampleLine {
@@ -2968,22 +2958,25 @@ fn fill_detail(app: &AppWindow) {
     });
 }
 
+/// Each tab's count beside its name, and which hold something missing.
+fn put_tab_counts(data: &SongsData, r: &SongRow, detail: Option<&SaveDetail>) {
+    let counts = panel::tab_counts(r, detail);
+    data.set_tab_counts(strings(counts.iter().map(|c| c.count.as_str())));
+    data.set_tab_missing(model(counts.iter().map(|c| c.missing)));
+}
+
 fn panel_song(r: &SongRow) -> PanelSong {
     PanelSong {
         daw: r.song.latest.daw.as_str().into(),
         facts: panel::facts(r).into(),
         name: r.song.name.as_str().into(),
-        saves: panel::saves_text(r).into(),
+        facts_tip: panel::facts_tip(r).into(),
         backed: crate::backup::song_line(&r.song, r.newest_time()).into(),
         status: r.status.as_str().into(),
         rating: r.rating,
         favourite: r.favourite,
-        key: r.key().into(),
-        key_heard: r.musical_key.trim().is_empty() && !r.key().is_empty(),
         tags: r.tags.join(", ").into(),
         notes: r.notes.as_str().into(),
-        time: r.time_text().into(),
-        time_tip: r.time_words().into(),
     }
 }
 
