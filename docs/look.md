@@ -61,8 +61,10 @@ light that means something. It should feel like a rack unit on a desk, not a web
   760 px too, and the right of a wide screen stood empty). The card's place is always there, empty ("Pick a part")
   until something is picked, so nothing moves when it is; on Space it shows once the window is wider than the
   lines get. Backup's right column grows the same way. `mo-screens` draws every place at 3440 x 1369 too
-  (`wide-<place>.png`). Songs turns it round, since a song's card holds its arrangement: the list takes a third of
-  the room up to 760 px and the card the rest, up to twice 1280 px. Settings stops at a list's width.
+  (`wide-<place>.png`). Songs turns it round, since a song's card holds its arrangement: beside a card the list takes
+  a third of the room up to 760 px and the card the rest, up to twice 1280 px. With no song picked there's no card and
+  no empty place for one: the list has the room, with its columns (Solomon, 23 Dec 2026: "Build it like this"). The
+  song whose card was open last opens again with the app. Settings stops at a list's width.
   Space's lines and its card stop at the same widths (the card still shows only when a line is picked: the drives
   need the room at 1440), Settings stops at a list's width, and Backup at a list and a card's.
   On Sounds the card stops at 760 px and the views made of lines (List, History, Rediscover) at 1280 px; Tiles and
@@ -127,6 +129,13 @@ light that means something. It should feel like a rack unit on a desk, not a web
   width). Beside the song's card the line is only its name, picture and date, and the column the list goes by; with
   room to spare, status, stars and time have columns too. What a song misses is one small amber sign, its words in the
   tooltip.
+
+- The calmer look (Solomon, 23 Dec 2026: "Same look, calmer and roomier", then "Build it like this" to the Songs
+  mock-ups), on Songs first and page by page after: the search sits on the title's row, group and column headings are
+  faint and in small letters (`Caps.plain`, `ColumnHead.plain`), the filter column has no line beside it and thinner
+  boxes with more room (`FilterColumn.plain`, `FilterList.plain`, `TickLine.plain`), the list stands on the page
+  itself, not in a sunken screen, and the years are plain figures beside its scroll bar (`YearRange.plain`), with All
+  only while a span is picked. Nothing went away. Once every page has it, `plain` becomes the only look.
 
 - Light spills (the frontend-design pass of 14 Nov 2026, step 1): what's on doesn't only change colour, its light
   falls on what's beside it, so "on" reads from across the room and the app looks like gear, not a dark web page.

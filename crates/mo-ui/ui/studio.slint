@@ -460,11 +460,14 @@ export component Groove inherits VerticalLayout {
 }
 
 // A small heading in capitals, for groups like "In your DAWs".
+// `plain` is its quieter look, in small letters with no wide spacing: the words head a group, they don't label it (the
+// calmer Songs page, Solomon's "Build it like this" of 23 Dec 2026; each page gets it as it's redrawn).
 export component Caps inherits Text {
+    in property <bool> plain;
     font-size: Type.caps;
     font-weight: 500;
-    color: Theme.muted;
-    letter-spacing: 0.8px;
+    color: root.plain ? Theme.faint : Theme.muted;
+    letter-spacing: root.plain ? 0px : 0.8px;
 }
 
 // The widths of the parts of a page you can drag wider or narrower (the side cards, ...), kept by the app between runs
@@ -837,6 +840,8 @@ export component FadeHandle inherits Rectangle {
 // "Order" row of chips above a list isn't needed. A column the list can't go by sets `can-order` off: plain capitals.
 export component ColumnHead inherits Rectangle {
     in property <string> text;
+    // The quieter look (`Caps.plain`), and no grip until the mouse is on its edge.
+    in property <bool> plain;
     // The list goes by this column.
     in property <bool> on;
     // Which way, when it's on: up for the smallest, the earliest or A first.
@@ -858,8 +863,9 @@ export component ColumnHead inherits Rectangle {
         spacing: Space.xs;
         label := Caps {
             text: root.text;
+            plain: root.plain;
             vertical-alignment: center;
-            color: root.on ? Theme.accent : touch.has-hover && root.can-order ? Theme.text : Theme.muted;
+            color: root.on ? Theme.accent : touch.has-hover && root.can-order ? Theme.text : root.plain ? Theme.faint : Theme.muted;
         }
         if root.on: VerticalLayout {
             alignment: center;
@@ -889,6 +895,7 @@ export component ColumnHead inherits Rectangle {
         now: root.width;
         most: min(root.most, Widths.most(root.part));
         grows: -1;
+        quiet: root.plain;
         follow: true;
         resizing(w) => { root.resizing(w); }
     }
@@ -2212,6 +2219,8 @@ export global Heights {
     // The quick start guide's Back and Yes.
     out property <length> large-button: 40px;
     out property <length> tick-line: 26px;
+    // The same in a quieter filter column (`FilterList.plain`).
+    out property <length> plain-tick-line: 28px;
 }
 
 // A tick box with its words: one choice of a filter in the filter column (FilterList), or an on/off choice there
@@ -2222,8 +2231,10 @@ export component TickLine inherits Rectangle {
     in property <string> count;
     in property <bool> on;
     in property <bool> dim;
+    // The quieter look: a thinner, fainter box, and more room to a line.
+    in property <bool> plain;
     callback clicked;
-    height: Heights.tick-line;
+    height: root.plain ? Heights.plain-tick-line : Heights.tick-line;
     border-radius: Theme.radius;
     background: touch.has-hover ? Theme.hover : transparent;
     animate background { duration: Motion.tap; }
@@ -2237,8 +2248,8 @@ export component TickLine inherits Rectangle {
                 width: 14px;
                 height: 14px;
                 border-radius: 3px;
-                border-width: 1.5px;
-                border-color: root.on ? Theme.accent : Theme.muted.transparentize(root.dim ? 70% : 40%);
+                border-width: root.plain ? 1px : 1.5px;
+                border-color: root.on ? Theme.accent : Theme.muted.transparentize(root.plain ? (root.dim ? 80% : 60%) : root.dim ? 70% : 40%);
                 background: root.on ? Theme.accent : transparent;
                 if root.on: Path {
                     x: 2px;
@@ -2410,6 +2421,9 @@ export component RangeSlider inherits Rectangle {
 // in sight, and a longer list's rest in a menu under them (`more-name`). It shows the same FilterView as FilterPicks.
 export component FilterList inherits VerticalLayout {
     in property <string> name;
+    // The quieter look, as its column's (`FilterColumn.plain`).
+    in property <bool> plain;
+    property <length> line: root.plain ? Heights.plain-tick-line : Heights.tick-line;
     in property <FilterView> filter;
     in property <string> more-name: "More";
     // For a list that shows as many of its choices as there's room for (the Sounds page's types): the room its column
@@ -2425,19 +2439,21 @@ export component FilterList inherits VerticalLayout {
     in property <[string]> orders;
     in property <string> order;
     callback order-picked(string);
-    out property <int> fits: root.filter.chips.length == 0 || round(lines.preferred-height / Heights.tick-line) != root.filter.chips.length ? 0
-        : root.filter.more.length * Heights.tick-line <= root.spare-room + root.more-row ? root.filter.chips.length + root.filter.more.length
-        : max(1, root.filter.chips.length + floor(root.spare-room / Heights.tick-line));
+    out property <int> fits: root.filter.chips.length == 0 || round(lines.preferred-height / root.line) != root.filter.chips.length ? 0
+        : root.filter.more.length * root.line <= root.spare-room + root.more-row ? root.filter.chips.length + root.filter.more.length
+        : max(1, root.filter.chips.length + floor(root.spare-room / root.line));
     callback toggled(string);
     callback cleared();
     alignment: start;
     spacing: 0;
     caps := Caps {
         text: root.name;
+        plain: root.plain;
         height: 22px;
     }
     lines := VerticalLayout {
         for c in root.filter.chips: TickLine {
+            plain: root.plain;
             text: c.text;
             count: c.count;
             on: c.on;
@@ -2550,6 +2566,8 @@ export component PanelDivider inherits Seam {
 // its room; a click opens the column over the list, and another puts it away.
 export component FilterColumn inherits Rectangle {
     in property <length> page-width;
+    // The quieter look: no line down its side, and more room between its filters.
+    in property <bool> plain;
     // Off where a view has nothing to put in it: it takes no room.
     in property <bool> shown: true;
     // What the folded column's tab says, a letter a line, and the line that folds it again.
@@ -2599,13 +2617,14 @@ export component FilterColumn inherits Rectangle {
             y: 0;
             width: flick.width;
             alignment: start;
-            spacing: Space.md;
+            spacing: root.plain ? Space.lg : Space.md;
             @children
         }
     }
     Rectangle {
         x: parent.width - 1px;
         width: 1px;
+        visible: !root.plain || root.narrow;
         background: Theme.edge;
     }
     // Its right edge: drag it to make the column wider or narrower (not while it's folded away in a narrow window).
@@ -3741,6 +3760,8 @@ export component YearRange inherits Rectangle {
     // Its own sunken channel, like a meter set into the unit's face. A page whose strip already stands in a sunken
     // list (Songs) turns it off.
     in property <bool> framed: true;
+    // The quieter look: only the years, faint, with no slots behind them; All shows while a span is picked.
+    in property <bool> plain;
     // Which date the years go by, the choices of it, and what the one picked means (no choices: none shown).
     in property <string> by;
     in property <[string]> by-choices;
@@ -3869,7 +3890,7 @@ export component YearRange inherits Rectangle {
                 // Less round on a shorter line, and square once the bars are left out: round corners there would leave
                 // little notches down a picked span's edges.
                 border-radius: root.line >= root.bar-room ? min(Theme.radius, root.line / 5) : 0px;
-                property <bool> barred: root.line >= root.bar-room;
+                property <bool> barred: root.line >= root.bar-room && !root.plain;
                 // Picked: the accent's light over the whole line (stronger on a short line, which has no bar to light).
                 background: self.lit ? (self.barred ? Theme.spill : Theme.accent.transparentize(Theme.light ? 60% : 55%))
                     : self.under ? Theme.hover : transparent;
@@ -3901,7 +3922,7 @@ export component YearRange inherits Rectangle {
                     height: max(parent.height, self.preferred-height);
                     y: (parent.height - self.height) / 2;
                     text: parent.named ? y.year : "";
-                    color: parent.lit || parent.under ? Theme.text : Theme.muted;
+                    color: parent.lit || parent.under ? Theme.text : root.plain ? Theme.faint : Theme.muted;
                     font-family: Theme.number-font;
                     font-size: Type.caps;
                     horizontal-alignment: center;
@@ -3943,6 +3964,7 @@ export component YearRange inherits Rectangle {
         // Every year again. It's the one lit while no years are picked: either a span of years is on, or this is.
         Rectangle {
             property <bool> on: root.lit-top < 0;
+            visible: !root.plain || !self.on;
             height: root.full-line + 4px;
             border-radius: 2px;
             background: all-touch.has-hover && !self.on ? Theme.hover : transparent;
@@ -4263,6 +4285,10 @@ export component Segmented inherits Rectangle {
     in property <[string]> keys;
     // What each choice means, for its tooltip, where its name alone doesn't say.
     in property <[string]> tips;
+    // Signs in the words' place (`Icons`), and a short figure after a sign (how many wait there); the words are in the
+    // tooltip then.
+    in property <[string]> icons;
+    in property <[string]> badges;
     // The picked one. The page sets it when told of a pick, so a key that changes the view moves it too.
     in property <int> current;
     // The room either side of each label: less where many choices share a narrow row (Ctrl+K's kinds).
@@ -4311,7 +4337,8 @@ export component Segmented inherits Rectangle {
     row := HorizontalLayout {
         for name[i] in root.choices: Rectangle {
             property <bool> is-current: i == root.current;
-            width: label.preferred-width + 2 * root.pad;
+            property <bool> signed: root.icons[i] != "";
+            width: (self.signed ? 16px + (root.badges[i] != "" ? Space.xs + 2px + label.preferred-width : 0px) : label.preferred-width) + 2 * root.pad;
             background: self.is-current ? transparent : touch.pressed ? Theme.well : touch.has-hover ? Theme.hover.transparentize(40%) : transparent;
             animate background { duration: Motion.tap; }
             init => { self.report(); }
@@ -4330,8 +4357,20 @@ export component Segmented inherits Rectangle {
                 width: i == 0 ? 0 : 1px;
                 background: Theme.edge;
             }
+            if root.icons[i] != "": Path {
+                x: root.pad;
+                y: (parent.height - self.height) / 2;
+                width: 16px;
+                height: 16px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icons[i];
+                stroke: label.color;
+                stroke-width: 1.5px;
+            }
             label := Text {
-                text: name;
+                x: parent.signed ? root.pad + 16px + Space.xs + 2px : (parent.width - self.width) / 2;
+                text: parent.signed ? root.badges[i] : name;
                 color: parent.is-current ? Theme.text : Theme.muted;
                 font-size: Type.body;
                 font-weight: parent.is-current ? 600 : 500;

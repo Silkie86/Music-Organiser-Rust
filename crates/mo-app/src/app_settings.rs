@@ -32,6 +32,8 @@ pub const WRITTEN_CHECKED: [&str; 3] = [FILE, crate::binned::FILE, crate::beta::
 pub const START_PAGE_KEY: &str = "start_page";
 /// The page last shown, for "Last page I used". The C# app's name.
 pub const LAST_PAGE_KEY: &str = "last_page";
+/// The song whose card was open last on Songs, by its key; "" when it was closed. It opens there again.
+pub const LAST_SONG_KEY: &str = "last_song";
 /// How hard background work may push the computer: Gentle, Balanced or Fast. The C# app's name.
 pub const PACE_KEY: &str = "performance";
 /// The output sounds play through, by name; empty for the computer's default. The C# app's name.
