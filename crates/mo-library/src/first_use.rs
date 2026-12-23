@@ -108,7 +108,14 @@ mod tests {
     fn song(mut saves: Vec<Save>) -> Song {
         saves.sort_by_key(|s| std::cmp::Reverse(s.modified));
         let latest = saves.remove(0);
-        Song { name: "Song".into(), latest, older: saves, key: "song".into(), copies: Vec::new() }
+        Song {
+            name: "Song".into(),
+            latest,
+            older: saves,
+            key: "song".into(),
+            copies: Vec::new(),
+            joined: Box::default(),
+        }
     }
 
     fn ids(ids: &[i64]) -> HashSet<i64> {

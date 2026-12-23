@@ -1590,6 +1590,7 @@ mod tests {
                 save("Night Drive_7", NaiveDate::from_ymd_opt(2099, 12, 31).unwrap().and_hms_opt(12, 0, 0).unwrap()),
             ],
             key: String::new(),
+            joined: Box::default(),
             copies: Vec::new(),
         };
         let kept = kept_saves(&[song], &RealDates::now());

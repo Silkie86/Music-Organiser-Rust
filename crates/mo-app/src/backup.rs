@@ -2165,6 +2165,7 @@ mod tests {
             latest: save(r"D:\Songs", "Night Drive_3", 300),
             older: vec![save(r"D:\Songs", "Night Drive_2", 200)],
             key: "night drive".to_owned(),
+            joined: Box::default(),
             copies: vec![save(r"E:\Copy", "Night Drive_2", 200), save(r"E:\Copy", "Night Drive_3", 300)],
         };
         let own: Vec<&mo_library::Save> = song.saves().collect();

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use mo_library::song_fields::{self, Change, KeepCopy, Kept, SaveRow};
 use mo_library::song_writes::{self, Batch, BitwigReread, Missing, Put};
+use mo_library::songs::{ChoiceRows, Kind, Say};
 use mo_library::songs_db::{self, State};
 use mo_library::{Library, PluginKind, ProjectPlugin, ProjectSample, Save, SaveDetail, Todo};
 use rusqlite::Connection;
@@ -803,4 +804,43 @@ fn a_library_before_shapes_has_none() {
     let songs = library("no-shapes");
     let lib = Library::open_read_only(&songs).unwrap();
     assert!(lib.shapes(&[1]).unwrap().is_empty());
+}
+
+/// Which saves are one song, as you say it: kept, undone, and gone with a save that moves, all of it or none.
+#[test]
+fn what_you_say_of_which_saves_are_one_song_is_kept() {
+    let songs = library("choices");
+    let read_back = || Library::open_read_only(&songs).unwrap().song_choices().unwrap();
+    // A save the C# app split off, its path as it was written.
+    let conn = Connection::open(&songs).unwrap();
+    conn.execute("INSERT INTO song_choices VALUES ('split', ?1, '')", [ONE]).unwrap();
+    conn.execute("INSERT INTO song_choices VALUES ('kept', 'c:\\x.flp', '')", []).unwrap();
+    let rows = || conn.query_row("SELECT COUNT(*) FROM song_choices", [], |r| r.get::<_, i64>(0)).unwrap();
+
+    let choices = read_back();
+    let join = choices.rows_for(&Say::Join { song: "demo".into(), into: "night".into() });
+    let undo = choices.undo_of(&join);
+    song_fields::keep_choices(&songs, &join).unwrap();
+    assert_eq!(read_back().follow("demo"), "night");
+    song_fields::keep_choices(&songs, &join).unwrap();
+    assert_eq!(rows(), 3, "said twice, it's there once");
+    song_fields::keep_choices(&songs, &undo).unwrap();
+    assert_eq!((read_back().follow("demo"), rows()), ("demo".to_owned(), 2));
+
+    // Put back, whatever the letters its path was kept in, and only that row.
+    song_fields::keep_choices(&songs, &choices.rows_for(&Say::Back { save: ONE.into() })).unwrap();
+    assert_eq!((read_back().is_split(ONE), rows()), (false, 1));
+
+    // With a batch of saves, as what was said goes with a save that moved.
+    let batch = Batch {
+        choices: ChoiceRows { out: Vec::new(), put: vec![(Kind::Split, "d:\\new.flp".into(), String::new())] },
+        ..Batch::default()
+    };
+    assert!(!batch.is_empty());
+    song_writes::write(&songs, &batch).unwrap();
+    assert!(read_back().is_split("D:\\New.flp"));
+
+    // A library without the table is refused, and none is made.
+    conn.execute_batch("DROP TABLE song_choices;").unwrap();
+    assert!(song_fields::keep_choices(&songs, &join).is_err());
 }

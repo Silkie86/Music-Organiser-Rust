@@ -25,6 +25,69 @@ pub struct SongChoices {
     kept: HashSet<String>,
 }
 
+/// Something you say of which saves are one song ([`SongChoices::rows_for`]). A song goes by its key ([`Song::key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Say {
+    /// The save at `save` is a song of its own, not one of `song`'s.
+    Own { save: String, song: String },
+    /// The save at `save`, made a song of its own before, goes back to the song its name puts it in.
+    Back { save: String },
+    /// `song` is saves of `into`: its saves are listed in that song from now on.
+    Join { song: String, into: String },
+    /// `song`, joined to another before, is a song again, and not that one.
+    Leave { song: String },
+    /// These two aren't one song, so it isn't asked again.
+    Different { a: String, b: String },
+    /// The save at `save` belongs where its name put it, in `song`, so it isn't asked again.
+    Belongs { save: String, song: String },
+}
+
+/// The kinds of row in `song_choices` that say which saves are one song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Join,
+    Split,
+    Apart,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Join => "join",
+            Kind::Split => "split",
+            Kind::Apart => "apart",
+        }
+    }
+}
+
+/// A change to the rows of `song_choices`: the ones taken out, by kind and `a`, then the ones put in, by kind, `a` and
+/// `b`. Made the same way to the choices held in the app ([`SongChoices::change`]) and in the library
+/// ([`crate::song_fields::keep_choices`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChoiceRows {
+    pub out: Vec<(Kind, String)>,
+    pub put: Vec<(Kind, String, String)>,
+}
+
+impl ChoiceRows {
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty() && self.put.is_empty()
+    }
+
+    /// Both changes as one, `next` made after this one.
+    pub fn and(&mut self, next: ChoiceRows) {
+        // What the later change takes out isn't put in by the earlier one first.
+        self.put.retain(|(k, a, _)| !next.out.iter().any(|(nk, na)| nk == k && na == a));
+        self.put.retain(|(k, a, _)| !next.put.iter().any(|(nk, na, _)| nk == k && na == a));
+        for gone in next.out {
+            if !self.out.contains(&gone) {
+                self.out.push(gone);
+            }
+        }
+        self.put.extend(next.put);
+    }
+}
+
 impl SongChoices {
     /// From the rows of `song_choices`: its kind ("join", "split", "apart" or "kept"), `a` and `b`.
     pub fn from_rows<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> SongChoices {
@@ -99,11 +162,171 @@ impl SongChoices {
     }
 
     /// The save noted at `from` ([`SongChoices::is_kept`]) has moved to `to`: the note goes with it, as
-    /// `song_writes::write` moves it in the library with the save's row.
-    pub fn moved(&mut self, from: &str, to: &str) {
+    /// `song_writes::write` moves it in the library with the save's row. What you said of the save itself goes with it
+    /// too: that's what comes back, still to be kept there ([`crate::song_writes::Batch::choices`]).
+    pub fn moved(&mut self, from: &str, to: &str) -> ChoiceRows {
         if self.kept.remove(&case::to_lower(from)) {
             self.kept.insert(case::to_lower(to));
         }
+        let mut rows = ChoiceRows::default();
+        let (from, to) = (case::to_lower(from), case::to_lower(to));
+        if from == to {
+            return rows;
+        }
+        if self.split.contains(&from) {
+            rows.out.push((Kind::Split, from.clone()));
+            rows.put.push((Kind::Split, to.clone(), String::new()));
+        }
+        rows.and(self.renamed(&split_key(&from), &split_key(&to)));
+        self.change(&rows);
+        rows
+    }
+
+    /// The song with the key `from` goes by `to` now (its folder was moved or renamed, say, with every save in it):
+    /// what you said of it goes with it. What comes back is still to be kept in the library.
+    pub fn moved_song(&mut self, from: &str, to: &str) -> ChoiceRows {
+        let rows = self.renamed(from, to);
+        self.change(&rows);
+        rows
+    }
+
+    /// Whether you've said anything of the song with this key: joined it, had another joined to it, or said it's
+    /// another song than one.
+    pub fn speaks_of(&self, key: &str) -> bool {
+        self.joined.iter().any(|(a, b)| a == key || b == key) || self.apart.iter().any(|p| halves(p).contains(&key))
+    }
+
+    /// The rows that say of `to` what the ones there are say of `from`.
+    fn renamed(&self, from: &str, to: &str) -> ChoiceRows {
+        let mut rows = ChoiceRows::default();
+        if from == to {
+            return rows;
+        }
+        let now = |key: &str| if key == from { to.to_owned() } else { key.to_owned() };
+        for (a, b) in &self.joined {
+            if a == from {
+                rows.out.push((Kind::Join, a.clone()));
+            }
+            // Joined to itself, it would be no song's.
+            if (a == from || b == from) && now(a) != now(b) {
+                rows.put.push((Kind::Join, now(a), now(b)));
+            }
+        }
+        for p in &self.apart {
+            let [a, b] = halves(p);
+            if a == from || b == from {
+                rows.out.push((Kind::Apart, p.clone()));
+                rows.put.push((Kind::Apart, pair(&now(a), &now(b)), String::new()));
+            }
+        }
+        rows
+    }
+
+    /// The rows that keep what you say, over the ones there are. None when it changes nothing (a song joined to
+    /// itself, or to one joined to it).
+    pub fn rows_for(&self, say: &Say) -> ChoiceRows {
+        let mut rows = ChoiceRows::default();
+        match say {
+            Say::Own { save, song } => {
+                let own = split_key(save);
+                rows.put.push((Kind::Split, case::to_lower(save), String::new()));
+                // Split off before and joined to a song since: it's its own again.
+                if self.joined.contains_key(&own) {
+                    rows.out.push((Kind::Join, own.clone()));
+                }
+                if own != *song {
+                    rows.put.push((Kind::Apart, pair(song, &own), String::new()));
+                }
+            }
+            Say::Back { save } => {
+                let own = split_key(save);
+                rows.out.push((Kind::Split, case::to_lower(save)));
+                // Songs joined to it while it was one are songs again: only the save goes back.
+                rows.out.extend(
+                    self.joined.iter().filter(|(a, b)| **a == own || **b == own).map(|(a, _)| (Kind::Join, a.clone())),
+                );
+            }
+            Say::Join { song, into } => {
+                let into = self.follow(into);
+                if *song == into || self.follow(song) == into {
+                    return rows;
+                }
+                rows.put.push((Kind::Join, self.follow(song), into.clone()));
+                rows.out.push((Kind::Apart, pair(song, &into)));
+            }
+            Say::Leave { song } => {
+                if let Some(into) = self.joined.get(song) {
+                    rows.out.push((Kind::Join, song.clone()));
+                    rows.put.push((Kind::Apart, pair(song, &self.follow(into)), String::new()));
+                }
+            }
+            Say::Different { a, b } => {
+                if a != b {
+                    rows.put.push((Kind::Apart, pair(a, b), String::new()));
+                }
+            }
+            Say::Belongs { save, song } => {
+                rows.put.push((Kind::Apart, pair(song, &split_key(save)), String::new()));
+            }
+        }
+        rows
+    }
+
+    /// The rows that put everything `rows` changes back as it is now, for Undo.
+    pub fn undo_of(&self, rows: &ChoiceRows) -> ChoiceRows {
+        let mut back = ChoiceRows::default();
+        let touched = rows.out.iter().map(|(k, a)| (*k, a)).chain(rows.put.iter().map(|(k, a, _)| (*k, a)));
+        for (kind, a) in touched {
+            let now = match kind {
+                Kind::Join => self.joined.get(a).cloned(),
+                Kind::Split => self.split.contains(a).then(String::new),
+                Kind::Apart => self.apart.contains(a).then(String::new),
+            };
+            match now {
+                Some(b) if !back.put.iter().any(|(k, x, _)| (*k, x) == (kind, a)) => {
+                    back.put.push((kind, a.clone(), b));
+                }
+                None if !back.out.contains(&(kind, a.clone())) => back.out.push((kind, a.clone())),
+                _ => {}
+            }
+        }
+        back
+    }
+
+    /// Makes `rows` to the choices held here, as [`crate::song_fields::keep_choices`] makes them to the library.
+    pub fn change(&mut self, rows: &ChoiceRows) {
+        for (kind, a) in &rows.out {
+            match kind {
+                Kind::Join => drop(self.joined.remove(a)),
+                Kind::Split => drop(self.split.remove(a)),
+                Kind::Apart => drop(self.apart.remove(a)),
+            }
+        }
+        for (kind, a, b) in &rows.put {
+            match kind {
+                Kind::Join => drop(self.joined.insert(a.clone(), b.clone())),
+                Kind::Split => drop(self.split.insert(a.clone())),
+                Kind::Apart => drop(self.apart.insert(a.clone())),
+            }
+        }
+    }
+
+    /// The song this save was in before that song was joined to the one it's in now, by its key, to take it out again
+    /// ([`Say::Leave`]); none when its song wasn't joined to another. Of a song joined to one that was then joined on,
+    /// the last: it comes out with everything that came with it.
+    pub fn joined_with(&self, s: &Save) -> Option<String> {
+        let mut key = self.first_key(s);
+        let mut last = None;
+        for _ in 0..32 {
+            let Some(to) = self.joined.get(&key) else { break };
+            last = Some(std::mem::replace(&mut key, to.clone()));
+        }
+        last
+    }
+
+    /// The song this save is in by itself, before any join: its own when split off, else its name's.
+    pub fn first_key(&self, s: &Save) -> String {
+        if self.is_split(&s.path) { split_key(&s.path) } else { key(&s.folder, &s.daw, &s.name) }
     }
 
     /// Whether the song with this key was joined to another, or a save in it split off.
@@ -124,6 +347,12 @@ pub fn pair(a: &str, b: &str) -> String {
     if a.encode_utf16().cmp(b.encode_utf16()).is_lt() { format!("{a}\u{1e}{b}") } else { format!("{b}\u{1e}{a}") }
 }
 
+/// The two songs of a [`pair`].
+fn halves(pair: &str) -> [&str; 2] {
+    let (a, b) = pair.split_once('\u{1e}').unwrap_or((pair, ""));
+    [a, b]
+}
+
 /// One song and its saves: the one it opens, and the others, newest first.
 #[derive(Clone, Debug)]
 pub struct Song {
@@ -135,6 +364,9 @@ pub struct Song {
     /// The same files found somewhere else as well (a project folder copied to another drive): hidden, never deleted
     /// (rule 2). Each is the same save as one in `latest` or `older`.
     pub copies: Vec<Save>,
+    /// The saves (and copies), by id, that came with a song you joined to this one ([`Say::Join`]): what you gave this
+    /// song (its status, stars, tags…) shows before what you gave theirs. Empty for nearly every song.
+    pub joined: Box<[i64]>,
 }
 
 impl Song {
@@ -646,9 +878,14 @@ pub fn group_songs(saves: &[Save], choices: &SongChoices, real: &RealDates) -> V
                     _ => kept.push((*s).clone()),
                 }
             }
+            let joined = if choices.joined.is_empty() {
+                Box::default()
+            } else {
+                g.iter().filter(|(s, _)| choices.joined_with(s).is_some()).map(|(s, _)| s.id).collect()
+            };
             let mut kept = kept.into_iter();
             let latest = kept.next()?;
-            Some(Song { name, latest, older: kept.collect(), key: k, copies })
+            Some(Song { name, latest, older: kept.collect(), key: k, copies, joined })
         })
         .collect()
 }
@@ -824,8 +1061,14 @@ fn copied_groups(
         .collect()
 }
 
-/// A group's name: the name of the song the others were joined to (one of its own saves names it), else the newest's.
+/// A group's name: the name of the song the others were joined to (one of its own saves names it), else the newest's. A
+/// save split off is a song by its whole name ("Night Drive final"): its song's name alone would list two the same.
 fn song_name(key_: &str, ordered: &[&Save]) -> String {
+    if key_.starts_with("save:")
+        && let Some(own) = ordered.iter().find(|s| split_key(&s.path) == key_)
+    {
+        return without_fixed(&own.name).trim().to_owned();
+    }
     ordered
         .iter()
         .find(|s| key(&s.folder, &s.daw, &s.name) == key_)
@@ -856,6 +1099,7 @@ pub fn doubts(songs: &[Song], choices: &SongChoices, across_folders: bool, most:
                     older: Vec::new(),
                     key: split_key(&save.path),
                     copies: Vec::new(),
+                    joined: Box::default(),
                 };
                 Some(SongDoubt { a: g.clone(), b, why, one_save: true })
             }
@@ -1084,6 +1328,71 @@ fn close(a: &[u16], b: &[u16]) -> Option<String> {
         }
     }
     None
+}
+
+/// How like each other two songs are, for offering the likeliest first when you join one to another: from their names,
+/// and from what's in their newest saves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Alike {
+    /// The more alike the higher, 0 when nothing says they're one song.
+    pub score: u32,
+    pub name: bool,
+    pub inside: bool,
+}
+
+/// One song held against many others ([`Likeness::of`]), with what's worked out of it once.
+pub struct Likeness<'a> {
+    song: &'a Song,
+    skeleton: Vec<u16>,
+    folder: String,
+    plugins: HashSet<&'a str>,
+}
+
+impl<'a> Likeness<'a> {
+    pub fn new(song: &'a Song) -> Likeness<'a> {
+        Likeness {
+            song,
+            skeleton: skeleton(&song.name),
+            folder: case::to_lower(&song_folder(&song.latest.folder, &song.latest.name)),
+            plugins: song.latest.plugin_names.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// How like it `other` is.
+    pub fn of(&self, other: &Song) -> Alike {
+        let mut alike = Alike::default();
+        let theirs = skeleton(&other.name);
+        let (short, long) =
+            if self.skeleton.len() <= theirs.len() { (&self.skeleton, &theirs) } else { (&theirs, &self.skeleton) };
+        // Nearly the same letters, or all of one's in the other's ("Night Drive" and "Night Drive bitwig").
+        if short.len() >= 3 && !is_daw_default(other.name.trim()) && !is_daw_default(self.song.name.trim()) {
+            let most = long.len() / 3;
+            if short == long {
+                alike.score += 60;
+            } else if long.windows(short.len()).any(|w| w == short.as_slice()) && short.len() * 3 >= long.len() {
+                alike.score += 45;
+            } else if long.len() - short.len() <= most && distance(short, long, most) <= most {
+                alike.score += 35;
+            }
+            alike.name = alike.score > 0;
+        }
+        let (a, b) = (&self.song.latest, &other.latest);
+        let same_tempo = matches!((a.tempo, b.tempo), (Some(x), Some(y)) if (x - y).abs() < 0.5);
+        if same_tempo && self.plugins.len() >= 3 && b.plugin_names.len() >= 3 {
+            let theirs: HashSet<&str> = b.plugin_names.iter().map(String::as_str).collect();
+            let shared = self.plugins.intersection(&theirs).count();
+            let all = self.plugins.len() + theirs.len() - shared;
+            // Two in three of the plugins, at the same tempo.
+            if shared * 3 >= all * 2 {
+                alike.score += 20 + (30 * shared / all.max(1)) as u32;
+                alike.inside = true;
+            }
+        }
+        if alike.score > 0 && self.folder == case::to_lower(&song_folder(&b.folder, &b.name)) {
+            alike.score += 5;
+        }
+        alike
+    }
 }
 
 /// How many letters to change, add or remove to turn one into the other, up to `most` + 1.

@@ -3,7 +3,7 @@
 
 use chrono::{Days, NaiveDate, NaiveDateTime};
 use mo_formats::dates::RealDates;
-use mo_library::songs::{self, SongChoices, split_key};
+use mo_library::songs::{self, Kind, Likeness, Say, SongChoices, split_key};
 use mo_library::{Save, Song};
 
 fn day(y: i32, m: u32, d: u32) -> NaiveDateTime {
@@ -701,4 +701,138 @@ fn files_made_for_trying_the_app_out_are_told_by_name() {
         assert!(!songs::made_for_tests(name), "{name}");
         assert!(!songs::made_for_live_tests(name), "{name}");
     }
+}
+
+/// Says it of `choices`, and gives what puts it back.
+fn say(choices: &mut SongChoices, say: &Say) -> songs::ChoiceRows {
+    let rows = choices.rows_for(say);
+    let undo = choices.undo_of(&rows);
+    choices.change(&rows);
+    undo
+}
+
+fn found<'a>(groups: &'a [Song], name: &str) -> &'a Song {
+    groups.iter().find(|g| g.name == name).unwrap_or_else(|| panic!("no {name}"))
+}
+
+#[test]
+fn a_save_made_a_song_of_its_own_goes_by_its_whole_name_and_can_go_back() {
+    let saves =
+        [song("Night_13", r"C:\beats", 1), song("Night_14", r"C:\beats", 2), song("Night final", r"C:\beats", 3)];
+    let mut choices = SongChoices::default();
+    let night = group(&saves)[0].key.clone();
+    let asked = |c: &SongChoices| songs::doubts(&grouped(&saves, c), c, false, 9).len();
+    assert_eq!(asked(&choices), 1, "a mark put it there, so it's asked about");
+
+    let undo = say(&mut choices, &Say::Own { save: saves[2].path.clone(), song: night.clone() });
+    let groups = grouped(&saves, &choices);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(found(&groups, "Night final").key, split_key(&saves[2].path));
+    assert_eq!(asked(&choices), 0, "you said, so it isn't asked again");
+    // Undo leaves nothing behind: it's asked about again.
+    let mut undone = choices.clone();
+    undone.change(&undo);
+    assert_eq!((grouped(&saves, &undone).len(), asked(&undone)), (1, 1));
+    // Put back later, it's where it was, and you've said where it goes.
+    say(&mut choices, &Say::Back { save: saves[2].path.clone() });
+    assert_eq!((grouped(&saves, &choices).len(), asked(&choices)), (1, 0));
+
+    // "No" to the question keeps it in and stops the asking.
+    let mut no = SongChoices::default();
+    say(&mut no, &Say::Belongs { save: saves[2].path.clone(), song: night });
+    assert_eq!((grouped(&saves, &no).len(), asked(&no)), (1, 0));
+}
+
+#[test]
+fn a_song_joined_to_another_comes_out_again_with_all_that_came_with_it() {
+    let saves = [
+        song("Night_14", r"C:\beats", 9),
+        song("Demo_1", r"C:\beats", 2),
+        song("Demo_2", r"C:\beats", 3),
+        song("Sketch", r"C:\beats", 1),
+    ];
+    let start = group(&saves);
+    let key = |name: &str| found(&start, name).key.clone();
+    let mut choices = SongChoices::default();
+    // The sketch into the demo, then the demo into the night.
+    say(&mut choices, &Say::Join { song: key("Sketch"), into: key("Demo") });
+    let undo = say(&mut choices, &Say::Join { song: key("Demo"), into: key("Night") });
+    let groups = grouped(&saves, &choices);
+    assert_eq!((groups.len(), groups[0].name.as_str(), groups[0].save_count()), (1, "Night", 4));
+    assert_eq!(groups[0].joined.len(), 3, "all but the night's own");
+    // Joining the night back into what's in it would make a loop: nothing changes.
+    assert!(choices.rows_for(&Say::Join { song: key("Night"), into: key("Sketch") }).is_empty());
+    assert!(choices.rows_for(&Say::Join { song: key("Night"), into: key("Night") }).is_empty());
+
+    // Any of its saves takes the demo out, the sketch with it.
+    assert_eq!(choices.joined_with(&saves[3]), Some(key("Demo")));
+    assert_eq!(choices.joined_with(&saves[0]), None);
+    let mut undone = choices.clone();
+    undone.change(&undo);
+    assert_eq!(grouped(&saves, &undone).len(), 2);
+    assert!(!undone.apart(&key("Demo"), &key("Night")));
+    say(&mut choices, &Say::Leave { song: key("Demo") });
+    let groups = grouped(&saves, &choices);
+    assert_eq!((groups.len(), found(&groups, "Demo").save_count()), (2, 3));
+    assert!(choices.apart(&key("Demo"), &key("Night")), "so it isn't asked again");
+    // Joined again, it isn't kept apart any more.
+    say(&mut choices, &Say::Join { song: key("Demo"), into: key("Night") });
+    assert!(!choices.apart(&key("Demo"), &key("Night")));
+
+    // A save split off, joined to a song, then split off again: its own once more.
+    let mut own = SongChoices::default();
+    let demo = saves[2].path.clone();
+    say(&mut own, &Say::Own { save: demo.clone(), song: key("Demo") });
+    say(&mut own, &Say::Join { song: split_key(&demo), into: key("Night") });
+    assert_eq!(found(&grouped(&saves, &own), "Night").save_count(), 2);
+    say(&mut own, &Say::Own { save: demo.clone(), song: key("Night") });
+    assert_eq!(found(&grouped(&saves, &own), "Demo_2").save_count(), 1);
+}
+
+#[test]
+fn what_you_said_goes_with_a_save_and_a_song_that_move() {
+    let (night, demo) = (songs::key(r"C:\beats", "FL Studio", "Night"), songs::key(r"C:\beats", "FL Studio", "Demo"));
+    let new_night = songs::key(r"D:\beats", "FL Studio", "Night");
+    let mut choices = SongChoices::default();
+    say(&mut choices, &Say::Join { song: demo.clone(), into: night.clone() });
+    say(&mut choices, &Say::Own { save: r"C:\Beats\Night final.flp".into(), song: night.clone() });
+    assert!(choices.speaks_of(&night) && !choices.speaks_of(&new_night));
+
+    let rows = choices.moved(r"C:\Beats\Night final.flp", r"D:\Beats\Night final.flp");
+    assert!(choices.is_split(r"D:\beats\night final.flp") && !choices.is_split(r"C:\beats\night final.flp"));
+    assert!(rows.out.contains(&(Kind::Split, r"c:\beats\night final.flp".into())));
+    assert!(choices.apart(&night, &split_key(r"D:\Beats\Night final.flp")));
+    choices.moved_song(&night, &new_night);
+    assert_eq!(choices.follow(&demo), new_night);
+    assert!(choices.apart(&new_night, &split_key(r"D:\Beats\Night final.flp")) && !choices.speaks_of(&night));
+    // The demo moved beside it too.
+    let new_demo = songs::key(r"D:\beats", "FL Studio", "Demo");
+    choices.moved_song(&demo, &new_demo);
+    assert_eq!((choices.follow(&new_demo), choices.follow(&demo)), (new_night, demo));
+    // Nothing said of it: nothing to keep.
+    assert!(choices.moved(r"C:\a.flp", r"C:\b.flp").is_empty());
+}
+
+#[test]
+fn the_likeliest_song_is_the_one_named_or_made_like_it() {
+    let kit = ["Serum", "Vital", "Pro-Q 3", "Kickstart"].map(str::to_owned).to_vec();
+    let with = |name: &str, folder: &str, tempo: f64, plugins: &[String]| Save {
+        tempo: Some(tempo),
+        plugin_names: plugins.to_vec(),
+        ..song(name, folder, 1)
+    };
+    let groups = group(&[
+        with("Night Drive_14", r"C:\beats", 140.0, &kit),
+        with("Untitled_3", r"C:\beats", 140.0, &kit),
+        with("Night Drive bitwig", r"D:\b", 128.0, &[]),
+        with("Nite Drive", r"C:\beats", 90.0, &[]),
+        with("Glass Harbour", r"C:\beats", 140.0, &["Massive".to_owned()]),
+        with("Slow", r"C:\beats", 90.0, &kit),
+    ]);
+    let night = Likeness::new(found(&groups, "Night Drive"));
+    let of = |name: &str| night.of(found(&groups, name));
+    assert!(of("Night Drive bitwig").name && !of("Night Drive bitwig").inside);
+    assert!(of("Untitled").inside && !of("Untitled").name, "the same plugins at the same tempo, no real name");
+    assert!(of("Nite Drive").name);
+    assert_eq!((of("Glass Harbour").score, of("Slow").score), (0, 0), "a folder alone says nothing");
 }

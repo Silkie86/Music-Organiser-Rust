@@ -21,6 +21,7 @@ use mo_formats::case;
 use rusqlite::params;
 
 use crate::song_writes::{begin_own, open_to_write, write_failed};
+use crate::songs::{ChoiceRows, Kind};
 use crate::{LibraryError, STATUSES, Save, Todo};
 
 /// The most stars a song can have.
@@ -329,6 +330,63 @@ pub(crate) fn move_kept(tx: &rusqlite::Transaction<'_>, from: &str, to: &str) ->
         )?;
     }
     Ok(())
+}
+
+/// Keeps what you say of which saves are one song ([`crate::songs::SongChoices::rows_for`]) in the app's own `songs.db`
+/// at `songs_db`: all of `rows` or none, read back first. A library without `song_choices` is refused.
+pub fn keep_choices(songs_db: &Path, rows: &ChoiceRows) -> Result<(), LibraryError> {
+    let sql = |e| write_failed(songs_db, e);
+    let mut conn = open_to_write(songs_db)?;
+    let tx = begin_own(&mut conn, songs_db)?;
+    if !has_choices(&tx).map_err(sql)? {
+        let why = "it has no table for which saves are one song".to_owned();
+        return Err(LibraryError::Write { path: songs_db.to_owned(), why });
+    }
+    if !make_choices(&tx, rows).map_err(sql)? {
+        let why = "what was written didn't read back the same (which saves are one song)".to_owned();
+        return Err(LibraryError::Write { path: songs_db.to_owned(), why });
+    }
+    tx.commit().map_err(sql)
+}
+
+/// Makes `rows` to `song_choices`, in `tx`, and says whether they read back so. Nothing for a library without it.
+pub(crate) fn make_choices(tx: &rusqlite::Transaction<'_>, rows: &ChoiceRows) -> rusqlite::Result<bool> {
+    if rows.is_empty() || !has_choices(tx)? {
+        return Ok(true);
+    }
+    // The C# app kept a split save's path as it was written; it's looked for whatever its letters.
+    let there = |kind: Kind, a: &str| -> rusqlite::Result<Vec<String>> {
+        if kind != Kind::Split {
+            let mut st = tx.prepare_cached("SELECT a FROM song_choices WHERE kind = ?1 AND a = ?2")?;
+            return st.query_map([kind.name(), a], |r| r.get(0))?.collect();
+        }
+        let mut st = tx.prepare_cached("SELECT a FROM song_choices WHERE kind = ?1")?;
+        let all = st.query_map([kind.name()], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(all.into_iter().filter(|p| case::to_lower(p) == a).collect())
+    };
+    let mut out = tx.prepare_cached("DELETE FROM song_choices WHERE kind = ?1 AND a = ?2")?;
+    for (kind, a) in rows.out.iter().cloned().chain(rows.put.iter().map(|(k, a, _)| (*k, a.clone()))) {
+        for a in there(kind, &a)? {
+            out.execute([kind.name(), &a])?;
+        }
+    }
+    let mut put = tx.prepare_cached("INSERT INTO song_choices (kind, a, b) VALUES (?1, ?2, ?3)")?;
+    for (kind, a, b) in &rows.put {
+        put.execute([kind.name(), a, b])?;
+    }
+    let mut kept =
+        tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM song_choices WHERE kind = ?1 AND a = ?2 AND b = ?3)")?;
+    for (kind, a, b) in &rows.put {
+        if !kept.query_row([kind.name(), a, b], |r| r.get::<_, bool>(0))? {
+            return Ok(false);
+        }
+    }
+    for (kind, a) in rows.out.iter().filter(|(k, a)| !rows.put.iter().any(|(pk, pa, _)| (pk, pa) == (k, a))) {
+        if !there(*kind, a)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the library has `song_choices` (every `songs.db` the app makes does).
