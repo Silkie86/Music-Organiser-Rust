@@ -76,6 +76,31 @@ fn two_takes_saved_at_once_each_keep_their_own_name_and_sound() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A save that ends between another's look at a name and its claim of it: the other goes on to the next name.
+#[test]
+fn takes_saved_over_and_over_at_once_all_get_a_name() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("record-save-over-and-over");
+    let _ = std::fs::remove_dir_all(&dir);
+    for round in 0..100 {
+        let name = format!("Recording {round}");
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                let (dir, name) = (&dir, &name);
+                s.spawn(move || {
+                    let (mut feed, take) = record::recording(1000, 1);
+                    feed.push(&[&[0.5f32; 4]]);
+                    record::save(take.finish(), None, dir, name).unwrap();
+                });
+            }
+        });
+    }
+    let names: Vec<String> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names.len(), 600);
+    assert!(names.iter().all(|n| n.ends_with(".wav")), "no part is left behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn one_side_of_a_stereo_pair_records_as_a_mono_take() {
     let (left, right) = ([0.1f32, 0.2, 0.3], [0.7f32, 0.8, 0.9]);

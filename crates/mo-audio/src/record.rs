@@ -230,6 +230,12 @@ pub fn save(mut take: AudioData, trim: Option<f32>, folder: &Path, name: &str) -
         }
         let part = path.with_extension("wav.part");
         match std::fs::File::create_new(&part) {
+            // Another save may have ended between the look above and this claim: its part became the take, so the part's
+            // name was free again. From here on, no other save can take the name.
+            Ok(file) if std::fs::symlink_metadata(&path).is_ok() => {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+            }
             Ok(file) => break (path, part, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
