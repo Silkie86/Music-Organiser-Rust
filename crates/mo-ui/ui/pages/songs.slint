@@ -1292,9 +1292,12 @@ component JoinSong inherits StudioButton {
             }
             for song in SongsData.join-likely: JoinRow {
                 song: song;
+                // Not on a right press, which picks a line for its menu (it has none).
                 clicked => {
-                    songs.close();
-                    SongsData.join-picked(song.key);
+                    if (!AppKeys.picking-for-menu) {
+                        songs.close();
+                        SongsData.join-picked(song.key);
+                    }
                 }
             }
             if SongsData.join-likely.length > 0 && SongsData.join-rest.length > 0: VerticalLayout {
@@ -1311,9 +1314,12 @@ component JoinSong inherits StudioButton {
                 height: min(SongsData.join-rest.length, 8 - SongsData.join-likely.length) * 46px;
                 for song in SongsData.join-rest: JoinRow {
                     song: song;
+                    // Not on a right press, which picks a line for its menu (it has none).
                     clicked => {
-                        songs.close();
-                        SongsData.join-picked(song.key);
+                        if (!AppKeys.picking-for-menu) {
+                            songs.close();
+                            SongsData.join-picked(song.key);
+                        }
                     }
                 }
             }
