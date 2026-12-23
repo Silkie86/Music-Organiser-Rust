@@ -3187,8 +3187,10 @@ mod tests {
         assert_eq!(save_menu(FL, &keys)[0].what, "Open in FL Studio");
         // Rule 15: every line but the gap shows its key.
         let shown: Vec<_> = save_menu(FL, &keys).iter().map(|i| i.key.to_string()).collect();
-        assert_eq!(shown, ["Double-click", "Ctrl+B", "Alt+S", "Alt+L", "", "Ctrl+Shift+E", "Ctrl+Shift+C"]);
-        assert_eq!(save_menu("Bitwig Studio", &keys)[1].key, "Alt+F");
+        // As this computer's keyboard names them: "Cmd+B" on a Mac.
+        let named = ["Double-click", "Ctrl+B", "Alt+S", "Alt+L", "", "Ctrl+Shift+E", "Ctrl+Shift+C"];
+        assert_eq!(shown, named.map(mo_app::shortcuts::shown));
+        assert_eq!(save_menu("Bitwig Studio", &keys)[1].key, mo_app::shortcuts::shown("Alt+F"));
     }
 
     /// Review X3-24: a song line's menu has the panel's buttons, each line with its key (rule 15), and each id an
