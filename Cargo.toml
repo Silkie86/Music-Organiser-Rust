@@ -7,7 +7,7 @@ members = ["crates/*", "tools/formatlab", "tools/miditwin", "tools/stagetune", "
 exclude = ["tools/galaxycheck", "fuzz", "vendor/femtovg", "vendor/i-slint-backend-winit"]
 
 [workspace.package]
-version = "0.9.0-beta.8"
+version = "0.9.0-beta.9"
 edition = "2024"
 publish = false
 

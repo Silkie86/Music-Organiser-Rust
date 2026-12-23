@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDateTime};
 use mo_app::activity::Feed;
+use mo_app::app_settings::LAST_SONG_KEY;
 use mo_app::background::{self, Newest};
 use mo_app::bitwig_convert::{self as bitwig, Converted};
 use mo_app::daw_copy;
@@ -251,7 +252,10 @@ fn start(path: PathBuf, details: LiveDetails, own: bool) -> std::io::Result<mpsc
         };
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
+            // Read first: showing the list picks no song, which is remembered too.
+            let last = crate::settings::value(LAST_SONG_KEY).unwrap_or_default();
             show(&app, songs, years);
+            pick_last(&app, &last);
             crate::finder::add_source(&app, "songs", found);
             crate::midi::songs_offered(&app, offered);
         });
@@ -1550,6 +1554,8 @@ fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>, into:
     refresh(app);
     if same {
         data.set_selected(row.map_or(-1, |r| i32::try_from(r).unwrap_or(-1)));
+        // Joined to another song, it goes by that one's key now.
+        remember_picked();
         follow_picked_save(app, picked_save);
         fill_panel(app);
     } else if let Some(row) = row {
@@ -1891,6 +1897,33 @@ pub fn bitwig_save_named(name: &str) -> Option<i64> {
             .max_by_key(|s| (real.seconds(s.mtime), s.mtime))
             .map(|s| s.id)
     })
+}
+
+/// Keeps the picked song's key ("" for none) for [`pick_last`], the next time the app starts.
+fn remember_picked() {
+    if SAMPLE.with(Cell::get) {
+        return;
+    }
+    let key = PAGE.with(|p| {
+        let p = p.borrow();
+        p.picked.and_then(|r| p.songs.rows.get(r)).map(|r| r.song.key.clone()).unwrap_or_default()
+    });
+    if crate::settings::value(LAST_SONG_KEY).unwrap_or_default() != key {
+        crate::settings::remember(LAST_SONG_KEY, &key);
+    }
+}
+
+/// The app has just started: the song whose card was open when it closed (`key`, "" for none) opens again, if it's
+/// still there and shown.
+fn pick_last(app: &AppWindow, key: &str) {
+    let row = PAGE.with(|p| {
+        let p = p.borrow();
+        let row = p.songs.rows.iter().position(|r| r.song.key == key)?;
+        (p.picked.is_none() && p.view.entries.contains(&Entry::Song(row))).then_some(row)
+    });
+    if let Some(row) = row {
+        show_song(app, row);
+    }
 }
 
 /// Picks the song at `row` and brings it into view in the list, clearing the filters first when they hide it (but
@@ -2677,6 +2710,7 @@ fn line(songs: &Songs, entry: &Entry, by: Order, now: NaiveDateTime) -> SongLine
                 row: i32::try_from(*i).unwrap_or(-1),
                 name: r.song.name.as_str().into(),
                 details: r.about_line().into(),
+                key: r.key().into(),
                 date: r.line_date(by, now).into(),
                 date_tip: r.line_tip().into(),
                 missing_words: r.missing_words().into(),
@@ -2749,6 +2783,7 @@ fn pick(app: &AppWindow, row: Option<usize>) {
         (row, row.and_then(|r| p.songs.rows.get(r)).map(|r| (p.asked, r.song.latest.id)))
     });
     data.set_selected(row.map_or(-1, |r| i32::try_from(r).unwrap_or(-1)));
+    remember_picked();
     if row.is_none() {
         crate::arrangement::show_song(app, None, false);
     }

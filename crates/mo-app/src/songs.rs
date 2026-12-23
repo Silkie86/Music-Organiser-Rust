@@ -193,10 +193,16 @@ impl SongRow {
         self.saved.unwrap_or_else(|| self.song.saves().map(|s| s.modified).max().unwrap_or(self.song.latest.modified))
     }
 
-    /// The list line's second row: "FL Studio · 140 BPM · G minor", leaving out what isn't known. How many saves it has
-    /// and when it was reworked are in the date's tooltip ([`SongRow::line_tip`]).
+    /// The list line's second row: "FL Studio · 140 BPM", leaving out what isn't known (Bitwig by its short name). Its key
+    /// follows where there's room; how many saves it has and when it was reworked are in the date's tooltip
+    /// ([`SongRow::line_tip`]).
     pub fn about_line(&self) -> String {
-        self.about().join(" · ")
+        let l = &self.song.latest;
+        let daw = if l.daw == "Bitwig Studio" { "Bitwig" } else { &l.daw };
+        match l.tempo {
+            Some(t) => format!("{daw} · {} BPM", tempo_text(t)),
+            None => daw.to_owned(),
+        }
     }
 
     /// The date's tooltip on the song's line: [`SongRow::date_tip`], then how many saves it has and when it was reworked.
@@ -213,7 +219,14 @@ impl SongRow {
 
     /// All of it on one line, for Ctrl+K: "FL Studio · 140 BPM · G minor · 77 saves · reworked 2024".
     pub fn details_line(&self) -> String {
-        let mut parts = self.about();
+        let l = &self.song.latest;
+        let mut parts = vec![l.daw.clone()];
+        if let Some(t) = l.tempo {
+            parts.push(format!("{} BPM", tempo_text(t)));
+        }
+        if !self.key().is_empty() {
+            parts.push(self.key().to_owned());
+        }
         if self.song.save_count() > 1 {
             parts.push(format!("{} saves", self.song.save_count()));
         }
@@ -223,22 +236,9 @@ impl SongRow {
         parts.join(" · ")
     }
 
-    fn about(&self) -> Vec<String> {
-        let l = &self.song.latest;
-        let mut parts = vec![l.daw.clone()];
-        if let Some(t) = l.tempo {
-            parts.push(format!("{} BPM", tempo_text(t)));
-        }
-        if !self.key().is_empty() {
-            parts.push(self.key().to_owned());
-        }
-        parts
-    }
-
-    /// What's missing, saying so, for a line among the song's details: "2 plugins, 1 sample missing, file moved", or
-    /// "" when nothing is. The list beside the song's panel puts it after the details line (Solomon, 15 Nov 2026: "should
-    /// be able to see if a song has something missing without seeing its card"), where "1 sample" alone would read as
-    /// how many it has.
+    /// What's missing, in words: "2 plugins, 1 sample missing, file moved", or "" when nothing is. The tooltip of the
+    /// amber sign on the song's line (Solomon, 15 Nov 2026: "should be able to see if a song has something missing without
+    /// seeing its card").
     pub fn missing_words(&self) -> String {
         let counts = self.missing_counts();
         let mut parts = Vec::new();
@@ -1472,7 +1472,7 @@ mod tests {
         let s = songs(&[d, save("Didums", day(2019, 1, 10))]);
         let r = &s.rows[0];
         assert_eq!(r.details_line(), "FL Studio · 140 BPM · G minor · 2 saves");
-        assert_eq!(r.about_line(), "FL Studio · 140 BPM · G minor");
+        assert_eq!(r.about_line(), "FL Studio · 140 BPM");
         assert_eq!(r.line_tip(), format!("{}\n2 saves", r.date_tip()));
         // It says they're missing: "3 samples" alone would read as how many it has.
         assert_eq!(r.missing_words(), "1 plugin, 3 samples missing");

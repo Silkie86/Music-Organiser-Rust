@@ -138,6 +138,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(2).as_deref() == Some("list") {
         return list_shots(&app, &window, &out, 2);
     }
+    // `mo-screens <folder> checks`: only what's checked after the pictures.
+    if std::env::args().nth(2).as_deref() == Some("checks") {
+        // The made-up things the pictures leave behind them.
+        show_place(&app, Place::Presets);
+        mo_ui::presets::show_sample(&app);
+        mo_ui::plugins::connect(&app, out.join("no library.db"), feed.clone(), &Shortcuts::default());
+        app.set_place(Place::Plugins.index() as i32);
+        mo_ui::plugins::show_sample(&app, sample_plugins().0, None, 0, &[]);
+        mo_ui::space::connect(&app, out.join("no library.db"), feed.clone());
+        mo_ui::space::show_sample(&app, sample_space(), "");
+        finder_shots(&app, &window, &mut Vec::new());
+        return checks(&app, &window, &out);
+    }
     // `mo-screens <folder> guide`: the quick start guide, close up too.
     if std::env::args().nth(2).as_deref() == Some("guide") {
         return guide_shots(&app, &window, &out, 2);
@@ -711,7 +724,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     songs.invoke_clear();
     // A song line's right-click menu (Night Drive, an FL Studio song): the panel's buttons with their keys (X3-24).
     let before = capture(&window);
-    right_click(&window, 560.0, 230.0);
+    right_click(&window, 560.0, 190.0);
     let menu = capture(&window);
     if before == menu {
         return Err("songs-menu.png: the right click on Night Drive opened nothing; has the list moved?".into());
@@ -720,7 +733,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Away again: a click above the page shuts the menu, and the panel is put away.
     click(&window, 600.0, 20.0);
     songs.invoke_close_panel();
-    // The seam between the list and the panel, dragged right: the list wider than its third.
+    // The seam between the list and a song's panel, dragged right: the list wider than its third.
+    mo_ui::songs::show_picked(&app, 0, sample_detail(), Tab::Overview);
+    capture(&window);
     let widths = app.global::<mo_ui::Widths>();
     let list_width = || if widths.get_songs_list() > 0.0 { widths.get_songs_list() } else { SONGS_LIST_WIDTH };
     let held = drag_seam(&app, &window, SONGS_SEAM, 60.0, 1.0, "songs.list", list_width)?;
@@ -732,6 +747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let held = drag_seam(&app, &window, SONGS_SAVED_SEAM, -40.0, -1.0, "songs.saved", || widths.get_songs_saved())?;
     widths.invoke_reset("songs.list".into());
     shots.push(("songs-column-wider.png".into(), held));
+    songs.invoke_close_panel();
     // The narrowest window the app allows: a filter too long for a line of its own wraps inside, so every chip stays
     // in sight.
     save_narrow(&window, &out, "songs-narrow.png")?;
@@ -986,8 +1002,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("tip-rail.png", 60.0, 125.0),
         ("tip-button.png", SHOW_BUTTON.0, SHOW_BUTTON.1),
         ("tip-date.png", 740.0, 228.0),
-        ("tip-cut.png", 560.0, 248.0),
+        ("tip-cut.png", 540.0, 370.0),
     ] {
+        // Only a list drawn narrow cuts them.
+        if name == "tip-cut.png" {
+            let widths = app.global::<mo_ui::Widths>();
+            widths.set_songs_list(widths.invoke_least("songs.list".into()));
+        }
         hover(&window, x, y);
         // Before the tip's wait is over, then after: if nothing came up, the mouse missed what it was meant to rest on.
         let before = capture_after(&window, Duration::from_millis(150));
@@ -997,6 +1018,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         shots.push((name.into(), after));
     }
+    app.global::<mo_ui::Widths>().invoke_reset("songs.list".into());
     // The Older saves menu, opened.
     let before = capture(&window);
     click(&window, OLDER_BUTTON.0, OLDER_BUTTON.1);
@@ -1034,22 +1056,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_note_open(false);
     note_checks(&app, &window, &out)?;
     songs_boxes_and_board(&app, &window, &out)?;
+    checks(&app, &window, &out)
+}
+
+/// What the pages do, pressed and clicked, each a mistake once made: after the pictures, or alone
+/// (`mo-screens <folder> checks`).
+fn checks(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     // After the shots: it leaves a line picked on each of those pages.
-    opened_in_sight(&app, &window)?;
-    lists_keep_their_place(&app, &window)?;
-    key_checks(&app)?;
-    card_keys_checks(&app, &window, &out)?;
-    rail_checks(&app)?;
-    wide_shots(&app, &window, &out)?;
-    types_fill_the_column(&app, &window)?;
-    tag_box_checks(&app, &window)?;
-    stopping_by_click(&app, &window)?;
-    keys_come_back_checks(&app, &window)?;
-    developer_keeps_its_place(&app, &window)?;
-    developer_checklist_end(&app, &window, &out)?;
-    short_swept_card(&app, &window, &out)?;
-    swept_card_checks(&app, &window)?;
-    rediscover_without_fingerprints(&app, &window, &out)?;
+    opened_in_sight(app, window)?;
+    lists_keep_their_place(app, window)?;
+    key_checks(app)?;
+    card_keys_checks(app, window, out)?;
+    rail_checks(app)?;
+    wide_shots(app, window, out)?;
+    types_fill_the_column(app, window)?;
+    tag_box_checks(app, window)?;
+    stopping_by_click(app, window)?;
+    keys_come_back_checks(app, window)?;
+    developer_keeps_its_place(app, window)?;
+    developer_checklist_end(app, window, out)?;
+    short_swept_card(app, window, out)?;
+    swept_card_checks(app, window)?;
+    rediscover_without_fingerprints(app, window, out)?;
+    double_click_opens(app, window)?;
+    Ok(())
+}
+
+/// A double click on a song at the right of the list, with no card open: the card comes up under the mouse at the first
+/// click, and the second opens the song all the same (the code review of the calmer list). Last: it takes over what
+/// a click and Open do.
+fn double_click_opens(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Result<(), String> {
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    start_on(app, Place::Songs);
+    let data = app.global::<mo_ui::SongsData>();
+    // The page isn't wired up here: a click only marks its song.
+    let weak = app.as_weak();
+    data.on_select(move |row| {
+        if let Some(app) = weak.upgrade() {
+            app.global::<mo_ui::SongsData>().set_selected(row);
+        }
+    });
+    data.set_selected(-1);
+    capture(window);
+    let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = opened.clone();
+    data.on_open(move || count.set(count.get() + 1));
+    // On a song's line, over its Status column.
+    click(window, 1060.0, 190.0);
+    capture_after(window, Duration::from_millis(100));
+    let picked = data.get_selected();
+    click(window, 1060.0, 190.0);
+    let twice = opened.get();
+    // A slow second click is the card's own.
+    data.set_selected(-1);
+    capture_after(window, Duration::from_millis(700));
+    click(window, 1060.0, 190.0);
+    capture_after(window, Duration::from_millis(700));
+    click(window, 1060.0, 190.0);
+    if picked < 0 || twice != 1 || opened.get() != 1 {
+        return Err(format!(
+            "double click on a song: picked {picked}, opened it {twice} times, and {} after a slow second click",
+            opened.get()
+        ));
+    }
     Ok(())
 }
 
@@ -2144,6 +2217,8 @@ fn list_shots(
     };
     mo_ui::songs::show_sample(app, sample_songs());
     app.set_place(Place::Songs.index() as i32);
+    app.global::<mo_ui::SongsData>().invoke_close_panel();
+    save("songs-list-all.png", WIDTH)?;
     show_song_panel(app, 1, Tab::Overview);
     save("songs-list.png", WIDTH)?;
     app.global::<mo_ui::Widths>().set_songs_list(SONGS_WIDE_LIST);
@@ -2162,7 +2237,7 @@ fn pick_older_save(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Re
 }
 
 /// An older save on the Saves tab of [`sample_joins`]' Night Drive, for the right click.
-const SAVE_TO_SPLIT: (f32, f32) = (1050.0, 684.0);
+const SAVE_TO_SPLIT: (f32, f32) = (1050.0, 644.0);
 
 /// Made-up songs the app isn't sure about: one made like Night Drive under another name, and a save of it marked as
 /// something else by its own name.
@@ -5031,7 +5106,7 @@ fn sample_detail() -> mo_library::SaveDetail {
 /// Where the song panel's Show in folder and Older saves buttons are in the shots, beside the filter column. If
 /// the page's layout moves them, the tooltip and menu shots come out the same as the plain panel, and mo-screens stops
 /// with an error.
-const SHOW_BUTTON: (f32, f32) = (1296.0, 342.0);
+const SHOW_BUTTON: (f32, f32) = (1296.0, 302.0);
 
 /// Made-up moved folders whose link doesn't work, one of each kind the Plugins page shows with its own sign, and what
 /// the last Link again said of one (by where its link is).
@@ -5253,8 +5328,8 @@ const STRIP_WHEEL: (f32, f32) = (1100.0, 830.0);
 
 /// Where the wheel turns the song panel down in the narrowest window, and by how much: on its status line, which
 /// doesn't scroll on its own, as the lists and the arrangement in it do.
-const NARROW_PANEL_WHEEL: (f32, f32, f32) = (760.0, 404.0, -2.0 * PAGE_DOWN);
-const OLDER_BUTTON: (f32, f32) = (1205.0, 341.0);
+const NARROW_PANEL_WHEEL: (f32, f32, f32) = (760.0, 364.0, -2.0 * PAGE_DOWN);
+const OLDER_BUTTON: (f32, f32) = (1205.0, 301.0);
 /// The Space page's card: the "i" beside its kind's name (BITWIG COPIES), at 1440 x 900.
 const BITWIG_INFO: (f32, f32) = (1206.0, 58.0);
 /// Space's Old copies after moving folders line, the page at its top, and a place on the page with nothing on it (right
@@ -5300,9 +5375,9 @@ const FILTERS_SEAM: (f32, f32) = (436.0, 500.0);
 const TREE_SEAM: (f32, f32) = (732.0, 500.0);
 /// "Open a copy in…" on the card of Night Drive (an FL Studio song, so it has a button for each of Bitwig and FL Studio
 /// before it).
-const COPY_BUTTON: (f32, f32) = (1235.0, 341.0);
+const COPY_BUTTON: (f32, f32) = (1235.0, 301.0);
 /// Where the menu it opens shows: its two lines, below the button (past a tip's height).
-const COPY_MENU: (u32, u32, u32, u32) = (1170, 395, 200, 30);
+const COPY_MENU: (u32, u32, u32, u32) = (1170, 355, 200, 30);
 /// The gap between the Songs list and its panel, halfway down, and the list's width there (a third of the room).
 const SONGS_SEAM: (f32, f32) = (844.0, 500.0);
 const SONGS_LIST_WIDTH: f32 = 380.0;
@@ -5311,7 +5386,7 @@ const SONGS_LIST_WIDTH: f32 = 380.0;
 const SONGS_WIDER_LIST: f32 = 220.0;
 /// Wide enough for every column of the Songs list, in a window twice as wide.
 const SONGS_WIDE_LIST: f32 = 900.0;
-const SONGS_SAVED_SEAM: (f32, f32) = (774.0, 130.0);
+const SONGS_SAVED_SEAM: (f32, f32) = (774.0, 90.0);
 /// The seam between the Sounds list and its card (the card at its usual width), halfway down.
 const CARD_SEAM: (f32, f32) = (1009.0, 500.0);
 /// The path on the Sounds card, on its one line (Boom Kick's, cut short at its start).
@@ -5324,7 +5399,7 @@ const TAG_BOX: (f32, f32) = (1130.0, 467.0);
 const SHORT_LIST: (u32, u32, u32, u32) = (230, 200, 760, 400);
 /// The mouse over each of those lists (Songs' is narrow beside its panel; Plugins' starts low), for the wheel.
 /// The second line of a song's Saves tab (an older save), at 1440 x 900.
-const SECOND_SAVE: (f32, f32) = (1025.0, 609.0);
+const SECOND_SAVE: (f32, f32) = (1025.0, 569.0);
 const SHORT_LIST_WHEEL: (f32, f32) = (600.0, 540.0);
 /// A short wheel turn: less than those lists show, so turning back down goes through lines the list has made.
 const SHORT_TURN: f32 = 100.0;
@@ -6508,7 +6583,7 @@ fn click(window: &MinimalSoftwareWindow, x: f32, y: f32) {
 const KEY_LINE_NO_KEY: (f32, f32) = (1200.0, 551.0);
 
 /// The box to add a to-do on the second sample song's card (Glass Harbour, with four to-dos).
-const TODO_BOX: (f32, f32) = (1000.0, 510.0);
+const TODO_BOX: (f32, f32) = (1000.0, 470.0);
 
 /// The Sounds list's year strip: the date's name at its top ("Changed"), which opens the Years by menu, and that
 /// menu's First used line (its fourth, under Made, Changed and Opened).

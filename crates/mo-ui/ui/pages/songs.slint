@@ -4,7 +4,7 @@ import { ListView, ListBox, Fit } from "../list.slint";
 import { ArrangementPreview } from "arrangement.slint";
 import { SongPlayer } from "../player.slint";
 import { SettingsData } from "settings.slint";
-import { Theme, AppKeys, Type, Space, PageHeader, Well, Panel, SearchBox, ToggleChip, FilterPicks, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, Stars, YearRange, YearBar, Caps, ColumnHead, Heart, CloseButton, TabBar, LinkText, StudioButton, ActionKey, MenuLine, MenuCard, Groove, MenuItem, RightClickMenu, NoticeStrip, EmptyState, SidePanel, StarsPick, HeartToggle, TagChip, WordBox, MenuChip, Icons, CheckLine, TickSquare, Widths, Seam, SignCount, Tip, SignButton, DragCard } from "../studio.slint";
+import { Theme, AppKeys, Type, Space, PageHeader, Well, Panel, SearchBox, Segmented, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, Stars, YearRange, YearBar, Caps, ColumnHead, Heart, CloseButton, TabBar, LinkText, StudioButton, ActionKey, MenuLine, MenuCard, Groove, MenuItem, RightClickMenu, NoticeStrip, EmptyState, SidePanel, StarsPick, HeartToggle, TagChip, WordBox, MenuChip, Icons, CheckLine, TickSquare, Widths, Seam, SignCount, Tip, SignButton, DragCard } from "../studio.slint";
 
 // One line of the list: a heading ("This week", "2019") when `heading` isn't empty, else a song.
 export struct SongLine {
@@ -13,6 +13,8 @@ export struct SongLine {
     row: int,
     name: string,
     details: string,
+    // Its key ("G minor"), after the details where there's room.
+    key: string,
     date: string,
     date-tip: string,
     // What's missing, in words ("1 plugin, 3 samples missing"), for its sign's tooltip; empty when nothing is.
@@ -232,6 +234,15 @@ export global SongsData {
     in-out property <int> show-done;
     // Where the list is turned to (list.slint's ListView keeps it): it's there again when the page is shown again.
     in-out property <length> list-y;
+    // A click just picked a song with no card open: the card comes up under the mouse, so for a double click's time
+    // the next press is the click's second half (SongsPage's `second-click`).
+    in-out property <bool> just-clicked;
+    public function click(row: int) {
+        if (self.selected < 0 && !AppKeys.picking-for-menu) {
+            self.just-clicked = true;
+        }
+        self.select(row);
+    }
     // The song panel, shown while a song is picked.
     in property <PanelSong> song;
     in property <[string]> tabs;
@@ -400,7 +411,7 @@ export global SongsData {
     // Headings and songs are one height. Slint's ListView places a far jump by the average height of the lines on
     // screen, so with two heights "Show it" landed hundreds of lines away from the song in a big library; with one,
     // a song's place is simply its line number times this.
-    out property <length> line-height: 62px;
+    out property <length> line-height: 56px;
 }
 
 // What's wrong with a plugin on the Plugins tab: beside it, or first under its name in a narrow panel.
@@ -614,7 +625,8 @@ component DustOffCard inherits VerticalLayout {
         padding-left: Space.md;
         padding-right: Space.md;
         ColumnHead {
-            text: "DUST OFF";
+            text: "Dust off";
+            plain: true;
             tip: "Songs you spent hours on and left. Click to order the list this way";
             on: SongsData.order-column == "Dust off";
             // Most time first, as TIME.
@@ -627,7 +639,7 @@ component DustOffCard inherits VerticalLayout {
         selected: d.row == SongsData.selected;
         clicked => {
             if (!root.resting) {
-                SongsData.select(d.row);
+                SongsData.click(d.row);
             }
         }
         double-clicked => {
@@ -706,7 +718,7 @@ component NextUpList inherits Rectangle {
                 width: parent.width - 2 * Space.xs;
                 selected: line.row == SongsData.selected;
                 clicked => {
-                    SongsData.select(line.row);
+                    SongsData.click(line.row);
                     root.picked();
                 }
                 double-clicked => {
@@ -764,43 +776,21 @@ component NextUpList inherits Rectangle {
 }
 
 // The list or Next up, with how many to-dos are left.
-component ListSwitch inherits HorizontalLayout {
-    spacing: 0;
-    alignment: start;
-    ToggleChip {
-        icon: Icons.songs;
-        text: "Songs";
-        tip: "every song, in the list's order";
-        on: !SongsData.next-up && !SongsData.board;
-        joined-right: true;
-        clicked => {
-            SongsData.next-up = false;
-            SongsData.board = false;
-        }
-    }
-    ToggleChip {
-        icon: Icons.board;
-        text: "Board";
-        tip: "a column for each status: drag a song to move it on";
-        on: SongsData.board;
-        joined-left: true;
-        joined-right: true;
-        clicked => {
-            SongsData.next-up = false;
-            SongsData.board = true;
-        }
-    }
-    ToggleChip {
-        icon: Icons.todo;
-        text: "Next up";
-        tip: SongsData.next-count > 0 ? SongsData.next-count + " to-dos left, song by song" : "nothing left to do";
-        badge: SongsData.next-count > 0 ? SongsData.next-count : "";
-        on: SongsData.next-up;
-        joined-left: true;
-        clicked => {
-            SongsData.board = false;
-            SongsData.next-up = true;
-        }
+component ListSwitch inherits Segmented {
+    pad: Space.md;
+    choices: ["Songs", "Board", "Next up"];
+    icons: [Icons.songs, Icons.board, Icons.todo];
+    // "0" while a filter is on, so the search box beside it stays put under your typing.
+    badges: ["", "", SongsData.next-count > 0 || SongsData.any-filter ? SongsData.next-count : ""];
+    tips: [
+        "Songs: every song, in the list's order",
+        "Board: a column for each status: drag a song to move it on",
+        SongsData.next-count > 0 ? "Next up: " + SongsData.next-count + " to-dos left, song by song" : "Next up: nothing left to do",
+    ];
+    current: SongsData.board ? 1 : SongsData.next-up ? 2 : 0;
+    picked(i) => {
+        SongsData.next-up = i == 2;
+        SongsData.board = i == 1;
     }
 }
 
@@ -2115,37 +2105,46 @@ export component SongsPage inherits Rectangle {
             + 16px + 2 * Fit.list-max + 2 * Space.xl);
         padding: Space.xl;
         padding-bottom: Space.lg;
-        spacing: Space.md;
-        // The page's title, and the switch between the list, the board and Next up at its right.
+        spacing: Space.lg;
+        // The page's title, the search, and the switch between the list, the board and Next up at its right.
         HorizontalLayout {
             spacing: Space.md;
             PageHeader {
-                horizontal-stretch: 1;
+                // In a wide window the search and the switch stand beside the title, not a screen's width away from it.
+                horizontal-stretch: root.width > 1800px ? 0 : 1;
                 title: "Songs";
                 summary: SongsData.count;
                 job-line: false;
+            }
+            // The search, on the title's row, so the list starts higher.
+            VerticalLayout {
+                alignment: center;
+                search-box := SearchBox {
+                    // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and Ctrl+Down step
+                    // through the list from here.
+                    page-search: true;
+                    width: clamp(root.width * 0.276, 200px, 520px);
+                    hint: "Search songs, tags, a key or a year";
+                    text <=> SongsData.search;
+                    edited(t) => { SongsData.search-edited(t); }
+                    key(k) => {
+                        // Down goes on into the list, as on Sounds and MIDI, when it has a song to go to (not under Next up or
+                        // the board, where the list isn't on show).
+                        if (k == Key.DownArrow && SongsData.shown > 0 && !SongsData.next-up && !SongsData.board) {
+                            keys.focus();
+                            SongsData.step(1);
+                            return true;
+                        }
+                        false
+                    }
+                }
             }
             VerticalLayout {
                 alignment: center;
                 ListSwitch { }
             }
-        }
-        search-box := SearchBox {
-            // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and Ctrl+Down step
-            // through the list from here.
-            page-search: true;
-            hint: "Search songs, plugins, tags, notes, a key or a year";
-            text <=> SongsData.search;
-            edited(t) => { SongsData.search-edited(t); }
-            key(k) => {
-                // Down goes on into the list, as on Sounds and MIDI, when it has a song to go to (not under Next up or
-                // the board, where the list isn't on show).
-                if (k == Key.DownArrow && SongsData.shown > 0 && !SongsData.next-up && !SongsData.board) {
-                    keys.focus();
-                    SongsData.step(1);
-                    return true;
-                }
-                false
+            if root.width > 1800px: Rectangle {
+                horizontal-stretch: 1;
             }
         }
         split := Rectangle {
@@ -2163,9 +2162,14 @@ export component SongsPage inherits Rectangle {
                 // so wide the panel gets under 480 px, but always as wide as its usual width.
                 property <length> list-third: clamp((self.width - 16px) / 3, 380px, Fit.narrow-max);
                 property <length> list-most: max(self.list-third, self.width - 16px - 480px);
+                // How wide the list is beside a song's card: a third of the room until its seam is dragged, then the width
+                // it was dragged to; never so wide the panel gets under 480 px.
+                property <length> list-beside: Widths.songs-list > 0
+                    ? clamp(Widths.songs-list, Widths.least("songs.list"), self.list-most)
+                    : self.list-third;
                 // The panel's width over the board: two fifths of the room until its edge is dragged; at the most what
                 // it has beside the list.
-                property <length> board-card-most: self.width - keys.width - 16px;
+                property <length> board-card-most: self.width - self.list-beside - 16px;
                 property <length> board-card: min(self.board-card-most,
                     Widths.songs-board-card > 0 ? Widths.songs-board-card : max(480px, self.width * 0.4));
                 // Up and Down step through the list once it has the keys (a line clicked, or Down from the search box).
@@ -2174,12 +2178,10 @@ export component SongsPage inherits Rectangle {
                     x: 0;
                     y: 0;
                     height: parent.height;
-                    // The same width whether a song is picked or not: the panel's place is always there (review B1), so
-                    // nothing moves when one is picked. A third of the room until its seam is dragged, then the width
-                    // it was dragged to; never so wide the panel gets under 480 px.
-                    width: Widths.songs-list > 0
-                        ? clamp(Widths.songs-list, Widths.least("songs.list"), area.list-most)
-                        : area.list-third;
+                    // All the room until a song is picked, then what's left beside its card: no empty card stands there
+                    // (Solomon, 23 Dec 2026: "Build it like this"). The lines keep their height, so the one clicked
+                    // stays under the mouse.
+                    width: root.card-shown || SongsData.board ? area.list-beside : min(area.width, Fit.list-max);
                     key-pressed(event) => {
                         // Not under Next up or the board: the list it would step through isn't on show.
                         if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta || SongsData.next-up
@@ -2196,7 +2198,7 @@ export component SongsPage inherits Rectangle {
                         }
                         reject
                     }
-                    list-well := Well {
+                    list-well := Rectangle {
                         x: 0;
                         y: 0;
                         height: parent.height;
@@ -2209,7 +2211,7 @@ export component SongsPage inherits Rectangle {
                         property <bool> time-shown: self.wide || SongsData.order-column == "Time";
                         // The widest the pictures may be: the name and details keep 250 px beside the other columns.
                         property <length> sketch-most: max(48px, self.width - 250px - Widths.songs-status - Widths.songs-stars
-                            - Widths.songs-time - Widths.songs-saved - 7 * Space.md - 2 * Space.xs - 10px);
+                            - Widths.songs-time - Widths.songs-saved - 8 * Space.md - 2 * Space.xs - 10px);
                         property <length> sketch-width: !self.wide ? 48px : min(Widths.songs-sketch, self.sketch-most);
                         if SongsData.message != "": EmptyState {
                             title: SongsData.message;
@@ -2233,12 +2235,13 @@ export component SongsPage inherits Rectangle {
                                     // column, a second turns it round.
                                     HorizontalLayout {
                                         height: root.heads-height;
-                                        padding-left: Space.xs + Space.md;
+                                        padding-left: Space.xs + Space.lg;
                                         padding-right: Space.xs + Space.md;
                                         spacing: Space.md;
                                         name-head := ColumnHead {
                                             horizontal-stretch: 1;
-                                            text: "SONG";
+                                            text: "Song";
+                                            plain: true;
                                             on: SongsData.order-column == "Song";
                                             // A to Z first.
                                             up: !SongsData.order-reversed;
@@ -2252,6 +2255,7 @@ export component SongsPage inherits Rectangle {
                                                 width: Space.md;
                                                 height: parent.height;
                                                 part: "songs.sketch";
+                                                quiet: true;
                                                 now: list-well.sketch-width;
                                                 most: min(Widths.most("songs.sketch"), list-well.sketch-most);
                                                 grows: -1;
@@ -2265,7 +2269,8 @@ export component SongsPage inherits Rectangle {
                                             resizing(w) => { Widths.songs-status = w; }
                                             // Never so wide the name column beside it gets under 120 px.
                                             most: self.width + max(0px, name-head.width - 120px);
-                                            text: "STATUS";
+                                            text: "Status";
+                                            plain: true;
                                             on: SongsData.order-column == "Status";
                                             up: SongsData.order-reversed;
                                             clicked => { SongsData.order-picked("Status"); }
@@ -2275,7 +2280,8 @@ export component SongsPage inherits Rectangle {
                                             part: "songs.stars";
                                             resizing(w) => { Widths.songs-stars = w; }
                                             most: self.width + max(0px, name-head.width - 120px);
-                                            text: "STARS";
+                                            text: "Stars";
+                                            plain: true;
                                             on: SongsData.order-column == "Stars";
                                             // Most first.
                                             up: SongsData.order-reversed;
@@ -2287,7 +2293,8 @@ export component SongsPage inherits Rectangle {
                                             resizing(w) => { Widths.songs-time = w; }
                                             most: self.width + max(0px, name-head.width - 120px);
                                             right: true;
-                                            text: "TIME";
+                                            text: "Time";
+                                            plain: true;
                                             tip: "Time spent in FL Studio";
                                             on: SongsData.order-column == "Time";
                                             // Most first.
@@ -2301,7 +2308,8 @@ export component SongsPage inherits Rectangle {
                                             // Never so wide the name column beside it gets under 120 px.
                                             most: self.width + max(0px, name-head.width - 120px);
                                             right: true;
-                                            text: "SAVED";
+                                            text: "Saved";
+                                            plain: true;
                                             tip: "When it was last saved";
                                             on: SongsData.order-column == "Last saved";
                                             up: SongsData.order-reversed;
@@ -2321,9 +2329,10 @@ export component SongsPage inherits Rectangle {
                                             // Every line this height: the list counts on it.
                                             height: SongsData.line-height;
                                             if line.heading != "": Caps {
-                                                x: Space.lg;
+                                                x: Space.xs + Space.lg;
                                                 y: parent.height - self.height - Space.sm;
                                                 text: line.heading;
+                                                plain: true;
                                             }
                                             if line.heading == "": song-line := ListLine {
                                                 x: Space.xs;
@@ -2333,7 +2342,7 @@ export component SongsPage inherits Rectangle {
                                                 tip: line.date-tip;
                                                 tip-from: self.width - Space.md - Widths.songs-saved;
                                                 clicked => {
-                                                    SongsData.select(line.row);
+                                                    SongsData.click(line.row);
                                                     keys.focus();
                                                 }
                                                 double-clicked => {
@@ -2356,7 +2365,7 @@ export component SongsPage inherits Rectangle {
                                                     background: Theme.daw(line.daw);
                                                 }
                                                 HorizontalLayout {
-                                                    padding-left: Space.md;
+                                                    padding-left: Space.lg;
                                                     padding-right: Space.md;
                                                     spacing: Space.md;
                                                     VerticalLayout {
@@ -2426,7 +2435,7 @@ export component SongsPage inherits Rectangle {
                                                         CutText {
                                                             over: song-line.resting;
                                                             mouse: song-line.mouse;
-                                                            text: line.details;
+                                                            text: line.details + (line.key != "" && list-well.wide ? " · " + line.key : "");
                                                             color: Theme.muted;
                                                             font-size: Type.meta;
                                                         }
@@ -2500,6 +2509,7 @@ export component SongsPage inherits Rectangle {
                             if SongsData.years.length > 1 && !SongsData.next-up: YearRange {
                                 width: 56px;
                                 framed: false;
+                                plain: true;
                                 years: SongsData.years;
                                 picked-from: SongsData.years-from;
                                 picked-to: SongsData.years-to;
@@ -2526,7 +2536,7 @@ export component SongsPage inherits Rectangle {
                             width: parent.width - 2px;
                             height: parent.height - 2px;
                             border-radius: Theme.radius;
-                            background: Theme.well;
+                            background: Theme.background;
                             // Clicks and the wheel stop here: the list under it isn't on show.
                             TouchArea {
                                 scroll-event(e) => { accept }
@@ -2560,19 +2570,8 @@ export component SongsPage inherits Rectangle {
                     tag-keys <=> root.card-keys;
                     todo-keys <=> root.card-todo-keys;
                 }
-                if !root.card-shown && !SongsData.board: SidePanel {
-                    x: keys.width + 16px;
-                    y: 0;
-                    height: parent.height;
-                    width: parent.width - self.x;
-                    closable: false;
-                    EmptyState {
-                        vertical-stretch: 1;
-                        title: "Pick a song";
-                    }
-                }
                 // The gap between the list and the panel: drag it to give the list more or less room.
-                if !SongsData.board: Seam {
+                if root.card-shown && !SongsData.board: Seam {
                     x: keys.width;
                     width: 16px;
                     height: parent.height;
@@ -2593,6 +2592,27 @@ export component SongsPage inherits Rectangle {
                     most: min(Widths.most("songs.board-card"), area.board-card-most);
                     resizing(w) => { Widths.songs-board-card = w; }
                 }
+                // The second half of a double click on a line, where the card came up under the mouse at the first: it
+                // opens the song, as it would have on the line, and presses nothing on the card.
+                second-click := TouchArea {
+                    x: keys.width;
+                    width: parent.width - self.x;
+                    height: parent.height;
+                    visible: SongsData.just-clicked && root.card-shown;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            SongsData.just-clicked = false;
+                            if (e.button == PointerEventButton.left) {
+                                SongsData.open();
+                            }
+                        }
+                    }
+                }
+                Timer {
+                    interval: 500ms;
+                    running: SongsData.just-clicked;
+                    triggered => { SongsData.just-clicked = false; }
+                }
                 // A song line's right-click menu: the panel's buttons, each with its key (rule 15; review X3-24).
                 song-menu := RightClickMenu {
                     items: SongsData.song-menu;
@@ -2602,6 +2622,7 @@ export component SongsPage inherits Rectangle {
             // After the list, so the opened column of a narrow window lies over it.
             column := FilterColumn {
                 part: "songs.filters";
+                plain: true;
                 // The list and the panel at their least beside it.
                 keep-room: 320px + 16px + 480px;
                 wide: Widths.songs-filters;
@@ -2610,19 +2631,22 @@ export component SongsPage inherits Rectangle {
                 height: split.height;
                 active: SongsData.any-filter;
                 FilterList {
+                    plain: true;
                     name: "DAW";
                     filter: SongsData.daw-filter;
                     toggled(text) => { SongsData.toggle-choice("daw", text); }
                     cleared => { SongsData.clear-chip("daw"); }
                 }
                 FilterList {
-                    name: "STATUS";
+                    plain: true;
+                    name: "Status";
                     filter: SongsData.status-filter;
                     toggled(text) => { SongsData.toggle-choice("status", text); }
                     cleared => { SongsData.clear-chip("status"); }
                 }
                 if SongsData.tag-filter.chips.length + SongsData.tag-filter.more.length > 0: FilterList {
-                    name: "TAG";
+                    plain: true;
+                    name: "Tag";
                     more-name: "More tags";
                     filter: SongsData.tag-filter;
                     toggled(text) => { SongsData.toggle-choice("tag", text); }
@@ -2630,41 +2654,49 @@ export component SongsPage inherits Rectangle {
                 }
                 VerticalLayout {
                     Caps {
-                        text: "SHOW ONLY";
+                        text: "Show only";
+                        plain: true;
                         height: 22px;
                     }
                     TickLine {
+                        plain: true;
                         text: "Favourites";
                         on: SongsData.favourites;
                         clicked => { SongsData.toggle("favourites"); }
                     }
                     TickLine {
+                        plain: true;
                         text: "Missing something";
                         on: SongsData.missing;
                         clicked => { SongsData.toggle("missing"); }
                     }
                     TickLine {
+                        plain: true;
                         text: "Has to-dos";
                         on: SongsData.has-todos;
                         clicked => { SongsData.toggle("todos"); }
                     }
                     TickLine {
+                        plain: true;
                         text: "Has sound";
                         on: SongsData.has-sound;
                         clicked => { SongsData.toggle("has-sound"); }
                     }
                     TickLine {
+                        plain: true;
                         text: "No sound yet";
                         on: SongsData.no-sound;
                         clicked => { SongsData.toggle("no-sound"); }
                     }
                     if SongsData.only != "": TickLine {
+                        plain: true;
                         text: SongsData.only;
                         on: true;
                         clicked => { SongsData.toggle("only"); }
                     }
                 }
                 TickLine {
+                        plain: true;
                     text: "Hide archived";
                     on: SongsData.hide-archived;
                     clicked => { SongsData.toggle("hide-archived"); }
