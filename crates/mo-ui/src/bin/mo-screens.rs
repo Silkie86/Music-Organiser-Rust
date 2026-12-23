@@ -138,6 +138,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(2).as_deref() == Some("list") {
         return list_shots(&app, &window, &out, 2);
     }
+    // `mo-screens <folder> card`: a song's card, as wide as it comes and as narrow, close up.
+    if std::env::args().nth(2).as_deref() == Some("card") {
+        // Its menu first, at the size its button's place is known for.
+        mo_ui::songs::show_sample(&app, sample_songs());
+        app.set_place(Place::Songs.index() as i32);
+        let mut shots = Vec::new();
+        copy_menu_shots(&app, &window, &mut shots)?;
+        mo_ui::songs::show_picked(&app, 1, sample_detail(), Tab::Todo);
+        shots.push(("songs-todos.png".into(), capture(&window)));
+        songs_boxes_and_board(&app, &window, &out)?;
+        for (name, pixels) in shots {
+            image::save_buffer(out.join(name), &pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        }
+        return card_shots(&app, &window, &out, 2);
+    }
     // `mo-screens <folder> checks`: only what's checked after the pictures.
     if std::env::args().nth(2).as_deref() == Some("checks") {
         // The made-up things the pictures leave behind them.
@@ -734,7 +749,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     click(&window, 600.0, 20.0);
     songs.invoke_close_panel();
     // The seam between the list and a song's panel, dragged right: the list wider than its third.
-    mo_ui::songs::show_picked(&app, 0, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(&app, 0, sample_detail(), Tab::Todo);
     capture(&window);
     let widths = app.global::<mo_ui::Widths>();
     let list_width = || if widths.get_songs_list() > 0.0 { widths.get_songs_list() } else { SONGS_LIST_WIDTH };
@@ -774,8 +789,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     edit_narrow_shots(&app, &window, &out)?;
     app.set_place(Place::Songs.index() as i32);
 
-    // The song panel, on the first song, on Overview and on Plugins.
-    for tab in [Tab::Overview, Tab::Plugins, Tab::Saves] {
+    // The song panel, on the first song, on To do, Plugins and Saves.
+    for tab in [Tab::Todo, Tab::Plugins, Tab::Saves] {
         show_song_panel(&app, 0, tab);
         shots.push((format!("song-panel-{}.png", slug(tab.name())), capture(&window)));
     }
@@ -793,13 +808,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         show_song_panel(&app, 0, tab);
         save_narrow(&window, &out, &format!("song-panel-{}-narrow.png", slug(tab.name())))?;
     }
-    // There the panel is taller than the window, so it scrolls: the Overview turned down to its arrangement, which
-    // keeps the room it needs.
-    show_song_panel(&app, 0, Tab::Overview);
-    save_narrow_scrolled(&window, &out, "song-panel-overview-narrow-down.png", Some(NARROW_PANEL_WHEEL))?;
+    // There the panel is taller than the window, so it scrolls: the To do tab turned down to its end.
+    show_song_panel(&app, 0, Tab::Todo);
+    save_narrow_scrolled(&window, &out, "song-panel-to-do-narrow-down.png", Some(NARROW_PANEL_WHEEL))?;
     opens_at_top(&app, &window)?;
     // The arrangement: the mouse on a clip, zoomed in about the mouse, the Bitwig view, and in a light theme.
-    app.global::<mo_ui::SongsData>().set_tab(Tab::Overview.index() as i32);
+    app.global::<mo_ui::SongsData>().set_tab(Tab::Todo.index() as i32);
     let arrangement = app.global::<mo_ui::ArrangementData>();
     arrangement.invoke_moved(ARRANGEMENT_CLIP.0, ARRANGEMENT_CLIP.1);
     let hovered = capture(&window);
@@ -876,41 +890,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     mo_ui::arrangement::show_preview(&app, mo_ui::arrangement::sample_preview());
     mo_ui::arrangement::show_peaks(&app, mo_ui::arrangement::sample_peaks());
     // A song with things to look at, its Health strip open.
-    mo_ui::songs::show_picked(&app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(&app, 1, sample_detail(), Tab::Todo);
     app.global::<mo_ui::SongsData>().set_health_open(true);
     shots.push(("song-panel-health.png".into(), capture(&window)));
     app.global::<mo_ui::SongsData>().set_health_open(false);
     // A song's to-dos on its card, and Next up: every to-do left, under each song.
-    mo_ui::songs::show_picked(&app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(&app, 1, sample_detail(), Tab::Todo);
     shots.push(("songs-todos.png".into(), capture(&window)));
     app.global::<mo_ui::SongsData>().set_next_up(true);
     shots.push(("songs-next-up.png".into(), capture(&window)));
     app.global::<mo_ui::SongsData>().set_next_up(false);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
-    // An FL Studio song's card: with no Bitwig template yet (a new install) its main button opens it in FL Studio; then
-    // "Open a copy in…" open, listing the other DAWs with their keys.
-    let night = mo_ui::songs::sample_row("Night Drive").ok_or("songs-copy-menu.png: no song called Night Drive")?;
-    mo_ui::songs::show_picked(&app, night, sample_detail(), Tab::Overview);
-    let with_template = capture(&window);
-    mo_ui::songs::show_bitwig_first(&app, false);
-    let without = capture(&window);
-    mo_ui::songs::show_bitwig_first(&app, true);
-    if without == with_template {
-        return Err("songs-no-template.png: the card's buttons don't follow the Bitwig template".into());
-    }
-    shots.push(("songs-no-template.png".into(), without));
-    // The mouse on it first, so only the menu under it changes the picture.
-    hover(&window, COPY_BUTTON.0, COPY_BUTTON.1);
-    let before = capture(&window);
-    click(&window, COPY_BUTTON.0, COPY_BUTTON.1);
-    let menu = capture(&window);
-    if same_in(&before, &menu, COPY_MENU) || app.global::<mo_ui::SongsData>().get_copies_menu().row_count() != 2 {
-        return Err("songs-copy-menu.png: \"Open a copy in\" opened nothing; has the button moved?".into());
-    }
-    shots.push(("songs-copy-menu.png".into(), menu));
-    // Away again: a click above the page shuts the menu.
-    click(&window, 600.0, 20.0);
-    app.global::<mo_ui::SongsData>().invoke_close_panel();
+    copy_menu_shots(&app, &window, &mut shots)?;
     // The board: a column a status, Archived folded; then a card picked, its panel over the board's right.
     let data = app.global::<mo_ui::SongsData>();
     let picked = data.get_selected();
@@ -923,24 +914,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shots.push(("songs-board-archived.png".into(), capture(&window)));
     data.set_board_archived_open(false);
     if let Some(night) = mo_ui::songs::sample_row("Night Drive") {
-        mo_ui::songs::show_picked(&app, night, sample_detail(), Tab::Overview);
+        mo_ui::songs::show_picked(&app, night, sample_detail(), Tab::Todo);
     }
     shots.push(("songs-board-card.png".into(), capture(&window)));
     data.set_board(false);
     // Back to the song picked before, for the shots after.
-    mo_ui::songs::show_picked(&app, usize::try_from(picked).unwrap_or(1), sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(&app, usize::try_from(picked).unwrap_or(1), sample_detail(), Tab::Todo);
     data.invoke_close_panel();
     // The Dust off card above the list: put off in every other shot, so the list stays where their clicks expect it.
     let mut dusty = sample_songs();
     dusty.later.clear();
     mo_ui::songs::show_sample(&app, dusty);
     shots.push(("songs-dust-off.png".into(), capture(&window)));
-    mo_ui::songs::show_picked(&app, 0, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(&app, 0, sample_detail(), Tab::Todo);
     shots.push(("songs-time-spent.png".into(), capture(&window)));
     app.global::<mo_ui::SongsData>().invoke_close_panel();
     // A song's bounces on its card, and one on the player bar (paused: nothing is played here).
     if let Some(copper) = mo_ui::songs::sample_row("Copper Lines") {
-        mo_ui::songs::show_picked(&app, copper, sample_detail(), Tab::Overview);
+        mo_ui::songs::show_picked(&app, copper, sample_detail(), Tab::Todo);
     }
     let bar = app.global::<mo_ui::SongPlayer>();
     bar.set_shown(true);
@@ -997,7 +988,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Tooltips: the mouse resting on a rail line, the song panel's Show in folder button, a song's date, and a song's
     // details cut short beside the panel, which show whole (Solomon's note of 15 Nov 2026).
-    show_song_panel(&app, 0, Tab::Overview);
+    show_song_panel(&app, 0, Tab::Todo);
     for (name, x, y) in [
         ("tip-rail.png", 60.0, 125.0),
         ("tip-button.png", SHOW_BUTTON.0, SHOW_BUTTON.1),
@@ -1019,15 +1010,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shots.push((name.into(), after));
     }
     app.global::<mo_ui::Widths>().invoke_reset("songs.list".into());
-    // The Older saves menu, opened.
-    let before = capture(&window);
-    click(&window, OLDER_BUTTON.0, OLDER_BUTTON.1);
-    let after = capture(&window);
-    if before == after {
-        return Err("older-saves.png: the menu didn't open; has the Older saves button moved?".into());
-    }
-    shots.push(("older-saves.png".into(), after));
-    click(&window, 300.0, 880.0);
     hover(&window, -1.0, -1.0);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
     join_shots(&app, &window, &out, 1)?;
@@ -1739,7 +1721,7 @@ fn songs_boxes_and_board(
     start_on_songs(app);
     songs.invoke_clear();
     // Two more letters at the end of words too long for the box move all of them along; Home brings their start back.
-    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Todo);
     capture(window);
     press(app, "t", true);
     let typed = |words: &str| {
@@ -1765,7 +1747,10 @@ fn songs_boxes_and_board(
     window.set_size(PhysicalSize::new(WIDTH, SHORT));
     capture(window);
     capture(window);
+    // The card is taller than the window: down to its end, where the box is.
     let (x, y) = TODO_BOX;
+    scroll(window, NARROW_PANEL_WHEEL.0 + 200.0, NARROW_PANEL_WHEEL.1, -10.0 * PAGE_DOWN);
+    capture(window);
     click(window, x, y);
     capture(window);
     let had = songs.get_song_todos().row_count();
@@ -1852,7 +1837,7 @@ fn songs_card_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Re
     start_on_songs(app);
     songs.set_search("".into());
     songs.invoke_search_edited("".into());
-    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Todo);
     capture(window);
     press(app, "t", true);
     capture(window);
@@ -2161,7 +2146,7 @@ fn join_shots(
     let data = app.global::<mo_ui::SongsData>();
     let night = mo_ui::songs::sample_row("Night Drive").ok_or("songs-questions.png: no song called Night Drive")?;
     // The app isn't sure of two things: its card asks by itself.
-    show_song_panel(app, night, Tab::Overview);
+    show_song_panel(app, night, Tab::Todo);
     if !data.get_health_open() || data.get_health().row_count() != 2 {
         let asked: Vec<_> = data.get_health().iter().map(|h| h.text).collect();
         return Err(format!("songs-questions.png: Night Drive's card should ask two questions, not {asked:?}").into());
@@ -2219,12 +2204,76 @@ fn list_shots(
     app.set_place(Place::Songs.index() as i32);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
     save("songs-list-all.png", WIDTH)?;
-    show_song_panel(app, 1, Tab::Overview);
+    show_song_panel(app, 1, Tab::Todo);
     save("songs-list.png", WIDTH)?;
     app.global::<mo_ui::Widths>().set_songs_list(SONGS_WIDE_LIST);
     save("songs-list-columns.png", 2 * SONGS_WIDE_LIST as u32)?;
     mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
     save("songs-list-columns-paper.png", 2 * SONGS_WIDE_LIST as u32)
+}
+
+/// A song's card, close up (`scale` 2): each tab beside the list, then in the narrowest window, and in a window as wide
+/// as Solomon's, where its parts stand side by side.
+fn card_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = |name: &str, (width, height): (u32, u32), scale: u32| -> Result<(), Box<dyn std::error::Error>> {
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+        let size = (width * scale, height * scale);
+        window.set_size(PhysicalSize::new(size.0, size.1));
+        // Once to lay the card out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        let pixels = capture_sized(window, size, Duration::from_millis(400));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    mo_ui::songs::show_sample(app, sample_songs());
+    app.set_place(Place::Songs.index() as i32);
+    let copper = mo_ui::songs::sample_row("Copper Lines").ok_or("no song called Copper Lines")?;
+    for tab in Tab::ALL {
+        show_song_panel(app, if tab == Tab::Todo { copper } else { 0 }, tab);
+        save(&format!("song-card-{}.png", slug(tab.name())), (WIDTH, HEIGHT), scale)?;
+    }
+    show_song_panel(app, copper, Tab::Todo);
+    save("song-card-narrow.png", (NARROW, HEIGHT), scale)?;
+    save("song-card-wide.png", WIDE, 1)
+}
+
+/// An FL Studio song's card: with no Bitwig template yet (a new install) its main button opens it in FL Studio; then
+/// "Open a copy in…" open, listing the other DAWs with their keys.
+fn copy_menu_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    shots: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let night = mo_ui::songs::sample_row("Night Drive").ok_or("songs-copy-menu.png: no song called Night Drive")?;
+    show_song_panel(app, night, Tab::Todo);
+    let with_template = capture(window);
+    mo_ui::songs::show_bitwig_first(app, false);
+    let without = capture(window);
+    mo_ui::songs::show_bitwig_first(app, true);
+    if without == with_template {
+        return Err("songs-no-template.png: the card's buttons don't follow the Bitwig template".into());
+    }
+    shots.push(("songs-no-template.png".into(), without));
+    // The mouse on it first, so only the menu under it changes the picture.
+    hover(window, COPY_BUTTON.0, COPY_BUTTON.1);
+    let before = capture(window);
+    click(window, COPY_BUTTON.0, COPY_BUTTON.1);
+    let menu = capture(window);
+    if same_in(&before, &menu, COPY_MENU) || app.global::<mo_ui::SongsData>().get_copies_menu().row_count() != 2 {
+        return Err("songs-copy-menu.png: \"Open a copy in\" opened nothing; has the button moved?".into());
+    }
+    shots.push(("songs-copy-menu.png".into(), menu));
+    // Away again: a click above the page shuts the menu.
+    click(window, 600.0, 20.0);
+    app.global::<mo_ui::SongsData>().invoke_close_panel();
+    Ok(())
 }
 
 /// Clicks the second line of the Saves tab, on show: that save is picked.
@@ -2237,7 +2286,7 @@ fn pick_older_save(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Re
 }
 
 /// An older save on the Saves tab of [`sample_joins`]' Night Drive, for the right click.
-const SAVE_TO_SPLIT: (f32, f32) = (1050.0, 644.0);
+const SAVE_TO_SPLIT: (f32, f32) = (1050.0, 694.0);
 
 /// Made-up songs the app isn't sure about: one made like Night Drive under another name, and a save of it marked as
 /// something else by its own name.
@@ -2782,7 +2831,7 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     start_on_songs(app);
     press(app, "f", true);
     press(app, "a", false);
-    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Todo);
     press(app, Key::Escape, false);
     for _ in 0..3 {
         held(app, Key::Escape);
@@ -2827,7 +2876,7 @@ fn key_checks(app: &mo_ui::AppWindow) -> Result<(), String> {
     }
     // A key of the page beneath does nothing: Ctrl+T doesn't go to the picked song's tag box.
     start_on_songs(app);
-    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Overview);
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Todo);
     let asked = songs.get_tag_asked();
     press(app, "t", true);
     if songs.get_tag_asked() == asked {
@@ -5103,10 +5152,10 @@ fn sample_detail() -> mo_library::SaveDetail {
     }
 }
 
-/// Where the song panel's Show in folder and Older saves buttons are in the shots, beside the filter column. If
-/// the page's layout moves them, the tooltip and menu shots come out the same as the plain panel, and mo-screens stops
+/// Where the song panel's Show in folder button is in the shots, beside the filter column. If
+/// the page's layout moves it, the tooltip and menu shots come out the same as the plain panel, and mo-screens stops
 /// with an error.
-const SHOW_BUTTON: (f32, f32) = (1296.0, 302.0);
+const SHOW_BUTTON: (f32, f32) = (1328.0, 502.0);
 
 /// Made-up moved folders whose link doesn't work, one of each kind the Plugins page shows with its own sign, and what
 /// the last Link again said of one (by where its link is).
@@ -5326,10 +5375,9 @@ const PAGE_DOWN: f32 = 300.0;
 /// On the chips of the folder strip under the Sounds list, with the tree open.
 const STRIP_WHEEL: (f32, f32) = (1100.0, 830.0);
 
-/// Where the wheel turns the song panel down in the narrowest window, and by how much: on its status line, which
+/// Where the wheel turns the song panel down in the narrowest window, and by how much: on the song's name, which
 /// doesn't scroll on its own, as the lists and the arrangement in it do.
-const NARROW_PANEL_WHEEL: (f32, f32, f32) = (760.0, 364.0, -2.0 * PAGE_DOWN);
-const OLDER_BUTTON: (f32, f32) = (1205.0, 301.0);
+const NARROW_PANEL_WHEEL: (f32, f32, f32) = (760.0, 140.0, -2.0 * PAGE_DOWN);
 /// The Space page's card: the "i" beside its kind's name (BITWIG COPIES), at 1440 x 900.
 const BITWIG_INFO: (f32, f32) = (1206.0, 58.0);
 /// Space's Old copies after moving folders line, the page at its top, and a place on the page with nothing on it (right
@@ -5357,7 +5405,7 @@ const SHORT_SWEPT_LINES: usize = 10;
 /// The Lock chip on the kit's second pad (Snare).
 const SNARE_LOCK: (f32, f32) = (846.0, 194.0);
 /// A point on a clip in the arrangement, from the view's top left, for the hover and zoom shots.
-const ARRANGEMENT_CLIP: (f32, f32) = (480.0, 180.0);
+const ARRANGEMENT_CLIP: (f32, f32) = (392.0, 132.0);
 /// Inside the first tile of the Sounds grid, and the first line of its List, at their top (x, y, width, height in
 /// pixels): all one colour there, the list shows nothing.
 const FIRST_TILE: (u32, u32, u32, u32) = (250, 297, 200, 70);
@@ -5375,9 +5423,9 @@ const FILTERS_SEAM: (f32, f32) = (436.0, 500.0);
 const TREE_SEAM: (f32, f32) = (732.0, 500.0);
 /// "Open a copy in…" on the card of Night Drive (an FL Studio song, so it has a button for each of Bitwig and FL Studio
 /// before it).
-const COPY_BUTTON: (f32, f32) = (1235.0, 301.0);
+const COPY_BUTTON: (f32, f32) = (1220.0, 502.0);
 /// Where the menu it opens shows: its two lines, below the button (past a tip's height).
-const COPY_MENU: (u32, u32, u32, u32) = (1170, 355, 200, 30);
+const COPY_MENU: (u32, u32, u32, u32) = (1170, 556, 200, 30);
 /// The gap between the Songs list and its panel, halfway down, and the list's width there (a third of the room).
 const SONGS_SEAM: (f32, f32) = (844.0, 500.0);
 const SONGS_LIST_WIDTH: f32 = 380.0;
@@ -5399,7 +5447,7 @@ const TAG_BOX: (f32, f32) = (1130.0, 467.0);
 const SHORT_LIST: (u32, u32, u32, u32) = (230, 200, 760, 400);
 /// The mouse over each of those lists (Songs' is narrow beside its panel; Plugins' starts low), for the wheel.
 /// The second line of a song's Saves tab (an older save), at 1440 x 900.
-const SECOND_SAVE: (f32, f32) = (1025.0, 569.0);
+const SECOND_SAVE: (f32, f32) = (1025.0, 664.0);
 const SHORT_LIST_WHEEL: (f32, f32) = (600.0, 540.0);
 /// A short wheel turn: less than those lists show, so turning back down goes through lines the list has made.
 const SHORT_TURN: f32 = 100.0;
@@ -6582,8 +6630,9 @@ fn click(window: &MinimalSoftwareWindow, x: f32, y: f32) {
 /// Settings, Shortcuts: where the fourth line's "No key" button shows once the mouse is on the line.
 const KEY_LINE_NO_KEY: (f32, f32) = (1200.0, 551.0);
 
-/// The box to add a to-do on the second sample song's card (Glass Harbour, with four to-dos).
-const TODO_BOX: (f32, f32) = (1000.0, 470.0);
+/// The box to add a to-do on the second sample song's card (Glass Harbour, with four to-dos), the card turned down to
+/// its end in the short window.
+const TODO_BOX: (f32, f32) = (1000.0, 518.0);
 
 /// The Sounds list's year strip: the date's name at its top ("Changed"), which opens the Years by menu, and that
 /// menu's First used line (its fourth, under Made, Changed and Opened).
@@ -6655,13 +6704,13 @@ fn opens_at_top(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Resul
     let top = capture(window);
     scroll(window, x, y, turn);
     let turned = capture(window);
-    show_song_panel(app, 1, Tab::Overview);
+    show_song_panel(app, 1, Tab::Todo);
     let picked = capture(window);
     scroll(window, x, y, -turn);
     let up = capture(window);
     // The mouse moved away, as the wheel left it on whatever is there now (a button, whose tip would stay up).
     hover(window, -1.0, -1.0);
-    show_song_panel(app, 0, Tab::Overview);
+    show_song_panel(app, 0, Tab::Todo);
     window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
     if turned == top {
         return Err(

@@ -7,26 +7,40 @@
 use mo_formats::dates::RealDates;
 use mo_formats::paths::file_name;
 use mo_library::songs::{self, Say};
-use mo_library::{PluginKind, ProjectPlugin, ProjectSample, Save, SaveDetail, SaveRun};
+use mo_library::{PluginKind, ProjectPlugin, ProjectSample, Save, SaveDetail};
 
 use crate::shell::folder_of;
 use crate::songs::{Other, SongRow, Songs, When, plural, tempo_text, thousands};
 
-/// The line above the name: "124 BPM · First made 3 Mar 2019 · saved 27 Oct 2026", or "Saved 27 Oct 2026" when it
-/// was all one day; "Date unknown" when no save has a real date ([`SongRow::saved`]).
+/// The line above the name: "124 BPM · A minor · saved 27 Oct 2026 · 41h spent", leaving out what isn't known;
+/// "last saved: date unknown" when no save has a real date ([`SongRow::saved`]).
 pub fn facts(row: &SongRow) -> String {
     let mut parts = Vec::new();
     if let Some(t) = row.song.latest.tempo {
         parts.push(format!("{} BPM", tempo_text(t)));
     }
-    parts.push(match (row.made, row.saved) {
-        (Some(made), Some(saved)) if made.date() != saved.date() => {
-            format!("First made {} · saved {}", day(made), day(saved))
-        }
-        (_, Some(saved)) => format!("Saved {}", day(saved)),
-        (Some(made), None) => format!("First made {} · last saved: date unknown", day(made)),
-        (None, None) => "Date unknown".to_owned(),
-    });
+    if !row.key().is_empty() {
+        parts.push(row.key().to_owned());
+    }
+    parts.push(row.saved.map_or_else(|| "last saved: date unknown".to_owned(), |at| format!("saved {}", day(at))));
+    let time = row.time_text();
+    if !time.is_empty() {
+        parts.push(format!("{time} spent"));
+    }
+    parts.join(" · ")
+}
+
+/// Its tooltip, what the line has no room for: "First made 3 Mar 2019 · A minor is from its notes · FL Studio has had
+/// it open 41 h 12 min", or "".
+pub fn facts_tip(row: &SongRow) -> String {
+    let mut parts = Vec::new();
+    if let Some(made) = row.made.filter(|made| row.saved.is_none_or(|saved| saved.date() != made.date())) {
+        parts.push(format!("First made {}", day(made)));
+    }
+    if row.musical_key.trim().is_empty() && !row.key().is_empty() {
+        parts.push(format!("{} is from its notes", row.key()));
+    }
+    parts.extend(Some(row.time_words()).filter(|t| !t.is_empty()));
     parts.join(" · ")
 }
 
@@ -35,39 +49,15 @@ fn day(at: chrono::NaiveDateTime) -> String {
     at.format("%-d %b %Y").to_string()
 }
 
-/// The line under the name: "Newest of 77 saves: Night Drive_77.flp · runs: 2019 original, 2022 rework", or "" for a
-/// song saved once.
-pub fn saves_text(row: &SongRow) -> String {
-    let n = row.song.save_count();
-    if n < 2 {
-        return String::new();
-    }
-    let mut text = format!("Newest of {} saves: {}", thousands(n), file_name(&row.song.latest.path));
-    if row.runs.len() > 1 {
-        let runs: Vec<String> = row.runs.iter().map(|r| r.label()).collect();
-        text.push_str(&format!(" · runs: {}", runs.join(", ")));
-    }
-    text
-}
-
 /// "No plugins", "1 plugin", "1,234 plugins".
 pub fn count_of(n: usize, thing: &str) -> String {
     if n == 0 { format!("No {thing}s") } else { plural(n, thing) }
 }
 
-/// Overview's line of counts, each one opening its own tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Count {
-    pub text: String,
-    /// "1 missing" beside it, or "".
-    pub missing: String,
-    pub tab: Tab,
-}
-
 /// The panel's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    Overview,
+    Todo,
     Saves,
     Plugins,
     Samples,
@@ -75,11 +65,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Overview, Tab::Saves, Tab::Plugins, Tab::Samples, Tab::Details];
+    pub const ALL: [Tab; 5] = [Tab::Todo, Tab::Saves, Tab::Plugins, Tab::Samples, Tab::Details];
 
     pub fn name(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
+            Tab::Todo => "To do",
             Tab::Saves => "Saves",
             Tab::Plugins => "Plugins",
             Tab::Samples => "Samples",
@@ -92,29 +82,30 @@ impl Tab {
     }
 }
 
-/// "9 plugins (1 missing) · 31 samples (3 missing) · 77 saves · 14 channels". Until the save's record is read, the
-/// counts the list already has stand in; then all of them come from the record, read in one go.
-pub fn counts(row: &SongRow, detail: Option<&SaveDetail>) -> Vec<Count> {
+/// How many a tab holds, beside its name, and whether any of them is missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabCount {
+    /// "" for none said: no to-dos left, and Details.
+    pub count: String,
+    pub missing: bool,
+}
+
+/// Each tab's count, as [`Tab::ALL`]. Until the save's record is read, the counts the list already has stand in; then
+/// all of them come from the record, read in one go.
+pub fn tab_counts(row: &SongRow, detail: Option<&SaveDetail>) -> [TabCount; 5] {
     let l = detail.map_or(&row.song.latest, |d| &d.save);
     let plugins = detail.map_or(l.plugin_count as usize, |d| d.plugins.len());
     let samples = detail.map_or(l.sample_count as usize, |d| d.samples.len());
-    let missing = |n: u32| if n > 0 { format!("{} missing", thousands(n as usize)) } else { String::new() };
-    let mut out = vec![
-        Count { text: count_of(plugins, "plugin"), missing: missing(l.missing_plugins), tab: Tab::Plugins },
-        Count { text: count_of(samples, "sample"), missing: missing(l.missing_samples), tab: Tab::Samples },
-        Count { text: count_of(row.song.save_count(), "save"), missing: String::new(), tab: Tab::Saves },
-    ];
-    // A record without its track names (an older scan) keeps the count the list has.
-    let tracks = detail.map(|d| d.tracks.len()).filter(|n| *n > 0).or_else(|| usize::try_from(l.track_count).ok());
-    if let Some(n) = tracks {
-        out.push(Count { text: count_of(n, track_word(&row.song.latest)), missing: String::new(), tab: Tab::Details });
-    }
-    out
-}
-
-/// FL Studio has channels; the other DAWs have tracks.
-fn track_word(save: &Save) -> &'static str {
-    if save.daw == "FL Studio" { "channel" } else { "track" }
+    Tab::ALL.map(|tab| match tab {
+        Tab::Todo => TabCount {
+            count: Some(row.todos_left()).filter(|n| *n > 0).map_or_else(String::new, thousands),
+            missing: false,
+        },
+        Tab::Saves => TabCount { count: thousands(row.song.save_count()), missing: false },
+        Tab::Plugins => TabCount { count: thousands(plugins), missing: l.missing_plugins > 0 },
+        Tab::Samples => TabCount { count: thousands(samples), missing: l.missing_samples > 0 },
+        Tab::Details => TabCount::default(),
+    })
 }
 
 /// One plugin on the Plugins tab.
@@ -137,24 +128,6 @@ impl PluginLine {
         let about: Vec<&str> =
             [kind, p.format.as_str(), p.vendor.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
         PluginLine { name: p.name.clone(), about: about.join(" · "), installed: p.installed }
-    }
-}
-
-/// "Plugins (12, 1 missing)".
-pub fn plugins_heading(detail: &SaveDetail) -> String {
-    heading("Plugins", detail.plugins.len(), detail.save.missing_plugins)
-}
-
-/// "Samples (31, 3 missing)".
-pub fn samples_heading(detail: &SaveDetail) -> String {
-    heading("Samples", detail.samples.len(), detail.save.missing_samples)
-}
-
-fn heading(what: &str, n: usize, missing: u32) -> String {
-    if missing > 0 {
-        format!("{what} ({}, {} missing)", thousands(n), thousands(missing as usize))
-    } else {
-        format!("{what} ({})", thousands(n))
     }
 }
 
@@ -260,58 +233,6 @@ pub fn save_lines(row: &SongRow, real: &RealDates) -> Vec<SaveLine> {
 /// Why a save's day isn't known, under the Saves tab's "Date unknown".
 const NO_REAL_DATE: &str = "Dated still to come, or not at all";
 
-/// A version's line, in the Overview's list and the Older saves menu: "2024 rework · Didums_77 · 3 Aug 2024 · 12 saves".
-pub fn run_line(run: &SaveRun) -> String {
-    format!("{} · {}", run.label(), run.details())
-}
-
-/// The song panel's "Older saves" menu, as the C# app's (`OpenMenu.FillOlderSaves`): the song's versions when it has
-/// several (saves months apart), otherwise its newest older saves, then a line that shows every save.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OlderSaves {
-    /// "VERSIONS" or "RECENT SAVES".
-    pub heading: &'static str,
-    pub lines: Vec<OlderSave>,
-    /// "See all 12 saves".
-    pub see_all: String,
-}
-
-/// One line of the Older saves menu: clicking it opens `path`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OlderSave {
-    pub text: String,
-    pub path: String,
-}
-
-/// How many older saves the menu lists when the song has no versions (the C# app's `OlderSavesShown`).
-pub const OLDER_SAVES_SHOWN: usize = 8;
-
-/// The menu, or none for a song with only one save. Its newest older saves go by real dates (`real`, the list's): one
-/// dated still to come, or not at all, comes after the rest, its day unknown.
-pub fn older_saves(row: &SongRow, real: &RealDates) -> Option<OlderSaves> {
-    let count = row.song.save_count();
-    if count < 2 {
-        return None;
-    }
-    let see_all = format!("See all {} saves", thousands(count));
-    if row.runs.len() > 1 {
-        // Newest version first; each opens the last save of its run.
-        let lines = row.runs.iter().rev().map(|r| OlderSave { text: run_line(r), path: r.last.path.clone() }).collect();
-        return Some(OlderSaves { heading: "VERSIONS", lines, see_all });
-    }
-    let mut older: Vec<&Save> = row.song.saves().filter(|s| s.path != row.song.latest.path).collect();
-    older.sort_by_key(|s| std::cmp::Reverse((real.local(s.modified), s.modified)));
-    let lines = older
-        .into_iter()
-        .take(OLDER_SAVES_SHOWN)
-        .map(|s| {
-            let when = if real.local(s.modified) { day(s.modified) } else { "date unknown".to_owned() };
-            OlderSave { text: format!("{} · {when}", s.name), path: s.path.clone() }
-        })
-        .collect();
-    Some(OlderSaves { heading: "RECENT SAVES", lines, see_all })
-}
-
 /// "77 saves, newest first", or "1 save".
 pub fn saves_heading(row: &SongRow) -> String {
     match row.song.save_count() {
@@ -380,7 +301,7 @@ impl Go {
             Go::Tab(Tab::Plugins) => "See plugins",
             Go::Tab(Tab::Samples) => "See samples",
             Go::Tab(Tab::Saves) => "See saves",
-            Go::Tab(Tab::Overview) => "See overview",
+            Go::Tab(Tab::Todo) => "See to-dos",
             Go::Tab(Tab::Details) => "See details",
             Go::Song(_) => "Show it",
             Go::Open => "Open it",
@@ -546,83 +467,46 @@ mod tests {
             .collect()
     }
 
-    fn menu(older: &OlderSaves) -> Vec<&str> {
-        older.lines.iter().map(|l| l.text.as_str()).collect()
-    }
-
     #[test]
     fn header_lines() {
         let newest = Save { tempo: Some(124.0), ..save("Night Drive_3", day(2026, 10, 27)) };
-        let r = row(&[newest, save("Night Drive_2", day(2024, 5, 1)), save("Night Drive", day(2019, 3, 3))]);
-        assert_eq!(facts(&r), "124 BPM · First made 3 Mar 2019 · saved 27 Oct 2026");
+        let mut r = row(&[newest, save("Night Drive_2", day(2024, 5, 1)), save("Night Drive", day(2019, 3, 3))]);
+        assert_eq!(facts(&r), "124 BPM · saved 27 Oct 2026");
+        assert_eq!(facts_tip(&r), "First made 3 Mar 2019");
+        r.minutes = Some(2472);
+        r.song.latest.detected_key = "A minor".into();
+        assert_eq!(facts(&r), "124 BPM · A minor · saved 27 Oct 2026 · 41h spent");
         assert_eq!(
-            saves_text(&r),
-            "Newest of 3 saves: Night Drive_3.flp · runs: 2019 original, 2024 re-save, 2026 re-save"
+            facts_tip(&r),
+            "First made 3 Mar 2019 · A minor is from its notes · FL Studio has had it open 41 h 12 min"
         );
+        // A key typed in is the song's, not the notes'.
+        r.musical_key = "C minor".into();
+        assert!(facts(&r).contains("C minor") && !facts_tip(&r).contains("notes"));
         let once = row(&[save("Solo", day(2025, 1, 1))]);
-        assert_eq!((facts(&once).as_str(), saves_text(&once).as_str()), ("Saved 1 Jan 2025", ""));
+        assert_eq!((facts(&once).as_str(), facts_tip(&once).as_str()), ("saved 1 Jan 2025", ""));
         // No real date (none at all, or one still to come): no day is given for it, but the day FL Studio kept for
         // when it was made still counts.
-        assert_eq!(facts(&row(&[save("Lost", NaiveDateTime::default())])), "Date unknown");
-        let kept = Save { created: Some(day(2019, 3, 3)), ..save("Kept", day(2099, 1, 1)) };
-        assert_eq!(facts(&row(&[kept])), "First made 3 Mar 2019 · last saved: date unknown");
+        assert_eq!(facts(&row(&[save("Lost", NaiveDateTime::default())])), "last saved: date unknown");
+        let kept = row(&[Save { created: Some(day(2019, 3, 3)), ..save("Kept", day(2099, 1, 1)) }]);
+        assert_eq!(facts(&kept), "last saved: date unknown");
+        assert_eq!(facts_tip(&kept), "First made 3 Mar 2019");
     }
 
     #[test]
     fn counts_use_the_list_until_the_record_is_read() {
-        let newest = Save {
-            plugin_count: 9,
-            sample_count: 31,
-            missing_samples: 3,
-            track_count: 14,
-            ..save("A_2", day(2025, 2, 1))
-        };
-        let r = row(&[newest.clone(), save("A", day(2025, 1, 1))]);
-        let texts = |c: Vec<Count>| {
-            c.into_iter().map(|c| format!("{} {}", c.text, c.missing).trim().to_owned()).collect::<Vec<_>>()
-        };
-        assert_eq!(texts(counts(&r, None)), ["9 plugins", "31 samples 3 missing", "2 saves", "14 channels"]);
+        let newest = Save { plugin_count: 9, sample_count: 1031, missing_samples: 3, ..save("A_2", day(2025, 2, 1)) };
+        let mut r = row(&[newest.clone(), save("A", day(2025, 1, 1))]);
+        let texts = |c: [TabCount; 5]| c.map(|c| if c.missing { format!("{}!", c.count) } else { c.count });
+        assert_eq!(texts(tab_counts(&r, None)), ["", "2", "9", "1,031!", ""]);
         // Once read, the record's own counts are used, the missing ones too.
         let reread = Save { missing_samples: 0, ..newest };
-        let detail = SaveDetail { tracks: vec!["Kick".into()], save: reread.clone(), ..SaveDetail::default() };
-        assert_eq!(texts(counts(&r, Some(&detail))), ["No plugins", "No samples", "2 saves", "1 channel"]);
-        // A record without track names keeps the list's count.
-        let no_tracks = SaveDetail { save: reread, ..SaveDetail::default() };
-        assert_eq!(texts(counts(&r, Some(&no_tracks)))[3], "14 channels");
-        let unknown = row(&[save("B", day(2025, 1, 1))]);
-        assert_eq!(counts(&unknown, None).len(), 3);
-    }
-
-    #[test]
-    fn the_older_saves_menu_lists_versions_or_the_newest_older_saves() {
-        let real = RealDates::now();
-        assert_eq!(older_saves(&row(&[save("Solo", day(2025, 1, 1))]), &real), None);
-
-        let versions = older_saves(
-            &row(&[
-                save("Didums_4", day(2024, 8, 3)),
-                save("Didums_3", day(2024, 8, 1)),
-                save("Didums_2", day(2019, 1, 20)),
-                save("Didums", day(2019, 1, 10)),
-            ]),
-            &real,
-        )
-        .unwrap();
-        assert_eq!(versions.heading, "VERSIONS");
-        assert_eq!(versions.see_all, "See all 4 saves");
-        assert_eq!(
-            menu(&versions),
-            ["2024 re-save · Didums_4 · 3 Aug 2024 · 2 saves", "2019 original · Didums_2 · 20 Jan 2019 · 2 saves"]
-        );
-        assert_eq!(versions.lines[0].path, r"C:\beats\Didums_4.flp");
-
-        // One run: the newest older saves, at most eight, never the newest save itself.
-        let saves: Vec<Save> = (1..=12).map(|n| save(&format!("Loop_{n}"), day(2025, 3, n))).collect();
-        let recent = older_saves(&row(&saves), &real).unwrap();
-        assert_eq!(recent.heading, "RECENT SAVES");
-        assert_eq!(recent.lines.len(), OLDER_SAVES_SHOWN);
-        assert_eq!(recent.lines[0].text, "Loop_11 · 11 Mar 2025");
-        assert_eq!(recent.see_all, "See all 12 saves");
+        let detail = SaveDetail { save: reread, ..SaveDetail::default() };
+        assert_eq!(texts(tab_counts(&r, Some(&detail))), ["", "2", "0", "0", ""]);
+        // The to-dos left, not those done.
+        let todo = |done| mo_library::Todo { text: "Fix the bass".into(), done, added: 0 };
+        r.todos = vec![todo(false), todo(true)];
+        assert_eq!(tab_counts(&r, None)[0].count, "1");
     }
 
     #[test]
@@ -680,11 +564,6 @@ mod tests {
                 "Didums_1  missing",
             ]
         );
-        assert_eq!(saves_text(&r), "Newest of 5 saves: Didums_5.flp · runs: 2019 original, 2024 re-save");
-        assert_eq!(
-            menu(&older_saves(&r, &real).unwrap()),
-            ["2024 re-save · Didums_4 · 3 Aug 2024 · 2 saves", "2019 original · Didums_2 · 20 Jan 2019"]
-        );
         // One version needs no heading of its own, but the saves with no real date still go under theirs.
         let one =
             row(&[save("X_3", NaiveDateTime::default()), save("X_2", day(2024, 8, 3)), save("X", day(2024, 8, 1))]);
@@ -692,19 +571,6 @@ mod tests {
             texts(save_lines(&one, &real)),
             ["X_2 3 Aug 2024", "X 1 Aug 2024", "# Date unknown (Dated still to come, or not at all)", "X_3  newest"]
         );
-        // The menu's newest older saves: those with a real date first, then the rest, their day unknown.
-        let older = older_saves(
-            &row(&[
-                save("Loop", day(2099, 3, 1)),
-                save("Loop_2", day(2025, 3, 2)),
-                save("Loop_3", day(2025, 3, 3)),
-                save("Loop_4", day(2025, 3, 4)),
-            ]),
-            &real,
-        )
-        .unwrap();
-        assert_eq!(older.heading, "RECENT SAVES");
-        assert_eq!(menu(&older), ["Loop_3 · 3 Mar 2025", "Loop_2 · 2 Mar 2025", "Loop · date unknown"]);
     }
 
     #[test]

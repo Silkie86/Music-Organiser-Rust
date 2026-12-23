@@ -3215,6 +3215,9 @@ export component WordBox inherits Rectangle {
 export component TabBar inherits Rectangle {
     in property <[string]> tabs;
     in-out property <int> current;
+    // How many each holds, after its name ("" for none said), and whether some of them need a look: the count in amber.
+    in property <[string]> counts;
+    in property <[bool]> warns;
     // False keeps them on one line, beside something that should shorten first (a note that can be cut short).
     in property <bool> wrap: true;
     // Where the picked tab is, which each tab reports, so its underline slides from tab to tab, and line to line.
@@ -3243,7 +3246,8 @@ export component TabBar inherits Rectangle {
         spacing: Space.xs;
         for name[i] in root.tabs: Rectangle {
             property <bool> is-current: i == root.current;
-            width: label.preferred-width + 20px;
+            property <bool> counted: root.counts[i] != "";
+            width: label.preferred-width + (self.counted ? count.preferred-width + 6px : 0px) + 20px;
             height: root.tab-height;
             border-radius: Theme.radius;
             background: touch.has-hover && !self.is-current ? Theme.hover : transparent;
@@ -3261,9 +3265,18 @@ export component TabBar inherits Rectangle {
                 }
             }
             label := Text {
+                x: 10px;
                 text: name;
                 color: parent.is-current ? Theme.text : Theme.muted;
                 font-size: Type.body;
+                font-weight: 500;
+            }
+            count := Text {
+                x: label.x + label.width + 6px;
+                visible: parent.counted;
+                text: root.counts[i];
+                color: root.warns[i] ? Theme.warning : Theme.faint;
+                font-size: Type.meta;
                 font-weight: 500;
             }
             touch := TouchArea {

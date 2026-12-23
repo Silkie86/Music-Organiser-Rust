@@ -1,4 +1,4 @@
-//! The arrangement at the top of a song's Overview: the project drawn as its DAW's arrangement shows it (spec section
+//! The arrangement on top of a song's card: the project drawn as its DAW's arrangement shows it (spec section
 //! 3, Songs). Track names down the left, bars along the top, and each clip in its place with its notes, its audio or
 //! its automation curve inside. The whole song fits the width at first; the mouse wheel scrolls, Ctrl + wheel zooms
 //! about the mouse, dragging moves around and a double-click fits it all in (again to go back). Ported from the C#
@@ -65,6 +65,8 @@ pub struct Measured {
     keys: Arc<Vec<(u8, u8)>>,
     /// "140 BPM · 32 bars · 0:55 · 6 tracks · 18 clips · 412 notes".
     pub summary: String,
+    /// "32 bars · 0:55 · 6 tracks", beside Play.
+    pub brief: String,
 }
 
 impl Measured {
@@ -82,7 +84,13 @@ impl Measured {
                 first.map_or((60, 60), |k| keys.fold((k, k), |(lo, hi), k| (lo.min(k), hi.max(k))))
             })
             .collect();
-        Measured { song_beats, content_height, keys: Arc::new(keys), summary: summary(arrangement) }
+        Measured {
+            song_beats,
+            content_height,
+            keys: Arc::new(keys),
+            summary: summary(arrangement),
+            brief: brief(arrangement),
+        }
     }
 }
 
@@ -428,7 +436,18 @@ pub fn notes(a: &Arrangement, found: Option<&HashMap<String, PathBuf>>) -> Vec<S
 
 /// "140 BPM · 32 bars · 0:55 · 6 tracks · 18 clips · 412 notes".
 pub fn summary(a: &Arrangement) -> String {
-    let mut parts = vec![format!("{} BPM", crate::songs::tempo_text(a.tempo))];
+    let mut parts = vec![format!("{} BPM", crate::songs::tempo_text(a.tempo)), brief(a)];
+    parts.push(count(tracks(a).map(|l| l.clips.len()).sum::<usize>() as u64, "clip"));
+    let notes = a.note_count();
+    if notes > 0 {
+        parts.push(count(notes as u64, "note"));
+    }
+    parts.join(" · ")
+}
+
+/// The part of it worth seeing at a glance: "8 bars · 0:14 · 3 tracks".
+pub fn brief(a: &Arrangement) -> String {
+    let mut parts = Vec::new();
     let length = a.length();
     if length > 0.0 {
         let bars = (a.bars() - 1e-6).ceil().max(0.0) as u64;
@@ -440,15 +459,24 @@ pub fn summary(a: &Arrangement) -> String {
             format!("{}:{:02}", seconds / 60, seconds % 60)
         });
     }
-    // A take that isn't playing (a Studio One layer) is drawn under its track, but isn't a track or its clips.
-    let tracks = || a.lanes.iter().filter(|l| !l.layer);
-    parts.push(count(tracks().filter(|l| l.kind != LaneKind::Group).count() as u64, "track"));
-    parts.push(count(tracks().map(|l| l.clips.len()).sum::<usize>() as u64, "clip"));
-    let notes = a.note_count();
-    if notes > 0 {
-        parts.push(count(notes as u64, "note"));
-    }
+    parts.push(count(tracks(a).filter(|l| l.kind != LaneKind::Group).count() as u64, "track"));
     parts.join(" · ")
+}
+
+/// The lanes that are the song's tracks: a take that isn't playing (a Studio One layer) is drawn under its track, but
+/// isn't a track or its clips.
+fn tracks(a: &Arrangement) -> impl Iterator<Item = &PreviewLane> {
+    a.lanes.iter().filter(|l| !l.layer)
+}
+
+/// What the switch under the picture calls a view: a project FL Studio saved shows as it is there, or as it would open
+/// in Bitwig. The others keep their own names.
+pub fn view_name(view: &str) -> &str {
+    match view {
+        mo_formats::fl::arrangement::PLAYLIST_VIEW => "In FL Studio",
+        mo_formats::fl::arrangement::BITWIG_VIEW => "In Bitwig",
+        other => other,
+    }
 }
 
 /// "1 bar", "1,204 notes".
@@ -509,8 +537,6 @@ pub enum Style {
     Lane { group: bool, muted: bool, small: bool },
     /// What plays a track, under its name.
     Detail,
-    /// The view's name, in capitals, at the ruler's left.
-    Head,
     /// A bar number.
     Bar,
     /// A marker's name, on its flag.
@@ -556,6 +582,11 @@ pub struct Frame {
 /// The most clip names laid on the picture at once: past that, they're too small to read anyway.
 const MOST_CLIP_LABELS: usize = 600;
 const SCROLLBAR: f64 = 5.0;
+/// A view narrower than this has narrower track names, so the timeline keeps most of it.
+const NARROW: f64 = 640.0;
+/// How far the lanes shrink, and grow, to fill the view's height: thin enough still to say each track's name.
+const LEAST_SCALE: f64 = 0.55;
+const MOST_SCALE: f64 = 1.7;
 
 /// Where the view is, kept on the window's thread and copied to the drawing thread for each frame.
 #[derive(Clone, Debug)]
@@ -579,7 +610,7 @@ pub struct View {
     /// You moved the view along the song yourself (the wheel, a zoom, a drag), so it stays there while the song plays
     /// on out of sight ([`View::follow`]).
     away: bool,
-    /// After a double-click every lane is squeezed to fit the height, so the whole project is on screen.
+    /// After a double-click every lane is squeezed to fit the height, however thin, so the whole project is on screen.
     fit_all: bool,
     hover: Option<(f64, f64)>,
     drag: Option<(f64, f64, f64, f64)>,
@@ -645,10 +676,10 @@ impl View {
         if self.arrangement.markers.is_empty() { 24.0 } else { 42.0 }
     }
 
-    /// How wide the track names are: as you dragged them, else 118 in a narrow view and 172 otherwise; never more
-    /// than half the view, so the timeline keeps room.
+    /// How wide the track names are: as you dragged them, else 172, 118 in a narrow view and less in a very narrow one;
+    /// never more than half the view, so the timeline keeps room.
     pub fn header_width(&self) -> f64 {
-        let usual = if self.width < 520.0 { 118.0 } else { 172.0 };
+        let usual = if self.width < NARROW { (self.width * 0.4).min(118.0) } else { 172.0 };
         let wanted = if self.names > 0.0 { self.names } else { usual };
         wanted.min((self.width / 2.0).max(usual.min(wanted)))
     }
@@ -671,12 +702,14 @@ impl View {
         if self.zoom > 0.0 { self.zoom } else { self.fit_zoom() }
     }
 
+    /// The lanes fill the height: thinner or taller than their usual height, within what reads well, so most songs show
+    /// every track at once (the song's card, mock-ups agreed 23 Dec 2026).
     fn lane_scale(&self) -> f64 {
-        if self.fit_all && self.content_height > 0.0 {
-            ((self.height - self.ruler_height()) / self.content_height).clamp(0.0, 1.0)
-        } else {
-            1.0
+        if self.content_height <= 0.0 {
+            return 1.0;
         }
+        let fit = (self.height - self.ruler_height()) / self.content_height;
+        fit.clamp(if self.fit_all { 0.0 } else { LEAST_SCALE }, MOST_SCALE)
     }
 
     /// Draws the audio clips' waveforms from these (the audio files are read after the arrangement, so it shows first).
@@ -788,7 +821,7 @@ impl View {
         self.drag = Some((x, y, self.left, self.top));
     }
 
-    /// The whole song across and every track down; again goes back to full-height tracks.
+    /// The whole song across and every track down; again goes back to tracks tall enough to read.
     pub fn double_click(&mut self) {
         self.fit_all = !(self.fit_all && self.zoom == 0.0);
         self.zoom = 0.0;
@@ -1088,7 +1121,6 @@ impl<'a> Draw<'a> {
         let (w, h, hx, ruler) = (v.width, v.height, v.header_width(), v.ruler_height());
         self.rect(Box2::new(0.0, 0.0, w, ruler), Colour::rgb(self.p.raised, 1.0));
         self.rect(Box2::new(0.0, ruler - 1.0, w, 1.0), Colour::rgb(self.p.stroke, 1.0));
-        self.label(Area::Ruler, Box2::new(12.0, 0.0, hx - 20.0, 24.0), a.view.to_uppercase(), Style::Head);
         for &(bar, x) in bars {
             self.rect(Box2::new(x, 17.0, 1.0, 6.0), Colour::rgb(self.p.muted, 1.0));
             self.label(Area::Ruler, Box2::new(x + 4.0, 0.0, 40.0, 17.0), (bar + 1).to_string(), Style::Bar);
@@ -1114,7 +1146,7 @@ impl<'a> Draw<'a> {
             }
             let name = if m.name.is_empty() { "Marker" } else { m.name.as_str() };
             // About how wide the name is at the ruler's size; the window cuts it to the room there is.
-            let wide = (name.chars().count() as f64 * 6.2 + 8.0).min(room);
+            let wide = (name.chars().count() as f64 * 7.4 + 10.0).min(room);
             self.rounded(Box2::new(x, 24.0, wide, 15.0), 3.0, Colour::rgb(self.p.warning, 1.0), None);
             self.label(Area::Ruler, Box2::new(x + 4.0, 24.0, wide - 6.0, 15.0), name, Style::Marker);
         }
@@ -1206,11 +1238,11 @@ impl<'a> Draw<'a> {
             self.curve(clip, inner, visible, fill);
         }
         // Only where the clip has room for it, and counted with the clip names, so squeezed lanes aren't covered over.
-        if clip.muted && r.w > 40.0 && r.h >= 14.0 && r.right() <= area.right() && self.clip_labels < MOST_CLIP_LABELS {
+        if clip.muted && r.w > 46.0 && r.h >= 14.0 && r.right() <= area.right() && self.clip_labels < MOST_CLIP_LABELS {
             self.clip_labels += 1;
             self.label(
                 Area::Timeline,
-                Box2::new(r.right() - 36.0, r.bottom() - 13.0, 34.0, 12.0),
+                Box2::new(r.right() - 42.0, r.bottom() - 13.0, 40.0, 12.0),
                 "muted",
                 Style::Small,
             );
@@ -1571,6 +1603,9 @@ mod tests {
         }
     }
 
+    /// The height at which the song's lanes are as tall as they come: its ruler, two tracks and an automation lane.
+    const FULL: f64 = 42.0 + 46.0 + 46.0 + 32.0;
+
     fn view(width: f64, height: f64) -> View {
         let mut v = View::new(Arc::new(song()), Arc::default());
         v.resize(width, height);
@@ -1703,7 +1738,7 @@ mod tests {
         let (_, m) = preview.view(0).unwrap();
         // Each lane's lowest and highest note: the Keys lane's, and middle C for the lanes with none.
         assert_eq!(*m.keys, [(60, 72), (60, 60), (60, 60)]);
-        assert_eq!(m.summary, summary(&a));
+        assert_eq!((&m.summary, &m.brief), (&summary(&a), &brief(&a)));
         assert_eq!(**m, Measured::of(&a));
         // A view made from it is the one made in place.
         let quick = View::measured(a.clone(), m, Arc::default());
@@ -1715,6 +1750,7 @@ mod tests {
     #[test]
     fn sums_up_the_song() {
         assert_eq!(summary(&song()), "140 BPM · 8 bars · 0:14 · 3 tracks · 4 clips · 2 notes");
+        assert_eq!(brief(&song()), "8 bars · 0:14 · 3 tracks");
         // A take that isn't playing (a Studio One layer) is drawn, but isn't one of the song's tracks or clips.
         let mut a = song();
         let mut take = a.lanes[0].clone();
@@ -1747,6 +1783,7 @@ mod tests {
         assert_eq!(v.zoom(), v.fit_zoom());
         // A narrow view has a narrower header.
         assert_eq!(view(400.0, 300.0).header_width(), 118.0);
+        assert_eq!(view(180.0, 300.0).header_width(), 72.0);
     }
 
     #[test]
@@ -1767,7 +1804,7 @@ mod tests {
 
     #[test]
     fn a_drag_out_picks_the_clip_or_track_under_the_mouse() {
-        let v = view(1000.0, 300.0);
+        let v = view(1000.0, FULL);
         let ruler = v.ruler_height();
         let (keys, vox, cutoff) = (ruler + 20.0, ruler + 46.0 + 20.0, ruler + 92.0 + 10.0);
         // On a track's name: the whole track.
@@ -1789,20 +1826,20 @@ mod tests {
         assert_eq!(v.pick_box(Pick::Lane(1)).map(|b| (b.0, b.1, b.2)), Some((0.0, ruler + 46.0, 1000.0)));
         assert_eq!(v.pick_box(Pick::Lane(9)), None);
         // Scrolled out of sight.
-        let mut low = view(1000.0, 100.0);
+        let mut low = view(1000.0, 60.0);
         low.wheel(500.0, 0.0, -10.0, false, false);
         assert_eq!(low.pick_box(Pick::Lane(0)), None);
         // A track with nothing in it: its name moves the view too.
         let mut empty = song();
         empty.lanes[0].clips.clear();
         let mut v = View::new(Arc::new(empty), Arc::default());
-        v.resize(1000.0, 300.0);
+        v.resize(1000.0, FULL);
         assert_eq!(v.pick_at(50.0, keys), None);
     }
 
     #[test]
     fn a_left_press_on_a_clip_drags_it_out_once_the_mouse_moves_four_points() {
-        let mut v = view(1000.0, 300.0);
+        let mut v = view(1000.0, FULL);
         let (x, y) = (v.x(2.0), v.ruler_height() + 20.0);
         v.left_press(x, y);
         // Held, not moving the view.
@@ -1836,27 +1873,38 @@ mod tests {
 
     #[test]
     fn dragging_moves_around_and_a_double_click_fits_everything() {
-        let mut v = view(800.0, 120.0);
+        let mut v = view(800.0, 90.0);
         v.wheel(400.0, 0.0, 3.0, true, false);
         v.press(400.0, 80.0);
         v.moved(300.0, 40.0);
         assert!(v.left > 0.0);
-        assert!(v.top > 0.0, "three lanes don't fit 120 points");
+        assert!(v.top > 0.0, "three lanes don't fit 90 points");
         v.release();
         v.double_click();
         assert_eq!((v.left, v.top, v.zoom), (0.0, 0.0, 0.0));
-        assert!(v.lane_scale() < 1.0, "every lane squeezed in");
+        assert!(v.lane_scale() < LEAST_SCALE, "every lane squeezed in");
         v.double_click();
-        assert_eq!(v.lane_scale(), 1.0, "again goes back");
+        assert_eq!(v.lane_scale(), LEAST_SCALE, "again goes back");
+    }
+
+    #[test]
+    fn the_lanes_fill_the_height_within_what_reads_well() {
+        assert_eq!(view(800.0, FULL).lane_scale(), 1.0);
+        // Two thirds of the room: every lane still in sight.
+        let v = view(800.0, 42.0 + 124.0 * 0.66);
+        assert!((v.lane_scale() - 0.66).abs() < 1e-9);
+        // A little room, and a lot.
+        assert_eq!(view(800.0, 60.0).lane_scale(), LEAST_SCALE);
+        assert_eq!(view(800.0, 900.0).lane_scale(), MOST_SCALE);
     }
 
     #[test]
     fn draws_clips_in_their_colours_with_names_laid_on_top() {
-        let mut v = view(800.0, 200.0);
+        let mut v = view(800.0, FULL);
         v.moved(300.0, 50.0);
         let f = v.frame(&palette(), 2.0);
         let picture = f.scene.paint(2.0);
-        assert_eq!((picture.width(), picture.height()), (1600, 400));
+        assert_eq!((picture.width(), picture.height()), (1600, 332));
         let names: Vec<_> = f.labels.iter().map(|l| (l.area, l.text.as_str())).collect();
         for expected in [
             (Area::Header, "Keys"),
@@ -1865,7 +1913,6 @@ mod tests {
             (Area::Timeline, "Verse"),
             (Area::Timeline, "muted"),
             (Area::Timeline, "file not on this computer"),
-            (Area::Ruler, "FL STUDIO PLAYLIST"),
             (Area::Ruler, "1"),
             (Area::Ruler, "Drop"),
         ] {

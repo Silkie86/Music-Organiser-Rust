@@ -328,6 +328,7 @@ fn clear(data: &ArrangementData) {
     data.set_views(ModelRc::default());
     data.set_view(0);
     data.set_summary(SharedString::new());
+    data.set_brief(SharedString::new());
     data.set_notes(ModelRc::default());
     data.set_picture(Image::default());
     WORDS.with(|w| {
@@ -358,7 +359,7 @@ fn arrived(app: &AppWindow, asked: u64, read: Result<Preview, String>) {
         data.set_message(NOT_YET.into());
         return;
     }
-    data.set_views(strings(preview.views().iter().map(|a| a.view.to_owned())));
+    data.set_views(strings(preview.views().iter().map(|a| mo_app::arrangement::view_name(a.view).to_owned())));
     STATE.with(|s| s.borrow_mut().preview = Some(preview));
     pick_view(app, 0);
 }
@@ -582,6 +583,7 @@ fn pick_view(app: &AppWindow, index: usize) {
     crate::arrangement_play::view_moved(app);
     data.set_view(i32::try_from(index).unwrap_or(0));
     data.set_summary(measured.summary.as_str().into());
+    data.set_brief(measured.brief.as_str().into());
     if show_notes(&data, &a, notes) {
         redraw(app);
     }
@@ -895,7 +897,6 @@ fn kind(style: Style) -> (ArrKind, bool) {
         Style::Lane { small: true, muted, .. } => (ArrKind::Automation, muted),
         Style::Lane { muted, .. } => (ArrKind::Lane, muted),
         Style::Detail => (ArrKind::Detail, false),
-        Style::Head => (ArrKind::Head, false),
         Style::Bar => (ArrKind::Bar, false),
         Style::Marker => (ArrKind::Marker, false),
         Style::Clip => (ArrKind::Clip, false),

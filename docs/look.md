@@ -130,6 +130,13 @@ light that means something. It should feel like a rack unit on a desk, not a web
   room to spare, status, stars and time have columns too. What a song misses is one small amber sign, its words in the
   tooltip.
 
+- A song's card starts with its arrangement (Solomon, 23 Dec 2026: "Build it like this"): its DAW, tempo, key and date
+  on one faint line, its name with status, stars and heart beside it (under it in a narrow card), then the picture, as
+  wide as the card and its lanes as tall as the picture allows, with Play and how the DAWs show it under it; then the
+  buttons; then tabs (To do, Saves, Plugins, Samples, Details) with their counts, amber where something is missing.
+  From 1320 px across there are no tabs: the parts stand side by side, at most 480 px each. A song always opens on
+  To do, where what to check, its to-dos, tags and sound are.
+
 - The calmer look (Solomon, 23 Dec 2026: "Same look, calmer and roomier", then "Build it like this" to the Songs
   mock-ups), on Songs first and page by page after: the search sits on the title's row, group and column headings are
   faint and in small letters (`Caps.plain`, `ColumnHead.plain`), the filter column has no line beside it and thinner

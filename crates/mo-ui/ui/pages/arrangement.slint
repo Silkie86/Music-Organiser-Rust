@@ -1,15 +1,15 @@
-// The arrangement at the top of a song's Overview: the project drawn as its DAW shows it. mo-app works out the shapes
+// The arrangement on top of a song's card: the project drawn as its DAW shows it. mo-app works out the shapes
 // on a background thread, and the graphics card draws them into a picture (mo-ui's arrangement.rs and canvas.rs; the
 // processor where there's no card); the words are laid on top here, in the app's own fonts, each clipped to its strip:
 // track names on the left, the ruler along the top, clip names on the timeline.
-import { Theme, CutText, Type, Space, ToggleChip, PointerPad, HoverNote, Seam, Widths, StudioButton, Icons, CloseButton, Caps, LinkText, ValueLine } from "../studio.slint";
+import { Theme, CutText, Type, Space, ToggleChip, PointerPad, HoverNote, Seam, Widths, Icons, CloseButton, Caps, LinkText, ValueLine, PlayKey, Segmented, HoverSense, Tip } from "../studio.slint";
 
 // How a label on the picture looks.
 export enum ArrKind {
     // A track's name, a group's, an automation lane's, and what plays a track under its name.
     lane, group, automation, detail,
-    // The view's name at the ruler's left, a bar number, a marker on its flag.
-    head, bar, marker,
+    // A bar number, a marker on its flag.
+    bar, marker,
     // A clip's name on its title bar, and "muted" and other small notes.
     clip, small,
 }
@@ -51,6 +51,8 @@ export global ArrangementData {
     in-out property <int> view;
     // "140 BPM · 64 bars · 2:44 · 12 tracks · 80 clips · 2,400 notes"
     in property <string> summary;
+    // The part of it worth seeing at a glance: "32 bars · 0:55 · 6 tracks".
+    in property <string> brief;
     in property <[string]> notes;
     // Shown instead of the picture while it's read, or when there's nothing to draw.
     in property <string> message: "Reading the arrangement…";
@@ -171,9 +173,8 @@ component Words inherits Rectangle {
         font-family: l.kind == ArrKind.bar ? Theme.number-font : Theme.text-font;
         font-size: l.kind == ArrKind.lane || l.kind == ArrKind.group ? Type.meta
             : l.kind == ArrKind.clip || l.kind == ArrKind.small ? Type.tiny : Type.small;
-        font-weight: l.kind == ArrKind.group || l.kind == ArrKind.head ? 600
+        font-weight: l.kind == ArrKind.group ? 600
             : l.kind == ArrKind.lane || l.kind == ArrKind.clip ? 500 : 400;
-        letter-spacing: l.kind == ArrKind.head ? 0.8px : 0px;
         color: l.muted ? Theme.faint
             : l.kind == ArrKind.lane || l.kind == ArrKind.group || l.kind == ArrKind.clip ? Theme.text
             : l.kind == ArrKind.marker ? Theme.on-warning
@@ -182,68 +183,21 @@ component Words inherits Rectangle {
     }
 }
 
-// The drawn arrangement, with its view chips, summary and notes above it.
+// The drawn arrangement, then a line with Play, how long it is and the switch between its views, and its notes.
 export component ArrangementPreview inherits VerticalLayout {
     // Whether Play's key presses this Play: not for a song with a bounce, as the key plays that. It still stops the
     // MIDI once it plays.
     in property <bool> key-plays: true;
-    spacing: Space.sm;
+    in property <length> picture-height: 220px;
+    spacing: Space.md;
     // The playhead follows the song while its MIDI plays.
     Timer {
         interval: 33ms;
         running: ArrangementData.playing;
         triggered => { ArrangementData.tick(); }
     }
-    // In a narrow panel the chips and the summary wrap onto lines of their own, so none runs past its edge. Chips
-    // only when there's more than one view.
-    FlexboxLayout {
-        spacing: Space.sm;
-        cross-axis-alignment: center;
-        vertical-stretch: 0;
-        StudioButton {
-            icon: ArrangementData.playing ? Icons.stop : Icons.play;
-            tip: ArrangementData.playing ? "Stop" : ArrangementData.play-tip;
-            key: root.key-plays || ArrangementData.playing ? ArrangementData.play-key : "";
-            enabled: ArrangementData.can-play || ArrangementData.playing;
-            clicked => { ArrangementData.toggle-play(); }
-        }
-        if ArrangementData.sounds.length > 0: ToggleChip {
-            icon: Icons.keys;
-            badge: ArrangementData.sounds-badge;
-            text: "Sounds";
-            tip: "The General MIDI sound each instrument plays with; click one to change it";
-            on: ArrangementData.sounds-open;
-            clicked => { ArrangementData.sounds-open = !ArrangementData.sounds-open; }
-        }
-        for v[i] in ArrangementData.views.length > 1 ? ArrangementData.views : []: ToggleChip {
-            text: v;
-            on: i == ArrangementData.view;
-            clicked => { ArrangementData.pick-view(i); }
-        }
-        CutText {
-            horizontal-stretch: 1;
-            own-mouse: true;
-            text: ArrangementData.summary;
-            color: Theme.muted;
-            font-size: Type.meta;
-            vertical-alignment: center;
-        }
-    }
-    if ArrangementData.play-note != "": Text {
-        text: ArrangementData.play-note;
-        color: Theme.warning;
-        font-size: Type.meta;
-        wrap: word-wrap;
-    }
-    for n in ArrangementData.notes: Text {
-        text: n;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-    }
     Rectangle {
-        vertical-stretch: 1;
-        min-height: 160px;
+        height: root.picture-height;
         border-radius: Theme.radius;
         border-width: 1px;
         border-color: Theme.stroke;
@@ -441,5 +395,60 @@ export component ArrangementPreview inherits VerticalLayout {
                 }
             }
         }
+    }
+    // In a narrow panel these wrap onto lines of their own, so none runs past its edge.
+    FlexboxLayout {
+        spacing-horizontal: Space.md;
+        spacing-vertical: Space.sm;
+        cross-axis-alignment: center;
+        vertical-stretch: 0;
+        PlayKey {
+            playing: ArrangementData.playing;
+            tip: ArrangementData.playing ? "Stop" : ArrangementData.play-tip;
+            key: root.key-plays || ArrangementData.playing ? ArrangementData.play-key : "";
+            enabled: ArrangementData.can-play || ArrangementData.playing;
+            clicked => { ArrangementData.toggle-play(); }
+        }
+        if ArrangementData.brief != "": about := HoverSense {
+            width: brief.preferred-width;
+            height: 32px;
+            brief := Text {
+                text: ArrangementData.brief;
+                color: Theme.muted;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            Tip {
+                text: ArrangementData.summary;
+                hovering: about.resting;
+                at-y: about.height;
+            }
+        }
+        if ArrangementData.sounds.length > 0: ToggleChip {
+            icon: Icons.keys;
+            badge: ArrangementData.sounds-badge;
+            text: "Sounds";
+            tip: "The General MIDI sound each instrument plays with; click one to change it";
+            on: ArrangementData.sounds-open;
+            clicked => { ArrangementData.sounds-open = !ArrangementData.sounds-open; }
+        }
+        if ArrangementData.views.length > 1: Segmented {
+            pad: root.width < 240px ? Space.sm : Space.md;
+            choices: ArrangementData.views;
+            current: ArrangementData.view;
+            picked(i) => { ArrangementData.pick-view(i); }
+        }
+    }
+    if ArrangementData.play-note != "": Text {
+        text: ArrangementData.play-note;
+        color: Theme.warning;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    for n in ArrangementData.notes: Text {
+        text: n;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
     }
 }
