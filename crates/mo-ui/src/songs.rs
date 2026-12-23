@@ -25,14 +25,18 @@ use mo_app::shell;
 use mo_app::shortcuts::Shortcuts;
 use mo_app::song_join;
 use mo_app::song_panel::{self as panel, Ask, Go, SaveLine as PanelSaveLine, Tab};
-use mo_app::songs::{Entry, Filters, Listed, NextUp, Order, SongRow, Songs, View};
+use mo_app::song_sketch;
+use mo_app::songs::{Entry, Filters, Listed, NextUp, Order, SketchRead, SongRow, Songs, View};
 use mo_app::{paths, sound_library, year_strip};
 use mo_library::scan::is_project_file;
 use mo_library::song_fields::{self, Change};
 use mo_library::songs::{Alike, ChoiceRows, DEFAULT_RUN_GAP_MONTHS, Say};
 use mo_library::watch::{Changes, FolderWatch};
 use mo_library::{Library, LibraryError, STATUSES, SaveDetail, Todo};
-use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    VecModel,
+};
 
 use crate::filters::FilterModels;
 use crate::finder::How;
@@ -182,7 +186,7 @@ impl Model for Lines {
 
     fn row_data(&self, row: usize) -> Option<SongLine> {
         let p = self.page.borrow();
-        p.view.entries.get(row).map(|e| line(&p.songs, e, p.now))
+        p.view.entries.get(row).map(|e| line(&p.songs, e, p.listed.by, p.now))
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {
@@ -330,6 +334,27 @@ fn learn_shapes(live: &mut Live, path: &Path) -> bool {
         log::warning("Songs", &format!("Couldn't read the songs' shapes: {e}"));
         false
     })
+}
+
+/// Shows the pictures of the songs' arrangements just read, on their own lines: the list isn't made again for them, so
+/// a click or a tooltip on it lives on while thousands are read.
+fn show_sketches(weak: &slint::Weak<AppWindow>, read: &[mo_library::song_writes::ShapeRead]) {
+    let sketch = |r: &mo_library::song_writes::ShapeRead| SketchRead {
+        mtime: r.mtime,
+        size: r.size,
+        sketch: r.found.sketch.clone(),
+    };
+    let read: HashMap<i64, SketchRead> = read.iter().map(|r| (r.id, sketch(r))).collect();
+    let _ = weak.upgrade_in_event_loop(move |_| {
+        let _doing = crate::watchdog::doing("Songs: show arrangement pictures");
+        let lines: Vec<usize> = PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            let changed: HashSet<usize> = p.songs.set_sketches(&read).into_iter().collect();
+            let of_changed = |e: &Entry| matches!(e, Entry::Song(row) if changed.contains(row));
+            p.view.entries.iter().enumerate().filter(|(_, e)| of_changed(e)).map(|(i, _)| i).collect()
+        });
+        LINES.with(|l| lines.iter().for_each(|&i| l.notify.row_changed(i)));
+    });
 }
 
 /// How often the list is shown again while shapes are coming in: often enough to see the board fill, not so often the
@@ -697,6 +722,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 None
             }
             Ok(Told::Shapes(read)) => {
+                show_sketches(weak, &read);
                 match live.set_shapes(read) {
                     Ok(changed) => shapes_waiting |= changed,
                     Err(e) => {
@@ -704,7 +730,8 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                         log::warning("Songs", &format!("Couldn't keep the songs' shapes in songs.db: {e}"));
                     }
                 }
-                // Only the board shows them: while it's away they're shown once the reading ends.
+                // Only the board goes by them (the list has its pictures already): while it's away the guesses are shown
+                // once the reading ends.
                 if shapes_waiting && BOARD_ON.load(Ordering::Relaxed) && shapes_shown.elapsed() >= SHAPES_SHOWN_EVERY {
                     minutes_found = true;
                 }
@@ -1588,6 +1615,7 @@ fn wire_filters(app: &AppWindow) {
 /// shows.
 fn wire_list(app: &AppWindow) {
     let data = app.global::<SongsData>();
+    data.on_sketch(sketch_picture);
     let weak = app.as_weak();
     data.on_give(move |what, value| weak.upgrade().is_some_and(|app| give(&app, None, &what, &value)));
     let weak = app.as_weak();
@@ -2639,7 +2667,7 @@ fn added_day(added: i64, now: NaiveDateTime) -> String {
     if day.year() == now.year() { day.format("%-d %b").to_string() } else { day.format("%-d %b %Y").to_string() }
 }
 
-fn line(songs: &Songs, entry: &Entry, now: NaiveDateTime) -> SongLine {
+fn line(songs: &Songs, entry: &Entry, by: Order, now: NaiveDateTime) -> SongLine {
     match entry {
         Entry::Heading(h) => SongLine { heading: h.to_string().into(), row: -1, ..SongLine::default() },
         Entry::Song(i) => {
@@ -2648,22 +2676,47 @@ fn line(songs: &Songs, entry: &Entry, now: NaiveDateTime) -> SongLine {
                 heading: SharedString::new(),
                 row: i32::try_from(*i).unwrap_or(-1),
                 name: r.song.name.as_str().into(),
-                details: r.details_line().into(),
-                date: r.short_date(now).into(),
-                date_tip: r.date_tip().into(),
-                missing: r.missing_text().into(),
+                details: r.about_line().into(),
+                date: r.line_date(by, now).into(),
+                date_tip: r.line_tip().into(),
                 missing_words: r.missing_words().into(),
                 rating: r.rating,
                 favourite: r.favourite,
                 todos: i32::try_from(r.todos_left()).unwrap_or(i32::MAX),
                 time: r.time_text().into(),
                 bounce: r.bounces.first().map(|b| b.path.as_str()).unwrap_or_default().into(),
-                // The first status ("Idea") is every song's to begin with, so it isn't shown.
-                status: if r.status == STATUSES[0] { SharedString::new() } else { r.status.as_str().into() },
+                status: r.status.as_str().into(),
                 daw: r.song.latest.daw.as_str().into(),
+                sketched: r.sketch.is_some(),
             }
         }
     }
+}
+
+/// The small arrangement picture on the line of the song at `row`, `width` by `height` of the screen's pixels.
+fn sketch_picture(row: i32, width: i32, height: i32, gap: i32, ink: slint::Color, lit: bool, light: bool) -> Image {
+    // More than any list is wide on any screen: a size worked out wrong mid-layout asks for no more than this.
+    let size = |n: i32| u32::try_from(n).unwrap_or(0).min(8192);
+    let (width, height) = (size(width), size(height).min(512));
+    let look = song_sketch::Paint {
+        width: width as usize,
+        height: height as usize,
+        gap: size(gap) as usize,
+        ink: ink.as_argb_encoded() & 0xFF_FF_FF,
+        lit,
+        light,
+    };
+    let pixels = PAGE.with(|p| {
+        let p = p.borrow();
+        let r = p.songs.rows.get(usize::try_from(row).ok()?)?;
+        Some(song_sketch::paint(r.sketch.as_ref()?, look))
+    });
+    let Some(pixels) = pixels.filter(|p| !p.is_empty()) else { return Image::default() };
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    for (to, [r, g, b, a]) in buffer.make_mut_slice().iter_mut().zip(pixels) {
+        *to = Rgba8Pixel { r, g, b, a };
+    }
+    Image::from_rgba8_premultiplied(buffer)
 }
 
 fn strings<'a>(items: impl Iterator<Item = &'a str>) -> ModelRc<SharedString> {

@@ -385,7 +385,11 @@ fn a_playlist_that_cant_be_read_is_said_and_isnt_an_empty_one() {
         assert!(view.notes.iter().any(|n| n == song::PLAYLIST_UNREAD), "{}: {:?}", view.view, view.notes);
         assert!(!view.notes.iter().any(|n| n.contains("pattern mode")), "{}: {:?}", view.view, view.notes);
     }
-    assert_eq!(mo_formats::shape::read_bytes(Path::new("x.flp"), &bytes[..]), None, "no arrangement to measure");
+    assert_eq!(
+        mo_formats::shape::read_bytes(Path::new("x.flp"), &bytes[..]),
+        mo_formats::shape::Found::default(),
+        "no arrangement to measure"
+    );
 
     // One with nothing in it, or no playlist at all, is as before: nothing is wrong with it.
     for empty in [fl_studio_project(), fl_studio_project_with(Some(&[]))] {

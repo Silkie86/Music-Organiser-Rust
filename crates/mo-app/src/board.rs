@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::NaiveDateTime;
-use mo_formats::shape::Shape;
+use mo_formats::shape::Found;
 use mo_library::song_writes::ShapeRead;
 use mo_library::songs::Song;
 use mo_library::{STATUSES, Save};
@@ -28,13 +28,13 @@ pub const IDEA_DAYS: i64 = 365;
 /// in as it goes and little is held at once.
 pub const READ_BATCH: usize = 32;
 
-/// A save's shape as it was read, with the file it's of (its time and size): it only counts while the save still has
-/// them. None is a save that has no shape (a Studio One song, or one too damaged).
+/// A save's shape and sketch as they were read, with the file they're of (its time and size): they only count while the
+/// save still has them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeptShape {
     pub mtime: i64,
     pub size: i64,
-    pub shape: Option<Shape>,
+    pub found: Found,
 }
 
 /// A save whose shape is still to be read.
@@ -52,9 +52,9 @@ pub fn newest(song: &Song) -> &Save {
     song.saves().filter(|s| !s.file_missing).max_by_key(|s| s.mtime).unwrap_or(&song.latest)
 }
 
-/// Whether a save of this DAW has a shape to read (FL Studio and Bitwig; a Studio One song hasn't yet).
+/// Whether a save of this DAW is read for its shape and sketch ([`mo_formats::shape::read_bytes`]).
 pub fn has_shape(daw: &str) -> bool {
-    daw == "FL Studio" || daw == "Bitwig Studio"
+    ["FL Studio", "Bitwig Studio", "Studio One", mo_formats::ableton::DAW].contains(&daw)
 }
 
 /// Reads these saves' shapes, a few at a time on the bulk pool (they mostly wait on a disk), and hands each
@@ -116,9 +116,9 @@ fn read_one(save: &ToRead) -> Option<ShapeRead> {
     if i64::try_from(raw.len()).ok()? != save.size {
         return None;
     }
-    let shape =
+    let found =
         mo_catch::catch(std::panic::AssertUnwindSafe(|| mo_formats::shape::read_bytes(path, raw))).unwrap_or_default();
-    Some(ShapeRead { id: save.id, mtime: save.mtime, size: save.size, shape })
+    Some(ShapeRead { id: save.id, mtime: save.mtime, size: save.size, found })
 }
 
 /// One column of the board.
@@ -160,10 +160,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_fl_and_bitwig_saves_have_a_shape() {
+    fn the_daws_the_app_reads_have_a_shape_or_a_sketch() {
         assert!(has_shape("FL Studio"));
         assert!(has_shape("Bitwig Studio"));
-        assert!(!has_shape("Studio One"));
+        assert!(has_shape("Studio One") && has_shape("Ableton Live"));
+        assert!(!has_shape("Reaper"));
     }
 
     /// The whole-app review of 19 Dec, BG-9.
@@ -198,7 +199,7 @@ mod tests {
         let mut found = Vec::new();
         read_shapes(list, &Arc::new(AtomicBool::new(false)), |batch| found.extend(batch));
         // Read, and found to have no shape (Studio One); the missing one and the changed one wait.
-        assert_eq!(found, vec![ShapeRead { id: 1, mtime: 5, size: 10, shape: None }]);
+        assert_eq!(found, vec![ShapeRead { id: 1, mtime: 5, size: 10, found: Found::default() }]);
         let mut none = Vec::new();
         let list = vec![ToRead { id: 1, path: s1.to_string_lossy().into_owned(), mtime: 5, size: 10 }];
         read_shapes(list, &Arc::new(AtomicBool::new(true)), |batch| none.extend(batch));

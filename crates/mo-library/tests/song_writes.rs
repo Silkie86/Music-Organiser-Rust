@@ -750,7 +750,8 @@ fn a_new_save_doesnt_take_on_to_dos_an_older_library_left_under_its_id() {
 
 #[test]
 fn a_saves_shape_is_kept_until_its_file_is_read_again() {
-    use mo_formats::shape::Shape;
+    use mo_formats::shape::{Found, Shape};
+    use mo_formats::sketch::{Row, Sketch};
     use song_writes::ShapeRead;
     let songs = library("shapes");
     // Save 1's file as the library has it: 100, 10. A shape of another file (or a save it doesn't have) is left out.
@@ -765,38 +766,62 @@ fn a_saves_shape_is_kept_until_its_file_is_read_again() {
         sends: 2,
         master: vec!["Pro-Q 3".into(), "Pro-L 2".into()],
     };
+    let sketch = Sketch { bars: 120.0, rows: vec![Row { colour: 0xFF_80_00, blocks: 0xFF00 }] };
+    let full = Found { shape: Some(shape), sketch: Some(sketch) };
     let reads = [
-        ShapeRead { id: 1, mtime: 100, size: 10, shape: Some(shape.clone()) },
-        ShapeRead { id: 1, mtime: 99, size: 10, shape: None },
-        ShapeRead { id: 7, mtime: 100, size: 10, shape: None },
+        ShapeRead { id: 1, mtime: 100, size: 10, found: full.clone() },
+        ShapeRead { id: 1, mtime: 99, size: 10, found: Found::default() },
+        ShapeRead { id: 7, mtime: 100, size: 10, found: Found::default() },
     ];
     assert_eq!(song_writes::keep_shapes(&songs, &reads).unwrap(), 1);
     let lib = Library::open_read_only(&songs).unwrap();
-    assert_eq!(lib.shapes(&[1, 7]).unwrap(), [(1, Some(shape.clone()))].into());
+    assert_eq!(lib.shapes(&[1, 7]).unwrap(), [(1, full.clone())].into());
     drop(lib);
 
     // A save read with no shape is kept so, and not read again.
     let new = read(2, "C:\\Music\\Night\\Night_12.flp");
     song_writes::write(&songs, &put(new.clone(), None)).unwrap();
-    let none = ShapeRead { id: 2, mtime: new.save.mtime, size: new.save.size, shape: None };
+    let none = ShapeRead { id: 2, mtime: new.save.mtime, size: new.save.size, found: Found::default() };
     assert_eq!(song_writes::keep_shapes(&songs, std::slice::from_ref(&none)).unwrap(), 1);
     let lib = Library::open_read_only(&songs).unwrap();
-    assert_eq!(lib.shapes(&[2]).unwrap(), [(2, None)].into());
+    assert_eq!(lib.shapes(&[2]).unwrap(), [(2, Found::default())].into());
     drop(lib);
 
     // A shape read by another version of the reader no longer counts (rule 7): it's read afresh.
     Connection::open(&songs).unwrap().execute("UPDATE shapes SET version = 0 WHERE project_id = 2", []).unwrap();
     let lib = Library::open_read_only(&songs).unwrap();
-    assert_eq!(lib.shapes(&[1, 2]).unwrap(), [(1, Some(shape.clone()))].into());
+    assert_eq!(lib.shapes(&[1, 2]).unwrap(), [(1, full.clone())].into());
     drop(lib);
     assert_eq!(song_writes::keep_shapes(&songs, &[none]).unwrap(), 1);
+
+    // Read again with nothing arranged: the old sketch goes.
+    let bare = Found { sketch: None, ..full.clone() };
+    let read_again = ShapeRead { id: 1, mtime: 100, size: 10, found: bare.clone() };
+    assert_eq!(song_writes::keep_shapes(&songs, &[read_again]).unwrap(), 1);
+    let lib = Library::open_read_only(&songs).unwrap();
+    assert_eq!(lib.shapes(&[1]).unwrap(), [(1, bare)].into());
+    drop(lib);
 
     // Save 1 read again (its file changed): its shape was of the old file, so it's read afresh.
     let mut again = read(1, ONE);
     again.save.status = "Mixing".into();
     song_writes::write(&songs, &put(again, Some(ONE))).unwrap();
     let lib = Library::open_read_only(&songs).unwrap();
-    assert_eq!(lib.shapes(&[1, 2]).unwrap(), [(2, None)].into());
+    assert_eq!(lib.shapes(&[1, 2]).unwrap(), [(2, Found::default())].into());
+}
+
+/// A library whose shapes were kept by a build before sketches opens, and those are read afresh.
+#[test]
+fn a_library_with_shapes_and_no_sketches_is_read() {
+    let songs = library("no-sketches");
+    let found = mo_formats::shape::Found::default();
+    let one = song_writes::ShapeRead { id: 1, mtime: 100, size: 10, found };
+    song_writes::keep_shapes(&songs, std::slice::from_ref(&one)).unwrap();
+    Connection::open(&songs).unwrap().execute("DROP TABLE sketches", []).unwrap();
+    let lib = Library::open_read_only(&songs).unwrap();
+    assert_eq!(lib.shapes(&[1]).unwrap(), [(1, one.found.clone())].into());
+    drop(lib);
+    assert_eq!(song_writes::keep_shapes(&songs, &[one]).unwrap(), 1, "the table is made again");
 }
 
 #[test]

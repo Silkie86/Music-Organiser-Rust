@@ -510,8 +510,11 @@ export global Widths {
     in-out property <length> plugins-songs: 80px;
     in-out property <length> plugins-last: 76px;
     in-out property <length> plugins-size: 72px;
-    in-out property <length> songs-status: 150px;
-    in-out property <length> songs-saved: 90px;
+    in-out property <length> songs-status: 84px;
+    in-out property <length> songs-stars: 60px;
+    // The arrangement's small picture on a song's line, in a wide list.
+    in-out property <length> songs-sketch: 300px;
+    in-out property <length> songs-saved: 66px;
     in-out property <length> songs-time: 40px;
     // The track names in a song's arrangement (0 for the usual width, which depends on the view's width).
     in-out property <length> songs-tracks: 0px;
@@ -5909,8 +5912,10 @@ export component CheckLine inherits HoverSense {
 // has been open. `tip` says in words what the figure is.
 export component SignCount inherits Rectangle {
     in property <string> icon;
+    // None for the sign alone.
     in property <string> text;
     in property <string> tip;
+    in property <color> tint: Theme.muted;
     HorizontalLayout {
         spacing: Space.xs;
         VerticalLayout {
@@ -5921,11 +5926,11 @@ export component SignCount inherits Rectangle {
                 viewbox-width: 16;
                 viewbox-height: 16;
                 commands: root.icon;
-                stroke: Theme.muted;
+                stroke: root.tint;
                 stroke-width: 1.5px;
             }
         }
-        Text {
+        if root.text != "": Text {
             text: root.text;
             color: Theme.muted;
             font-family: Theme.number-font;

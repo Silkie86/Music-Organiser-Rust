@@ -168,6 +168,19 @@ fn a_plugin_in_an_instrument_rack_is_the_instrument_and_old_scenes_are_read() {
 }
 
 #[test]
+fn only_what_is_arranged_has_a_sketch() {
+    let clip = r#"<MidiClip Id="0" Time="4"><CurrentStart Value="4" /><CurrentEnd Value="8" /></MidiClip>"#;
+    let sketch = |arranged: bool| {
+        let raw = gzipped(&small_set(clip, 120.0, arranged));
+        mo_formats::shape::read_bytes(std::path::Path::new("Set.als"), raw).sketch
+    };
+    let arranged = sketch(true).unwrap();
+    assert_eq!((arranged.bars, arranged.rows.len(), arranged.rows[0].blocks), (2.0, 1, u64::MAX << 32));
+    // The clips in the session's scenes aren't a song's arrangement, though they're shown as one after another.
+    assert_eq!(sketch(false), None);
+}
+
+#[test]
 fn a_start_marker_before_the_loop_plays_its_lead_in_once() {
     let clip = r#"<MidiClip Id="0" Time="0"><CurrentStart Value="0" /><CurrentEnd Value="12" />
         <Loop><LoopStart Value="4" /><LoopEnd Value="8" /><StartRelative Value="-4" /><LoopOn Value="true" /></Loop>

@@ -22,6 +22,7 @@ pub mod plugins;
 pub mod presets;
 pub mod serum;
 pub mod shape;
+pub mod sketch;
 pub mod studio_one;
 pub mod textscan;
 pub mod vital;

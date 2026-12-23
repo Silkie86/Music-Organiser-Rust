@@ -90,8 +90,10 @@ pub const PARTS: &[Part] = &[
     part("plugins.songs", 80.0, 60.0, 200.0),
     part("plugins.last", 76.0, 76.0, 200.0),
     part("plugins.size", 72.0, 48.0, 180.0),
-    part("songs.status", 150.0, 70.0, 320.0),
-    part("songs.saved", 90.0, 90.0, 220.0),
+    part("songs.sketch", 300.0, 48.0, 640.0),
+    part("songs.status", 84.0, 64.0, 320.0),
+    part("songs.stars", 60.0, 60.0, 140.0),
+    part("songs.saved", 66.0, 66.0, 220.0),
     part("songs.time", 40.0, 36.0, 140.0),
     // The Backup page's folders: what's new in each, and how much of it goes.
     part("backup.new", 164.0, 84.0, 320.0),

@@ -74,6 +74,7 @@ pub mod song_join;
 pub mod song_library;
 pub mod song_panel;
 pub mod song_room;
+pub mod song_sketch;
 pub mod songs;
 pub mod sound_dates;
 pub mod sound_folders;

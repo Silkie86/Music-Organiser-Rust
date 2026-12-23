@@ -9,7 +9,8 @@
 //! read again would be wrong after a read that didn't take it away (an older build of the app), and a save read again
 //! with its file unchanged (one with no key found is, at every start) would be read for its shape again each time. A
 //! row with no counts is a save that has no shape (a Studio One song, or one too damaged), so it isn't read again
-//! either.
+//! either. The song's sketch ([`mo_formats::sketch`]) comes from the same read and is kept beside it (`sketches`), its
+//! row there only while the shape's is, so the shape's row says for both whether they still count.
 //!
 //! The lines between stages are first guesses from the 1.1 plan (24 Nov 2026); they're to be tuned on counts from
 //! Solomon's songs, then checked with him on 20 songs.
@@ -17,7 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use mo_formats::shape::Shape;
+use mo_formats::shape::{Found, Shape};
+use mo_formats::sketch::Sketch;
 use rusqlite::params_from_iter;
 use serde_json::{Value, json};
 
@@ -26,7 +28,8 @@ use crate::{Library, LibraryError, STATUSES};
 /// The table of shapes. Made with a library's first write after it ([`crate::song_writes`]); tables are only ever
 /// added (rule 6), so the layout number stays as it is. `mtime`, `size` and `version` say what it was read from (the
 /// file, and [`mo_formats::shape::VERSION`]); `master` is the master's effects, one a line; the counts are all null
-/// for a save that has no shape.
+/// for a save that has no shape. `sketches` holds each song's sketch as its own bytes ([`Sketch::to_bytes`]), no row for a
+/// save that has none.
 pub(crate) const SHAPES: &str = "
     CREATE TABLE IF NOT EXISTS shapes (
         project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
@@ -34,6 +37,9 @@ pub(crate) const SHAPES: &str = "
         seconds REAL, bars REAL, markers INTEGER, automation INTEGER,
         tracks INTEGER, eq INTEGER, compressed INTEGER, sends INTEGER, master TEXT
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS sketches (
+        project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, sketch BLOB NOT NULL
+    );
 ";
 
 /// A song needs this many bars arranged to be more than an idea.
@@ -217,21 +223,25 @@ pub fn put_away(library: &Path, id: i64, mtime: i64) -> Result<bool, LibraryErro
 }
 
 impl Library {
-    /// The shapes kept for these saves, by id: `Some(None)` for a save read with no shape, nothing for a save whose
+    /// The shapes and sketches kept for these saves, by id: neither in it for a save read with none, nothing for a save whose
     /// shape hasn't been read, or was read from another file (its time or size differ now) or by another version of
     /// the shape reader. A library without the table has none.
-    pub fn shapes(&self, ids: &[i64]) -> Result<HashMap<i64, Option<Shape>>, LibraryError> {
+    pub fn shapes(&self, ids: &[i64]) -> Result<HashMap<i64, Found>, LibraryError> {
         let mut found = HashMap::new();
         if !self.has("shapes") || ids.is_empty() {
             return Ok(found);
         }
+        let (sketch, join) = match self.has("sketches") {
+            true => ("k.sketch", "LEFT JOIN sketches k ON k.project_id = s.project_id "),
+            false => ("NULL", ""),
+        };
         // In pieces, under SQLite's limit on how many values one query takes.
         for piece in ids.chunks(500) {
             let marks = vec!["?"; piece.len()].join(",");
             let mut st = self.conn.prepare(&format!(
                 "SELECT s.project_id, s.seconds, s.bars, s.markers, s.automation, s.tracks, s.eq, s.compressed, \
-                 s.sends, s.master FROM shapes s JOIN projects p ON p.id = s.project_id \
-                 AND p.mtime = s.mtime AND p.size = s.size WHERE s.version = ? AND s.project_id IN ({marks})"
+                 s.sends, s.master, {sketch} FROM shapes s JOIN projects p ON p.id = s.project_id \
+                 AND p.mtime = s.mtime AND p.size = s.size {join}WHERE s.version = ? AND s.project_id IN ({marks})"
             ))?;
             let version = mo_formats::shape::VERSION as i64;
             let mut rows = st.query(params_from_iter(std::iter::once(&version).chain(piece)))?;
@@ -261,7 +271,8 @@ impl Library {
                             .collect(),
                     }),
                 };
-                found.insert(id, shape);
+                let sketch = r.get::<_, Option<Vec<u8>>>(10)?.and_then(|b| Sketch::from_bytes(&b));
+                found.insert(id, Found { shape, sketch });
             }
         }
         Ok(found)

@@ -7,7 +7,7 @@ use mo_formats::shape::{self, Shape};
 
 fn recipe(daw: &str, name: &str) -> Shape {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recipe").join(daw).join(name);
-    shape::read(&path).unwrap().unwrap()
+    shape::read(&path).unwrap().shape.unwrap()
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn a_deactivated_bitwig_groups_tracks_are_not_counted() {
     assert_eq!(groups.len(), 1);
     doc.obj_mut(groups[0]).set(0x1380, Value::Bool(0));
     let zip = doc.zip().map(<[u8]>::to_vec);
-    let off = shape::read_bytes(&path, bitwig::encode(&doc, zip.as_deref()).unwrap()).unwrap();
+    let off = shape::read_bytes(&path, bitwig::encode(&doc, zip.as_deref()).unwrap()).shape.unwrap();
     assert_eq!(off.tracks, 1);
 }
 
@@ -78,13 +78,32 @@ fn a_damaged_bitwig_save_has_no_shape() {
     // Its objects end short of where the header says.
     let at = raw.len() / 2;
     raw.splice(at..at, [0u8; 64]);
-    assert_eq!(shape::read_bytes(&path, raw), None);
+    assert_eq!(shape::read_bytes(&path, raw).shape, None);
 }
 
 #[test]
 fn a_studio_one_song_has_no_shape_yet() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recipe/studio-one/MO Recipe 06 mixer.song");
-    assert_eq!(shape::read(&path).unwrap(), None);
-    assert_eq!(shape::read_bytes(std::path::Path::new("x.flp"), &b"not a project"[..]), None);
+    assert_eq!(shape::read(&path).unwrap().shape, None);
+    assert_eq!(shape::read_bytes(std::path::Path::new("x.flp"), &b"not a project"[..]), shape::Found::default());
+}
+
+/// Every DAW's save has a sketch, once something is arranged in it.
+#[test]
+fn a_saves_sketch_comes_with_its_shape() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recipe");
+    let found = |daw: &str, name: &str| shape::read(&dir.join(daw).join(name)).unwrap();
+    assert_eq!(found("fl", "MO Recipe 01 empty.flp").sketch, None);
+    for (daw, name) in [("fl", "MO Recipe 03 automation.flp"), ("bitwig", "MO Recipe 05 drum machine.bwproject")] {
+        let f = found(daw, name);
+        let sketch = f.sketch.unwrap();
+        assert!((f64::from(sketch.bars) - f.shape.unwrap().bars).abs() < 1e-3, "{name}");
+        assert!(sketch.rows.iter().all(|r| r.blocks != 0), "{name}: {sketch:?}");
+    }
+    // Only the songs: the folder has others in it, and Windows won't open a folder as a file.
+    let songs = std::fs::read_dir(dir.join("studio-one")).unwrap().flatten().map(|e| e.path());
+    let mut songs = songs.filter(|p| p.extension().is_some_and(|e| e == "song"));
+    let any = songs.any(|p| shape::read(&p).unwrap().sketch.is_some());
+    assert!(any, "no Studio One recipe has a sketch");
 }

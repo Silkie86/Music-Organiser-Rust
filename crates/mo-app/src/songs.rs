@@ -59,6 +59,8 @@ pub struct SongRow {
     /// ([`Songs::set_shapes`]); and that save, as `(id, time)`, for "not for this save".
     pub guess: Option<mo_library::stage::Guess>,
     pub guessed_from: Option<(i64, i64)>,
+    /// Its arrangement as a tiny picture, from the same read.
+    pub sketch: Option<mo_formats::sketch::Sketch>,
     /// Everything the search box looks in, upper case, one field after another.
     find: String,
 }
@@ -92,6 +94,7 @@ impl SongRow {
             bounces: Vec::new(),
             guess: None,
             guessed_from: None,
+            sketch: None,
             find: String::new(),
             song,
         };
@@ -161,6 +164,14 @@ impl SongRow {
         }
     }
 
+    /// The date on its line of a list in the order `by`. By date the headings say the year ("3 Aug"); in any other order an
+    /// earlier year's gives its month and year ("Aug 2019"), as the column is narrow and the tooltip has the whole of it.
+    pub fn line_date(&self, by: Order, now: NaiveDateTime) -> String {
+        let Some(saved) = self.saved else { return String::new() };
+        let day = by == Order::Saved || saved.year() == now.year();
+        saved.format(if day { "%-d %b" } else { "%b %Y" }).to_string()
+    }
+
     /// The date's tooltip: when it was last saved, and when it was first made if that's another day.
     pub fn date_tip(&self) -> String {
         let day = |d: NaiveDateTime| d.format("%-d %b %Y").to_string();
@@ -182,17 +193,27 @@ impl SongRow {
         self.saved.unwrap_or_else(|| self.song.saves().map(|s| s.modified).max().unwrap_or(self.song.latest.modified))
     }
 
-    /// The row's second line: "FL Studio · 140 BPM · G minor · 77 saves · reworked 2024", leaving out what isn't
-    /// known.
+    /// The list line's second row: "FL Studio · 140 BPM · G minor", leaving out what isn't known. How many saves it has
+    /// and when it was reworked are in the date's tooltip ([`SongRow::line_tip`]).
+    pub fn about_line(&self) -> String {
+        self.about().join(" · ")
+    }
+
+    /// The date's tooltip on the song's line: [`SongRow::date_tip`], then how many saves it has and when it was reworked.
+    pub fn line_tip(&self) -> String {
+        let mut tip = self.date_tip();
+        if self.song.save_count() > 1 {
+            tip.push_str(&format!("\n{} saves", self.song.save_count()));
+            if let Some(r) = self.rework() {
+                tip.push_str(&format!(", reworked {}", r.end.year()));
+            }
+        }
+        tip
+    }
+
+    /// All of it on one line, for Ctrl+K: "FL Studio · 140 BPM · G minor · 77 saves · reworked 2024".
     pub fn details_line(&self) -> String {
-        let l = &self.song.latest;
-        let mut parts = vec![l.daw.clone()];
-        if let Some(t) = l.tempo {
-            parts.push(format!("{} BPM", tempo_text(t)));
-        }
-        if !self.key().is_empty() {
-            parts.push(self.key().to_owned());
-        }
+        let mut parts = self.about();
         if self.song.save_count() > 1 {
             parts.push(format!("{} saves", self.song.save_count()));
         }
@@ -202,13 +223,16 @@ impl SongRow {
         parts.join(" · ")
     }
 
-    /// What's missing: "2 plugins, 1 sample, file moved", or "" when nothing is.
-    pub fn missing_text(&self) -> String {
-        let mut parts = self.missing_counts();
-        if self.song.latest.file_missing {
-            parts.push("file moved".to_owned());
+    fn about(&self) -> Vec<String> {
+        let l = &self.song.latest;
+        let mut parts = vec![l.daw.clone()];
+        if let Some(t) = l.tempo {
+            parts.push(format!("{} BPM", tempo_text(t)));
         }
-        parts.join(", ")
+        if !self.key().is_empty() {
+            parts.push(self.key().to_owned());
+        }
+        parts
     }
 
     /// What's missing, saying so, for a line among the song's details: "2 plugins, 1 sample missing, file moved", or
@@ -643,6 +667,8 @@ pub enum Order {
     Saved,
     Name,
     Status,
+    /// The most stars first.
+    Stars,
     /// The most time in FL Studio first ("Most time").
     Time,
     /// The songs to dust off first, most time first; then the rest, newest first.
@@ -650,7 +676,7 @@ pub enum Order {
 }
 
 impl Order {
-    pub const ALL: [Order; 5] = [Order::Saved, Order::Name, Order::Status, Order::Time, Order::DustOff];
+    pub const ALL: [Order; 6] = [Order::Saved, Order::Name, Order::Status, Order::Stars, Order::Time, Order::DustOff];
 
     /// The column's heading.
     pub fn column(self) -> &'static str {
@@ -658,6 +684,7 @@ impl Order {
             Order::Saved => "Last saved",
             Order::Name => "Song",
             Order::Status => "Status",
+            Order::Stars => "Stars",
             Order::Time => "Time",
             Order::DustOff => "Dust off",
         }
@@ -666,6 +693,14 @@ impl Order {
     pub fn from_column(column: &str) -> Option<Order> {
         Order::ALL.into_iter().find(|o| o.column() == column)
     }
+}
+
+/// A sketch just read from a save's file, as the file was then ([`Songs::set_sketches`]).
+#[derive(Clone, Debug)]
+pub struct SketchRead {
+    pub mtime: i64,
+    pub size: i64,
+    pub sketch: Option<mo_formats::sketch::Sketch>,
 }
 
 /// The list's order: a column, and whether it's turned round (oldest first, Z to A).
@@ -685,8 +720,8 @@ impl Listed {
 
 impl View {
     /// Puts the songs shown in `listed`'s order. By the date they keep their time headings (turned round, the oldest
-    /// year's comes first); by name or status there are none, songs the same there stay newest first, and a song with
-    /// no status, or by the date one with no real date, comes last either way round.
+    /// year's comes first); by the others there are none, songs the same there stay newest first, and a song with
+    /// no status, stars or time, or by the date one with no real date, comes last either way round.
     pub fn put_in_order(&mut self, songs: &Songs, listed: Listed, now: NaiveDateTime) {
         if listed == Listed::default() {
             return;
@@ -708,6 +743,7 @@ impl View {
             Order::Saved => {}
             Order::Name => rows.sort_by_cached_key(|&i| songs.rows[i].song.name.to_lowercase()),
             Order::Status => rows.sort_by_key(status),
+            Order::Stars => rows.sort_by_key(|&i| std::cmp::Reverse(songs.rows[i].rating)),
             Order::Time => rows.sort_by_key(|&i| std::cmp::Reverse(songs.rows[i].minutes)),
             Order::DustOff => rows.sort_by_key(|i| dusty.get(i).copied().unwrap_or(usize::MAX)),
         }
@@ -716,6 +752,7 @@ impl View {
             match listed.by {
                 Order::Saved => rows.sort_by_key(|&i| songs.rows[i].saved.is_none()),
                 Order::Status => rows.sort_by_key(|i| status(i) == STATUSES.len()),
+                Order::Stars => rows.sort_by_key(|&i| songs.rows[i].rating == 0),
                 Order::Time => rows.sort_by_key(|&i| songs.rows[i].minutes.is_none()),
                 Order::DustOff => rows.sort_by_key(|i| !dusty.contains_key(i)),
                 Order::Name => {}
@@ -832,7 +869,7 @@ impl Songs {
         }
     }
 
-    /// Gives each song the guess at how far along it looks, from its newest save's shape in `shapes` (by save id) as
+    /// Gives each song its sketch, and the guess at how far along it looks, from its newest save's shape in `shapes` (by save id) as
     /// long as that's of the save's file as it is now, and its bounces (so call it after [`Songs::set_bounces`]): a
     /// song whose newest save hasn't been read for its shape, or has none, has no guess.
     pub fn set_shapes(&mut self, shapes: &HashMap<i64, crate::board::KeptShape>) {
@@ -840,11 +877,28 @@ impl Songs {
             let save = crate::board::newest(&row.song);
             let shape = shapes.get(&save.id).filter(|k| k.mtime == save.mtime && k.size == save.size);
             row.guessed_from = Some((save.id, save.mtime));
-            row.guess = shape.and_then(|k| k.shape.as_ref()).map(|shape| {
+            row.sketch = shape.and_then(|k| k.found.sketch.clone());
+            row.guess = shape.and_then(|k| k.found.shape.as_ref()).map(|shape| {
                 let bounced_since = row.bounces.iter().any(|b| b.mtime > save.mtime);
                 mo_library::stage::guess(shape, bounced_since)
             });
         }
+    }
+
+    /// Gives the songs whose newest save, as it is now, is one of these the sketch read from it ([`Songs::set_shapes`] for
+    /// a few of them, without making the list again). The rows it changed.
+    pub fn set_sketches(&mut self, read: &HashMap<i64, SketchRead>) -> Vec<usize> {
+        let mut changed = Vec::new();
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let save = crate::board::newest(&row.song);
+            if let Some(r) = read.get(&save.id).filter(|r| r.mtime == save.mtime && r.size == save.size)
+                && row.sketch != r.sketch
+            {
+                row.sketch.clone_from(&r.sketch);
+                changed.push(i);
+            }
+        }
+        changed
     }
 
     /// The stage to suggest moving the song at `row` to, with why: its guess, when that's later than its status
@@ -1418,22 +1472,28 @@ mod tests {
         let s = songs(&[d, save("Didums", day(2019, 1, 10))]);
         let r = &s.rows[0];
         assert_eq!(r.details_line(), "FL Studio · 140 BPM · G minor · 2 saves");
-        assert_eq!(r.missing_text(), "1 plugin, 3 samples");
-        // After the details (the list beside the song's panel), it says they're missing: "3 samples" alone would read
-        // as how many it has.
+        assert_eq!(r.about_line(), "FL Studio · 140 BPM · G minor");
+        assert_eq!(r.line_tip(), format!("{}\n2 saves", r.date_tip()));
+        // It says they're missing: "3 samples" alone would read as how many it has.
         assert_eq!(r.missing_words(), "1 plugin, 3 samples missing");
         let said = |plugins: u32, samples: u32, file_missing: bool| {
             let mut one = save("Didums", day(2024, 8, 3));
             (one.missing_plugins, one.missing_samples, one.file_missing) = (plugins, samples, file_missing);
             let listed = songs(&[one]);
-            (listed.rows[0].missing_text(), listed.rows[0].missing_words())
+            listed.rows[0].missing_words()
         };
-        assert_eq!(said(0, 1, true), ("1 sample, file moved".to_owned(), "1 sample missing, file moved".to_owned()));
-        assert_eq!(said(2, 0, false), ("2 plugins".to_owned(), "2 plugins missing".to_owned()));
-        assert_eq!(said(0, 0, true), ("file moved".to_owned(), "file moved".to_owned()));
-        assert_eq!(said(0, 0, false), (String::new(), String::new()));
+        assert_eq!(said(0, 1, true), "1 sample missing, file moved");
+        assert_eq!(said(2, 0, false), "2 plugins missing");
+        assert_eq!(said(0, 0, true), "file moved");
+        assert_eq!(said(0, 0, false), "");
         assert_eq!(r.short_date(day(2024, 12, 1)), "3 Aug");
         assert_eq!(r.short_date(day(2026, 1, 1)), "3 Aug 2024");
+        let later = day(2026, 1, 1);
+        assert_eq!(
+            (r.line_date(Order::Saved, later), r.line_date(Order::Name, later)),
+            ("3 Aug".into(), "Aug 2024".into())
+        );
+        assert_eq!(r.line_date(Order::Name, day(2024, 12, 1)), "3 Aug");
         assert_eq!(r.date_tip(), "Last saved 3 Aug 2024. First made 10 Jan 2019.");
         assert_eq!(
             (tempo_text(92.5), tempo_text(128.25), thousands(16000), thousands(999)),
@@ -1470,6 +1530,31 @@ mod tests {
         };
         assert_eq!(names(Filters { todos: true, ..Filters::default() }), ["Night", "Glass"]);
         assert_eq!(names(Filters { search: "master clips".into(), ..Filters::default() }), ["Glass"]);
+    }
+
+    #[test]
+    fn a_sketch_just_read_goes_to_the_song_whose_newest_save_its_of() {
+        // The first the newest, by its file's time.
+        let with_id = |id: i64, s: Save| Save { id, mtime: 100 - id, ..s };
+        let mut s = songs(&[
+            with_id(1, save("Night_3", day(2025, 1, 1))),
+            with_id(2, save("Night_2", day(2024, 12, 1))),
+            with_id(3, save("Tape", day(2024, 1, 1))),
+        ]);
+        let night = s.rows.iter().position(|r| r.song.name == "Night").unwrap();
+        let newest = crate::board::newest(&s.rows[night].song).clone();
+        assert_eq!(newest.id, 1);
+        let sketch =
+            mo_formats::sketch::Sketch { bars: 8.0, rows: vec![mo_formats::sketch::Row { colour: 0, blocks: 1 }] };
+        let read = |id: i64, mtime: i64| {
+            HashMap::from([(id, SketchRead { mtime, size: newest.size, sketch: Some(sketch.clone()) })])
+        };
+        let none = Vec::<usize>::new();
+        assert_eq!(s.set_sketches(&read(2, newest.mtime)), none, "an older save's");
+        assert_eq!(s.set_sketches(&read(1, newest.mtime - 1)), none, "saved again since");
+        assert_eq!(s.set_sketches(&read(1, newest.mtime)), [night]);
+        assert_eq!(s.rows[night].sketch.as_ref(), Some(&sketch));
+        assert_eq!(s.set_sketches(&read(1, newest.mtime)), none, "the same again");
     }
 
     #[test]
@@ -1514,6 +1599,22 @@ mod tests {
         };
         assert_eq!(names(Order::Time, false), ["Night", "Paper", "Tape", "Kite", "Short", "Low"]);
         assert_eq!(names(Order::Time, true), ["Short", "Kite", "Tape", "Paper", "Night", "Low"], "no time stays last");
+        // By stars, most first; one with none stays last, turned round too.
+        let mut starred = s.clone();
+        for (name, stars) in [("Paper", 2), ("Low", 5)] {
+            let at = row(name);
+            starred.rows[at].rating = stars;
+        }
+        let stars = |reversed: bool| {
+            let mut v = starred.view(&Filters::default(), now);
+            v.put_in_order(&starred, Listed { by: Order::Stars, reversed }, now);
+            v.entries
+                .iter()
+                .take(2)
+                .filter_map(|e| if let Entry::Song(i) = e { Some(*i) } else { None })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((stars(false), stars(true)), (vec![row("Low"), row("Paper")], vec![row("Paper"), row("Low")]));
         assert_eq!(names(Order::DustOff, false)[..2], ["Night", "Tape"]);
         // Turned round, the songs put off stay with the rest.
         let names_later = |reversed: bool| {
