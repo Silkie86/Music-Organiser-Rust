@@ -81,7 +81,12 @@ pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>)
         "bwproject" => bitwig(raw),
         "song" | "als" => {
             let views = crate::arrangement::read_bytes(path, raw.as_ref());
-            return Found { shape: None, sketch: views.first().and_then(Sketch::of) };
+            // The arrangement, never a Live set's session, which comes first when nothing is arranged (as in Bitwig below).
+            let arranged = [crate::ableton::arrangement::VIEW, crate::studio_one::arrangement::VIEW];
+            return Found {
+                shape: None,
+                sketch: views.iter().find(|v| arranged.contains(&v.view)).and_then(Sketch::of),
+            };
         }
         _ => None,
     };

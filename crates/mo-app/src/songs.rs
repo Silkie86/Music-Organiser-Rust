@@ -695,6 +695,14 @@ impl Order {
     }
 }
 
+/// A sketch just read from a save's file, as the file was then ([`Songs::set_sketches`]).
+#[derive(Clone, Debug)]
+pub struct SketchRead {
+    pub mtime: i64,
+    pub size: i64,
+    pub sketch: Option<mo_formats::sketch::Sketch>,
+}
+
 /// The list's order: a column, and whether it's turned round (oldest first, Z to A).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
@@ -875,6 +883,22 @@ impl Songs {
                 mo_library::stage::guess(shape, bounced_since)
             });
         }
+    }
+
+    /// Gives the songs whose newest save, as it is now, is one of these the sketch read from it ([`Songs::set_shapes`] for
+    /// a few of them, without making the list again). The rows it changed.
+    pub fn set_sketches(&mut self, read: &HashMap<i64, SketchRead>) -> Vec<usize> {
+        let mut changed = Vec::new();
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let save = crate::board::newest(&row.song);
+            if let Some(r) = read.get(&save.id).filter(|r| r.mtime == save.mtime && r.size == save.size)
+                && row.sketch != r.sketch
+            {
+                row.sketch.clone_from(&r.sketch);
+                changed.push(i);
+            }
+        }
+        changed
     }
 
     /// The stage to suggest moving the song at `row` to, with why: its guess, when that's later than its status
@@ -1550,6 +1574,23 @@ mod tests {
         };
         assert_eq!(names(Order::Time, false), ["Night", "Paper", "Tape", "Kite", "Short", "Low"]);
         assert_eq!(names(Order::Time, true), ["Short", "Kite", "Tape", "Paper", "Night", "Low"], "no time stays last");
+        // A sketch just read goes to the song whose newest save it's of, only while the file is as it was read.
+        let mut drawn = s.clone();
+        for (id, r) in (1..).zip(&mut drawn.rows) {
+            r.song.latest.id = id;
+        }
+        let sketch =
+            mo_formats::sketch::Sketch { bars: 8.0, rows: vec![mo_formats::sketch::Row { colour: 0, blocks: 1 }] };
+        let of = |name: &str, older: i64| {
+            let save = &drawn.rows[row(name)].song.latest;
+            (save.id, SketchRead { mtime: save.mtime - older, size: save.size, sketch: Some(sketch.clone()) })
+        };
+        let (stale, fresh) = (HashMap::from([of("Night", 1)]), HashMap::from([of("Night", 0)]));
+        assert_eq!(drawn.set_sketches(&stale), Vec::<usize>::new());
+        assert_eq!(drawn.set_sketches(&fresh), [row("Night")]);
+        assert_eq!(drawn.rows[row("Night")].sketch.as_ref(), Some(&sketch));
+        assert_eq!(drawn.set_sketches(&fresh), Vec::<usize>::new(), "the same again");
+
         // By stars, most first; one with none stays last, turned round too.
         let mut starred = s.clone();
         for (name, stars) in [("Paper", 2), ("Low", 5)] {

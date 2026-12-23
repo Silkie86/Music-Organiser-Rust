@@ -26,7 +26,7 @@ use mo_app::shortcuts::Shortcuts;
 use mo_app::song_join;
 use mo_app::song_panel::{self as panel, Ask, Go, SaveLine as PanelSaveLine, Tab};
 use mo_app::song_sketch;
-use mo_app::songs::{Entry, Filters, Listed, NextUp, Order, SongRow, Songs, View};
+use mo_app::songs::{Entry, Filters, Listed, NextUp, Order, SketchRead, SongRow, Songs, View};
 use mo_app::{paths, sound_library, year_strip};
 use mo_library::scan::is_project_file;
 use mo_library::song_fields::{self, Change};
@@ -101,6 +101,9 @@ struct Page {
     /// The words left in those boxes when another song was picked, by song: put back when it's picked again.
     typed: HashMap<String, (SharedString, SharedString)>,
 }
+
+/// Whether the board is on show, for the page's thread: guesses arriving while it's away wait ([`fill_board`]).
+static BOARD_ON: AtomicBool = AtomicBool::new(false);
 
 /// The most cards a board column shows, however often "Show more" is pressed: past that, the search box and filters
 /// find a song quicker than scrolling (rule 12).
@@ -333,7 +336,28 @@ fn learn_shapes(live: &mut Live, path: &Path) -> bool {
     })
 }
 
-/// How often the list is shown again while shapes are coming in: often enough to see the pictures and the board fill, not so often the
+/// Shows the pictures of the songs' arrangements just read, on their own lines: the list isn't made again for them, so
+/// a click or a tooltip on it lives on while thousands are read.
+fn show_sketches(weak: &slint::Weak<AppWindow>, read: &[mo_library::song_writes::ShapeRead]) {
+    let sketch = |r: &mo_library::song_writes::ShapeRead| SketchRead {
+        mtime: r.mtime,
+        size: r.size,
+        sketch: r.found.sketch.clone(),
+    };
+    let read: HashMap<i64, SketchRead> = read.iter().map(|r| (r.id, sketch(r))).collect();
+    let _ = weak.upgrade_in_event_loop(move |_| {
+        let _doing = crate::watchdog::doing("Songs: show arrangement pictures");
+        let lines: Vec<usize> = PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            let changed: HashSet<usize> = p.songs.set_sketches(&read).into_iter().collect();
+            let of_changed = |e: &Entry| matches!(e, Entry::Song(row) if changed.contains(row));
+            p.view.entries.iter().enumerate().filter(|(_, e)| of_changed(e)).map(|(i, _)| i).collect()
+        });
+        LINES.with(|l| lines.iter().for_each(|&i| l.notify.row_changed(i)));
+    });
+}
+
+/// How often the list is shown again while shapes are coming in: often enough to see the board fill, not so often the
 /// page's thread does little else.
 const SHAPES_SHOWN_EVERY: Duration = Duration::from_secs(5);
 
@@ -698,6 +722,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                 None
             }
             Ok(Told::Shapes(read)) => {
+                show_sketches(weak, &read);
                 match live.set_shapes(read) {
                     Ok(changed) => shapes_waiting |= changed,
                     Err(e) => {
@@ -705,8 +730,9 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
                         log::warning("Songs", &format!("Couldn't keep the songs' shapes in songs.db: {e}"));
                     }
                 }
-                // The list draws them on its lines, and the board goes by them.
-                if shapes_waiting && shapes_shown.elapsed() >= SHAPES_SHOWN_EVERY {
+                // Only the board goes by them (the list has its pictures already): while it's away the guesses are shown
+                // once the reading ends.
+                if shapes_waiting && BOARD_ON.load(Ordering::Relaxed) && shapes_shown.elapsed() >= SHAPES_SHOWN_EVERY {
                     minutes_found = true;
                 }
                 None
@@ -2389,6 +2415,7 @@ fn not_now(app: &AppWindow, row: usize) {
 /// its stage guess where it looks further along than its status says. Only while the board is on show.
 fn fill_board(app: &AppWindow) {
     let data = app.global::<SongsData>();
+    BOARD_ON.store(data.get_board(), Ordering::Relaxed);
     // Not while a card is carried: its column would be made again under it. Filled once it's let go.
     if !data.get_board() || data.get_board_dragging() {
         return;

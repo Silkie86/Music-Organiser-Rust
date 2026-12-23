@@ -48,9 +48,16 @@ pub fn paint(sketch: &Sketch, p: Paint) -> Vec<[u8; 4]> {
         };
         for line in out.chunks_exact_mut(p.width).take(bottom).skip(top) {
             for (x, pixel) in line.iter_mut().take(long).enumerate() {
-                // The block under the pixel's middle.
-                let block = (2 * x + 1) * BLOCKS as usize / (2 * long);
-                if row.blocks >> block & 1 == 1 {
+                // The block under the pixel's middle; in a picture with fewer pixels than blocks, every block the pixel
+                // covers, so a short clip still shows.
+                let blocks = BLOCKS as usize;
+                let (first, last) = if long < blocks {
+                    (x * blocks / long, ((x + 1) * blocks).div_ceil(long) - 1)
+                } else {
+                    let middle = (2 * x + 1) * blocks / (2 * long);
+                    (middle, middle)
+                };
+                if (first..=last).any(|b| row.blocks >> b & 1 == 1) {
                     *pixel = colour;
                 }
             }
@@ -101,6 +108,17 @@ mod tests {
         assert_eq!(px.len(), 1280);
         assert!(at(0, 0) && at(0, 3) && !at(0, 4) && !at(1, 0), "one block, then the gap");
         assert!(at(63, 5) && !at(64, 5) && !at(63, 9), "the song's end, and the gap under the last row");
+    }
+
+    #[test]
+    fn a_short_clip_shows_in_a_small_picture_too() {
+        for width in [4, 12, 48, 63, 64, 200] {
+            for block in 0..BLOCKS {
+                let s = Sketch { bars: 160.0, rows: vec![row(0, 1 << block)] };
+                let px = paint(&s, Paint { width, height: 1, ..GREY });
+                assert!(px.iter().any(|p| p[3] > 0), "block {block} at {width}");
+            }
+        }
     }
 
     #[test]

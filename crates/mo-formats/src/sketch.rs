@@ -78,7 +78,9 @@ impl Sketch {
             return None;
         }
         let rows = rows
-            .chunks_exact(11)
+            .as_chunks::<11>()
+            .0
+            .iter()
             .filter_map(|r| {
                 let (colour, blocks) = r.split_first_chunk::<3>()?;
                 let [a, b, c] = *colour;
