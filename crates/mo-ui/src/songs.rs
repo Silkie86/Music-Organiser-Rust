@@ -3668,7 +3668,8 @@ mod tests {
         };
         let key = mo_app::shortcuts::shown;
         let own = format!("Make it a song of its own {}", key("Alt+E"));
-        assert_eq!(whose(panel::Standing { can_leave: true, ..panel::Standing::default() }), [own.clone()]);
+        let shared = whose(panel::Standing { can_leave: true, ..panel::Standing::default() });
+        assert_eq!(shared, std::slice::from_ref(&own));
         let joined = panel::Standing {
             can_leave: true,
             came_with: Some(("a key".into(), "NDrive demo".into())),
