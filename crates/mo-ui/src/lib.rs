@@ -401,6 +401,7 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     data.set_copy_key(action("projects.copyPath"));
     data.set_favourite_key(action("projects.favourite"));
     data.set_tag_key(action("projects.tag"));
+    data.set_join_key(action("projects.join"));
     backup::show_keys(app, shortcuts);
     app.global::<MidiData>().set_read_again_key(shortcuts.shown_key("midi.readAgain").into());
     app.global::<AppKeys>().set_list_top_key(shortcuts.shown_key("app.listTop").into());

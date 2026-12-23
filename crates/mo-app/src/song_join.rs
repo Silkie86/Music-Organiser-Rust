@@ -13,8 +13,10 @@ pub const LIKELIEST: usize = 4;
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
-    /// The song's place in [`Songs::rows`].
-    pub row: usize,
+    /// The song, by its key: the list may be made again while this one is up.
+    pub key: String,
+    pub name: String,
+    pub daw: String,
     /// "2 saves, nearly the same plugins", or just "4 saves".
     pub about: String,
     /// When it was last saved, short.
@@ -45,7 +47,13 @@ pub fn offers(songs: &Songs, row: usize, alike: &[Alike], search: &str, now: Nai
     let score = |i: usize| alike.get(i).map_or(0, |a| a.score);
     let offer = |i: usize| {
         let r = &songs.rows[i];
-        Offer { row: i, about: about(r, alike.get(i).copied().unwrap_or_default()), date: r.short_date(now) }
+        Offer {
+            key: r.song.key.clone(),
+            name: r.song.name.clone(),
+            daw: r.song.latest.daw.clone(),
+            about: about(r, alike.get(i).copied().unwrap_or_default()),
+            date: r.short_date(now),
+        }
     };
     let others = (0..songs.rows.len()).filter(|&i| i != row);
     if !words.is_empty() {
@@ -120,7 +128,7 @@ mod tests {
         let shown = |songs: &Songs, search: &str| {
             let row = songs.rows.iter().position(|r| r.song.name == "Night Drive").unwrap();
             let o = offers(songs, row, &alike(songs, row), search, now);
-            let names = |l: &[Offer]| l.iter().map(|o| songs.rows[o.row].song.name.clone()).collect::<Vec<_>>();
+            let names = |l: &[Offer]| l.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
             (names(&o.likely), names(&o.rest), o)
         };
         let (likely, rest, o) = shown(&songs, "");

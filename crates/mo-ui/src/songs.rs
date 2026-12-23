@@ -18,17 +18,18 @@ use mo_app::background::{self, Newest};
 use mo_app::bitwig_convert::{self as bitwig, Converted};
 use mo_app::daw_copy;
 use mo_app::finder::{self, Kind};
-use mo_app::live::{Live, LiveDetails, Looked, Updated};
+use mo_app::live::{Live, LiveDetails, Looked, Said, Updated};
 use mo_app::log;
 use mo_app::places::Place;
 use mo_app::shell;
 use mo_app::shortcuts::Shortcuts;
-use mo_app::song_panel::{self as panel, Go, SaveLine as PanelSaveLine, Tab};
+use mo_app::song_join;
+use mo_app::song_panel::{self as panel, Ask, Go, SaveLine as PanelSaveLine, Tab};
 use mo_app::songs::{Entry, Filters, Listed, NextUp, Order, SongRow, Songs, View};
 use mo_app::{paths, sound_library, year_strip};
 use mo_library::scan::is_project_file;
 use mo_library::song_fields::{self, Change};
-use mo_library::songs::DEFAULT_RUN_GAP_MONTHS;
+use mo_library::songs::{Alike, ChoiceRows, DEFAULT_RUN_GAP_MONTHS, Say};
 use mo_library::watch::{Changes, FolderWatch};
 use mo_library::{Library, LibraryError, STATUSES, SaveDetail, Todo};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
@@ -36,8 +37,8 @@ use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedSt
 use crate::filters::FilterModels;
 use crate::finder::How;
 use crate::{
-    AppWindow, BoardCard, BoardColumn, BounceLine, CountLine, DetailPair, DustLine, HealthLine, MenuItem, NextLine,
-    OlderLine, PanelSong, PluginLine, SampleLine, SaveLine, SongLine, SongTag, SongsData, TodoLine, YearBar,
+    AppWindow, BoardCard, BoardColumn, BounceLine, CountLine, DetailPair, DustLine, HealthLine, JoinLine, MenuItem,
+    NextLine, OlderLine, PanelSong, PluginLine, SampleLine, SaveLine, SongLine, SongTag, SongsData, TodoLine, YearBar,
 };
 
 /// The page's rows, filters and what they let through, kept on the window's thread.
@@ -60,8 +61,14 @@ struct Page {
     asked: u64,
     /// The picked song's newest save, as the library records it, once read.
     detail: Option<SaveDetail>,
-    /// Where each line of the Health strip's buttons goes, as shown.
-    health: Vec<Go>,
+    /// Where each line of the Health strip's buttons goes, as shown, and what it asks.
+    health: Vec<(Go, Option<Ask>)>,
+    /// You folded a Health strip that asked something: they stay folded from then on, until you open one.
+    asks_folded: bool,
+    /// What puts back what was last said on the card of which saves are one song.
+    unsay: Option<ChoiceRows>,
+    /// How like the picked song each other is, by row, while its "Join a song…" list is up.
+    alike: Vec<Alike>,
     /// The library, for Open in Bitwig's settings.
     db: PathBuf,
     /// There's a Bitwig template, so the main Open button takes an FL Studio song to Bitwig ([`look_for_template`]).
@@ -112,6 +119,9 @@ impl Default for Page {
             asked: 0,
             detail: None,
             health: Vec::new(),
+            asks_folded: false,
+            unsay: None,
+            alike: Vec::new(),
             db: PathBuf::new(),
             bitwig_first: false,
             template_looked: None,
@@ -420,14 +430,26 @@ pub fn connect(app: &AppWindow, ahead: Ahead, feed: Feed) {
     data.on_save_menu_for(move |path| {
         let Some(app) = weak.upgrade() else { return };
         let mut items = Vec::new();
-        with_save(&path, |_, s| items = save_menu(&s.daw, &crate::shortcuts()));
+        with_picked(|p, r| {
+            let Some(s) = r.song.saves().find(|s| s.path == path.as_str()) else { return };
+            let standing = p.picked.map(|row| panel::standing(&p.songs, row, &path)).unwrap_or_default();
+            items = save_menu(&s.daw, &standing, &crate::shortcuts());
+        });
         MENU_SAVE.with(|m| *m.borrow_mut() = path.to_string());
         app.global::<SongsData>().set_save_menu(ModelRc::new(VecModel::from(items)));
     });
-    data.on_save_menu_chosen(|id| {
+    let weak = app.as_weak();
+    data.on_save_menu_chosen(move |id| {
         let path = MENU_SAVE.with(|m| m.borrow().clone());
+        if id.starts_with("projects.") {
+            if let Some(app) = weak.upgrade() {
+                regroup_save(&app, &path, &id);
+            }
+            return;
+        }
         do_to_save(&path, &id);
     });
+    wire_joins(app);
     // The same, from the buttons on the save's line.
     data.on_save_chosen(|path, id| do_to_save(&path, &id));
     finder_opens();
@@ -454,10 +476,11 @@ pub fn connect(app: &AppWindow, ahead: Ahead, feed: Feed) {
     let weak = app.as_weak();
     data.on_health_go(move |i| {
         let Some(app) = weak.upgrade() else { return };
-        let go = PAGE.with(|p| p.borrow().health.get(usize::try_from(i).ok()?).copied());
-        match go {
-            Some(Go::Tab(t)) => app.global::<SongsData>().set_tab(t.index() as i32),
-            Some(Go::Song(row)) => show_song(&app, row),
+        let line = PAGE.with(|p| p.borrow().health.get(usize::try_from(i).ok()?).cloned());
+        match line {
+            Some((Go::Tab(t), _)) => app.global::<SongsData>().set_tab(t.index() as i32),
+            Some((Go::Song(row), _)) => show_song(&app, row),
+            Some((Go::Open, Some(Ask::Own { save, .. }))) => with_save(&save, |_, s| open_save(s)),
             _ => {}
         }
     });
@@ -660,6 +683,10 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             }
             Ok(Told::Give(given)) => {
                 gave.keep(live, given);
+                None
+            }
+            Ok(Told::Say(spoken)) => {
+                gave.say(live, spoken);
                 None
             }
             Ok(Told::PutOff(key)) => {
@@ -936,11 +963,15 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         }
         // Made again when a save's id changed too, so the page picks it by the id the library has.
         let songs = live.songs();
+        let said = gave.said.take();
         let found = Arc::new(finder::songs(&songs, Local::now().naive_local()));
         let years = songs.year_counts();
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
-            show_again(&app, songs, years);
+            show_again(&app, songs, years, said.as_ref().and_then(|(s, _)| s.show.as_deref()));
+            if let Some((said, line)) = said {
+                regrouped(&app, said, &line);
+            }
             crate::finder::add_source(&app, "songs", found);
             crate::midi::songs_offered(&app, offered);
             for why in &gave.not_kept {
@@ -969,6 +1000,8 @@ enum Told {
     // What a look through some project folders just in case found ([`LookAgain`]).
     Looked(Box<Looked>),
     Give(Given),
+    // Which saves are one song, as said on a card.
+    Say(Spoken),
     // "Not now" on the Dust off card, for the song with this key.
     PutOff(String),
     // The bounces of the song with this key, as its card found them just now.
@@ -1101,13 +1134,25 @@ struct Given {
     change: Change,
 }
 
+/// Which saves are one song, as said on a card, or taken back.
+enum Word {
+    Say(Say),
+    Undo(ChoiceRows),
+}
+
+/// A [`Word`], and the line the card says once it's kept.
+struct Spoken {
+    word: Word,
+    line: String,
+}
+
 /// What the page's thread does next ([`watch`]): what you gave songs on their cards first, then the app closing, then
 /// the rest in the order it came. It waits up to `wait` for something when nothing's waiting.
 fn next(rx: &Receiver<Told>, waiting: &mut VecDeque<Told>, wait: Duration) -> Result<Told, RecvTimeoutError> {
     waiting.extend(rx.try_iter());
     let first = waiting
         .iter()
-        .position(|t| matches!(t, Told::Give(_) | Told::PutOff(_) | Told::PutAway(..)))
+        .position(|t| matches!(t, Told::Give(_) | Told::Say(_) | Told::PutOff(_) | Told::PutAway(..)))
         .or_else(|| waiting.iter().position(|t| matches!(t, Told::Finish(_))))
         .unwrap_or(0);
     match waiting.remove(first) {
@@ -1126,6 +1171,9 @@ struct Gave {
     held: bool,
     /// Why one wasn't kept, when that's the library being damaged ([`say_damaged`]).
     damaged: Option<String>,
+    /// The last thing said of which saves are one song that was kept ([`Live::say`]), and the card's line for it ("" for
+    /// an Undo).
+    said: Option<(Said, String)>,
 }
 
 impl Gave {
@@ -1147,6 +1195,23 @@ impl Gave {
         match live.give(&given.song, &given.save_ids, &given.change) {
             Ok(made) => self.held |= made.held_only,
             Err(e) => self.refused("Couldn't keep what the song was given", &e),
+        }
+        let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Keeps which saves are one song, as said on a card ([`Live::say`]), as [`Gave::keep`] keeps a change.
+    fn say(&mut self, live: &mut Live, spoken: Spoken) {
+        self.any = true;
+        let kept = match &spoken.word {
+            Word::Say(say) => live.say(say),
+            Word::Undo(rows) => live.take_back(rows).map(|held_only| Said { held_only, ..Said::default() }),
+        };
+        match kept {
+            Ok(said) => {
+                self.held |= said.held_only;
+                self.said = Some((said, spoken.line));
+            }
+            Err(e) => self.refused("Couldn't keep which saves are one song", &e),
         }
         let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
@@ -1177,10 +1242,11 @@ impl Gave {
     fn take_waiting(&mut self, live: &mut Live, rx: &Receiver<Told>, waiting: &mut VecDeque<Told>) -> bool {
         waiting.extend(rx.try_iter());
         while let Some(at) =
-            waiting.iter().position(|t| matches!(t, Told::Give(_) | Told::PutOff(_) | Told::PutAway(..)))
+            waiting.iter().position(|t| matches!(t, Told::Give(_) | Told::Say(_) | Told::PutOff(_) | Told::PutAway(..)))
         {
             match waiting.remove(at) {
                 Some(Told::Give(given)) => self.keep(live, given),
+                Some(Told::Say(spoken)) => self.say(live, spoken),
                 Some(Told::PutOff(key)) => self.put_off(live, &key),
                 Some(Told::PutAway(id, mtime)) => self.put_away(live, id, mtime),
                 _ => {}
@@ -1393,8 +1459,9 @@ fn quiet_line(quiet: usize) -> String {
 }
 
 /// Puts a list made again on the page, keeping the filters, the song picked and its tab, with its year strip (`years`,
-/// [`Songs::year_counts`], counted where the list was made: not on the window's thread).
-fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>) {
+/// [`Songs::year_counts`], counted where the list was made: not on the window's thread). The song picked is part of
+/// another now, by the key `into` (you joined it to that one, say): that one is picked.
+fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>, into: Option<&str>) {
     let _doing = crate::watchdog::doing("Songs: show the list again");
     let data = app.global::<SongsData>();
     let tab = data.get_tab();
@@ -1403,7 +1470,8 @@ fn show_again(app: &AppWindow, mut songs: Songs, years: Vec<(i32, usize)>) {
         p.picked.and_then(|i| p.songs.rows.get(i)).map(|r| r.song.key.clone())
     });
     say_empty(&data, songs.rows.is_empty());
-    let row = key.and_then(|k| songs.rows.iter().position(|r| r.song.key == k));
+    let at = |key: &str| songs.rows.iter().position(|r| r.song.key == key);
+    let row = key.and_then(|k| at(&k).or_else(|| into.and_then(at)));
     // Read again only when the picked song's newest save changed: a save of another song leaves its panel as it is.
     let (same, picked_save) = PAGE.with(|p| {
         let mut p = p.borrow_mut();
@@ -2008,6 +2076,177 @@ fn bounce_to_play(r: &SongRow) -> Option<(String, String)> {
     r.bounces.first().map(|b| (b.path.clone(), r.song.name.clone()))
 }
 
+/// Wires "Join a song…" on the Saves tab, the Health strip's questions, and the card's Undo.
+fn wire_joins(app: &AppWindow) {
+    let data = app.global::<SongsData>();
+    let weak = app.as_weak();
+    data.on_health_answer(move |i, yes| {
+        let Some(app) = weak.upgrade() else { return };
+        let ask = PAGE.with(|p| p.borrow().health.get(usize::try_from(i).ok()?)?.1.clone());
+        let Some(ask) = ask else { return };
+        let line = match (&ask, yes) {
+            (_, false) => "It won't be asked again".to_owned(),
+            (Ask::Same { a, b }, true) => joined_line(&name_of(b), &name_of(a)),
+            (Ask::Own { save, .. }, true) => own_line(save),
+        };
+        speak(&app, Word::Say(ask.answer(yes)), line);
+    });
+    data.on_health_shown(|open| {
+        PAGE.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.health.iter().any(|(_, ask)| ask.is_some()) {
+                p.asks_folded = !open;
+            }
+        });
+    });
+    let weak = app.as_weak();
+    data.on_join_opened(move || {
+        if let Some(app) = weak.upgrade() {
+            PAGE.with(|p| {
+                let mut p = p.borrow_mut();
+                p.alike = p.picked.map(|row| song_join::alike(&p.songs, row)).unwrap_or_default();
+            });
+            offer_songs(&app, "");
+        }
+    });
+    let weak = app.as_weak();
+    data.on_join_searched(move |words| {
+        if let Some(app) = weak.upgrade() {
+            offer_songs(&app, &words);
+        }
+    });
+    let weak = app.as_weak();
+    data.on_join_picked(move |key| {
+        let Some(app) = weak.upgrade() else { return };
+        let data = app.global::<SongsData>();
+        let first = || data.get_join_likely().row_data(0).or_else(|| data.get_join_rest().row_data(0));
+        let key = if key.is_empty() { first().map(|s| s.key).unwrap_or_default() } else { key };
+        let mut into = None;
+        with_picked(|_, r| into = Some((r.song.key.clone(), r.song.name.clone())));
+        let Some((into, name)) = into.filter(|_| !key.is_empty()) else { return };
+        let line = joined_line(&name_of(&key), &name);
+        speak(&app, Word::Say(Say::Join { song: key.into(), into }), line);
+    });
+    let weak = app.as_weak();
+    data.on_undo_said(move || {
+        let Some(app) = weak.upgrade() else { return };
+        if let Some(rows) = PAGE.with(|p| p.borrow_mut().unsay.take()) {
+            speak(&app, Word::Undo(rows), String::new());
+        }
+    });
+}
+
+/// Fills "Join a song…" with the songs offered for the picked one: those `search` finds, or all, the likeliest apart.
+fn offer_songs(app: &AppWindow, search: &str) {
+    let _doing = crate::watchdog::doing("Songs: songs to join");
+    let data = app.global::<SongsData>();
+    let offers = PAGE.with(|p| {
+        let p = p.borrow();
+        // The list made again meanwhile, its rows may be others': as likely as each other then.
+        let alike = if p.alike.len() == p.songs.rows.len() { p.alike.as_slice() } else { &[] };
+        p.picked.map(|row| song_join::offers(&p.songs, row, alike, search, p.now)).unwrap_or_default()
+    });
+    data.set_join_likely(ModelRc::new(JoinLines(offers.likely)));
+    data.set_join_rest(ModelRc::new(JoinLines(offers.rest)));
+}
+
+/// The songs under "Join a song…", each line made as it's drawn (thousands of songs, eight in sight).
+struct JoinLines(Vec<song_join::Offer>);
+
+impl Model for JoinLines {
+    type Data = JoinLine;
+
+    fn row_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<JoinLine> {
+        self.0.get(row).map(|o| JoinLine {
+            key: o.key.as_str().into(),
+            name: o.name.as_str().into(),
+            daw: o.daw.as_str().into(),
+            about: o.about.as_str().into(),
+            date: o.date.as_str().into(),
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &()
+    }
+}
+
+/// The name of the song with this key, as the list has it.
+fn name_of(key: &str) -> String {
+    PAGE.with(|p| {
+        let p = p.borrow();
+        p.songs.rows.iter().find(|r| r.song.key == key).map(|r| r.song.name.clone()).unwrap_or_default()
+    })
+}
+
+/// What the card says once `song` has been joined to `into`.
+fn joined_line(song: &str, into: &str) -> String {
+    format!("{song} is part of {into} now")
+}
+
+/// What it says once the save at `path` has been made a song of its own.
+fn own_line(path: &str) -> String {
+    let name = Path::new(&path.replace('\\', "/")).file_stem().map(|n| n.to_string_lossy().into_owned());
+    format!("{} is a song of its own now", name.unwrap_or_default())
+}
+
+/// Says which song the save at `path` of the picked song belongs to: "projects.ownSong" makes it a song of its own, or
+/// puts it back, and "projects.takeOut" takes the song it came with out again. Whether there was anything to do.
+fn regroup_save(app: &AppWindow, path: &str, id: &str) -> bool {
+    let word = PAGE.with(|p| {
+        let p = p.borrow();
+        let row = p.picked?;
+        let song = &p.songs.rows.get(row)?.song;
+        let standing = panel::standing(&p.songs, row, path);
+        let save = path.to_owned();
+        if id == "projects.takeOut" {
+            let (key, name) = standing.came_with?;
+            return Some((Say::Leave { song: key }, format!("{name} is a song of its own again")));
+        }
+        if let Some(home) = standing.back_to {
+            let line = format!("{} is back in {home}", song.name);
+            return Some((Say::Back { save }, line));
+        }
+        standing.can_leave.then(|| (Say::Own { save, song: song.key.clone() }, own_line(path)))
+    });
+    let Some((say, line)) = word else { return false };
+    speak(app, Word::Say(say), line);
+    true
+}
+
+/// Hands `word` to the page's thread, which keeps it in the library and makes the list again; the card then says `line`,
+/// with Undo ([`regrouped`]).
+fn speak(app: &AppWindow, word: Word, line: String) {
+    // Made-up songs (mo-screens) are kept nowhere: the card says it at once.
+    if SAMPLE.with(Cell::get) {
+        app.global::<SongsData>().set_said(line.into());
+        return;
+    }
+    GIVES_WAITING.fetch_add(1, Ordering::SeqCst);
+    let told = TELL.lock().unwrap_or_else(PoisonError::into_inner);
+    let sent = told.as_ref().map(|(t, _)| t.send(Told::Say(Spoken { word, line })));
+    if !matches!(sent, Some(Ok(()))) {
+        let _ = GIVES_WAITING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        failed_card(NOT_KEPT, "the song list isn't being kept up to date just now, so nothing changed");
+    }
+}
+
+/// Which saves are one song has changed, and the list shows it: the card says so with its Undo, and the pages that count
+/// songs hear of it.
+fn regrouped(app: &AppWindow, said: Said, line: &str) {
+    let undo = !said.undo.is_empty();
+    PAGE.with(|p| p.borrow_mut().unsay = undo.then_some(said.undo));
+    app.global::<SongsData>().set_said(if undo { line.into() } else { SharedString::new() });
+    // Its bounces are those beside its saves, which are others now.
+    look_for_bounces(app);
+    crate::backup::songs_changed(app);
+    crate::plugins::songs_changed(app);
+}
+
 /// "Not now" on the Dust off card: the song at `row` leaves the card at once, and is kept off it for about three months
 /// ([`Live::put_off`], on the page's thread).
 fn not_now(app: &AppWindow, row: usize) {
@@ -2334,6 +2573,8 @@ fn pick(app: &AppWindow, row: Option<usize>) {
         if another {
             swap_typed(&data, &mut p, row);
             p.all_sounds = false;
+            p.unsay = None;
+            data.set_said(SharedString::new());
             // Its panel opens at its top.
             data.set_picks(data.get_picks().wrapping_add(1));
         }
@@ -2354,7 +2595,11 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     look_for_template(app);
     let Some((asked, id)) = id else { return };
     data.set_tab(Tab::Overview.index() as i32);
-    data.set_health_open(false);
+    // A question shows by itself, as it's only asked here; the rest of the strip waits to be opened.
+    data.set_health_open(PAGE.with(|p| {
+        let p = p.borrow();
+        !p.asks_folded && p.picked.is_some_and(|row| p.songs.doubts_of(row).next().is_some())
+    }));
     data.set_detail_message("Reading…".into());
     fill_panel(app);
     look_for_bounces(app);
@@ -2480,12 +2725,13 @@ fn fill_detail(app: &AppWindow) {
         let mut p = p.borrow_mut();
         let Some(picked) = p.picked else { return };
         let health = panel::health(&p.songs, picked, p.detail.as_ref());
-        p.health = health.iter().map(|h| h.go).collect();
+        p.health = health.iter().map(|h| (h.go, h.ask.clone())).collect();
         data.set_health_summary(panel::health_summary(&health).into());
         data.set_health(model(health.into_iter().map(|h| HealthLine {
             text: h.text.into(),
             why: h.why.into(),
             action: h.go.label().into(),
+            yes: h.ask.as_ref().map_or("", Ask::yes).into(),
         })));
         let p = &*p;
         let Some(r) = p.songs.rows.get(picked) else { return };
@@ -2609,6 +2855,16 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
         }
         // The card's tag box takes the keys.
         "projects.tag" => data.set_tag_asked(data.get_tag_asked().wrapping_add(1)),
+        "projects.ownSong" | "projects.takeOut" => {
+            let mut path = None;
+            with_picked(|_, r| path = Some(aimed(r).path.clone()));
+            return path.is_some_and(|path| regroup_save(app, &path, id));
+        }
+        // The list opens once its tab is there.
+        "projects.join" => {
+            data.set_tab(Tab::Saves.index() as i32);
+            data.set_join_wanted(true);
+        }
         _ => return false,
     }
     true
@@ -2648,7 +2904,9 @@ fn makes_copy_for(daw: &str, copy: daw_copy::Daw) -> bool {
 /// The lines of a save's right-click menu: open it in its own DAW (what a double-click does), FL Studio saves also
 /// in Bitwig, a copy for FL Studio, Studio One and Ableton Live (but not for its own DAW), then Show in folder and Copy path.
 /// Right-clicking a save picks it, so each line shows the key that does the same to it (rule 15).
-fn save_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
+/// Between them, which song it belongs to (`standing`): a song of its own, back in the one it came from, or out with the
+/// song it came with.
+fn save_menu(daw: &str, standing: &panel::Standing, keys: &Shortcuts) -> Vec<MenuItem> {
     let item = |what: String, key: &str, id: &str| MenuItem {
         what: what.into(),
         key: key.into(),
@@ -2670,6 +2928,18 @@ fn save_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
         items.push(item("Open a copy in Ableton Live".into(), &keys.shown_key("projects.copyLive"), "live"));
     }
     items.push(item(String::new(), "", ""));
+    let whose = items.len();
+    if let Some(home) = &standing.back_to {
+        items.push(action_line(format!("Put it back in {home}"), "projects.ownSong", keys));
+    } else if standing.can_leave {
+        items.push(action_line("Make it a song of its own".into(), "projects.ownSong", keys));
+    }
+    if let Some((_, name)) = &standing.came_with {
+        items.push(action_line(format!("Take {name} out again"), "projects.takeOut", keys));
+    }
+    if items.len() > whose {
+        items.push(item(String::new(), "", ""));
+    }
     items.push(item("Show in folder".into(), &keys.shown_key("projects.reveal"), "reveal"));
     items.push(item("Copy path".into(), &keys.shown_key("projects.copyPath"), "copy"));
     items
@@ -3270,19 +3540,20 @@ mod tests {
     #[test]
     fn an_fl_save_s_menu_also_opens_it_in_bitwig_and_every_line_shows_its_key() {
         let keys = Shortcuts::default();
-        let ids = |daw: &str| save_menu(daw, &keys).iter().map(|i| i.id.to_string()).collect::<Vec<_>>();
+        let none = panel::Standing::default();
+        let ids = |daw: &str| save_menu(daw, &none, &keys).iter().map(|i| i.id.to_string()).collect::<Vec<_>>();
         assert_eq!(ids(FL), ["open", "bitwig", "studio-one", "live", "", "reveal", "copy"]);
         assert_eq!(ids("Bitwig Studio"), ["open", "fl", "studio-one", "live", "", "reveal", "copy"]);
         assert_eq!(ids("Studio One"), ["open", "fl", "live", "", "reveal", "copy"]);
         assert_eq!(ids("Ableton Live"), ["open", "fl", "studio-one", "", "reveal", "copy"]);
-        assert_eq!(save_menu("Ableton Live", &keys)[1].what, "Open a copy in FL Studio");
-        assert_eq!(save_menu(FL, &keys)[0].what, "Open in FL Studio");
+        assert_eq!(save_menu("Ableton Live", &none, &keys)[1].what, "Open a copy in FL Studio");
+        assert_eq!(save_menu(FL, &none, &keys)[0].what, "Open in FL Studio");
         // Rule 15: every line but the gap shows its key.
-        let shown: Vec<_> = save_menu(FL, &keys).iter().map(|i| i.key.to_string()).collect();
+        let shown: Vec<_> = save_menu(FL, &none, &keys).iter().map(|i| i.key.to_string()).collect();
         // As this computer's keyboard names them: "Cmd+B" on a Mac.
         let named = ["Double-click", "Ctrl+B", "Alt+S", "Alt+L", "", "Ctrl+Shift+E", "Ctrl+Shift+C"];
         assert_eq!(shown, named.map(mo_app::shortcuts::shown));
-        assert_eq!(save_menu("Bitwig Studio", &keys)[1].key, mo_app::shortcuts::shown("Alt+F"));
+        assert_eq!(save_menu("Bitwig Studio", &none, &keys)[1].key, mo_app::shortcuts::shown("Alt+F"));
     }
 
     /// Review X3-24: a song line's menu has the panel's buttons, each line with its key (rule 15), and each id an

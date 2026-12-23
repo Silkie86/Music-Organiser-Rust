@@ -4315,6 +4315,8 @@ export component NoticeStrip inherits Rectangle {
     in property <string> text;
     in property <bool> quiet;
     in-out property <bool> open;
+    // Opened (true) or folded by a click on it.
+    callback turned(bool);
     vertical-stretch: 0;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -4341,7 +4343,10 @@ export component NoticeStrip inherits Rectangle {
                 text: root.open ? "Hide" : "Show";
                 tint: Theme.muted;
                 font-size: Type.meta;
-                clicked => { root.open = !root.open; }
+                clicked => {
+                    root.open = !root.open;
+                    root.turned(root.open);
+                }
             }
         }
         @children
