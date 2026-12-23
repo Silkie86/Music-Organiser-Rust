@@ -31,6 +31,14 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// The watch's thread, woken as the app closes.
 static WATCH: OnceLock<std::thread::Thread> = OnceLock::new();
 
+/// The setting that says Bitwig answered once, so its link was switched on: "yes", or none.
+const LINKED_KEY: &str = "bitwig_linked";
+
+/// Whether Bitwig has ever answered here: the quick start guide doesn't say to switch its link on then.
+pub fn bitwig_was_linked() -> bool {
+    crate::settings::value(LINKED_KEY).is_some()
+}
+
 /// Wires the lines and starts the watch. Not for the screenshots, which never reach a real DAW (rule 11).
 pub fn connect(app: &AppWindow) {
     wire(app);
@@ -45,6 +53,9 @@ pub fn connect(app: &AppWindow) {
                         // No event loop to take it: the window has gone for good.
                         if slint::invoke_from_event_loop(move || {
                             if let Some(app) = weak.upgrade() {
+                                if line.linked && !bitwig_was_linked() {
+                                    crate::settings::remember(LINKED_KEY, "yes");
+                                }
                                 show(&app, &[line]);
                             }
                         })

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mo_app::activity::Feed;
@@ -1372,6 +1372,14 @@ pub fn shown(app: &AppWindow) {
     }
 }
 
+/// Reads your MIDI as the page's first visit does, when there hasn't been one this run: for the quick start guide, which
+/// says the app is reading it.
+pub fn read_without_a_visit(app: &AppWindow) {
+    if !PAGE.with(|p| p.borrow().started) {
+        shown(app);
+    }
+}
+
 /// Reads the Rust app's MIDI index beside the library, read-only: brought up to this app's layout first, with the
 /// corrections you made in the old app taken in, the first time ([`mo_midi::store::bring_up_to_date`]). No index yet
 /// is an empty list: the page's first showing reads your MIDI into one.
@@ -1553,6 +1561,14 @@ pub fn midi_folders_changed(app: slint::Weak<AppWindow>) -> bool {
     asked.is_ok() && told.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
+/// How many readings of your MIDI have begun this run, so the quick start guide can tell that a folder's turn came,
+/// however quickly it was read.
+pub fn readings_begun() -> usize {
+    READINGS.load(Ordering::Relaxed)
+}
+
+static READINGS: AtomicUsize = AtomicUsize::new(0);
+
 /// Reads your MIDI once more, now or when the reading going on ends; `why` is for the log. False when no reading has
 /// begun, so there's nothing to do again.
 fn read_once_more(app: &AppWindow, why: &str) -> bool {
@@ -1591,6 +1607,7 @@ pub fn read_midi(app: &AppWindow, retry: bool) {
     };
     let data = app.global::<MidiData>();
     data.set_reading(true);
+    READINGS.fetch_add(1, Ordering::Relaxed);
     data.set_busy("Looking for new and changed projects and MIDI files…".into());
     data.set_done(0.0);
     let job = feed.start("Reading MIDI", "Looking for new and changed projects and MIDI files");

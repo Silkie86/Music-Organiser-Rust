@@ -69,6 +69,7 @@ pub const APP_ACTIONS: &[Action] = &[
         },
         "Ctrl+Shift+Delete",
     ),
+    action("app.guide", "Open the quick start guide: which folders are yours", ""),
     action("app.sizeUp", "Make this page bigger", "Ctrl+="),
     action("app.sizeDown", "Make this page smaller, to fit more on screen", "Ctrl+-"),
     action("app.sizeReset", "This page back to the size of the rest", "Ctrl+0"),
@@ -608,7 +609,7 @@ impl Shortcuts {
 
 /// The app-wide actions the window does something for so far, besides going to a place ([`is_built`]). The rest
 /// (Back and Forward, the tabs, Rescan, the page sizes) aren't built yet.
-pub const BUILT: [&str; 13] = [
+pub const BUILT: [&str; 14] = [
     "app.jump",
     "app.prevPage",
     "app.nextPage",
@@ -622,6 +623,7 @@ pub const BUILT: [&str; 13] = [
     "app.prevItem",
     "app.nextItem",
     "app.listTop",
+    "app.guide",
 ];
 
 /// Whether the app-wide action `id` does something yet: one of [`BUILT`], or going to a place. One that doesn't is on

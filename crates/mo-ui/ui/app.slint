@@ -5,6 +5,7 @@ import { Theme, Type, Space, Motion, Icons, RailItem, RailDawLine, RailJobLine, 
 import { Product } from "@product";
 import { ComingPage } from "pages/coming.slint";
 import { PartsGallery } from "pages/parts.slint";
+import { GuidePage, GuideData, GuideRow, GuideRead } from "pages/guide.slint";
 import { SoundsPage, SoundsData, GalaxyLabel, SweptLine, TrailDot, AlikeLine, FolderLine, PadLine, SoundTile, TileRow, SoundLine, SoundFact, PickedSound, TileGrid, TileGridAt, TileLook } from "pages/sounds.slint";
 import { SoundEdit, EditMark, EditChip, EditRoom } from "pages/sound_edit.slint";
 import { MenuItem, CardAction, YearBar, FilterChoice, FilterView } from "studio.slint";
@@ -58,6 +59,7 @@ import "../fonts/SpaceMono-700.ttf";
 export { PresetsData, PresetLine, PresetFact, PartChip, PresetCard, CurveLineInfo, CurveEditorData, RulerMark, EditorDot, ClipTile, PartTool }
 export { MidiData, MidiLine, RollLabel, RollRoom, MidiFact, PickedPart }
 export { FinderData, FinderLine }
+export { GuideData, GuideRow, GuideRead }
 export { Palette, SettingsData, ThemeCardInfo, AccentInfo, SettingsFact, FolderGroupInfo, KeyLineInfo, DawRowInfo, DawProgramInfo, BetaLineInfo }
 export { Theme, Icons, ActionKey, MenuItem, CardAction, YearBar, FilterChoice, FilterView, SoundsData, GalaxyLabel, SweptLine, TrailDot, AlikeLine, FolderLine, PadLine, SoundTile, TileRow, SoundLine, SoundFact, PickedSound, TileGrid, TileGridAt, TileLook, BackupData, BackupTop, BackupRow, BackupSongLine, LeftOutLine, GoneLine, BackupSongCard, BackupSave, BackupFile, SpaceData, DriveCard, RoomLine, CardPart, CardAll, PluginsData, PluginListLine, NeededCard, RoomBar, RoomFolder, UseRow, CopyRow, CleanRow, LinkTrouble, ArrangementData, ArrLabel, ArrKind, ArrSound, ArrChoice, CardInfo, KeyRow, SongsData, SongLine, PanelSong, CountLine, PluginLine, SampleLine, SaveLine, DetailPair, HealthLine, JoinLine, OlderLine }
 
@@ -158,11 +160,14 @@ export component AppWindow inherits Window {
     callback note-put-aside();
 
     // The place's colour follows the place on show (the rail's light, the mark by the page's name).
-    init => { Theme.here = root.place; }
+    // (the quick start guide's question's, while it asks one).
+    property <int> here: GuideData.asking ? GuideData.places[GuideData.step] : root.place;
+    init => { Theme.here = root.here; }
+    changed here => { Theme.here = root.here; }
     // The keys come back to the window as a page goes: a box on that page that had them (its search, after Ctrl+F)
     // goes with it, and then nothing has the keys, so no key would work until a click.
     changed place => {
-        Theme.here = root.place;
+        Theme.here = root.here;
         // A tooltip put up from the page that went (a click on its line opened another page) would stay over the new
         // one.
         TipState.hide();
@@ -179,6 +184,14 @@ export component AppWindow inherits Window {
         TipState.hide();
         // F12 closes it for the note, which has the keys then.
         if (!self.finder-open && !root.note-open) {
+            keys.focus();
+        }
+    }
+    // The guide comes or goes: the keys are the window's, not a box's on the page under it.
+    property <bool> guide-open: GuideData.open;
+    changed guide-open => {
+        TipState.hide();
+        if (!root.note-open) {
             keys.focus();
         }
     }
@@ -234,6 +247,10 @@ export component AppWindow inherits Window {
             if (root.note-open) {
                 return reject;
             }
+            // Nor does Tab go to a box on the page the quick start guide is over.
+            if (GuideData.open && !FinderData.open && (event.text == Key.Tab || event.text == Key.Backtab)) {
+                return accept;
+            }
             if (root.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta, event.repeat)) {
                 return accept;
             }
@@ -286,6 +303,7 @@ export component AppWindow inherits Window {
                         text: "Jump to…";
                         tip: "Jump to a song, sound, preset, MIDI part, plugin, setting, page or action";
                         key: FinderData.jump-key;
+                        off: GuideData.asking;
                         clicked => { FinderData.open-asked(); }
                     }
                     Rectangle { height: 4px; }
@@ -298,7 +316,14 @@ export component AppWindow inherits Window {
                             key: p.key;
                             tint: Theme.place(i);
                             lit-bar: false;
-                            selected: root.place == i;
+                            // The quick start guide lights the place its question fills, ticks the ones answered, and
+                            // keeps the rest back until it has asked all three.
+                            property <int> question: GuideData.question(i);
+                            selected: GuideData.open ? GuideData.asking && self.question == GuideData.step : root.place == i;
+                            off: GuideData.asking;
+                            ticked: GuideData.open && self.question >= 0 && self.question < GuideData.step;
+                            lit: GuideData.open && (!GuideData.asking || self.ticked);
+                            faded: self.selected || self.ticked || !GuideData.asking ? 1 : self.question >= 0 ? 0.65 : 0.45;
                             clicked => { root.place-chosen(i); }
                             // Tells the rail's light where the picked line is.
                             init => { self.report(); }
@@ -326,7 +351,11 @@ export component AppWindow inherits Window {
                         }
                         for d[i] in root.daw-lines: RailDawLine {
                             line: d;
-                            clicked => { root.daw-line-clicked(i); }
+                            clicked => {
+                                if (!GuideData.asking) {
+                                    root.daw-line-clicked(i);
+                                }
+                            }
                         }
                     }
                     // What the app is working on, in the rail's spare room (the UX review of 10 Nov, A3).
@@ -389,7 +418,9 @@ export component AppWindow inherits Window {
                             text: root.places[root.settings-place].name;
                             icon: root.places[root.settings-place].icon;
                             key: root.places[root.settings-place].key;
-                            selected: root.place == root.settings-place;
+                            selected: root.place == root.settings-place && !GuideData.open;
+                            off: GuideData.asking;
+                            faded: GuideData.asking ? 0.5 : 1;
                             clicked => { root.place-chosen(root.settings-place); }
                         }
                         VerticalLayout {
@@ -400,7 +431,7 @@ export component AppWindow inherits Window {
                                 icon: Icons.help;
                                 quiet: true;
                                 text: "Help";
-                                tip: "This page's help and keys";
+                                tip: GuideData.open ? "This guide's help and keys" : "This page's help and keys";
                                 key: root.help-key;
                                 // Opens only: while the sheet is open its backdrop takes the clicks.
                                 clicked => { root.sheet-open = true; }
@@ -415,7 +446,7 @@ export component AppWindow inherits Window {
                     // light goes out where it was instead of streaking down the rail.
                     in-out property <length> at-y;
                     in-out property <length> line;
-                    property <bool> on-list: root.place >= 0 && root.place < root.rail.length;
+                    property <bool> on-list: GuideData.open ? GuideData.asking : root.place >= 0 && root.place < root.rail.length;
                     // Off until the first frame is drawn, so the light doesn't slide in from the top as the app opens.
                     property <bool> ready;
                     Timer {
@@ -499,6 +530,13 @@ export component AppWindow inherits Window {
             height: parent.height;
         }
 
+        // The quick start guide, over the page beside the rail.
+        if GuideData.open: GuidePage {
+            x: rail.width;
+            width: parent.width - self.x;
+            height: parent.height;
+        }
+
         ActivityCards {
             x: parent.width - self.width - 20px;
             y: parent.height - self.height - 20px - (SongPlayer.shown ? 56px : 0px);
@@ -509,7 +547,7 @@ export component AppWindow inherits Window {
         }
 
         if root.sheet-open: KeySheet {
-            page-name: root.place >= 0 && root.place < root.places.length ? root.places[root.place].name : "";
+            page-name: GuideData.open ? GuideData.name : root.place >= 0 && root.place < root.places.length ? root.places[root.place].name : "";
             help-what: root.help-what;
             help-tips: root.help-tips;
             page-rows: root.page-key-rows;

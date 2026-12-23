@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -337,6 +337,17 @@ pub fn caught_up() -> Result<(), String> {
     let now = CAUGHT_UP.lock().unwrap_or_else(PoisonError::into_inner);
     now.clone().unwrap_or_else(|| Err(STILL_LOOKING.to_owned()))
 }
+
+/// How many of the saves being read now have been, and of how many: none while none are. For the quick start guide's
+/// last screen, as a new library's first look takes a while.
+pub fn reading_now() -> Option<(usize, usize)> {
+    let of = READING_OF.load(Ordering::Relaxed);
+    (of > 0).then(|| (READ_SO_FAR.load(Ordering::Relaxed).min(of), of))
+}
+
+static READ_SO_FAR: AtomicUsize = AtomicUsize::new(0);
+/// 0 while no saves are being read.
+static READING_OF: AtomicUsize = AtomicUsize::new(0);
 
 /// The list couldn't be made this run, as the library couldn't be read: [`caught_up`] says so from now on, rather than
 /// that the app is still looking.
@@ -1967,16 +1978,20 @@ impl Live {
         let samples = self.sample_locator();
         let installed = &self.installed;
         let stop = &*self.stop;
+        READ_SO_FAR.store(0, Ordering::Relaxed);
+        READING_OF.store(here.len(), Ordering::Relaxed);
         let read: Vec<(String, Option<usize>, Option<SaveDetail>)> = on_pool(|| {
             here.into_par_iter()
                 .map(|(path, at, _)| {
                     // As the app closes, the saves not read yet are left for the next start; those read are kept.
                     let detail =
                         if stop.load(Ordering::Relaxed) { None } else { read_save(&path, installed, &samples) };
+                    READ_SO_FAR.fetch_add(1, Ordering::Relaxed);
                     (path, at, detail)
                 })
                 .collect()
         });
+        READING_OF.store(0, Ordering::Relaxed);
         done.stopped = self.stopping();
         let mut renamed = HashSet::new();
         // Songs whose saves moved, by the keys they had and have, that you've said something of ([`SongChoices`]).

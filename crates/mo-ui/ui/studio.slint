@@ -124,10 +124,14 @@ export global Busy {
 export global Type {
     // A page's name, top left.
     out property <length> page-title: 28px;
+    // The quick start guide's question, the one thing on its screen.
+    out property <length> question: 36px;
     // The song's name in the song panel.
     out property <length> panel-title: 26px;
     // A dialog's or a card's title.
     out property <length> heading: 20px;
+    // The name of a part of a page, over the panel it's about.
+    out property <length> section: 18px;
     // A name in a list, rail lines.
     out property <length> row-title: 16px;
     // Buttons, tabs, Health lines, panel text.
@@ -924,17 +928,19 @@ export component StudioButton inherits Rectangle {
     // What it opens is open now (the plugin's Edit, while the Edit strip shows): `done`'s outline in the accent on a
     // lit face, with no tick. A click closes it again.
     in property <bool> open;
+    // A size up, for the one way on from a whole screen (the quick start guide's).
+    in property <bool> large;
     property <bool> lit-done: (root.done || root.open) && root.enabled;
     property <bool> down: root.enabled && touch.pressed;
     changed down => { root.held(self.down); }
     // The room its sign takes before its words.
     property <length> sign-room: root.sign != "" && root.icon == "" ? 22px : 0px;
     // The room either side of its words (and the menu arrow's, the tick's or the sign's).
-    property <length> edges: (root.menu ? 38px : root.done ? 46px : 24px) + root.sign-room;
+    property <length> edges: (root.menu ? 38px : root.done ? 46px : 24px) + root.sign-room + (root.large ? 16px : 0px);
     property <bool> folded: root.fold-width > 0 && root.icon == "" && label.preferred-width + root.edges > root.fold-width;
     min-width: icon != "" ? 32px : label.preferred-width + root.edges;
     // Folded, the same room above and below its words as on one line (32 px round a line of 20).
-    height: root.folded ? max(Heights.button, label.preferred-height + 12px) : Heights.button;
+    height: root.folded ? max(Heights.button, label.preferred-height + 12px) : root.large ? Heights.large-button : Heights.button;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: root.lit-done ? Theme.accent : root.warning ? Theme.warning.transparentize(45%)
@@ -972,7 +978,7 @@ export component StudioButton inherits Rectangle {
         text: root.text;
         color: root.lit-done ? Theme.accent
             : !root.enabled ? Theme.faint : root.main ? Theme.accent-text : root.danger ? Theme.missing : Theme.text;
-        font-size: Type.body;
+        font-size: root.large ? Type.row-title : Type.body;
         font-weight: 500;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -1054,7 +1060,14 @@ export component RailItem inherits Rectangle {
     in property <bool> lit-bar: true;
     // The key that goes here, from the shortcut list.
     in property <string> key;
+    // While the quick start guide asks its questions: `off` can't be picked, `faded` is how far it steps back (1 for not
+    // at all), `lit` wears its full colours without being picked, and `ticked` has its question answered.
+    in property <bool> off;
+    in property <float> faded: 1;
+    in property <bool> lit;
+    in property <bool> ticked;
     callback clicked;
+    opacity: root.faded;
     height: 40px;
     border-radius: Theme.radius;
     background: selected ? Theme.surface-raised : touch.pressed ? Theme.well : touch.has-hover ? Theme.hover : transparent;
@@ -1085,21 +1098,33 @@ export component RailItem inherits Rectangle {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: root.icon;
-        stroke: root.selected || touch.has-hover ? root.tint : root.tint.transparentize(45%);
+        stroke: root.selected || root.lit || touch.has-hover ? root.tint : root.tint.transparentize(45%);
         stroke-width: 1.5px;
         animate stroke { duration: Motion.tap; }
     }
     name := Text {
         x: root.icon != "" ? 38px : 12px;
         text: root.text;
-        color: root.selected ? Theme.text : touch.has-hover ? Theme.text.transparentize(15%) : Theme.muted;
+        color: root.selected || root.lit ? Theme.text : touch.has-hover ? Theme.text.transparentize(15%) : Theme.muted;
         font-size: Type.row-title;
         font-weight: root.selected ? 600 : 500;
         vertical-alignment: center;
         height: parent.height;
         animate color { duration: Motion.tap; }
     }
+    if root.ticked: Path {
+        x: parent.width - self.width - Space.md;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: Icons.tick;
+        stroke: root.tint;
+        stroke-width: 2.2px;
+    }
     touch := TouchArea {
+        enabled: !root.off;
         clicked => { root.clicked(); }
     }
     Tip {
@@ -1523,7 +1548,10 @@ export component JumpField inherits Rectangle {
     in property <string> text;
     in property <string> key;
     in property <string> tip;
+    // The quick start guide is asking its questions: nothing to jump to yet.
+    in property <bool> off;
     callback clicked;
+    opacity: root.off ? 0.45 : 1;
     height: 32px;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -1569,6 +1597,7 @@ export component JumpField inherits Rectangle {
         }
     }
     touch := TouchArea {
+        enabled: !root.off;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
@@ -2177,6 +2206,8 @@ export component FilterPicks inherits FlexboxLayout {
 // types fill what its other filters leave, and keep room for a Clear button that comes as you pick).
 export global Heights {
     out property <length> button: 32px;
+    // The quick start guide's Back and Yes.
+    out property <length> large-button: 40px;
     out property <length> tick-line: 26px;
 }
 
@@ -3247,6 +3278,9 @@ export component LinkText inherits Rectangle {
     in property <color> tint: Theme.text;
     in property <length> font-size: Type.body;
     in property <length> most: 100000px;
+    in property <int> weight: 400;
+    // What a click does, where the words don't say it all.
+    in property <string> tip;
     callback clicked;
     width: min(label.preferred-width, root.most);
     height: label.preferred-height;
@@ -3261,6 +3295,7 @@ export component LinkText inherits Rectangle {
         text: root.text;
         color: root.tint;
         font-size: root.font-size;
+        font-weight: root.weight;
         vertical-alignment: center;
     }
     Rectangle {
@@ -3270,6 +3305,34 @@ export component LinkText inherits Rectangle {
     }
     touch := TouchArea {
         mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tip {
+        text: root.tip;
+        hovering: touch.has-hover && !touch.pressed;
+        at-y: root.height + Space.xs;
+    }
+}
+
+// A key, drawn as on a keyboard, that does what it says when clicked too.
+export component KeyCap inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    width: words.preferred-width + 14px;
+    height: 22px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.muted : Theme.stroke;
+    background: touch.has-hover ? Theme.hover : Theme.surface-raised;
+    words := Text {
+        text: root.text;
+        color: Theme.text;
+        font-family: Theme.number-font;
+        font-size: Type.small;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
         clicked => { root.clicked(); }
     }
 }
@@ -5708,27 +5771,30 @@ export component TickSquare inherits Rectangle {
     // It can't be changed; `tip` says why.
     in property <bool> fixed;
     in property <string> tip;
+    // How big it is, tick and all.
+    in property <length> side: 16px;
+    property <float> scale: root.side / 16px;
     callback clicked;
     property <color> filled: root.fixed ? Theme.accent.transparentize(50%) : Theme.accent;
-    width: 16px;
-    height: 16px;
+    width: root.side;
+    height: root.side;
     border-radius: 3px;
     border-width: 1.5px;
     border-color: root.done || root.partly ? root.filled
         : touch.has-hover && !root.fixed ? Theme.text : Theme.muted.transparentize(30%);
     background: root.done || root.partly ? root.filled : transparent;
     if root.partly && !root.done: Rectangle {
-        x: 4px;
-        y: 7px;
-        width: 8px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 8px * root.scale;
         height: 2px;
         background: Theme.accent-text;
     }
     if root.done: Path {
-        x: 2px;
-        y: 3px;
-        width: 10px;
-        height: 8px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 10px * root.scale;
+        height: 8px * root.scale;
         viewbox-width: 12;
         viewbox-height: 10;
         commands: "M 1 5 L 4.5 8.5 L 11 1.5";

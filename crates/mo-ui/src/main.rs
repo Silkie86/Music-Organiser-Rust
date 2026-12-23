@@ -251,6 +251,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // Space: the drives your folders are on and the app's own files, looked at once the page shows.
     mo_ui::space::connect(&app, library.clone(), feed.clone());
     mo_ui::startup::step("Space page");
+    // The quick start guide, which a new install opens on. Not on an old copy of the data, whose real folders are away.
+    if mo_app::paths::problem().is_none() {
+        let new = matches!(songs_db.state, mo_library::songs_db::State::New { .. });
+        mo_ui::guide::connect(&app, library.clone(), feed.clone(), new);
+    }
     // The rail's "In your DAWs": what Bitwig has open, asked on a thread of its own.
     mo_ui::daws::connect(&app);
     // A little after start, the installed copy puts its links into the DAWs, or updates them (Solomon, 25 Nov 2026).

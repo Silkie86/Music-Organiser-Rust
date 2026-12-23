@@ -211,6 +211,8 @@ export component KeySheet inherits Rectangle {
             Groove { }
             Flickable {
                 VerticalLayout {
+                    // A short list (the quick start guide's) sits at the top, rather than spread out to fill the sheet.
+                    alignment: start;
                     if root.help-what != "": VerticalLayout {
                         padding-bottom: Space.md;
                         spacing: Space.xs;

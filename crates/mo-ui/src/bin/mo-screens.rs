@@ -134,6 +134,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         capture_sized(&window, (WIDTH * 2, HEIGHT * 2), Duration::from_millis(100));
         return pick_older_save(&app, &window);
     }
+    // `mo-screens <folder> guide`: the quick start guide, close up too.
+    if std::env::args().nth(2).as_deref() == Some("guide") {
+        return guide_shots(&app, &window, &out, 2);
+    }
     // The Space page, from made-up drives: it only reads the real ones when it's shown in the app.
     mo_ui::space::connect(&app, out.join("no library.db"), feed.clone());
     mo_ui::space::show_sample(&app, sample_space(), "");
@@ -1001,6 +1005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     hover(&window, -1.0, -1.0);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
     join_shots(&app, &window, &out, 1)?;
+    guide_shots(&app, &window, &out, 1)?;
 
     finder_shots(&app, &window, &mut shots);
 
@@ -1929,6 +1934,129 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
         press(app, Key::Escape, false);
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
+/// The quick start guide's screens as a new install shows them, on a made-up PC, their pictures saved `scale` times the
+/// size: each question with what was found, a drive full of folders in a small window, and the last screen.
+fn guide_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mo_app::guide::find::{Projects, Sounds, Swept};
+    use mo_app::guide::{Found, Guide, Reading};
+    use mo_app::sound_scan::{FolderScan, ScanState};
+    let sized = |width: u32, height: u32| {
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+        window.set_size(PhysicalSize::new(width * scale, height * scale));
+        capture_sized(window, (width * scale, height * scale), Duration::from_millis(100));
+        capture_sized(window, (width * scale, height * scale), Duration::from_millis(400))
+    };
+    let save = |name: &str, (width, height): (u32, u32)| -> Result<(), Box<dyn std::error::Error>> {
+        let path = out.join(name);
+        let pixels = sized(width, height);
+        image::save_buffer(&path, &pixels, width * scale, height * scale, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    let days_ago = |days: i64| (chrono::Local::now() - chrono::Duration::days(days)).timestamp();
+    let (fl, bitwig, one) = (
+        r"C:\Users\Sam\Documents\Image-Line\FL Studio\Projects",
+        r"D:\Music\Bitwig Studio\Projects",
+        r"C:\Users\Sam\Documents\Studio One\Songs",
+    );
+    let (samples, splice) = (r"D:\Samples", r"C:\Users\Sam\Documents\Splice\Samples");
+    let packs = r"C:\Program Files\Image-Line\FL Studio 2025\Data\Patches\Packs";
+    // Bitwig isn't linked yet on a new install.
+    let daw_lines = app.get_daw_lines();
+    app.set_daw_lines(slint::ModelRc::default());
+    let mut guide = Guide::new(true, Default::default());
+    guide.take(Found::Usual {
+        folders: vec![("FL Studio", fl.into()), ("Bitwig Studio", bitwig.into()), ("Studio One", one.into())],
+        installed: vec!["FL Studio", "Bitwig Studio", "Studio One", mo_formats::ableton::DAW],
+        packs: Some(packs.into()),
+    });
+    // Before anything is counted.
+    let quiet = Reading::default();
+    mo_ui::guide::show_made_up(app, guide.clone(), quiet.clone());
+    save("guide-looking.png", (WIDTH, HEIGHT))?;
+    for (folder, count, daw, name, days) in [
+        (fl, 214, "FL Studio", "Night Drive", 1),
+        (bitwig, 37, "Bitwig Studio", "Glass Harbour", 5),
+        (one, 9, "Studio One", "Slow Orbit", 13),
+    ] {
+        let newest = Some((name.to_owned(), days_ago(days)));
+        guide.take(Found::Projects(folder.to_owned(), Projects { count, daw, newest, ..Projects::default() }));
+    }
+    guide.take(Found::Swept(Swept {
+        samples: vec![samples.into(), splice.into()],
+        midi: Vec::new(),
+        ..Swept::default()
+    }));
+    guide.take(Found::Done);
+    let sounds = |count: usize| Sounds { count, ..Sounds::default() };
+    let midi = (r"D:\Samples\MIDI Packs".to_owned(), 1204);
+    guide.take(Found::Sounds(samples.to_owned(), Sounds { midi: midi.1, midi_folders: vec![midi], ..sounds(18_240) }));
+    guide.take(Found::Sounds(splice.to_owned(), sounds(3906)));
+    guide.take(Found::Sounds(packs.to_owned(), sounds(8423)));
+    let used = vec![(samples.to_owned(), 412), (splice.to_owned(), 96)];
+    guide.take(Found::Used { counts: used, more: Vec::new() });
+    mo_ui::guide::show_made_up(app, guide.clone(), quiet.clone());
+    save("guide-projects.png", (WIDTH, HEIGHT))?;
+    // The key sheet says the guide's own keys.
+    app.set_sheet_open(true);
+    save("guide-keys.png", (WIDTH, HEIGHT))?;
+    app.set_sheet_open(false);
+    guide.yes_to();
+    mo_ui::guide::show_made_up(app, guide.clone(), quiet.clone());
+    save("guide-samples.png", (WIDTH, HEIGHT))?;
+    // A long song's name in a small window: it gives way to the folder's.
+    let mut long = guide.clone();
+    long.back();
+    let newest = Some(("Everything I tried on the train home, second go with the new drums".to_owned(), days_ago(400)));
+    long.take(Found::Projects(bitwig.to_owned(), Projects { count: 37, newest, ..Projects::default() }));
+    mo_ui::guide::show_made_up(app, long, quiet.clone());
+    save("guide-long-narrow.png", (NARROW, SHORT))?;
+    // More folders than a small window has room for: they scroll, and the buttons stay in sight.
+    let mut many = guide.clone();
+    for name in ["Kicks", "One shots from 2019, the ones off the old laptop's second drive", "Field recordings"] {
+        let folder = format!(r"E:\Everything\Sound design\{name}");
+        many.take(Found::Used { counts: Vec::new(), more: vec![folder.clone().into()] });
+        many.take(Found::SoFar(folder, 1200));
+    }
+    mo_ui::guide::show_made_up(app, many, quiet.clone());
+    save("guide-narrow.png", (NARROW, SHORT))?;
+    guide.yes_to();
+    mo_ui::guide::show_made_up(app, guide.clone(), quiet);
+    save("guide-midi.png", (WIDTH, HEIGHT))?;
+    guide.yes_to();
+    let scan = |folder: &str, files: usize, listened: usize| FolderScan {
+        folder: folder.to_owned(),
+        files,
+        to_listen: files,
+        listened,
+        ..FolderScan::default()
+    };
+    let folders = vec![scan(samples, 18_240, 4120), scan(splice, 3906, 0)];
+    let now =
+        Reading { sounds: Some(ScanState { running: true, folders, ..ScanState::default() }), ..Reading::default() };
+    mo_ui::guide::show_made_up(app, guide.clone(), now.clone());
+    save("guide-ready.png", (WIDTH, HEIGHT))?;
+    save("guide-ready-narrow.png", (NARROW, SHORT))?;
+    // Folders a slow drive gave up only after the answer.
+    for (folder, count) in [(r"E:\Old laptop\Samples", 4410), (r"E:\Loops", 312)] {
+        guide.take(Found::Used { counts: Vec::new(), more: vec![folder.into()] });
+        guide.take(Found::Sounds(folder.to_owned(), sounds(count)));
+    }
+    mo_ui::guide::show_made_up(app, guide, now);
+    save("guide-more.png", (WIDTH, HEIGHT))?;
+    save("guide-more-narrow.png", (NARROW, SHORT))?;
+    mo_ui::guide::close_made_up(app);
+    app.set_daw_lines(daw_lines);
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    Ok(())
 }
 
 /// Saying which saves are one song: the questions on a card, one answered, the Saves tab's menu, and "Join a song…"

@@ -550,6 +550,23 @@ pub fn documents() -> Option<PathBuf> {
     }
 }
 
+/// Your Music, Desktop and Downloads folders where Windows says they are (they may have been moved, to OneDrive say);
+/// none elsewhere, as they're in your home folder there.
+pub fn own_folders() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use known_folders::{KnownFolder, get_known_folder_path};
+        [KnownFolder::Music, KnownFolder::Desktop, KnownFolder::Downloads]
+            .into_iter()
+            .filter_map(get_known_folder_path)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// One of the Bitwig projects in a project folder: one of your saves beside the project, or one in a folder below it
 /// (Bitwig's auto-backups).
 #[derive(Clone, Debug, PartialEq, Eq)]
