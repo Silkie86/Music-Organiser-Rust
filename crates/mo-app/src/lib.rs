@@ -102,6 +102,7 @@ pub mod to_bitwig;
 pub mod trim_copy;
 pub mod update;
 pub mod version;
+pub mod wave_strip;
 pub mod waves;
 pub mod widths;
 pub mod year_strip;

@@ -137,13 +137,19 @@ light that means something. It should feel like a rack unit on a desk, not a web
   From 1320 px across there are no tabs: the parts stand side by side, at most 480 px each. A song always opens on
   To do, where what to check, its to-dos, tags and sound are.
 
+- A sound is known by its waveform (Solomon, 23 Dec 2026: "Build them like this"): every line of the Sounds lists has it
+  small (`SoundsData.strip`, `mo_app::wave_strip`), grey until the line is picked and then in its type's colour, a
+  longer sound drawn longer; the type's colour is a thin bar at the line's start, as a song's DAW is. Its card starts
+  with the waveform large, then Play, one lit button (Send to Bitwig) and the rest, and Sounds like this, Used in and
+  Tags under tabs, side by side with no tabs in a card 1000 px wide or more. The page's views are a row of tabs
+  (`TabBar.asks`), and the folder tree opens from the Folders line at the top of the filters (`FolderTree.no-tab`).
 - The player bar shows the bounce it plays (Solomon, 23 Dec 2026: "Build it like this"): its waveform across the bar
   (`Waveform`, a line every 4 px, each as loud as its stretch is on the whole), what has played in the accent and the
   rest grey (`Waveform.rest`), the time under the mouse, a click to go there. Its Play key is the one round key filled
   with the accent (`PlayKey.main`). A plain line stands in until the waveform is read.
 
 - The calmer look (Solomon, 23 Dec 2026: "Same look, calmer and roomier", then "Build it like this" to the Songs
-  mock-ups), on Songs first and page by page after: the search sits on the title's row, group and column headings are
+  mock-ups), on Songs first, then Sounds, and page by page after: the search sits on the title's row, group and column headings are
   faint and in small letters (`Caps.plain`, `ColumnHead.plain`), the filter column has no line beside it and thinner
   boxes with more room (`FilterColumn.plain`, `FilterList.plain`, `TickLine.plain`), the list stands on the page
   itself, not in a sunken screen, and the years are plain figures beside its scroll bar (`YearRange.plain`), with All

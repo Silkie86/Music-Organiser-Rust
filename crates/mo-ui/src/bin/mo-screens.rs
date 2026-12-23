@@ -138,6 +138,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(2).as_deref() == Some("list") {
         return list_shots(&app, &window, &out, 2);
     }
+    // `mo-screens <folder> sounds`: the Sounds page, close up, then its usual pictures (those made before one failed
+    // too).
+    if std::env::args().nth(2).as_deref() == Some("sounds") {
+        sounds_close_up(&app, &window, &out, 2)?;
+        mo_ui::apply_look(&app, &graphite);
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        capture(&window);
+        let mut shots = Vec::new();
+        let made = sounds_shots(&app, &window, &graphite, &mut shots);
+        for (name, pixels) in shots {
+            image::save_buffer(out.join(name), &pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        }
+        made?;
+        return Ok(stopping_by_click(&app, &window)?);
+    }
     // `mo-screens <folder> card`: a song's card, as wide as it comes and as narrow, close up.
     if std::env::args().nth(2).as_deref() == Some("card") {
         // Its menu first, at the size its button's place is known for.
@@ -1414,7 +1430,7 @@ fn types_fill_the_column(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow)
     // The sizes the column counts its room in (studio.slint's Heights and Space).
     let heights = app.global::<mo_ui::Heights>();
     let (tick_line, button, gap) =
-        (heights.get_tick_line(), heights.get_button(), app.global::<mo_ui::Space>().get_md());
+        (heights.get_plain_tick_line(), heights.get_button(), app.global::<mo_ui::Space>().get_lg());
     let kept_free = |name: &str, shot: &[u8], free: f32| match column_room_below(shot, WIDTH) {
         Some(room) if f64::from(room) >= f64::from(free) => Ok(()),
         room => Err(format!(
@@ -2210,6 +2226,50 @@ fn list_shots(
     save("songs-list-columns.png", 2 * SONGS_WIDE_LIST as u32)?;
     mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
     save("songs-list-columns-paper.png", 2 * SONGS_WIDE_LIST as u32)
+}
+
+/// The Sounds page, close up (`scale` 2): the tiles and the list with all the room, then beside a sound's card on each
+/// of its tabs, in a window as wide as Solomon's, in the narrowest, and in a light theme.
+fn sounds_close_up(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = |name: &str, (width, height): (u32, u32), scale: u32| -> Result<(), Box<dyn std::error::Error>> {
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+        let size = (width * scale, height * scale);
+        window.set_size(PhysicalSize::new(size.0, size.1));
+        // Once to lay the page out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        let pixels = capture_sized(window, size, Duration::from_millis(400));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    let usual = (WIDTH, HEIGHT);
+    app.set_place(Place::Sounds.index() as i32);
+    let data = app.global::<mo_ui::SoundsData>();
+    data.invoke_close_panel();
+    data.invoke_pick_view(0);
+    save("sounds-tiles-close.png", usual, scale)?;
+    data.invoke_pick_view(1);
+    save("sounds-list-close.png", usual, scale)?;
+    pick_sound(app, 3);
+    save("sounds-card-close.png", usual, scale)?;
+    data.set_card_list(1);
+    save("sounds-card-used-in-close.png", usual, scale)?;
+    data.set_card_list(2);
+    save("sounds-card-tags-close.png", usual, scale)?;
+    data.set_card_list(0);
+    save("sounds-card-wide.png", (3440, 1300), 1)?;
+    save("sounds-card-narrow-close.png", (NARROW, HEIGHT), scale)?;
+    mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
+    save("sounds-card-paper.png", usual, scale)?;
+    data.invoke_close_panel();
+    data.invoke_pick_view(0);
+    Ok(())
 }
 
 /// A song's card, close up (`scale` 2): each tab beside the list, then in the narrowest window, and in a window as wide
@@ -3349,7 +3409,7 @@ const LISTS: [(&str, Place, i32, (f32, f32)); 6] = [
     ("Plugins", Place::Plugins, 0, (881.0, 556.0)),
     ("Presets", Place::Presets, 0, (901.0, 556.0)),
     ("Sounds tiles", Place::Sounds, 0, (901.0, 556.0)),
-    ("Sounds List", Place::Sounds, 1, (901.0, 556.0)),
+    ("Sounds List", Place::Sounds, 1, (736.0, 556.0)),
 ];
 
 /// Ctrl+K to the last song, preset, MIDI part and plugin of their pages' lists, each found by its name and opened with
@@ -3931,22 +3991,17 @@ fn sounds_shots(
     capture(window);
     data.invoke_toggle_favourite();
     capture(window);
-    let top = capture(window);
-    shots.push(("sounds-panel-yours.png".into(), top.clone()));
-    // Turned down to its tags (the new one in among them) and the box to add one.
-    shots.push((
-        "sounds-panel-yours-tags.png".into(),
-        card_down(window, &top, "sounds-panel-yours-tags.png").map_err(|e| e.to_string())?,
-    ));
+    shots.push(("sounds-panel-yours.png".into(), capture(window)));
+    // Its tags (the new one in among them) and the box to add one.
+    data.set_card_list(2);
+    capture(window);
+    shots.push(("sounds-panel-yours-tags.png".into(), capture(window)));
     // The mouse resting on that box: its tip says what it's for and its key, as the menu's line does.
-    let (x, y, turn) = SPACE_CARD_WHEEL;
-    scroll(window, x, y, turn);
     hover(window, TAG_BOX.0, TAG_BOX.1);
     let before = capture_after(window, Duration::from_millis(150));
     let after = capture_after(window, Duration::from_millis(750));
     hover(window, -1.0, -1.0);
-    scroll(window, x, y, -turn);
-    hover(window, -1.0, -1.0);
+    data.set_card_list(0);
     if before == after {
         let (x, y) = TAG_BOX;
         return Err(format!("sounds-tag-tip.png: no tooltip came up at {x}, {y}; has the card moved?"));
@@ -5401,23 +5456,23 @@ const SPACE_EMPTY: (f32, f32) = (1000.0, 60.0);
 /// Where the wheel turns a page's card (Space's, or Sounds') down to its end, and by more than enough: on its parts.
 const SPACE_CARD_WHEEL: (f32, f32, f32) = (1240.0, 600.0, -10.0 * PAGE_DOWN);
 /// The second line on the galaxy's Swept card, after the sweep and an arrow key.
-const SWEPT_LINE: (f32, f32) = (760.0, 301.0);
+const SWEPT_LINE: (f32, f32) = (760.0, 305.0);
 /// Where the tip of the line at `SWEPT_LINE` comes up, over the line below it, in pixels (x, y, width, height).
-const SWEPT_TIP: (u32, u32, u32, u32) = (740, 319, 200, 42);
+const SWEPT_TIP: (u32, u32, u32, u32) = (740, 323, 200, 42);
 /// On the galaxy's Swept card, after the sweep: on its first line, where the wheel turns.
-const SWEPT_CARD_WHEEL: (f32, f32) = (800.0, 260.0);
+const SWEPT_CARD_WHEEL: (f32, f32) = (800.0, 264.0);
 /// The galaxy left of the Swept card, in pixels (x, y, width, height): its stars move when the map zooms.
 const GALAXY_LEFT: (u32, u32, u32, u32) = (470, 300, 200, 540);
 /// The Swept card in the short window, too short for its lines, gone down to its oldest: the line just above that one,
 /// and Clear.
-const SHORT_SWEPT_ABOVE: (f32, f32) = (760.0, 469.0);
-const SHORT_SWEPT_CLEAR: (f32, f32) = (903.0, 551.0);
+const SHORT_SWEPT_ABOVE: (f32, f32) = (760.0, 473.0);
+const SHORT_SWEPT_CLEAR: (f32, f32) = (903.0, 555.0);
 /// How many times the sweeps go across the map in the short window, and the fewest lines on the Swept card that fill
 /// it there (nine are more than it has room for).
 const SHORT_SWEEP_ROWS: usize = 9;
 const SHORT_SWEPT_LINES: usize = 10;
 /// The Lock chip on the kit's second pad (Snare).
-const SNARE_LOCK: (f32, f32) = (846.0, 194.0);
+const SNARE_LOCK: (f32, f32) = (846.0, 198.0);
 /// A point on a clip in the arrangement, from the view's top left, for the hover and zoom shots.
 const ARRANGEMENT_CLIP: (f32, f32) = (392.0, 132.0);
 /// Inside the first tile of the Sounds grid, and the first line of its List, at their top (x, y, width, height in
@@ -5426,12 +5481,12 @@ const FIRST_TILE: (u32, u32, u32, u32) = (250, 297, 200, 70);
 const FIRST_LINE: (u32, u32, u32, u32) = (250, 312, 400, 30);
 /// A point on a Sounds tile to right-click, and where a right-click menu's lines start under the mouse (its card's
 /// padding) and how tall each is (studio.slint's MenuItems and MenuLine).
-const MENU_TILE: (f32, f32) = (560.0, 278.0);
+const MENU_TILE: (f32, f32) = (560.0, 150.0);
 const MENU_LINES_TOP: f32 = 4.0;
 const MENU_LINE: f32 = 32.0;
 /// With the card open: the waveform of the tile at [`MENU_TILE`], and the waveform on the card.
-const TILE_WAVE: (f32, f32) = (560.0, 322.0);
-const CARD_WAVE: (f32, f32) = (1200.0, 292.0);
+const TILE_WAVE: (f32, f32) = (560.0, 207.0);
+const CARD_WAVE: (f32, f32) = (1200.0, 272.0);
 /// The right edges of the Sounds filter column and its folder tree (open), halfway down.
 const FILTERS_SEAM: (f32, f32) = (436.0, 500.0);
 const TREE_SEAM: (f32, f32) = (732.0, 500.0);
@@ -5452,11 +5507,11 @@ const SONGS_SAVED_SEAM: (f32, f32) = (774.0, 90.0);
 /// The seam between the Sounds list and its card (the card at its usual width), halfway down.
 const CARD_SEAM: (f32, f32) = (1009.0, 500.0);
 /// The path on the Sounds card, on its one line (Boom Kick's, cut short at its start).
-const CARD_PATH: (f32, f32) = (1150.0, 226.0);
+const CARD_PATH: (f32, f32) = (1150.0, 363.0);
 /// Below and right of the mouse at [`MENU_TILE`], off its tile (with the card open): a menu opened there covers it.
-const MENU_OVER: (u32, u32, u32, u32) = (700, 377, 120, 80);
-/// The Sounds card's Add a tag box, the card turned down to its end (with a sound's six tags over it).
-const TAG_BOX: (f32, f32) = (1130.0, 467.0);
+const MENU_OVER: (u32, u32, u32, u32) = (700, 249, 120, 80);
+/// The Sounds card's Add a tag box, on its Tags tab (with a sound's six tags before it).
+const TAG_BOX: (f32, f32) = (1130.0, 608.0);
 /// The Songs, Presets, MIDI and Plugins lists in the short window: left of the activity cards, which move on their own.
 const SHORT_LIST: (u32, u32, u32, u32) = (230, 200, 760, 400);
 /// The mouse over each of those lists (Songs' is narrow beside its panel; Plugins' starts low), for the wheel.
@@ -6650,15 +6705,15 @@ const TODO_BOX: (f32, f32) = (1000.0, 518.0);
 
 /// The Sounds list's year strip: the date's name at its top ("Changed"), which opens the Years by menu, and that
 /// menu's First used line (its fourth, under Made, Changed and Opened).
-const YEARS_BY_NAME: (f32, f32) = (972.0, 131.0);
-const YEARS_BY_FIRST_USED: (f32, f32) = (760.0, 282.0);
+const YEARS_BY_NAME: (f32, f32) = (1349.0, 90.0);
+const YEARS_BY_FIRST_USED: (f32, f32) = (1349.0, 225.0);
 
 /// Rediscover's How far afield slider in the filter column, near its track's right end (it rests nearer its left).
-const AFIELD_SLIDER: (f32, f32) = (385.0, 634.0);
+const AFIELD_SLIDER: (f32, f32) = (385.0, 618.0);
 
 /// The Sounds page's Tempo slider with no filter picked: its track's height in the window, where its higher handle
 /// rests, and where 150 BPM is along it.
-const TEMPO_TRACK_Y: f32 = 602.0;
+const TEMPO_TRACK_Y: f32 = 684.0;
 const TEMPO_HIGH_END_X: f32 = 419.0;
 const TEMPO_150_X: f32 = 357.0;
 
@@ -6786,34 +6841,26 @@ fn capture(window: &MinimalSoftwareWindow) -> Vec<u8> {
     capture_after(window, Duration::from_millis(400))
 }
 
-/// How wide the filter column is (studio.slint's FilterColumn).
-const COLUMN_WIDTH: u32 = 208;
+/// The Sounds page's filter column in the window, as its lines are drawn: from its left edge to short of its seam's grip.
+const FILTERS_ACROSS: std::ops::Range<u32> = 236..428;
 
-/// How far above the filter column's foot the lowest thing drawn in it ends, in pixels, in a picture of the window
-/// `width` across. The column is found by the line down its right side: the first from the left, after the rail's own,
-/// that runs unbroken from near the top of the page to near its foot. None without one.
+/// How far above the filter column's foot (`PAGE_FOOT` above the window's) the lowest thing drawn in it ends, in
+/// pixels, in a picture of the window `width` across. None with nothing drawn in it.
 fn column_room_below(pixels: &[u8], width: u32) -> Option<u32> {
     let height = u32::try_from(pixels.len() / 3).ok()? / width;
     let at = |x: u32, y: u32| {
         let i = ((y * width + x) * 3) as usize;
         [pixels[i], pixels[i + 1], pixels[i + 2]]
     };
-    let rows = 200..height.saturating_sub(100);
-    if rows.is_empty() {
-        return None;
-    }
-    let line = (COLUMN_WIDTH + 4..width / 2).find(|&x| {
-        let c = at(x, rows.start);
-        rows.clone().all(|y| at(x, y) == c && at(x - 1, y) != c && at(x + 1, y) != c)
-    })?;
-    let edge = at(line, rows.start);
-    let foot = (rows.start..height).take_while(|&y| at(line, y) == edge).last()?;
-    // The column's last points before its line are always empty: the page's own colour.
-    let empty = at(line - 4, foot);
-    let drawn = |y: u32| (line + 2 - COLUMN_WIDTH..line - 1).any(|x| at(x, y) != empty);
-    let lowest = (rows.start..=foot).rev().find(|&y| drawn(y))?;
+    let foot = height.checked_sub(PAGE_FOOT + 1)?;
+    // The page's own colour, right of the column's words.
+    let empty = at(FILTERS_ACROSS.end, foot);
+    let lowest = (200..=foot).rev().find(|&y| FILTERS_ACROSS.clone().any(|x| at(x, y) != empty))?;
     Some(foot - lowest)
 }
+
+/// The space under a page, in its window (its layout's `padding-bottom`).
+const PAGE_FOOT: u32 = 16;
 
 /// Draws the window once its timers and animations have run for `wait`.
 fn capture_after(window: &MinimalSoftwareWindow, wait: Duration) -> Vec<u8> {
@@ -6952,8 +6999,8 @@ fn scroll_bar_checks(
 
 /// Sounds' List with its card open: the scroll bar down the list's right edge, a point on its track near the bottom
 /// (below the thumb when the list is at its top), and its thumb's top part at the list's top.
-const SCROLL_BAR_X: f32 = 939.0;
+const SCROLL_BAR_X: f32 = 774.0;
 const SCROLL_BAR_TRACK_Y: f32 = 860.0;
 const SCROLL_BAR_THUMB_Y: f32 = 170.0;
 /// The list's lines (left of the bar), for telling whether the list turned.
-const LIST_LINES: ((u32, u32), (u32, u32)) = ((500, 160), (420, 700));
+const LIST_LINES: ((u32, u32), (u32, u32)) = ((500, 160), (240, 700));

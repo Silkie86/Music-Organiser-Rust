@@ -95,6 +95,7 @@ fn give(app: &AppWindow, name: &str, width: f32) {
             app.global::<crate::Widths>().set_songs_tracks(width);
             crate::arrangement::names_width(app, width);
         }
+        "sounds.strip" => app.global::<crate::Widths>().set_sounds_strip(width),
         "sounds.type" => app.global::<crate::Widths>().set_sounds_type(width),
         "sounds.key" => app.global::<crate::Widths>().set_sounds_key(width),
         "sounds.tempo" => app.global::<crate::Widths>().set_sounds_tempo(width),
