@@ -2800,6 +2800,7 @@ fn pick(app: &AppWindow, row: Option<usize>) {
         !p.asks_folded && p.picked.is_some_and(|row| p.songs.doubts_of(row).next().is_some())
     }));
     data.set_detail_message("Reading…".into());
+    data.set_detail_failed(false);
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
@@ -2839,6 +2840,7 @@ fn arrived(app: &AppWindow, asked: u64, read: Result<Option<SaveDetail>, String>
     if PAGE.with(|p| p.borrow().asked != asked) {
         return;
     }
+    data.set_detail_failed(!matches!(read, Ok(Some(_))));
     match read {
         Ok(Some(detail)) => {
             PAGE.with(|p| p.borrow_mut().detail = Some(detail));
@@ -2897,6 +2899,7 @@ fn fill_sounds(app: &AppWindow) {
     let data = app.global::<SongsData>();
     with_picked(|p, r| {
         let shown = if p.all_sounds { r.bounces.len() } else { SOUNDS_SHOWN };
+        data.set_song_sounds_count(r.bounces.len() as i32);
         data.set_song_sounds(model(r.bounces.iter().take(shown).map(|b| BounceLine {
             path: b.path.as_str().into(),
             name: b.name.as_str().into(),

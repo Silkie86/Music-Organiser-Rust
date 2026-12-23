@@ -1721,9 +1721,14 @@ fn songs_boxes_and_board(
     start_on_songs(app);
     songs.invoke_clear();
     // Two more letters at the end of words too long for the box move all of them along; Home brings their start back.
-    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Todo);
+    // From the Saves tab: the key goes to the To do tab first.
+    mo_ui::songs::show_picked(app, 1, sample_detail(), Tab::Saves);
     capture(window);
     press(app, "t", true);
+    if songs.get_tab() != Tab::Todo.index() as i32 {
+        return Err("tag box: its key on the Saves tab didn't show the To do tab".into());
+    }
+    capture(window);
     let typed = |words: &str| {
         for c in words.chars() {
             press(app, c.to_string(), false);
@@ -2241,7 +2246,12 @@ fn card_shots(
     }
     show_song_panel(app, copper, Tab::Todo);
     save("song-card-narrow.png", (NARROW, HEIGHT), scale)?;
-    save("song-card-wide.png", WIDE, 1)
+    save("song-card-wide.png", WIDE, 1)?;
+    // Hardly wide enough for its parts side by side, and in a low window.
+    app.global::<mo_ui::Widths>().set_songs_list(620.0);
+    save("song-card-wide-least.png", (2460, 1000), 1)?;
+    app.global::<mo_ui::Widths>().invoke_reset("songs.list".into());
+    Ok(())
 }
 
 /// An FL Studio song's card: with no Bitwig template yet (a new install) its main button opens it in FL Studio; then

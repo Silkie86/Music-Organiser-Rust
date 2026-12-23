@@ -200,6 +200,8 @@ export global SongsData {
     in property <bool> no-sound;
     // The picked song's bounces, newest first; the mix before them all when its tracks were exported one by one.
     in property <[BounceLine]> song-sounds;
+    // How many there are, shown or not.
+    in property <int> song-sounds-count;
     // More bounces than the card shows at first (a song exported track by track has dozens): "Show all 41", or back to
     // the first few. "" while they all show.
     in property <string> more-sounds;
@@ -236,6 +238,8 @@ export global SongsData {
     in property <[bool]> tab-missing;
     // "Reading…" while the newest save's record loads, or why it couldn't be read.
     in property <string> detail-message;
+    // It couldn't be read, so the card says so wherever it's open.
+    in property <bool> detail-failed;
     in property <[PluginLine]> plugins;
     in property <[SampleLine]> samples;
     in property <string> saves-heading;
@@ -449,7 +453,7 @@ component SoundCard inherits VerticalLayout {
     spacing: Space.xs;
     PaneHead {
         text: "Sound";
-        count: SongsData.song-sounds.length;
+        count: SongsData.song-sounds-count;
     }
     for b in SongsData.song-sounds: HorizontalLayout {
         spacing: Space.sm;
@@ -1288,6 +1292,9 @@ component TodoPane inherits CardPane {
     out property <length> todo-box-top: todo.box-top;
     out property <length> todo-box-height: todo.box-height;
     public function focus-tags() { tag-box.focus-all(); }
+    // The room a question's words have in the strip. Given, as Slint would measure them, and the buttons under them,
+    // as if they wrapped.
+    property <length> asked: root.width - Space.md - 2 * Space.sm;
     alignment: start;
     spacing: Space.md;
     if root.wide: PaneHead {
@@ -1316,6 +1323,7 @@ component TodoPane inherits CardPane {
                     }
                 }
                 Text {
+                    width: root.asked;
                     text: h.text;
                     color: Theme.text;
                     font-size: Type.body;
@@ -1323,6 +1331,7 @@ component TodoPane inherits CardPane {
                     wrap: word-wrap;
                 }
                 Text {
+                    width: root.asked;
                     text: h.why;
                     color: Theme.muted;
                     font-size: Type.meta;
@@ -1331,8 +1340,7 @@ component TodoPane inherits CardPane {
                 FlexboxLayout {
                     spacing: Space.sm;
                     padding-top: Space.xs;
-                    // They fit on one line but in a narrow card; Slint measures them as if they wrapped.
-                    max-height: root.narrow ? 200px : 32px + Space.xs;
+                    width: root.asked;
                     StudioButton {
                         text: h.yes;
                         clicked => { SongsData.health-answer(i, true); }
@@ -1377,6 +1385,12 @@ component TodoPane inherits CardPane {
               }
             }
         }
+    }
+    if SongsData.detail-failed: Text {
+        text: SongsData.detail-message;
+        color: Theme.warning;
+        font-size: Type.meta;
+        wrap: word-wrap;
     }
     // What reading the save said.
     for w in SongsData.warnings: Text {
@@ -1811,9 +1825,11 @@ component SongPanel inherits Panel {
         : SongsData.tab == 1 ? root.saves-wants
         : SongsData.tab == 2 ? root.plugins-wants
         : SongsData.tab == 3 ? root.samples-wants : root.details-wants;
-    // In a wide card the plugins take what they need, up to half the room, and the samples the rest.
+    // In a wide card the plugins take what they need as far as the samples leave it, and never less than they can do
+    // with; the samples have the rest.
     property <length> panes-high;
-    property <length> plugins-high: min(SongsData.plugins.length * 48px + 40px, (root.panes-high - Space.lg) / 2);
+    property <length> plugins-all: SongsData.plugins.length * 48px + 32px + 2 * Space.sm;
+    property <length> plugins-high: min(root.plugins-all, max(root.plugins-wants, root.panes-high - Space.lg - root.samples-wants));
     // The keys were in a box on a tab that's gone from sight: the page takes them back.
     callback keys-left();
     property <int> tab: SongsData.tab;
@@ -1824,11 +1840,17 @@ component SongPanel inherits Panel {
             root.keys-left();
         }
     }
+    changed wide => {
+        // The boxes stay in sight, with their keys, when the parts go back onto tabs.
+        if (!self.wide && (self.tag-keys || self.todo-keys)) {
+            SongsData.tab = 0;
+        }
+    }
     // Too narrow for the status, stars and heart beside the song's name: they go under it.
     property <bool> small: root.width < 480px;
     // Too narrow for a list line's name to share its line with a date or what's wrong (about 250 px in the narrowest
     // window): those go on the line below. The panel's width is set by hand, so this doesn't depend on itself.
-    property <bool> narrow: root.width < 400px;
+    property <bool> narrow: root.column < 368px;
     // When another song is picked, the panel goes back to its top, so the new song opens at its name, as it opens on
     // To do. A new tab keeps the place, as the tabs are in sight, and so does the list made again with this song at
     // another place in it (a save of any other song does that).
