@@ -30,7 +30,6 @@ pub fn for_place(place: Place) -> PageHelp {
                 "Click a song for its card: open it, hear its bounce, keep its to-dos.",
                 "Next up lists every to-do left; Board sorts songs from Idea to Released.",
                 "Dust off brings back songs you spent hours on, then left.",
-                "One song under two names? Join them on its Saves tab. No file is moved.",
                 "Open a copy in makes a new copy for another DAW. The song itself is never changed.",
             ],
         },
