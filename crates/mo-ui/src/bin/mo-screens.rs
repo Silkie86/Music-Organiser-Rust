@@ -934,12 +934,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mo_ui::songs::show_picked(&app, copper, sample_detail(), Tab::Todo);
     }
     let bar = app.global::<mo_ui::SongPlayer>();
-    bar.set_shown(true);
-    bar.set_title("Copper Lines".into());
-    bar.set_file("Copper Lines (final).wav".into());
-    bar.set_path(r"C:\Music\Exports\Copper Lines (final).wav".into());
-    bar.set_place(0.32);
-    bar.set_time("1:12 / 3:42".into());
+    mo_ui::song_player::show_sample(&app);
     shots.push(("songs-sound.png".into(), capture(&window)));
     // Copper Lines' bounce playing, started from its line's speaker (the review of 26 Nov, SZ-3): that speaker
     // is lit (and its line on the card), Slow Orbit's is not. Shown as playing only: nothing is played here.
@@ -2245,6 +2240,15 @@ fn card_shots(
         save(&format!("song-card-{}.png", slug(tab.name())), (WIDTH, HEIGHT), scale)?;
     }
     show_song_panel(app, copper, Tab::Todo);
+    // Its bounce on the player bar.
+    let bar = app.global::<mo_ui::SongPlayer>();
+    mo_ui::song_player::show_sample(app);
+    bar.set_playing(true);
+    save("song-player.png", (WIDTH, HEIGHT), scale)?;
+    save("song-player-narrow.png", (NARROW, HEIGHT), scale)?;
+    bar.set_playing(false);
+    save("song-player-wide.png", WIDE, 1)?;
+    bar.set_shown(false);
     save("song-card-narrow.png", (NARROW, HEIGHT), scale)?;
     save("song-card-wide.png", WIDE, 1)?;
     // Hardly wide enough for its parts side by side, and in a low window.

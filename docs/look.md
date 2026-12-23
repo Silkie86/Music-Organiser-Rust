@@ -137,6 +137,11 @@ light that means something. It should feel like a rack unit on a desk, not a web
   From 1320 px across there are no tabs: the parts stand side by side, at most 480 px each. A song always opens on
   To do, where what to check, its to-dos, tags and sound are.
 
+- The player bar shows the bounce it plays (Solomon, 23 Dec 2026: "Build it like this"): its waveform across the bar
+  (`Waveform`, a line every 4 px, each as loud as its stretch is on the whole), what has played in the accent and the
+  rest grey (`Waveform.rest`), the time under the mouse, a click to go there. Its Play key is the one round key filled
+  with the accent (`PlayKey.main`). A plain line stands in until the waveform is read.
+
 - The calmer look (Solomon, 23 Dec 2026: "Same look, calmer and roomier", then "Build it like this" to the Songs
   mock-ups), on Songs first and page by page after: the search sits on the title's row, group and column headings are
   faint and in small letters (`Caps.plain`, `ColumnHead.plain`), the filter column has no line beside it and thinner

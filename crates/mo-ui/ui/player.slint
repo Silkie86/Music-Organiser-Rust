@@ -1,7 +1,7 @@
 // The player bar along the bottom of the window: a song's bounce playing (or paused), which keeps playing while you
 // go to other pages. Filled and answered by mo-ui's song_player.rs.
 
-import { Theme, Type, Space, Heights, Icons, StudioButton, CloseButton, CutText } from "studio.slint";
+import { Theme, Type, Space, PlayKey, CloseButton, CutText, Waveform } from "studio.slint";
 
 export global SongPlayer {
     // Whether the bar is up: a bounce was played and the bar hasn't been closed.
@@ -15,6 +15,13 @@ export global SongPlayer {
     // How far through it is, 0 to 1, and that in time: "1:12 / 3:42".
     in property <float> place;
     in property <string> time;
+    // How long it is, in seconds (0 till it's known).
+    in property <float> seconds;
+    // Its waveform is read, and how many times one has come or gone, so the bar asks for it again.
+    in property <bool> has-wave;
+    in property <int> waves;
+    // The waveform as this many bars, for `Waveform` (the last is `waves`).
+    pure callback wave(int, int) -> string;
     // Play or pause, play `path` (another of the song's bounces, or the same again), jump to a place (0 to 1), put the
     // bar away (it stops), and the bar's clock while playing.
     callback toggle();
@@ -25,7 +32,7 @@ export global SongPlayer {
 }
 
 export component PlayerBar inherits Rectangle {
-    height: 56px;
+    height: 72px;
     background: Theme.sidebar;
     Timer {
         interval: 250ms;
@@ -44,11 +51,9 @@ export component PlayerBar inherits Rectangle {
         spacing: Space.lg;
         VerticalLayout {
             alignment: center;
-            StudioButton {
-                // Square, not stretched along the bar.
-                width: Heights.button;
+            PlayKey {
                 main: true;
-                icon: SongPlayer.playing ? Icons.pause : Icons.play;
+                playing: SongPlayer.playing;
                 tip: SongPlayer.playing ? "Pause" : "Play";
                 clicked => { SongPlayer.toggle(); }
             }
@@ -70,34 +75,42 @@ export component PlayerBar inherits Rectangle {
                 font-size: Type.meta;
             }
         }
-        // How far through: a click jumps there.
+        // The bounce itself, what has played lit: a click jumps there. A plain line till its waveform is read (or when
+        // it can't be).
         track := Rectangle {
             horizontal-stretch: 1;
-            Rectangle {
-                y: (parent.height - self.height) / 2;
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.well;
+            property <int> bars: clamp(floor(self.width / 4px), 1, 1000);
+            if SongPlayer.has-wave: Waveform {
+                y: Space.md;
+                height: parent.height - 2 * Space.md;
+                shape: SongPlayer.wave(track.bars, SongPlayer.waves);
+                points: track.bars;
+                rest: Theme.faint.mix(Theme.sidebar, 60%);
+                // Never all of it, so what has played stays told from the rest up to the end.
+                played: clamp(SongPlayer.place, 0, 0.9999);
+                can-seek: true;
+                seconds: SongPlayer.seconds;
+                seek(at) => { SongPlayer.seek(at); }
             }
-            Rectangle {
-                x: 0;
-                y: (parent.height - self.height) / 2;
-                width: parent.width * clamp(SongPlayer.place, 0, 1);
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.accent;
-            }
-            Rectangle {
-                x: parent.width * clamp(SongPlayer.place, 0, 1) - self.width / 2;
-                y: (parent.height - self.height) / 2;
-                width: 12px;
-                height: 12px;
-                border-radius: 6px;
-                background: Theme.accent;
-            }
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { SongPlayer.seek(self.mouse-x / max(1px, self.width)); }
+            if !SongPlayer.has-wave: Rectangle {
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.well;
+                }
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width * clamp(SongPlayer.place, 0, 1);
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.accent;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { SongPlayer.seek(self.mouse-x / max(1px, self.width)); }
+                }
             }
         }
         Text {
