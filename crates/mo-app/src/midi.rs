@@ -993,7 +993,8 @@ pub fn other_files(e: &Entry, most: usize) -> (Vec<String>, usize) {
     (names, e.other_sources.len().saturating_sub(most))
 }
 
-/// The SoundFont you picked to play parts with (the C# app's setting); none: the one in the app's folder.
+/// The SoundFont you picked to play parts with (the C# app's setting); none: the one in the app's folder, else the one
+/// the app brought ([`soundfont_path`]).
 pub const SOUNDFONT_KEY: &str = "midi_soundfont";
 /// The SoundFont the app brought with it ([`brought_soundfont`]), as the app last saw it: kept for the plugin, which
 /// runs in the DAW and can't tell where the app is.

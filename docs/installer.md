@@ -108,10 +108,9 @@ The Release workflow's two **Mac build** jobs (on every run, try-outs too) build
 silicon and for Intel side by side (about an hour and a half each from cold); the **Mac app** job joins them and makes `DAWmate-<version>-mac.zip` (`installer/mac/package.sh`): `DAWmate.app` and a Read me.
 It's kept as the run's `mac` download, not put on the release.
 
-- **Inside the app** (as a Mac app keeps what it brings): the CLAP plugin's bundle in `Contents/PlugIns/DAWmate.clap`
+- **Inside the app** (as a Mac app keeps what it brings): the CLAP plugin's bundle in `Contents/PlugIns/DAWmate.clap`,
   the Bitwig extension in `Contents/Resources/extensions` and the sounds MIDI plays with in `Contents/Resources/sounds`
-  (`mo_dawlink::scripts::mac_app_contents`). Run from its
-  bundle, the app puts its DAW links in by itself half a minute after it starts, as the installed app does on Windows:
+  (`mo_dawlink::scripts::mac_app_contents`). Run from its bundle, the app puts its DAW links in by itself half a minute after it starts, as the installed app does on Windows:
   the plugin goes whole into `~/Library/Audio/Plug-Ins/CLAP` (the user's own, no administrator; copied beside itself,
   checked, then swapped in), the extension and FL script where they go on Windows. Self-update stays Windows only.
 - **Signed ad hoc only.** Apple silicon runs nothing unsigned, so the bundles carry a signature with no name. Without an

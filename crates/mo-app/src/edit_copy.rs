@@ -313,7 +313,10 @@ pub fn slices_in(
         if !is_made(&copy) {
             let _making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !is_made(&copy) {
-                let slice = edit::part(audio, span);
+                let mut slice = edit::part(audio, span);
+                // A slice is a piece for a pad, not a sound with a note of its own: kept, a Drum Machine's sampler could
+                // play a slice of a loop marked F1 up to its pad's note.
+                slice.embedded_root_note = None;
                 if slice.is_empty() {
                     return Err(format!("Slice {} has no sound in it.", i + 1));
                 }
@@ -704,6 +707,14 @@ mod tests {
         let copy = copies.join("Bass (edited).wav");
         write_new(&reversed, &copy, None, &|| true).unwrap();
         assert_eq!(mo_audio::read(&copy, 60.0).unwrap().embedded_root_note, Some(41));
+        // Slices for the pads don't: each plays as it is on its pad.
+        let audio = mo_audio::read(&original, 60.0).unwrap();
+        let halves = [edit::Span { start: 0, end: 500 }, edit::Span { start: 500, end: 1_000 }];
+        let changed = std::fs::metadata(&original).unwrap().modified().ok();
+        let source = Source { path: original, span: None };
+        let slices = slices_in(&source, &audio, changed, "", &halves, &copies, &|_| {}).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| mo_audio::read(s, 60.0).unwrap().embedded_root_note.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

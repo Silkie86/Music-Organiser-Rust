@@ -400,7 +400,14 @@ pub fn connect(app: &AppWindow, ahead: Ahead, feed: Feed) {
     FEED.with(|f| *f.borrow_mut() = Some(feed));
     PAGE.with(|p| p.borrow_mut().db = path.clone());
     look_for_template(app);
-    data.on_open(|| with_picked(|p, r| open_main(p, aimed(r))));
+    crate::finder::when_opening(look_for_template);
+    let weak = app.as_weak();
+    data.on_open(move || {
+        if let Some(app) = weak.upgrade() {
+            look_for_template(&app);
+        }
+        with_picked(|p, r| open_main(p, aimed(r)));
+    });
     data.on_open_own(|| with_picked(|_, r| open_save(aimed(r))));
     let weak = app.as_weak();
     data.on_open_in_bitwig(move || {
@@ -2343,11 +2350,12 @@ fn pick(app: &AppWindow, row: Option<usize>) {
         // Another song, or none: the save picked on the last one's Saves tab is no longer what the buttons act on.
         show_picked_save(app, None);
     }
+    // The song picked already too: you may have saved a template in Bitwig since.
+    look_for_template(app);
     let Some((asked, id)) = id else { return };
     data.set_tab(Tab::Overview.index() as i32);
     data.set_health_open(false);
     data.set_detail_message("Reading…".into());
-    look_for_template(app);
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
@@ -2561,6 +2569,8 @@ pub fn run_action(app: &AppWindow, id: &str) -> bool {
         "projects.open" => data.invoke_open(),
         "projects.openOwn" => data.invoke_open_own(),
         "projects.openInBitwig" => {
+            // It works once there's a template, and then the main button goes to Bitwig too.
+            look_for_template(app);
             let mut done = false;
             with_picked(|p, r| {
                 let save = aimed(r);
@@ -2875,11 +2885,12 @@ pub(crate) fn opens_in(daw: &str) -> &str {
     if goes_to_bitwig(daw, PAGE.with(|p| p.borrow().bitwig_first)) { BITWIG } else { daw }
 }
 
-/// How long after the Bitwig template was looked for a pick looks again: it may be saved while the app is open.
+/// How long after the Bitwig template was looked for it's looked for again: it may be saved while the app is open.
 const TEMPLATE_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
-/// Looks for a Bitwig template in the background (as the page is made, then as songs are picked), and gives the main
-/// Open button and the menus what it opens an FL Studio song in ([`show_bitwig_first`]).
+/// Looks for a Bitwig template in the background (as the page is made, then as songs are picked or opened, and as
+/// Ctrl+K opens), and gives the main Open button and the menus what it opens an FL Studio song in
+/// ([`show_bitwig_first`]).
 fn look_for_template(app: &AppWindow) {
     let db = PAGE.with(|p| {
         let mut p = p.borrow_mut();

@@ -925,7 +925,7 @@ export component StudioButton inherits Rectangle {
     // lit face, with no tick. A click closes it again.
     in property <bool> open;
     property <bool> lit-done: (root.done || root.open) && root.enabled;
-    property <bool> down: touch.pressed;
+    property <bool> down: root.enabled && touch.pressed;
     changed down => { root.held(self.down); }
     // The room its sign takes before its words.
     property <length> sign-room: root.sign != "" && root.icon == "" ? 22px : 0px;
@@ -961,7 +961,7 @@ export component StudioButton inherits Rectangle {
         height: 1px;
         x: parent.border-radius;
         width: parent.width - 2 * parent.border-radius;
-        background: touch.pressed || root.flat || root.lit-done ? transparent : Theme.shine;
+        background: root.down || root.flat || root.lit-done ? transparent : Theme.shine;
     }
     label := Text {
         x: (parent.width - self.width - (root.menu ? 14px : root.done ? 22px : 0px) + root.sign-room) / 2;
@@ -1024,9 +1024,13 @@ export component StudioButton inherits Rectangle {
         stroke: label.color;
         stroke-width: 1.5px;
     }
+    // Greyed, it still has the mouse, so its tip says what it is (and, where it can, why it's grey).
     touch := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
     }
     Tip {
         text: root.tip;

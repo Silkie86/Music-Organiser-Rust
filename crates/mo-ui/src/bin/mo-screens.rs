@@ -871,10 +871,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("songs-no-template.png: the card's buttons don't follow the Bitwig template".into());
     }
     shots.push(("songs-no-template.png".into(), without));
+    // The mouse on it first, so only the menu under it changes the picture.
+    hover(&window, COPY_BUTTON.0, COPY_BUTTON.1);
     let before = capture(&window);
     click(&window, COPY_BUTTON.0, COPY_BUTTON.1);
     let menu = capture(&window);
-    if before == menu {
+    if same_in(&before, &menu, COPY_MENU) || app.global::<mo_ui::SongsData>().get_copies_menu().row_count() != 2 {
         return Err("songs-copy-menu.png: \"Open a copy in\" opened nothing; has the button moved?".into());
     }
     shots.push(("songs-copy-menu.png".into(), menu));
@@ -4999,6 +5001,8 @@ const TREE_SEAM: (f32, f32) = (732.0, 500.0);
 /// "Open a copy in…" on the card of Night Drive (an FL Studio song, so it has a button for each of Bitwig and FL Studio
 /// before it).
 const COPY_BUTTON: (f32, f32) = (1235.0, 341.0);
+/// Where the menu it opens shows: its two lines, below the button (past a tip's height).
+const COPY_MENU: (u32, u32, u32, u32) = (1170, 395, 200, 30);
 /// The gap between the Songs list and its panel, halfway down, and the list's width there (a third of the room).
 const SONGS_SEAM: (f32, f32) = (844.0, 500.0);
 const SONGS_LIST_WIDTH: f32 = 380.0;
@@ -5620,7 +5624,7 @@ fn edit_shots(
 }
 
 /// The Edit strip in the narrowest window the app allows, on the drum loop [`edit_shots`] leaves with a long list of
-/// edits: the keys are narrower, the sound's name and the tools that wait for the stretcher give way to them, the
+/// edits: the keys are narrower, the sound's name gives way to them, the
 /// ruler counts every other beat, and the oldest of its four edits' chips run off the left. Then its Slices, whose
 /// choices take a row of their own under the tools.
 fn edit_narrow_shots(

@@ -565,7 +565,8 @@ pub const TEST_CLAP_PLUGIN_NAMES: [&str; 2] = ["DAWmate (test).clap", "Music Org
 
 /// The `Contents` folder of the Mac app bundle `app` runs from (`DAWmate.app/Contents/MacOS/music-organiser`), if it
 /// runs from one. What the app brings with it is there, as a Mac app keeps it: the Bitwig extension in
-/// `Resources/extensions` and the CLAP plugin bundle in `PlugIns` (`installer/mac/package.sh`).
+/// `Resources/extensions`, the sounds MIDI plays with in `Resources/sounds` and the CLAP plugin bundle in `PlugIns`
+/// (`installer/mac/package.sh`).
 pub fn mac_app_contents(app: &Path) -> Option<&Path> {
     let macos = app.parent()?;
     let contents = macos.parent()?;

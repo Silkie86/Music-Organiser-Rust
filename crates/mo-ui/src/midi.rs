@@ -3848,7 +3848,7 @@ thread_local! {
 }
 
 /// The SoundFont parts play with now, as last looked for ([`look_for_soundfont`]): the one picked in the app's
-/// settings, else GeneralUser GS in the app's folder.
+/// settings, else GeneralUser GS in the app's folder, else the one the app brought ([`soundfont_on_disk`]).
 fn soundfont() -> Option<PathBuf> {
     SOUNDFONT.with(|s| s.borrow().clone().flatten())
 }

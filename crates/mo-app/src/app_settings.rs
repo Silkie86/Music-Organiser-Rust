@@ -131,6 +131,9 @@ pub struct Loaded {
     /// What a card at the start says when this app's own settings couldn't be read, or `None`: the app opens looking
     /// like a new one then, and what you set again may not be kept.
     pub notice: Option<String>,
+    /// Nothing has been set yet, here or in the C# app: a new install's first start ([`AppSettings::start_new`]). Not
+    /// when something couldn't be read.
+    pub new: bool,
 }
 
 /// How often a settings file that's there but can't be opened is tried again, and how long apart: a backup or virus
@@ -183,6 +186,7 @@ impl AppSettings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         };
+        let new = matches!(text, Ok(None)) && csharp.is_empty() && problems.is_empty();
         let parsed = match text {
             Ok(None) => Ok(AppSettings { own: BTreeMap::new(), csharp: csharp.clone() }),
             Ok(Some(Ok(text))) => AppSettings::from_parts(Some(&text), csharp.clone()),
@@ -199,11 +203,12 @@ impl AppSettings {
                     problems,
                     writable: false,
                     notice: Some(NOT_KEPT_THIS_RUN.to_owned()),
+                    new: false,
                 };
             }
         };
         match parsed {
-            Ok(settings) => Loaded { settings, problems, writable: true, notice: None },
+            Ok(settings) => Loaded { settings, problems, writable: true, notice: None, new },
             Err(why) => {
                 let aside = free_name(&path);
                 let kept = fs::rename(&path, &aside);
@@ -229,6 +234,7 @@ impl AppSettings {
                     problems,
                     writable,
                     notice: Some(notice),
+                    new: false,
                 }
             }
         }
@@ -254,15 +260,12 @@ impl AppSettings {
         true
     }
 
-    /// Sounds' Autoplay starts on for a new install (Solomon, 23 Dec 2026): before, a click on a sound was silent until it
-    /// was turned on. Settings from before then that never chose were made with it off, so there it stays off. Which it
-    /// is goes in the settings, so it's told only once: at the next start a new install has settings of its own too.
-    pub fn settle_autoplay(&mut self) {
-        let key = crate::sounds::AUTOPLAY_KEY;
-        if self.get(key).is_none() {
-            let new = self.own.is_empty() && self.csharp.is_empty();
-            self.own.insert(key.to_owned(), if new { "1" } else { "0" }.to_owned());
-        }
+    /// What a new install ([`Loaded::new`]) starts with that differs from a setting nobody has touched: Sounds' Autoplay
+    /// on (Solomon, 23 Dec 2026; before, a click on a sound was silent until it was turned on). Anyone with settings
+    /// from before keeps what they have, off if they never chose. It goes in the file with the first change of any
+    /// setting, and until then there's no file, so the next start is still a new install's.
+    pub fn start_new(&mut self) {
+        self.set(crate::sounds::AUTOPLAY_KEY, "1");
     }
 
     /// The file's text.
@@ -369,26 +372,27 @@ mod tests {
 
     #[test]
     fn autoplay_starts_on_for_a_new_install_only() {
-        let key = crate::sounds::AUTOPLAY_KEY;
-        let settled = |own: Option<&str>, csharp: &[(&str, &str)]| {
-            let csharp = csharp.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-            let mut s = AppSettings::from_parts(own, csharp).unwrap();
-            s.settle_autoplay();
-            s
-        };
-        let new = settled(None, &[]);
-        assert_eq!(new.get(key), Some("1"));
-        // Its next start, with settings of its own by then: still on, as it was written down.
-        let mut kept = new;
-        kept.set(themes::THEME_KEY, "Graphite");
-        assert_eq!(settled(Some(&kept.to_json()), &[]).get(key), Some("1"));
-        // Settings from before, here or in the C# app's, that never chose: off, as it was.
-        assert_eq!(settled(Some(r#"{"theme": "Graphite"}"#), &[]).get(key), Some("0"));
-        assert_eq!(settled(None, &[(themes::THEME_KEY, "Graphite")]).get(key), Some("0"));
-        // What was chosen stays.
-        assert_eq!(settled(Some(&format!(r#"{{"{key}": "0"}}"#)), &[]).get(key), Some("0"));
-        let chosen = settled(None, &[(key, "1")]);
-        assert_eq!((chosen.get(key), chosen.changed_here(key)), (Some("1"), false));
+        let dir = scratch("new");
+        let autoplay = |s: &AppSettings| s.get(crate::sounds::AUTOPLAY_KEY).map(str::to_owned);
+        let mut first = AppSettings::load(&dir, None);
+        assert!(first.new);
+        first.settings.start_new();
+        assert_eq!(autoplay(&first.settings).as_deref(), Some("1"));
+        // Its next start, with a file by then: on because it was written down, not as a new one.
+        first.settings.set("start_page", "Sounds");
+        save(&dir, &first.settings.to_json()).unwrap();
+        let next = AppSettings::load(&dir, None);
+        assert_eq!((next.new, autoplay(&next.settings).as_deref()), (false, Some("1")));
+        // Settings from before that never chose: not a new install, so it stays as it was (off).
+        save(&dir, r#"{"start_page": "Sounds"}"#).unwrap();
+        let before = AppSettings::load(&dir, None);
+        assert_eq!((before.new, autoplay(&before.settings)), (false, None));
+        // Nor is one whose file is damaged, or can't be opened.
+        fs::write(dir.join(FILE), "{broken").unwrap();
+        assert!(!AppSettings::load(&dir, None).new);
+        fs::create_dir(dir.join(FILE)).unwrap();
+        assert!(!AppSettings::load(&dir, None).new);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
