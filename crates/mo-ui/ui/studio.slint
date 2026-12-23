@@ -4812,6 +4812,8 @@ export component Waveform inherits Rectangle {
     in property <string> shape;
     in property <int> points;
     in property <color> tint: Theme.accent;
+    // What hasn't played: in this colour instead of the tint, fainter, when it's given.
+    in property <color> rest: transparent;
     // How much has played, from 0 to 1.
     in property <float> played;
     // Whether it's playing now, which shows the playhead.
@@ -4904,7 +4906,12 @@ export component Waveform inherits Rectangle {
     property <WavePicture> drawn: Waves.picture(root.shape, root.points, root.tint, root.width / 1phx,
         root.height / 1phx, root.line / 1phx, root.pixel-x - floor(root.pixel-x), root.pixel-y - floor(root.pixel-y),
         Waves.asked);
-    property <bool> on-card: root.drawn.picture.width > 0;
+    property <bool> on-card: root.drawn.picture.width > 0 && root.rest-drawn.picture.width > 0;
+    // What hasn't played, where it has a colour of its own.
+    property <bool> two-colours: root.rest.alpha > 0 && root.played < 1;
+    property <WavePicture> rest-drawn: !root.two-colours ? root.drawn : Waves.picture(root.shape, root.points, root.rest,
+        root.width / 1phx, root.height / 1phx, root.line / 1phx, root.pixel-x - floor(root.pixel-x),
+        root.pixel-y - floor(root.pixel-y), Waves.asked);
     clip: true;
     // Another sound under a mouse resting on it (picked by the arrow keys, say): its hits are wanted too.
     changed shape => {
@@ -4914,12 +4921,12 @@ export component Waveform inherits Rectangle {
     }
     // The card's picture, shown pixel for pixel: see-through where it hasn't played yet, full where it has.
     if !root.bare && root.on-card: Image {
-        x: -root.drawn.x * 1phx;
-        y: -root.drawn.y * 1phx;
-        width: root.drawn.picture.width * 1phx;
-        height: root.drawn.picture.height * 1phx;
-        source: root.drawn.picture;
-        opacity: root.played >= 1 ? 1 : 0.45;
+        x: -root.rest-drawn.x * 1phx;
+        y: -root.rest-drawn.y * 1phx;
+        width: root.rest-drawn.picture.width * 1phx;
+        height: root.rest-drawn.picture.height * 1phx;
+        source: root.rest-drawn.picture;
+        opacity: root.played >= 1 || root.two-colours ? 1 : 0.45;
     }
     if !root.bare && root.on-card && root.played < 1: Rectangle {
         x: 0;
@@ -4941,7 +4948,7 @@ export component Waveform inherits Rectangle {
         viewbox-width: max(1, root.points);
         viewbox-height: 100;
         fit: fill;
-        stroke: root.played >= 1 ? root.tint : root.tint.transparentize(55%);
+        stroke: root.two-colours ? root.rest : root.played >= 1 ? root.tint : root.tint.transparentize(55%);
         stroke-width: root.line;
     }
     if !root.bare && !root.on-card && root.played < 1: Rectangle {
@@ -5128,6 +5135,8 @@ export component PlayKey inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> tip;
     in property <string> key;
+    // The player bar's: filled with the accent, as the one thing lit there, and it pauses what plays, not stops it.
+    in property <bool> main;
     callback clicked;
     width: 36px;
     height: 36px;
@@ -5145,8 +5154,9 @@ export component PlayKey inherits Rectangle {
     Rectangle {
         border-radius: self.width / 2;
         border-width: 1px;
-        border-color: root.playing ? Theme.accent : touch.has-hover && root.enabled ? Theme.muted : Theme.stroke;
-        background: root.playing ? Theme.lit-face
+        border-color: root.playing || root.main ? Theme.accent : touch.has-hover && root.enabled ? Theme.muted : Theme.stroke;
+        background: root.main ? (touch.pressed ? Theme.accent.darker(15%) : touch.has-hover ? Theme.accent.brighter(12%) : Theme.accent)
+            : root.playing ? Theme.lit-face
             : touch.pressed ? Theme.well
             : touch.has-hover && root.enabled ? Theme.hover : Theme.surface-raised;
         animate background, border-color { duration: Motion.tap; }
@@ -5159,8 +5169,8 @@ export component PlayKey inherits Rectangle {
         height: 14px;
         viewbox-width: 16;
         viewbox-height: 16;
-        commands: root.playing ? Icons.stop : Icons.play;
-        fill: !root.enabled ? Theme.faint : root.playing ? Theme.accent : Theme.text;
+        commands: !root.playing ? Icons.play : root.main ? Icons.pause : Icons.stop;
+        fill: !root.enabled ? Theme.faint : root.main ? Theme.accent-text : root.playing ? Theme.accent : Theme.text;
     }
     touch := TouchArea {
         enabled: root.enabled;

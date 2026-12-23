@@ -6,8 +6,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mo_app::activity::Feed;
+use mo_app::arrangement::{Peaks, peaks_store};
 use mo_app::bounces::{clock, resume_at};
 use mo_app::{background, log};
 use slint::ComponentHandle;
@@ -34,9 +36,25 @@ struct Bar {
 
 thread_local! {
     static BAR: RefCell<Bar> = RefCell::new(Bar::default());
+    /// The waveform on the bar.
+    static WAVE: RefCell<Option<Arc<Peaks>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
     /// Where a bounce that can't be played says why.
     static FEED: RefCell<Option<Feed>> = const { RefCell::new(None) };
+}
+
+/// The waveforms read last, newest first, each with its file and the file's size and date: a bounce played again shows
+/// its own at once.
+static KEPT: Mutex<Vec<Wave>> = Mutex::new(Vec::new());
+const MOST_KEPT: usize = 8;
+
+/// The file whose waveform is being read: another takes its place, and the older read stops between parts.
+static READING: Mutex<Option<String>> = Mutex::new(None);
+
+struct Wave {
+    path: String,
+    stamp: Option<(i64, i64)>,
+    peaks: Arc<Peaks>,
 }
 
 /// Wires the bar's buttons.
@@ -44,6 +62,7 @@ pub fn connect(app: &AppWindow, feed: &Feed) {
     WINDOW.with(|w| *w.borrow_mut() = Some(app.as_weak()));
     FEED.with(|f| *f.borrow_mut() = Some(feed.clone()));
     let bar = app.global::<SongPlayer>();
+    wire_wave(app);
     let weak = app.as_weak();
     bar.on_toggle(move || {
         if let Some(app) = weak.upgrade() {
@@ -78,6 +97,90 @@ pub fn connect(app: &AppWindow, feed: &Feed) {
     });
 }
 
+/// Answers the bar with its bounce's waveform, as many bars as it has room for.
+fn wire_wave(app: &AppWindow) {
+    app.global::<SongPlayer>().on_wave(|bars, _| {
+        let bars = usize::try_from(bars).unwrap_or(0);
+        WAVE.with(|w| w.borrow().as_ref().map(|p| mo_app::sounds::wave_path(&p.bars(bars))).unwrap_or_default().into())
+    });
+}
+
+/// The bar's bounce has this waveform, or none yet.
+fn show_wave(app: &AppWindow, peaks: Option<Arc<Peaks>>) {
+    let bar = app.global::<SongPlayer>();
+    // With no sound in it there's nothing to draw but the line.
+    let peaks = peaks.filter(|p| !p.bars(1).is_empty());
+    bar.set_has_wave(peaks.is_some());
+    WAVE.with(|w| *w.borrow_mut() = peaks);
+    bar.set_waves(bar.get_waves().wrapping_add(1));
+}
+
+/// Reads the waveform of the bounce at `path` (or has it from a play before) and shows it, if the bar still has that
+/// bounce by then. Reads the whole file, so only on a thread of its own, once it plays, and only while that play is the
+/// `newest`: an older one must not take over from the bounce on the bar now.
+fn read_wave(path: String, newest: impl Fn() -> bool) {
+    let lock = || READING.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let stamp = peaks_store::stamp(Path::new(&path));
+    let found = kept().iter().find(|w| w.path == path && w.stamp == stamp).map(|w| w.peaks.clone());
+    let peaks = match found {
+        Some(peaks) => Some(peaks),
+        None => {
+            {
+                let mut reading = lock();
+                if reading.as_deref() == Some(path.as_str()) {
+                    // A play of it just before is on to it.
+                    return;
+                }
+                if !newest() {
+                    return;
+                }
+                *reading = Some(path.clone());
+            }
+            let wanted = || lock().as_deref() == Some(path.as_str());
+            // A file that trips the reader keeps the plain line.
+            let read = mo_catch::catch(std::panic::AssertUnwindSafe(|| Peaks::read(Path::new(&path), &wanted)));
+            if wanted() {
+                *lock() = None;
+            }
+            read.ok().flatten().map(Arc::new)
+        }
+    };
+    let Some(peaks) = peaks else { return };
+    {
+        let mut kept = kept();
+        kept.retain(|w| w.path != path);
+        kept.insert(0, Wave { path: path.clone(), stamp, peaks: peaks.clone() });
+        kept.truncate(MOST_KEPT);
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if BAR.with(|b| b.borrow().path == path) {
+            with_window(|app| show_wave(app, Some(peaks)));
+        }
+    });
+}
+
+/// The bar as it is while a made-up bounce plays, for the screenshots: nothing is played.
+pub fn show_sample(app: &AppWindow) {
+    wire_wave(app);
+    // Louder and quieter parts, as a song has.
+    let values = (0..2000u32).map(|i| {
+        let at = f64::from(i) / 2000.0;
+        let part = [0.25, 0.45, 0.9, 0.4, 1.0, 0.3][(at * 6.0) as usize % 6];
+        let beat = 0.6 + 0.4 * (f64::from(i) * 0.7).sin() * (f64::from(i) * 0.113).cos();
+        (part * beat) as f32
+    });
+    show_wave(app, Some(Arc::new(Peaks::new(222.0, 0.111, values.collect()))));
+    let bar = app.global::<SongPlayer>();
+    bar.set_title("Copper Lines".into());
+    bar.set_file("Copper Lines (final).wav".into());
+    bar.set_path(r"C:\Music\Exports\Copper Lines (final).wav".into());
+    bar.set_seconds(222.0);
+    bar.set_place(0.32);
+    bar.set_time("1:12 / 3:42".into());
+    bar.set_shown(true);
+}
+
 /// Plays the bounce at `path`, of the song called `title`, from its start (or on from where it's paused, when it's the
 /// one on the bar).
 pub fn play(app: &AppWindow, path: &str, title: &str) {
@@ -86,13 +189,17 @@ pub fn play(app: &AppWindow, path: &str, title: &str) {
     crate::midi::stop_for_another(app);
     crate::curve_editor::call_off_tone();
     crate::arrangement_play::stop_for_another(app);
-    let from = BAR.with(|b| {
+    let (another, from) = BAR.with(|b| {
         let mut b = b.borrow_mut();
-        if b.path != path {
+        let another = b.path != path;
+        if another {
             *b = Bar { path: path.to_owned(), ..Bar::default() };
         }
-        resume_at(b.seconds, b.paused_at)
+        (another, resume_at(b.seconds, b.paused_at))
     });
+    if another {
+        show_wave(app, None);
+    }
     let bar = app.global::<SongPlayer>();
     bar.set_shown(true);
     bar.set_playing(true);
@@ -121,6 +228,8 @@ fn start(path: String, from: f64) {
         let went = read.map_err(|e| e.to_string()).and_then(|stream| {
             crate::sounds::player().play_stream_if(stream, key, || if wanted() { Ok(()) } else { Err(String::new()) })
         });
+        // The waveform after, so the sound starts first.
+        let wave = went.is_ok().then(|| path.clone());
         let _ = slint::invoke_from_event_loop(move || {
             // Overtaken: a newer play, a pause or a close has the bar.
             if !wanted() {
@@ -138,6 +247,9 @@ fn start(path: String, from: f64) {
                 Err(why) => couldnt_play(&path, &why),
             }
         });
+        if let Some(path) = wave {
+            read_wave(path, wanted);
+        }
     });
     if let Err(e) = started {
         couldnt_play(&file, &e.to_string());
@@ -274,6 +386,8 @@ fn tick(app: &AppWindow) {
 fn show_place(app: &AppWindow, at: f64) {
     let seconds = BAR.with(|b| b.borrow().seconds);
     let bar = app.global::<SongPlayer>();
+    #[allow(clippy::cast_possible_truncation)]
+    bar.set_seconds(seconds as f32);
     #[allow(clippy::cast_possible_truncation)]
     bar.set_place(if seconds > 0.0 { (at / seconds) as f32 } else { 0.0 });
     bar.set_time(if seconds > 0.0 { format!("{} / {}", clock(at), clock(seconds)) } else { clock(at) }.into());

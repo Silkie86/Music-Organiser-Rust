@@ -188,6 +188,28 @@ impl Peaks {
     }
 }
 
+impl Peaks {
+    /// The whole file as `count` bars side by side, each how loud its stretch is on the whole (the middle of its peaks,
+    /// not the loudest one: a finished song touches full scale all the way through, and would be a plain block). Always
+    /// as long as the file says it is: past what could be read (a damaged one), silence. None when it has no sound.
+    pub fn bars(&self, count: usize) -> Vec<f32> {
+        if self.values.is_empty() {
+            return Vec::new();
+        }
+        let said = if self.step > 0.0 { (self.file_seconds / self.step).round() as usize } else { 0 };
+        let whole = said.max(self.values.len());
+        (0..count)
+            .map(|i| {
+                // A short file has several bars to a value.
+                let from = i * whole / count;
+                let to = ((i + 1) * whole / count).max(from + 1);
+                let read = self.values.get(from..to.min(self.values.len())).unwrap_or(&[]);
+                read.iter().sum::<f32>() / (to - from) as f32
+            })
+            .collect()
+    }
+}
+
 /// A file's samples boiled down into [`Peaks`] as they come, a part at a time: a slice can start in one part and end in
 /// the next, so it gives what [`Peaks::of`] gives for the whole file at once.
 struct Fold {
@@ -1745,6 +1767,23 @@ mod tests {
         let slow = View::new(a, Arc::default());
         assert_eq!((quick.song_beats, quick.content_height), (slow.song_beats, slow.content_height));
         assert_eq!(quick.keys, slow.keys);
+    }
+
+    #[test]
+    fn a_file_is_as_many_bars_as_asked_each_as_loud_as_its_stretch() {
+        let p = Peaks::new(1.0, 0.1, vec![0.0, 1.0, 0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.2, 0.4]);
+        let bars = p.bars(5);
+        assert_eq!(bars.len(), 5);
+        for (bar, wanted) in bars.iter().zip([0.5, 0.5, 0.0, 1.0, 0.3]) {
+            assert!((bar - wanted).abs() < 1e-6, "{bars:?}");
+        }
+        // A short file has as many bars as asked too, each value over several of them.
+        assert_eq!(p.bars(10), p.values);
+        let wide = p.bars(1000);
+        assert_eq!((wide.len(), wide[99], wide[100], wide[999]), (1000, 0.0, 1.0, 0.4));
+        // Damaged half way: the second half is silent, not the first stretched over it.
+        assert_eq!(Peaks::new(2.0, 0.5, vec![1.0, 0.5]).bars(4), [1.0, 0.5, 0.0, 0.0]);
+        assert!(p.bars(0).is_empty() && Peaks::default().bars(100).is_empty());
     }
 
     #[test]
