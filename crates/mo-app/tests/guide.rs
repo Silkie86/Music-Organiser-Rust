@@ -173,8 +173,8 @@ fn an_answer_can_be_changed_before_and_after_yes() {
     guide::count(Step::Projects, &other, &|| false, &|_| {});
     let bitwig = shown(&guide)[2].clone();
     guide.tick(bitwig.id, false);
-    let added: Vec<String> = guide.changes().into_iter().map(|c| c.folder).collect();
-    assert_eq!(added, [other.clone(), text(&at.join("D/Sets"))]);
+    let added: Vec<PathBuf> = guide.changes().into_iter().map(|c| c.folder.into()).collect();
+    assert_eq!(added, [at.join("D/Music/FLPs"), at.join("D/Sets")]);
     assert_eq!(guide.yes_to().len(), 2);
     // Back, and another answer: what's off the list now comes off it, and what's new goes on.
     guide.back();
@@ -251,10 +251,7 @@ fn many_folders_of_songs_beside_each_other_are_the_one_they_are_in() {
             "D/loose.flp",
         ],
     );
-    let swept = find::sweep(&places(&at), &Default::default(), &|| false);
-    let mut found: Vec<String> =
-        swept.projects.iter().map(|p| text(p).replace(&format!("{}/", text(&at)), "").replace('\\', "/")).collect();
-    found.sort();
+    let [found, ..] = swept(&at, &Default::default());
     assert_eq!(found, ["D/Apart/Bitwig Projects", "D/Apart/FL Projects", "D/Apart/Other Projects", "D/Tunes"]);
     let known = [vec![text(&at.join("D/Tunes"))], vec![], vec![]];
     assert_eq!(find::sweep(&places(&at), &known, &|| false).projects.len(), 3, "not what's known");
