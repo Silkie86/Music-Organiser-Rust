@@ -394,6 +394,12 @@ pub fn connect(app: &AppWindow, setup: Setup) {
         }
     });
     let weak = app.as_weak();
+    data.on_open_guide(move || {
+        if let Some(app) = weak.upgrade().filter(|_| PAGE.with(|p| p.borrow().as_ref().is_some_and(|p| p.live))) {
+            crate::guide::open(&app);
+        }
+    });
+    let weak = app.as_weak();
     data.on_add_folder(move |group| {
         let Some(list) = folder_list(group) else { return };
         let weak = weak.clone();
@@ -1185,7 +1191,7 @@ fn left_shortcuts(tab: Tab) {
 }
 
 /// Shortcuts stops listening for a key, so the next key works as a key again.
-fn stop_listening() {
+pub fn stop_listening() {
     PAGE.with(|p| {
         if let Some(p) = p.borrow_mut().as_mut() {
             p.listening = None;
@@ -1460,6 +1466,21 @@ fn changed_folders(weak: slint::Weak<AppWindow>, note: Option<String>) {
             read_folders_later(&app, library, asked);
         }
     });
+}
+
+/// The folder lists were changed elsewhere (the quick start guide): read again, for the next look at them.
+pub fn folders_changed(app: &AppWindow) {
+    let asked = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut().filter(|p| p.live)?;
+        p.folders_asked += 1;
+        p.folders_message.clear();
+        Some((p.library.clone(), p.folders_asked))
+    });
+    if let Some((library, asked)) = asked {
+        show(app);
+        read_folders_later(app, library, asked);
+    }
 }
 
 /// A folder change couldn't start: the buttons are free again.

@@ -98,6 +98,14 @@ part: kept, folded into something else, or rethought.
 - **Back/forward** (Alt+Left/Right), page up/down (Ctrl+PgUp/PgDn).
 - **Disk nearly full** sign under Settings (under 10 GB, or under the app's own size), checked at start and every 5 min.
 - Opens maximised; start page is a setting.
+- **Quick start guide** (Solomon, 23 Dec 2026: it looks for your folders, asks if they're the right ones, and lets you
+  change them): a new install opens on it, over the page. Three questions: your project folders, your samples, your MIDI
+  packs. It looks in the DAWs' usual places, then on the computer's drives (read only, by folder and file names), and
+  shows each folder with its DAW and how much is in it. On a new install what it found is ticked; opened again
+  (Settings › Folders, Ctrl+K) only the folders in use are. Nothing goes in a list, and nothing is read, before a Yes.
+  Folders found after a question was answered are never ticked: the last screen says they turned up and goes back there.
+  That screen shows how far the reading is, and offers the Bitwig link and a backup drive while there's none.
+  Skipping the first question on a new install keeps the project folders ticked. Rules in `mo_app::guide`.
 
 ### 3.2 Projects
 

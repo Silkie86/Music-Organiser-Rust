@@ -1,0 +1,585 @@
+// The quick start guide a new install opens on (Solomon, 23 Dec 2026): three questions already answered with what was
+// found on the computer (your project folders, your sample folders, your MIDI packs), then how far reading them is and
+// what's good to do next. Over the page, beside the rail, which lights the place each question fills. The rules and
+// words are `mo_app::guide`'s; `crates/mo-ui/src/guide.rs` runs it.
+import { Theme, AppKeys, Type, Space, Icons, Panel, Groove, ListLine, StudioButton, TickSquare, Meter, CutText, ScrollRail, LinkText, KeyCap } from "../studio.slint";
+
+// A folder offered on a question's screen, or a DAW whose projects weren't found (`missing`).
+export struct GuideRow {
+    id: int,
+    name: string,
+    // The DAW its projects are from, for its colour; "" where that says nothing (the place's own colour then).
+    daw: string,
+    // Where it is, or what's wrong.
+    path: string,
+    missing: bool,
+    ticked: bool,
+    count: string,
+    note: string,
+}
+
+// How far reading one kind of thing is, on the last screen.
+export struct GuideRead {
+    level: float,
+    words: string,
+    done: bool,
+}
+
+export global GuideData {
+    in property <bool> open;
+    // The question on show, from 0; 3 is the last screen.
+    in property <int> step;
+    // The places the questions fill, by their line on the rail.
+    in property <[int]> places: [0, 1, 4];
+    // A question is on show, so the rest of the app waits.
+    out property <bool> asking: root.open && root.step < 3;
+    // Which question fills the place at a line of the rail (-1 for none).
+    public pure function question(place: int) -> int {
+        place == root.places[0] ? 0 : place == root.places[1] ? 1 : place == root.places[2] ? 2 : -1
+    }
+    out property <color> tint: root.step < 3 ? Theme.place(root.places[root.step]) : Theme.accent;
+
+    in property <string> name;
+    in property <string> title;
+    in property <string> under;
+    in property <[GuideRow]> rows;
+    // Under the rows while more may still come.
+    in property <string> looking;
+    // Why an answer couldn't be kept.
+    in property <string> problem;
+    in property <string> yes;
+    // The quiet words that leave without an answer, and their tooltip.
+    in property <string> otherwise;
+    in property <string> otherwise-tip;
+
+    // The last screen.
+    in property <[GuideRead]> reads;
+    in property <bool> bitwig;
+    in property <bool> backup;
+    in property <string> jump-key;
+    // "2 more sample folders turned up", when they did after that question's answer.
+    in property <string> more;
+    in property <int> backup-place;
+    // The app's name.
+    in property <string> product;
+
+    callback tick(int, bool);
+    callback change(int);
+    callback add();
+    callback say-yes();
+    callback say-otherwise();
+    callback back();
+    callback show-bitwig();
+    callback pick-drive();
+    callback find-anything();
+    callback show-more();
+}
+
+// A folder: its tick, its DAW's colour, its name over where it is, how much is in it, and Change. A click anywhere on
+// it ticks it.
+component FolderLine inherits ListLine {
+    in property <GuideRow> line;
+    in property <bool> first;
+    property <bool> faint: !root.line.ticked && !root.line.missing;
+    height: 74px;
+    background: root.hovered && !root.line.missing ? Theme.hover : transparent;
+    clicked => {
+        // Not on a right press, which picks a line for its menu (it has none).
+        if (!root.line.missing && !AppKeys.picking-for-menu) {
+            GuideData.tick(root.line.id, !root.line.ticked);
+        }
+    }
+    if !root.first: Groove {
+        x: Space.md;
+        y: 0;
+        width: parent.width - 2 * Space.md;
+        height: 2px;
+    }
+    HorizontalLayout {
+        padding-left: Space.md;
+        padding-right: Space.md;
+        spacing: Space.md;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            width: 22px;
+            alignment: center;
+            if !root.line.missing: TickSquare {
+                side: 18px;
+                done: root.line.ticked;
+                clicked => { GuideData.tick(root.line.id, !root.line.ticked); }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            width: 6px;
+            alignment: center;
+            Rectangle {
+                x: 0;
+                width: 3px;
+                height: 38px;
+                border-radius: 1.5px;
+                background: root.line.daw != "" ? Theme.daw(root.line.daw) : GuideData.tint;
+                opacity: root.faint ? 0.35 : 1;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Space.xs;
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.line.name;
+                color: root.faint ? Theme.faint : Theme.text;
+                font-size: Type.row-title;
+                font-weight: root.faint ? 500 : 600;
+            }
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.line.path;
+                // Amber once it's sure they weren't found.
+                color: root.line.missing && GuideData.looking == "" ? Theme.warning : Theme.muted;
+                font-family: root.line.missing ? Theme.text-font : Theme.number-font;
+                font-size: Type.meta;
+            }
+        }
+        if root.line.count != "": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            spacing: Space.xs;
+            Text {
+                text: root.line.count;
+                color: root.faint ? Theme.faint : Theme.text;
+                font-family: Theme.number-font;
+                font-size: Type.body;
+                font-weight: root.faint ? 400 : 500;
+                horizontal-alignment: right;
+            }
+            if root.line.note != "": CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                // A long song's name gives way to the folder's own.
+                max-width: root.width < 640px ? 190px : 280px;
+                text: root.line.note;
+                color: Theme.muted;
+                font-size: Type.meta;
+                horizontal-alignment: right;
+            }
+        }
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            min-width: 104px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                StudioButton {
+                    text: root.line.missing ? "Find it…" : "Change…";
+                    tip: root.line.missing ? "Pick the folder its projects are in" : "Pick another folder instead of this one";
+                    clicked => { GuideData.change(root.line.id); }
+                }
+            }
+        }
+    }
+}
+
+// The line under the folders that adds one, and says while more may still come.
+component AddLine inherits ListLine {
+    height: 48px;
+    property <color> ink: root.hovered ? Theme.text : Theme.muted;
+    clicked => {
+        if (!AppKeys.picking-for-menu) {
+            GuideData.add();
+        }
+    }
+    Path {
+        x: 13px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: Icons.add;
+        stroke: root.ink;
+        stroke-width: 1.5px;
+    }
+    Text {
+        x: 38px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: GuideData.rows.length == 0 ? "Add a folder…" : "Add another folder…";
+        color: root.ink;
+        font-size: Type.body;
+        font-weight: 500;
+    }
+    Text {
+        x: parent.width - self.width - Space.md;
+        height: parent.height;
+        vertical-alignment: center;
+        text: GuideData.looking;
+        color: Theme.faint;
+        font-size: Type.meta;
+    }
+}
+
+// How far reading one kind of thing is.
+component ReadLine inherits HorizontalLayout {
+    in property <bool> tight;
+    in property <int> place;
+    in property <string> name;
+    in property <GuideRead> read;
+    height: root.tight ? 38px : 50px;
+    padding-left: Space.md;
+    padding-right: Space.md;
+    spacing: Space.md;
+    VerticalLayout {
+        width: 24px;
+        alignment: center;
+        Path {
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: Icons.place(root.place);
+            stroke: Theme.place(root.place);
+            stroke-width: 1.5px;
+        }
+    }
+    Text {
+        width: 92px;
+        text: root.name;
+        color: Theme.text;
+        font-size: Type.row-title;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Meter {
+            height: 8px;
+            level: root.read.level;
+            tint: Theme.place(root.place);
+        }
+    }
+    Text {
+        width: 196px;
+        text: root.read.words;
+        color: root.read.done ? Theme.text : Theme.muted;
+        font-family: Theme.number-font;
+        font-size: Type.meta;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Something good to do next: its sign, what it is over why, and its button (or key) at the right.
+component NextLine inherits Rectangle {
+    in property <string> icon;
+    in property <color> tint;
+    in property <string> name;
+    in property <string> why;
+    in property <bool> first;
+    in property <bool> tight;
+    height: root.tight ? 54px : 62px;
+    if !root.first: Groove {
+        x: Space.md;
+        y: 0;
+        width: parent.width - 2 * Space.md;
+        height: 2px;
+    }
+    HorizontalLayout {
+        padding-left: Space.md;
+        padding-right: Space.md;
+        spacing: Space.md;
+        VerticalLayout {
+            width: 26px;
+            horizontal-stretch: 0;
+            alignment: center;
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icon;
+                stroke: root.tint;
+                stroke-width: 1.5px;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.name;
+                color: Theme.text;
+                font-size: Type.body;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.why;
+                color: Theme.muted;
+                font-size: Type.meta;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+}
+
+export component GuidePage inherits Rectangle {
+    background: Theme.background;
+    property <length> wide: min(944px, root.width - 2 * Space.xl);
+    // A small window: its gaps close up, so the buttons of the last screen stay in sight.
+    property <bool> tight: root.height < 740px;
+    // The page under it gets no click and no turn of the wheel.
+    TouchArea {
+        scroll-event(e) => { accept }
+    }
+    VerticalLayout {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: root.wide;
+        height: parent.height;
+        padding-bottom: Space.xl;
+        // A tenth of the window is left free over the question.
+        Rectangle {
+            vertical-stretch: 0;
+            height: root.tight ? Space.xl : min(root.height * 0.098, 88px);
+        }
+        // The question.
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: Space.lg;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: start;
+                Rectangle {
+                    width: 5px;
+                    height: 41px;
+                    Rectangle {
+                        y: 7px;
+                        height: 34px;
+                        border-radius: 2px;
+                        background: GuideData.tint;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: Space.xs;
+                Text {
+                    text: GuideData.title;
+                    color: Theme.text;
+                    font-family: Theme.title-font;
+                    font-size: Type.question;
+                    font-weight: 600;
+                    letter-spacing: -0.6px;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: GuideData.under;
+                    color: Theme.muted;
+                    font-size: Type.row-title;
+                    wrap: word-wrap;
+                }
+            }
+            if GuideData.step < 3: VerticalLayout {
+                horizontal-stretch: 0;
+                padding-top: Space.lg;
+                alignment: start;
+                Text {
+                    text: (GuideData.step + 1) + " of 3";
+                    color: Theme.muted;
+                    font-family: Theme.number-font;
+                    font-size: Type.meta;
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 0;
+            height: root.tight ? Space.lg : 28px;
+        }
+        // The folders found. More than there's room for scroll, so the buttons under them stay in sight.
+        if GuideData.step < 3: Panel {
+            vertical-stretch: 0;
+            property <length> whole: GuideData.rows.length * 74px;
+            // Each question starts at its first folder.
+            property <int> step: GuideData.step;
+            changed step => { list.content-y = 0px; }
+            min-height: min(self.whole, 148px) + 60px;
+            preferred-height: self.whole + 60px;
+            max-height: self.whole + 60px;
+            list := Flickable {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 60px;
+                content-width: self.width;
+                content-height: GuideData.rows.length * 74px;
+                mouse-drag-pan-enabled: false;
+                for row[i] in GuideData.rows: FolderLine {
+                    x: 0;
+                    y: i * 74px;
+                    width: list.width - (list.content-height > list.height + 1px ? 12px : 0px);
+                    line: row;
+                    first: i == 0;
+                }
+            }
+            ScrollRail {
+                x: parent.width - self.width - 4px;
+                y: list.y;
+                height: list.height;
+                whole: list.content-height;
+                seen: list.height;
+                turned: list.content-y;
+                line: 74px;
+                scroll-to(y) => { list.content-y = y; }
+            }
+            AddLine {
+                x: 6px;
+                y: parent.height - self.height - 6px;
+                width: parent.width - 12px;
+            }
+        }
+        // How far reading them is.
+        if GuideData.step == 3: Panel {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Space.xs;
+                for read[i] in GuideData.reads: ReadLine {
+                    tight: root.tight;
+                    place: GuideData.places[i];
+                    name: i == 0 ? "Songs" : i == 1 ? "Sounds" : "MIDI";
+                    read: read;
+                }
+            }
+        }
+        if GuideData.step == 3: VerticalLayout {
+            vertical-stretch: 0;
+            padding-top: root.tight ? Space.md : Space.xl;
+            spacing: Space.sm;
+            Text {
+                text: "Good to do next";
+                color: Theme.text;
+                font-family: Theme.title-font;
+                font-size: Type.section;
+                font-weight: 600;
+            }
+            Panel {
+                VerticalLayout {
+                    padding: Space.xs;
+                    if GuideData.more != "": NextLine {
+                        tight: root.tight;
+                        first: true;
+                        icon: Icons.folder;
+                        tint: Theme.accent;
+                        name: GuideData.more;
+                        why: "Found after you answered, so not read yet";
+                        StudioButton {
+                            text: "Show me";
+                            tip: "Back to that question, where you can tick them";
+                            clicked => { GuideData.show-more(); }
+                        }
+                    }
+                    if GuideData.bitwig: NextLine {
+                        tight: root.tight;
+                        first: GuideData.more == "";
+                        icon: Icons.link;
+                        tint: Theme.bitwig;
+                        name: "Switch on the link in Bitwig";
+                        why: "Once only: in Bitwig's Settings, open Controllers and add " + GuideData.product;
+                        StudioButton {
+                            text: "Show me";
+                            tip: "Goes to Settings › DAWs, which has every step. The guide is done then.";
+                            clicked => { GuideData.show-bitwig(); }
+                        }
+                    }
+                    if GuideData.backup: NextLine {
+                        tight: root.tight;
+                        first: !GuideData.bitwig && GuideData.more == "";
+                        icon: Icons.backup;
+                        tint: Theme.place(GuideData.backup-place);
+                        name: "Pick a backup drive";
+                        why: "A lean copy of your songs and the samples they use";
+                        StudioButton {
+                            text: "Pick a drive…";
+                            tip: "Goes to Backup and asks for the drive. The guide is done then.";
+                            clicked => { GuideData.pick-drive(); }
+                        }
+                    }
+                    // In a small window it makes room when all the others are there: the rail has it too.
+                    if !(root.tight && GuideData.more != "" && GuideData.bitwig && GuideData.backup): NextLine {
+                        tight: root.tight;
+                        first: !GuideData.bitwig && !GuideData.backup && GuideData.more == "";
+                        icon: Icons.search;
+                        tint: Theme.muted;
+                        name: "Find anything";
+                        why: "Songs, sounds, presets and settings, from any page";
+                        KeyCap {
+                            text: GuideData.jump-key == "" ? "Open" : GuideData.jump-key;
+                            clicked => { GuideData.find-anything(); }
+                        }
+                    }
+                }
+            }
+        }
+        if GuideData.problem != "": VerticalLayout {
+            vertical-stretch: 0;
+            padding-top: Space.md;
+            Text {
+                text: GuideData.problem;
+                color: Theme.missing;
+                font-size: Type.meta;
+                wrap: word-wrap;
+            }
+        }
+        // The way on, the way back, and the way out.
+        HorizontalLayout {
+            vertical-stretch: 0;
+            padding-top: root.tight ? Space.md : Space.xl;
+            spacing: Space.md;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                HorizontalLayout {
+                    alignment: start;
+                    if GuideData.step < 3: LinkText {
+                        text: GuideData.otherwise;
+                        tint: Theme.muted;
+                        weight: 500;
+                        tip: GuideData.otherwise-tip;
+                        clicked => { GuideData.say-otherwise(); }
+                    }
+                    if GuideData.step == 3: Text {
+                        text: "This guide is in Settings if you want it again";
+                        color: Theme.muted;
+                        font-size: Type.meta;
+                    }
+                }
+            }
+            if GuideData.step > 0: StudioButton {
+                horizontal-stretch: 0;
+                large: true;
+                text: "Back";
+                tip: "Back to the question before: change your answer any time";
+                key: "Esc";
+                clicked => { GuideData.back(); }
+            }
+            StudioButton {
+                horizontal-stretch: 0;
+                large: true;
+                main: true;
+                text: GuideData.yes;
+                key: "Enter";
+                clicked => { GuideData.say-yes(); }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

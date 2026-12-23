@@ -162,6 +162,9 @@ export global SettingsData {
     in property <bool> folders-busy;
     // By the group's number: pick a folder to add, or take one off.
     callback add-folder(int);
+    // The quick start guide again, and its key.
+    callback open-guide();
+    in property <string> guide-key;
     callback remove-folder(int, string);
     // Folders: where exports go (mo_app::settings::exports_card): the card's title and what it's for, the folder and a
     // line under it, whether one was chosen (so Documents can be gone back to) and whether it's there (so Open can
@@ -766,6 +769,15 @@ component GeneralTab inherits VerticalLayout {
 component FoldersTab inherits VerticalLayout {
     spacing: Space.lg;
     alignment: start;
+    HorizontalLayout {
+        alignment: start;
+        StudioButton {
+            text: "Quick start guide";
+            tip: "Looks for your project, sample and MIDI folders, and asks which are yours";
+            key: SettingsData.guide-key;
+            clicked => { SettingsData.open-guide(); }
+        }
+    }
     // Why the folders couldn't be read, when they couldn't (how the tab works is behind the "i" by the tabs).
     if SettingsData.folders-note != "": Text {
         text: SettingsData.folders-note;

@@ -261,7 +261,7 @@ pub fn find_projects_until(
     walked: &Walked,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Found {
-    find_files_until(roots, &is_project_file, &skip_dir, pass_over, walked, stop)
+    walk(roots, &is_project_file, &skip_dir, pass_over, walked, stop)
 }
 
 /// Every file under `roots` that `wanted` keeps, leaving out folders `skip` names (it's given the folder's name and its
@@ -273,11 +273,20 @@ pub fn find_files(
     wanted: &(dyn Fn(&str) -> bool + Sync),
     skip: &(dyn Fn(&str, &str) -> bool + Sync),
 ) -> Found {
-    find_files_until(roots, wanted, skip, &[], &Walked::default(), &|| false)
+    find_files_until(roots, wanted, skip, &|| false)
 }
 
-/// [`find_files`], stopped part way once `stop` says so ([`find_projects_until`]).
-fn find_files_until(
+/// [`find_files`], stopped part way once `stop` says so, as [`find_projects_until`] is.
+pub fn find_files_until(
+    roots: &[String],
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+    skip: &(dyn Fn(&str, &str) -> bool + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Found {
+    walk(roots, wanted, skip, &[], &Walked::default(), stop)
+}
+
+fn walk(
     roots: &[String],
     wanted: &(dyn Fn(&str) -> bool + Sync),
     skip: &(dyn Fn(&str, &str) -> bool + Sync),

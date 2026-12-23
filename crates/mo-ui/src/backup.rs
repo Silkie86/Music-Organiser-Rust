@@ -1297,6 +1297,11 @@ fn kept_error(e: &std::io::Error, drive: &Path) -> String {
     }
 }
 
+/// Whether a backup drive was picked, there now or not.
+pub fn has_drive() -> bool {
+    SECTION.with(|s| s.borrow().settings.drive.is_some())
+}
+
 /// Opens the system's folder picker without holding up the window, and hands on the folder picked.
 pub(crate) fn pick_folder(title: &'static str, then: impl FnOnce(PathBuf) + 'static) {
     pick_folder_from(title, None, then);

@@ -70,7 +70,11 @@ const CARDS_SHOWN: usize = 4;
 /// rows change, so the lines aren't rebuilt and their meters glide.
 pub fn refresh(app: &AppWindow, feed: &Feed) {
     let visible = feed.visible(Instant::now());
-    let (cards, jobs): (Vec<&Card>, Vec<&Card>) = visible.iter().partition(|c| c.to_close());
+    let (mut cards, jobs): (Vec<&Card>, Vec<&Card>) = visible.iter().partition(|c| c.to_close());
+    // While the quick start guide asks a question, good news waits: a card would lie over its buttons.
+    if crate::guide::is_asking() {
+        cards.retain(|c| c.state == State::Failed);
+    }
     // Only the cards that stay wait behind the newest of them (they are kept newest last). A failed job's card
     // always shows: it goes by itself in a few seconds, and behind the others it would go unseen.
     let more_cards = cards.iter().filter(|c| c.stays()).count().saturating_sub(CARDS_SHOWN);

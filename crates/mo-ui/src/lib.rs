@@ -25,6 +25,7 @@ pub mod files;
 pub mod filters;
 pub mod finder;
 pub mod gpu;
+pub mod guide;
 pub mod helper;
 mod in_flight;
 pub mod midi;
@@ -91,6 +92,9 @@ pub fn note_place(place: Place) {
 
 /// The name of the place on show, safe to read from any thread.
 pub fn page_name() -> &'static str {
+    if guide::is_open() {
+        return mo_app::guide::NAME;
+    }
     Place::from_index(PAGE.load(Ordering::Relaxed)).map_or("?", Place::name)
 }
 
@@ -188,6 +192,19 @@ fn key_pressed(weak: &Weak<AppWindow>, feed: &Feed, key: &str, repeat: bool) -> 
                 true
             }),
             _ => false,
+        };
+    }
+    // The quick start guide is over the page: its own two keys, help, full screen, and from its last screen the ways to
+    // the rest of the app. The page under it gets none.
+    if guide::is_open() {
+        let Some(app) = weak.upgrade() else { return false };
+        return match shortcuts.action_for(key) {
+            Some(id @ ("app.help" | "app.helpF1" | "app.fullScreen")) => repeat || run(id, weak, feed, false),
+            Some(id) if !guide::is_asking() && (id == "app.jump" || goes_to_a_page(id)) => {
+                repeat || run(id, weak, feed, false)
+            }
+            Some("app.escape") if !repeat && stop_what_plays(&app) => true,
+            _ => repeat || guide::key(&app, key),
         };
     }
     // A page's own key beats an app-wide one, when there's something for it to do; otherwise the key goes on.
@@ -312,7 +329,8 @@ fn finder_pages(app: &AppWindow, shortcuts: &Shortcuts) {
 /// itself, the help key once, and not the keys for moving about the page: Ctrl+F, Esc, Ctrl+Up, Ctrl+Down and Home,
 /// which act on where the keys were before Ctrl+K took them).
 fn finder_actions(app: &AppWindow, shortcuts: &Shortcuts, place: Place) {
-    let page = page_actions(place);
+    // The page under the quick start guide is out of sight, so nothing works on it from here.
+    let page = if guide::is_open() { Default::default() } else { page_actions(place) };
     let wide = APP_ACTIONS.iter().filter(|a| {
         is_built(a.id)
             && !matches!(
@@ -404,6 +422,7 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     data.set_join_key(action("projects.join"));
     backup::show_keys(app, shortcuts);
     app.global::<MidiData>().set_read_again_key(shortcuts.shown_key("midi.readAgain").into());
+    app.global::<SettingsData>().set_guide_key(shortcuts.shown_key("app.guide").into());
     app.global::<AppKeys>().set_list_top_key(shortcuts.shown_key("app.listTop").into());
 }
 
@@ -416,6 +435,7 @@ pub(crate) fn on_presets_page(index: i32) -> bool {
 pub(crate) fn go_to(app: &AppWindow, index: i32) {
     let Some(place) = usize::try_from(index).ok().and_then(Place::from_index) else { return };
     let _doing = watchdog::doing("go to a page");
+    guide::left(app);
     let before = PAGE.swap(place.index(), Ordering::Relaxed);
     if before != place.index() || app.get_place() != index {
         log::info("Page", place.name());
@@ -481,7 +501,8 @@ pub fn refresh_keys(app: &AppWindow) {
 
 /// The key sheet's two lists for `place`: its own keys, and the ones that work everywhere.
 fn show_key_rows(app: &AppWindow, shortcuts: &Shortcuts, place: Place) {
-    let help = mo_app::help::for_place(place);
+    let guide = guide::is_open();
+    let help = if guide { mo_app::guide::HELP } else { mo_app::help::for_place(place) };
     app.set_help_what(help.what.into());
     app.set_help_tips(ModelRc::new(VecModel::from(
         help.tips.iter().map(|t| slint::SharedString::from(*t)).collect::<Vec<_>>(),
@@ -490,7 +511,7 @@ fn show_key_rows(app: &AppWindow, shortcuts: &Shortcuts, place: Place) {
     let help_key =
         [shortcuts.shown_key("app.helpF1"), shortcuts.shown_key("app.help")].into_iter().find(|k| !k.is_empty());
     app.set_help_key(help_key.unwrap_or_default().into());
-    let (page, everywhere) = key_rows(shortcuts, place);
+    let (page, everywhere) = if guide { guide_key_rows(shortcuts) } else { key_rows(shortcuts, place) };
     app.set_page_key_rows(ModelRc::new(VecModel::from(page)));
     app.set_key_rows(ModelRc::new(VecModel::from(everywhere)));
 }
@@ -519,9 +540,20 @@ fn key_rows(shortcuts: &Shortcuts, place: Place) -> (Vec<KeyRow>, Vec<KeyRow>) {
     page.extend(list_keys(place).iter().map(|(key, what)| row(key, what)));
     let mut everywhere: Vec<KeyRow> =
         APP_ACTIONS.iter().filter(|a| is_built(a.id)).map(|a| row(&shortcuts.shown_key(a.id), a.what)).collect();
-    everywhere.push(row("F12", "Write a note about what's on screen"));
+    everywhere.push(row("F12", NOTE_KEY));
     (page, everywhere)
 }
+
+/// The key sheet's two lists while the quick start guide is open: its own keys, and the app-wide ones that work in it.
+fn guide_key_rows(shortcuts: &Shortcuts) -> (Vec<KeyRow>, Vec<KeyRow>) {
+    let row = |key: &str, what: &str| KeyRow { key: key.into(), what: what.into() };
+    let own = mo_app::guide::KEYS.iter().map(|(key, what)| row(key, what)).collect();
+    let wide = ["app.help", "app.helpF1", "app.fullScreen"].map(|id| row(&shortcuts.shown_key(id), what_of(id)));
+    (own, wide.into_iter().chain([row("F12", NOTE_KEY)]).collect())
+}
+
+/// What F12 does, on the key sheet.
+const NOTE_KEY: &str = "Write a note about what's on screen";
 
 /// Puts a look's colours and fonts into the screens' `Theme` tokens.
 pub fn apply_look(app: &AppWindow, look: &Look) {
@@ -636,6 +668,7 @@ fn run(id: &str, weak: &Weak<AppWindow>, feed: &Feed, held: bool) -> bool {
             w.set_fullscreen(on);
             settings::full_screen_changed(on);
         }
+        "app.guide" => guide::open(&app),
         // Where everything the app removes goes first, from any page.
         "app.recycleBin" => files::open_recycle_bin(feed),
         // Space plays the picked sound on the Sounds page, loops the picked part on the MIDI page, auditions the

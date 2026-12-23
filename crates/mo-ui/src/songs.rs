@@ -648,6 +648,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
     // still counts as the catch-up's: the pages are told of it too.
     let mut catch_up_tries_until: Option<Instant> = None;
     loop {
+        TAKING_UP.store(false, Ordering::Release);
         let now = Instant::now();
         let due = |at: Option<Instant>| at.map_or(RETRY_AFTER, |at| at.saturating_duration_since(now));
         // A save that couldn't be read (still being written, or locked) is tried again after a quiet moment.
@@ -736,6 +737,7 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         // minute later.
         let mut changes = changes;
         let mut walked_added = false;
+        TAKING_UP.store(FOLDERS_CHANGED.load(Ordering::Acquire), Ordering::Release);
         if folders_again_at.is_none_or(|at| Instant::now() >= at) && FOLDERS_CHANGED.swap(false, Ordering::AcqRel) {
             match take_up_folders(live, library, &watch_tell, &mut watch) {
                 Ok(added) => {
@@ -901,6 +903,9 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
             };
         }
         tell_curves |= updated.for_card();
+        if kept_now && !closing {
+            let _ = weak.upgrade_in_event_loop(|app| crate::guide::songs_kept(&app));
+        }
         if kept_now && !closing && !tell_pages && std::mem::take(&mut tell_curves) {
             let _ = weak.upgrade_in_event_loop(|app| crate::presets::songs_saved(&app));
         }
@@ -1078,6 +1083,15 @@ fn watching_line(watched: usize, waiting: usize) -> String {
 /// A project folder was added or taken off on Settings and the page's thread hasn't taken it up yet ([`watch`]).
 /// Kept here rather than only sent, so a change made before the thread began isn't lost.
 static FOLDERS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The page's thread is busy with a folder change it has taken up.
+static TAKING_UP: AtomicBool = AtomicBool::new(false);
+
+/// Whether project folders added or taken off are still to be gone through, their songs not listed yet: for the quick
+/// start guide, whose last screen says how far that is.
+pub fn taking_up_folders() -> bool {
+    FOLDERS_CHANGED.load(Ordering::Acquire) || TAKING_UP.load(Ordering::Acquire)
+}
 
 /// A project folder was added or taken off on Settings › Folders: the page's thread watches the folders as they are
 /// now and walks the ones added, so a new folder's songs are listed this run. Whether the page is reading the library

@@ -204,8 +204,8 @@ impl Recording {
 /// so the next name is tried. Before, both saves took the same name and wrote into one part file, so one take was lost
 /// and the other spoilt (the whole-app review of 26 Nov, XD-1). The part becomes the take only while nothing else has
 /// taken its name; else it's left, and `mend_parts` saves it later. So it does when the part can't be given its name (a
-/// virus checker holding it): the take is whole in it by then, and nothing records it again. Tries that for up to half
-/// a second, so never on the UI or audio threads.
+/// virus checker holding it): the take is whole in it by then, and nothing records it again. Tries that, and a name it's
+/// denied, for up to half a second each, so never on the UI or audio threads.
 pub fn save(mut take: AudioData, trim: Option<f32>, folder: &Path, name: &str) -> Result<PathBuf, AudioError> {
     if let Some(level) = trim {
         if crate::trim::sound_span(&take, level).is_none() {
@@ -221,17 +221,30 @@ pub fn save(mut take: AudioData, trim: Option<f32>, folder: &Path, name: &str) -
         name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let stem = stem.trim().trim_end_matches('.');
     let stem = if stem.is_empty() { "Recording" } else { stem };
-    let mut n = 1;
+    let (mut n, mut tries) = (1, 1);
     let (path, part, file) = loop {
         let path = folder.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} ({n}).wav") });
-        n += 1;
         if std::fs::symlink_metadata(&path).is_ok() {
+            n += 1;
             continue;
         }
         let part = path.with_extension("wav.part");
         match std::fs::File::create_new(&part) {
+            // Another save may have ended between the look above and this claim: its part became the take, so the part's
+            // name was free again. From here on, no other save can take the name.
+            Ok(file) if std::fs::symlink_metadata(&path).is_ok() => {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                n += 1;
+            }
             Ok(file) => break (path, part, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            // Windows says so of a file that's just being deleted (the claim another save gave up, above): the take
+            // isn't lost over a moment like that.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < RENAME_TRIES => {
+                tries += 1;
+                std::thread::sleep(RENAME_WAIT);
+            }
             Err(e) => return Err(e.into()),
         }
     };
@@ -272,8 +285,8 @@ fn give_name(part: &Path, path: &Path) -> Result<(), AudioError> {
     Ok(())
 }
 
-/// How often [`save`] tries to give a take its name, and how long it waits between: whatever holds a file just written
-/// (a virus checker, a search index) lets it go within moments.
+/// How often [`save`] tries to claim a name and to give a take its name, and how long it waits between: whatever holds a
+/// file just written (a virus checker, a search index) lets it go within moments.
 const RENAME_TRIES: u32 = 10;
 const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 

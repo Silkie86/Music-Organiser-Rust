@@ -31,35 +31,37 @@ const BACK_UP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Room left free on the drive beyond the new file.
 const SPARE_ROOM: u64 = 1 << 30;
 
-/// Where the DAWs keep your projects unless told otherwise, below your Documents folder: FL Studio, Bitwig Studio and
-/// Studio One's own project folders.
-const USUAL_PROJECT_FOLDERS: [&[&str]; 3] =
-    [&["Image-Line", "FL Studio", "Projects"], &["Bitwig Studio", "Projects"], &["Studio One", "Songs"]];
+/// Where the DAWs keep your projects unless told otherwise, below your Documents folder: each DAW's own project
+/// folders, the likeliest first (Studio One is Fender Studio Pro since version 8). Live has none: it asks where.
+const USUAL_PROJECT_FOLDERS: [(&str, &[&str]); 9] = [
+    ("FL Studio", &["Image-Line", "FL Studio", "Projects"]),
+    ("Bitwig Studio", &["Bitwig Studio", "Projects"]),
+    ("Studio One", &["Studio One", "Songs"]),
+    ("Studio One", &["Fender Studio Pro", "Sessions"]),
+    ("Studio One", &["Fender Studio Pro", "Songs"]),
+    ("Studio One", &["Studio Pro", "Sessions"]),
+    ("Studio One", &["Studio Pro", "Songs"]),
+    (mo_formats::ableton::DAW, &["Ableton", "Projects"]),
+    (mo_formats::ableton::DAW, &["Ableton", "Live Projects"]),
+];
 
-/// The DAWs' usual project folders in `documents` that are there, for a new library to look in at once.
-pub fn usual_project_folders(documents: &Path) -> Vec<PathBuf> {
+/// `daw`'s usual project folders in `documents` that are there.
+pub fn usual_project_folders_of(daw: &str, documents: &Path) -> Vec<PathBuf> {
     USUAL_PROJECT_FOLDERS
         .iter()
-        .map(|parts| parts.iter().fold(documents.to_path_buf(), |p, part| p.join(part)))
+        .filter(|(d, _)| *d == daw)
+        .map(|(_, parts)| parts.iter().fold(documents.to_path_buf(), |p, part| p.join(part)))
         .filter(|p| p.is_dir())
         .collect()
 }
 
 /// Makes a new, empty song library in the data folder `dir`, when there's none at all (a beta tester's PC, which never
-/// had the C# app: [`songs_db::start_new`]), with the DAWs' usual project folders that are there in its folder list.
-/// `None` (and a line in the log) when it couldn't be made: the app opens as before, with nothing to keep songs in.
+/// had the C# app: [`songs_db::start_new`]). No folder is in its list yet: the quick start guide opens on it, and asks
+/// which are yours before anything is read ([`crate::guide`]). `None` (and a line in the log) when it couldn't be made:
+/// the app opens as before, with nothing to keep songs in.
 pub fn start_new(dir: &Path) -> Option<songs_db::AtStart> {
-    let folders = mo_space::bitwig::documents().map(|d| usual_project_folders(&d)).unwrap_or_default();
-    match songs_db::start_new(dir, &folders) {
-        Ok(made) => {
-            // Only when this start made it: another copy of the app may have made one a moment before.
-            if matches!(made.state, songs_db::State::New { .. }) {
-                for folder in &folders {
-                    log::info("Song library", &format!("Looks in {} (a DAW's usual project folder)", folder.display()));
-                }
-            }
-            Some(made)
-        }
+    match songs_db::start_new(dir, &[]) {
+        Ok(made) => Some(made),
         Err(e) => {
             log::warning("Song library", &format!("Couldn't make a new song library: {e}"));
             None
