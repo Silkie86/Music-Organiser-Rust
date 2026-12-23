@@ -1,12 +1,12 @@
 #!/bin/bash
 # Makes the Mac download: DAWmate.app in a .zip, with the CLAP plugin (Contents/PlugIns/DAWmate.clap) and the Bitwig
 # extension (Contents/Resources/extensions) inside it, which the app puts in by itself as it does on Windows
-# (mo-ui's daw_links). From builds made with
+# (mo-ui's daw_links), and the sounds MIDI plays with (Contents/Resources/sounds). From builds made with
 #   cargo build --locked --profile dist --target <arch>-apple-darwin -p mo-ui --bin music-organiser
 #   cargo build --locked --profile dist --target <arch>-apple-darwin -p mo-plugin
 # for each of aarch64 (Apple silicon) and x86_64 (Intel): both go in one universal file.
 #
-#   installer/mac/package.sh <out folder> <DAWmate.bwextension>
+#   installer/mac/package.sh <out folder> <DAWmate.bwextension> <the folder installer/midi-sounds.sh filled>
 #
 # The bundles are signed "ad hoc" (no Apple Developer ID): Apple silicon runs nothing unsigned, and a bundle's
 # Info.plist must be sealed by a signature. Not notarised, so the first open needs Open Anyway (docs/installer.md).
@@ -17,6 +17,9 @@ out=${1:?"the out folder"}
 extension=${2:?"the built Bitwig extension"}
 [ -f "$extension" ] || { echo "no $extension"; exit 1; }
 extension=$(cd "$(dirname "$extension")" && pwd)/$(basename "$extension")
+sounds=${3:?"the folder with the MIDI sounds"}
+[ -f "$sounds/GeneralUser-GS.sf2" ] || { echo "no $sounds/GeneralUser-GS.sf2"; exit 1; }
+sounds=$(cd "$sounds" && pwd)
 top=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$top"
 
@@ -41,8 +44,10 @@ mkdir -p "$stage"
 
 # The app. Its program keeps the name it has everywhere (music-organiser); people see the bundle's name.
 app="$stage/$name.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/extensions" "$app/Contents/PlugIns"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/extensions" "$app/Contents/Resources/sounds" \
+    "$app/Contents/PlugIns"
 cp "$extension" "$app/Contents/Resources/extensions/$name.bwextension"
+cp "$sounds/GeneralUser-GS.sf2" "$sounds/GeneralUser-GS-licence.txt" "$app/Contents/Resources/sounds/"
 lipo -create -output "$app/Contents/MacOS/music-organiser" "$arm/music-organiser" "$intel/music-organiser"
 
 # The logo's Mac icon (tools/logo makes it: the well on a Mac's rounded square, sharp at every size).

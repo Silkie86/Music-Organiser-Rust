@@ -147,6 +147,34 @@ pub fn part_offers(shape: &Shape, highlight: Option<Span>, grid: Option<f64>, pi
     ]
 }
 
+/// A part action's short name, for its button (the menu's own words, which say what it's done to, are its tip): the
+/// plugin shows its whole menu as buttons, and the app its most used lines ([`TOOLS`]).
+pub fn short_name(offer: &Offer) -> &'static str {
+    match offer.id {
+        curve_act::REVERSE => "Reverse",
+        curve_act::FLIP => "Flip",
+        curve_act::STEPS => "Steps",
+        // Arrows, not words: the plugin's row must fit its panel.
+        curve_act::NUDGE_LEFT => "\u{2190}",
+        curve_act::NUDGE_RIGHT => "\u{2192}",
+        curve_act::QUANTISE => "Quantise",
+        curve_act::REMOVE_POINTS => "Remove points",
+        curve_act::KEEP_CLIP if offer.text.starts_with("Forget") => "Forget clip",
+        curve_act::KEEP_CLIP => "Keep as clip",
+        curve_act::CUT_TIME => "Cut time out",
+        curve_act::HIGHLIGHT_ALL => "Highlight all",
+        _ => "Do",
+    }
+}
+
+/// The part actions with a button under the app's picture, in their order there (Solomon, 23 Dec 2026).
+pub const TOOLS: [&str; 4] = [curve_act::QUANTISE, curve_act::REVERSE, curve_act::FLIP, curve_act::STEPS];
+
+/// [`TOOLS`] as `offers` ([`part_offers`]) has them now; none with no curve open.
+pub fn tools(offers: &[Offer]) -> impl Iterator<Item = &Offer> {
+    TOOLS.iter().filter_map(|id| offers.iter().find(|o| o.id == *id))
+}
+
 /// The hint line's words for the strip.
 pub fn hint(on: OnStrip, tiles: &[Tile]) -> (String, &'static str) {
     let named = |i: usize| tiles.iter().find(|t| t.clip == Some(i)).map(|t| format!("{} · {}", t.name, t.words));
@@ -252,6 +280,19 @@ mod tests {
         assert_eq!(part_name(&shape()), "Part 1");
         let (named, _) = apply(&s, Some(Span::new(5.0, 6.0)), &Edit::Remember { name: "Part 1".into() }).unwrap();
         assert_eq!(part_name(&named), "Part 2");
+    }
+
+    #[test]
+    fn the_buttons_under_the_picture_are_the_menu_s_own_lines() {
+        let s = with_clips();
+        let offers = part_offers(&s, None, None, &[]);
+        let tools: Vec<_> = tools(&offers).collect();
+        assert_eq!(tools.iter().map(|o| short_name(o)).collect::<Vec<_>>(), ["Quantise", "Reverse", "Flip", "Steps"]);
+        // With the grid off Quantise can't be pressed, and its tip says why.
+        assert!(!tools[0].enabled && tools[0].text.contains("turn the grid on"), "{:?}", tools[0]);
+        // Every line of the menu has a short name (the plugin shows them all).
+        assert!(offers.iter().all(|o| short_name(o) != "Do"));
+        assert_eq!(super::tools(&[]).count(), 0);
     }
 
     #[test]

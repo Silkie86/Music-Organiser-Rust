@@ -131,6 +131,9 @@ pub struct Loaded {
     /// What a card at the start says when this app's own settings couldn't be read, or `None`: the app opens looking
     /// like a new one then, and what you set again may not be kept.
     pub notice: Option<String>,
+    /// Nothing has been set yet, here or in the C# app: a new install's first start ([`AppSettings::start_new`]). Not
+    /// when something couldn't be read.
+    pub new: bool,
 }
 
 /// How often a settings file that's there but can't be opened is tried again, and how long apart: a backup or virus
@@ -183,6 +186,7 @@ impl AppSettings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         };
+        let new = matches!(text, Ok(None)) && csharp.is_empty() && problems.is_empty();
         let parsed = match text {
             Ok(None) => Ok(AppSettings { own: BTreeMap::new(), csharp: csharp.clone() }),
             Ok(Some(Ok(text))) => AppSettings::from_parts(Some(&text), csharp.clone()),
@@ -199,11 +203,12 @@ impl AppSettings {
                     problems,
                     writable: false,
                     notice: Some(NOT_KEPT_THIS_RUN.to_owned()),
+                    new: false,
                 };
             }
         };
         match parsed {
-            Ok(settings) => Loaded { settings, problems, writable: true, notice: None },
+            Ok(settings) => Loaded { settings, problems, writable: true, notice: None, new },
             Err(why) => {
                 let aside = free_name(&path);
                 let kept = fs::rename(&path, &aside);
@@ -229,6 +234,7 @@ impl AppSettings {
                     problems,
                     writable,
                     notice: Some(notice),
+                    new: false,
                 }
             }
         }
@@ -252,6 +258,14 @@ impl AppSettings {
         }
         self.own.insert(key.to_owned(), value.to_owned());
         true
+    }
+
+    /// What a new install ([`Loaded::new`]) starts with that differs from a setting nobody has touched: Sounds' Autoplay
+    /// on (Solomon, 23 Dec 2026; before, a click on a sound was silent until it was turned on). Anyone with settings
+    /// from before keeps what they have, off if they never chose. It goes in the file with the first change of any
+    /// setting, and until then there's no file, so the next start is still a new install's.
+    pub fn start_new(&mut self) {
+        self.set(crate::sounds::AUTOPLAY_KEY, "1");
     }
 
     /// The file's text.
@@ -355,6 +369,31 @@ pub fn start_place(settings: &AppSettings) -> places::Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoplay_starts_on_for_a_new_install_only() {
+        let dir = scratch("new");
+        let autoplay = |s: &AppSettings| s.get(crate::sounds::AUTOPLAY_KEY).map(str::to_owned);
+        let mut first = AppSettings::load(&dir, None);
+        assert!(first.new);
+        first.settings.start_new();
+        assert_eq!(autoplay(&first.settings).as_deref(), Some("1"));
+        // Its next start, with a file by then: on because it was written down, not as a new one.
+        first.settings.set("start_page", "Sounds");
+        save(&dir, &first.settings.to_json()).unwrap();
+        let next = AppSettings::load(&dir, None);
+        assert_eq!((next.new, autoplay(&next.settings).as_deref()), (false, Some("1")));
+        // Settings from before that never chose: not a new install, so it stays as it was (off).
+        save(&dir, r#"{"start_page": "Sounds"}"#).unwrap();
+        let before = AppSettings::load(&dir, None);
+        assert_eq!((before.new, autoplay(&before.settings)), (false, None));
+        // Nor is one whose file is damaged, or can't be opened.
+        fs::write(dir.join(FILE), "{broken").unwrap();
+        assert!(!AppSettings::load(&dir, None).new);
+        fs::create_dir(dir.join(FILE)).unwrap();
+        assert!(!AppSettings::load(&dir, None).new);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_window_opens_maximised_unless_f11_last_turned_full_screen_on() {

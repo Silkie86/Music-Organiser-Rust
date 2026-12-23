@@ -2,8 +2,8 @@
   Tries a setup .exe the way people will use it, on a CI machine (never on Solomon's PC: it plays with the user's
   %LOCALAPPDATA%\MusicOrganiser and puts it back as it was):
 
-    1. A new PC, data where it usually goes: the app, its CLAP plugin and its shortcut are in, the Apps list has it,
-       no data note. Nothing is put in a CLAP folder (the app does that itself once it runs).
+    1. A new PC, data where it usually goes: the app, its CLAP plugin, the sounds MIDI plays with and its shortcut
+       are in, the Apps list has it, no data note. Nothing is put in a CLAP folder (the app does that itself once it runs).
     2. A new PC, data picked elsewhere: the folder starts there (started-here.txt) and the pointer names it; an
        update after it passes the data page by and changes nothing.
     3. A PC with data: it stays where it is, untouched; picking another place only leaves the app the ask to move.
@@ -62,6 +62,10 @@ try {
     Run-Setup @()
     Check (Test-Path -LiteralPath (Join-Path $app 'music-organiser.exe')) 'the app is in'
     Check (Test-Path -LiteralPath (Join-Path $app 'plugins\DAWmate.clap')) 'the CLAP plugin is beside it'
+    # The whole SoundFont (31 MB), with its licence beside it, where mo_app::midi::brought_soundfont looks.
+    $sounds = Get-Item -LiteralPath (Join-Path $app 'sounds\GeneralUser-GS.sf2') -ErrorAction SilentlyContinue
+    Check ($null -ne $sounds -and $sounds.Length -gt 30MB) 'the sounds MIDI plays with are beside it'
+    Check (Test-Path -LiteralPath (Join-Path $app 'sounds\GeneralUser-GS-licence.txt')) 'with their licence'
     $commonClap = Join-Path $(if ($env:CommonProgramW6432) { $env:CommonProgramW6432 } else { $env:CommonProgramFiles }) 'CLAP\DAWmate.clap'
     Check (-not (Test-Path -LiteralPath $commonClap)) 'no CLAP folder written by the setup'
     $menu = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"

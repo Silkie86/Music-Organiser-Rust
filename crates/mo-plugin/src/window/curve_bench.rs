@@ -32,26 +32,6 @@ const TONE_WAIT: Duration = Duration::from_secs(5);
 /// How long the watch on Bitwig is kept once the editor is out of sight.
 const WATCH_KEPT: Duration = Duration::from_secs(90);
 
-/// A part action's short name on its button (the menu's own words are its tip).
-fn short(offer: &Offer) -> &'static str {
-    use mo_app::presets::curve_act as act;
-    match offer.id {
-        act::REVERSE => "Reverse",
-        act::FLIP => "Flip",
-        act::STEPS => "Steps",
-        // Arrows, not words: the row must fit the panel.
-        act::NUDGE_LEFT => "\u{2190}",
-        act::NUDGE_RIGHT => "\u{2192}",
-        act::QUANTISE => "Quantise",
-        act::REMOVE_POINTS => "Remove points",
-        act::KEEP_CLIP if offer.text.starts_with("Forget") => "Forget clip",
-        act::KEEP_CLIP => "Keep as clip",
-        act::CUT_TIME => "Cut time out",
-        act::HIGHLIGHT_ALL => "Highlight all",
-        _ => "Do",
-    }
-}
-
 /// A picture to work out: what the card asks for, the colours, and pixels to a point.
 struct Ask {
     of: curve_card::Ask,
@@ -451,7 +431,7 @@ impl Bench {
                 .iter()
                 .filter(|o| o.enabled || o.id != mo_app::presets::curve_act::REMOVE_POINTS)
                 .map(|o| MenuItem {
-                    what: short(o).into(),
+                    what: mo_app::curve_strip::short_name(o).into(),
                     key: o.text.as_str().into(),
                     id: o.id.into(),
                     enabled: o.enabled,

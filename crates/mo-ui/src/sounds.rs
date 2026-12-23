@@ -321,7 +321,7 @@ impl Page {
         if !self.chose_view {
             self.view = opening_view(view);
         }
-        // As in the C# app: off unless it was turned on.
+        // Off unless it was turned on; a new install starts with it on (`AppSettings::start_new`).
         if !self.chose_autoplay {
             self.autoplay = autoplay == Some("1");
         }

@@ -96,8 +96,8 @@ pub trait Source: Send + Sync {
     fn plays(&self) -> bool {
         false
     }
-    /// The DAW Ctrl+Enter opens it in (a song: its own, or Bitwig for an FL Studio song, as Songs opens it); "" for
-    /// none.
+    /// The DAW Ctrl+Enter opens it in (a song: its own; the screen says Bitwig for an FL Studio song when Songs opens
+    /// it there); "" for none.
     fn opens_in(&self, _at: usize) -> &str {
         ""
     }
@@ -597,11 +597,7 @@ pub fn actions<'a>(shortcuts: &Shortcuts, list: impl IntoIterator<Item = &'a Act
 /// Every song, newest save first, found by its name and by its save's file name, folder, DAW and tags.
 pub fn songs(songs: &Songs, now: NaiveDateTime) -> Lines {
     let n = songs.rows.len().max(1) as f32;
-    let opens_in = songs
-        .rows
-        .iter()
-        .map(|r| if r.song.latest.daw == "FL Studio" { "Bitwig".to_owned() } else { r.song.latest.daw.clone() })
-        .collect();
+    let opens_in = songs.rows.iter().map(|r| r.song.latest.daw.clone()).collect();
     let lines = songs
         .rows
         .iter()

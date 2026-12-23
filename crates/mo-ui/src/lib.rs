@@ -396,6 +396,7 @@ fn show_button_keys(app: &AppWindow, shortcuts: &Shortcuts) {
     let data = app.global::<SongsData>();
     data.set_open_key(action("projects.open"));
     data.set_open_own_key(action("projects.openOwn"));
+    data.set_open_in_bitwig_key(action("projects.openInBitwig"));
     data.set_reveal_key(action("projects.reveal"));
     data.set_copy_key(action("projects.copyPath"));
     data.set_favourite_key(action("projects.favourite"));

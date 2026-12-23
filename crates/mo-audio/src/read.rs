@@ -88,7 +88,8 @@ pub fn read_parts(
 /// `seconds` of a sound file from `from_seconds` in, or as much as there is before its end: a part picked on a
 /// waveform, read without the rest of the file however long it is (a WAV or AIFF straight from there, the other kinds
 /// decoded from their start, as in [`read_parts_from`]). Its `file_seconds` is how far it got: the end of the part,
-/// or the end of the file when the part runs past it. Empty with no rate when it starts past the end.
+/// or the end of the file when the part runs past it. Empty with no rate when it starts past the end. Its root note is
+/// the file's; the file's tempo and whether it loops aren't given, as they're of the whole sound.
 pub fn read_span(path: &Path, from_seconds: f64, seconds: f64) -> Result<AudioData, AudioError> {
     let mut out = AudioData::default();
     let mut want = 0usize;
@@ -116,7 +117,20 @@ pub fn read_span(path: &Path, from_seconds: f64, seconds: f64) -> Result<AudioDa
         channel.truncate(len);
     }
     out.file_seconds = from_seconds.max(0.0) + out.seconds();
+    if can_read_from(path) && !out.is_empty() {
+        out.embedded_root_note = root_note(path).unwrap_or_default();
+    }
     Ok(out)
+}
+
+/// The root note a WAV or AIFF file says it plays at, from its chunks alone (none of its sound is read).
+fn root_note(path: &Path) -> Result<Option<i32>, AudioError> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if matches!(take(&mut f, 4)?.as_slice(), b"RIFF" | b"RF64") {
+        return Ok(wav_chunks(&mut f, len)?.root);
+    }
+    Ok(read_from(path, 0.0, 0)?.embedded_root_note)
 }
 
 /// [`read_parts`] from `from_seconds` into the file on (where a long sound plays from): the first part handed on starts

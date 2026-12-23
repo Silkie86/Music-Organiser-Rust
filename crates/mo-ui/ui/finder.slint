@@ -14,7 +14,7 @@ export struct FinderLine {
     icon: string,
     place: int,
     // Whether it has a Play button (sounds), and the DAW its Open in button opens it in (songs: FL Studio songs go to
-    // Bitwig, as on Songs; "" for none), shown on the line itself.
+    // Bitwig when they do on Songs; "" for none), shown on the line itself.
     plays: bool,
     daw: string,
 }
@@ -275,7 +275,8 @@ export component Finder inherits Rectangle {
                                     y: (parent.height - self.height) / 2;
                                     text: "Open in " + line.daw;
                                     width: self.min-width;
-                                    tip: "Open the song in " + line.daw + " (an FL Studio song is converted for Bitwig, as on Songs)";
+                                    // Only an FL Studio song says plain "Bitwig" (a Bitwig one says "Bitwig Studio").
+                                    tip: "Open the song in " + line.daw + (line.daw == "Bitwig" ? " (it's converted first, as on Songs)" : "");
                                     key: FinderData.daw-key;
                                     clicked => { FinderData.chosen(i, true); }
                                 }

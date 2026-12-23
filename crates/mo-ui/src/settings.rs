@@ -193,7 +193,11 @@ pub fn load(folder: &Path, library: &Path) -> app_settings::Loaded {
             None
         }
     };
-    let loaded = AppSettings::load(folder, lib.as_ref());
+    let mut loaded = AppSettings::load(folder, lib.as_ref());
+    // Not when the library is there but couldn't be opened: it may hold what the C# app chose.
+    if loaded.new && (lib.is_some() || !library.exists()) {
+        loaded.settings.start_new();
+    }
     for p in &loaded.problems {
         log::warning("Settings", p);
     }

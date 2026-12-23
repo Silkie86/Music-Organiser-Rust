@@ -11,6 +11,7 @@ built.
 | `assets/logo/` | The logo: its SVG drawings and what `tools/logo` makes from them (the .ico, the Mac's .icns, and Setup's pictures `setup-side-*.bmp` and `setup-small-*.bmp`, one per screen scale). |
 | `installer/setup.iss` | The Inno Setup script: files, shortcuts, the "Where should your data go?" page, uninstall. |
 | `installer/build.ps1` | Reads `product.toml` and `Cargo.toml`, runs Inno Setup, writes `dist/<Name>-Setup-<version>.exe`. |
+| `installer/midi-sounds.sh` | Fetches the sounds MIDI plays with (GeneralUser GS, 31 MB), checked by their fingerprint. |
 | `installer/check.ps1` | Tries a setup on a CI machine: new PC, picked data folder, PC with data, update, uninstall. |
 | `.github/workflows/release.yml` | A version tag makes a draft release with the setup (below). |
 | `crates/mo-app/src/install_choice.rs` | The app's side of the data folder page. |
@@ -41,6 +42,11 @@ built.
   in by hand (`tools/dev/install-test-plugin.ps1`, which takes the app's own plugin out) keeps the app from putting
   the plugin in too; the app's own goes back in once it's gone (the script's `-Remove` puts it back itself). The
   plugin now shows in DAWs as "DAWmate" (its ID is unchanged, so songs that have it still load it).
+- The setup brings the sounds MIDI plays with (Solomon, 23 Dec 2026): GeneralUser GS by S. Christian Collins, a free
+  General MIDI SoundFont whose licence lets software bring it. It's 31 MB, so the workflows fetch it from its maker's
+  repository, one fixed version checked by its fingerprint, and it goes beside the app in `sounds\` with its licence.
+  The app plays with a SoundFont you picked first, then `sounds\GeneralUser-GS.sf2` in the data folder, then this one,
+  and keeps where it is in its settings so the plugin finds it too (`mo_app::midi::soundfont_path`).
 - The app also sets the helper's startup line. Uninstall removes that line only when it points at the copy being
   removed.
 
@@ -89,7 +95,8 @@ except the release, and keeps the setup as a download.
 ```
 cargo build --profile dist --bin music-organiser
 cargo build --profile dist -p mo-plugin
-installer\build.ps1 -Exe target\dist\music-organiser.exe -BitwigExtension extensions\bitwig-java\target\DAWmate.bwextension -ClapPlugin target\dist\mo_plugin.dll
+bash installer/midi-sounds.sh midi-sounds
+installer\build.ps1 -Exe target\dist\music-organiser.exe -BitwigExtension extensions\bitwig-java\target\DAWmate.bwextension -ClapPlugin target\dist\mo_plugin.dll -MidiSounds midi-sounds
 ```
 
 Never run `installer\check.ps1` on your own PC. It puts your data folder aside while it works, and it's meant only for
@@ -101,9 +108,9 @@ The Release workflow's two **Mac build** jobs (on every run, try-outs too) build
 silicon and for Intel side by side (about an hour and a half each from cold); the **Mac app** job joins them and makes `DAWmate-<version>-mac.zip` (`installer/mac/package.sh`): `DAWmate.app` and a Read me.
 It's kept as the run's `mac` download, not put on the release.
 
-- **Inside the app** (as a Mac app keeps what it brings): the CLAP plugin's bundle in `Contents/PlugIns/DAWmate.clap`
-  and the Bitwig extension in `Contents/Resources/extensions` (`mo_dawlink::scripts::mac_app_contents`). Run from its
-  bundle, the app puts its DAW links in by itself half a minute after it starts, as the installed app does on Windows:
+- **Inside the app** (as a Mac app keeps what it brings): the CLAP plugin's bundle in `Contents/PlugIns/DAWmate.clap`,
+  the Bitwig extension in `Contents/Resources/extensions` and the sounds MIDI plays with in `Contents/Resources/sounds`
+  (`mo_dawlink::scripts::mac_app_contents`). Run from its bundle, the app puts its DAW links in by itself half a minute after it starts, as the installed app does on Windows:
   the plugin goes whole into `~/Library/Audio/Plug-Ins/CLAP` (the user's own, no administrator; copied beside itself,
   checked, then swapped in), the extension and FL script where they go on Windows. Self-update stays Windows only.
 - **Signed ad hoc only.** Apple silicon runs nothing unsigned, so the bundles carry a signature with no name. Without an

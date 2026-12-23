@@ -51,6 +51,8 @@ offers_entry() { nm -gU -arch arm64 "$plugin" | grep -q ' _clap_entry$' && nm -g
 check "the plugin offers clap_entry" offers_entry
 check "the Read me is there" test -s "$work/unzipped/Read me.txt"
 check "the Bitwig extension is inside" test -s "$app/Contents/Resources/extensions/$name.bwextension"
+check "the sounds MIDI plays with are inside" test -s "$app/Contents/Resources/sounds/GeneralUser-GS.sf2"
+check "with their licence" test -s "$app/Contents/Resources/sounds/GeneralUser-GS-licence.txt"
 
 # The app, started as a tester's first start would be.
 home="$work/home"

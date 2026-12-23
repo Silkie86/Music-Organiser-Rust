@@ -80,7 +80,11 @@ pub const APP_ACTIONS: &[Action] = &[
 /// whole-app review of 14 Nov, SG-5), and `projects.copyFl`, `projects.copyStudioOne` and `projects.copyLive` for the
 /// menus' "Open a copy in…" lines (27 Nov 2026).
 pub const SONGS_ACTIONS: &[Action] = &[
-    action("projects.open", "Open the picked song (FL Studio songs go to Bitwig)", "Ctrl+O"),
+    action(
+        "projects.open",
+        "Open the picked song (FL Studio songs go to Bitwig once there's a Bitwig template)",
+        "Ctrl+O",
+    ),
     action("projects.openOwn", "Open the picked song in the DAW it was made in", "Ctrl+Shift+O"),
     action("projects.openInBitwig", "Open the picked song in Bitwig (FL Studio songs are converted)", "Ctrl+B"),
     action("projects.reveal", "Show the picked song's file in its folder", "Ctrl+Shift+E"),

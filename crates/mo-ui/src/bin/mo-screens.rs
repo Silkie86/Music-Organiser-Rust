@@ -68,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
     );
     mo_ui::songs::show_sample(&app, sample_songs());
+    // With a Bitwig template, as Solomon's app has one.
+    mo_ui::songs::show_bitwig_first(&app, true);
     // The Sounds page, worked out in place too, from made-up sounds.
     mo_ui::sounds::compute_here();
     mo_ui::sounds::connect(
@@ -856,6 +858,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.global::<mo_ui::SongsData>().set_next_up(true);
     shots.push(("songs-next-up.png".into(), capture(&window)));
     app.global::<mo_ui::SongsData>().set_next_up(false);
+    app.global::<mo_ui::SongsData>().invoke_close_panel();
+    // An FL Studio song's card: with no Bitwig template yet (a new install) its main button opens it in FL Studio; then
+    // "Open a copy in…" open, listing the other DAWs with their keys.
+    let night = mo_ui::songs::sample_row("Night Drive").ok_or("songs-copy-menu.png: no song called Night Drive")?;
+    mo_ui::songs::show_picked(&app, night, sample_detail(), Tab::Overview);
+    let with_template = capture(&window);
+    mo_ui::songs::show_bitwig_first(&app, false);
+    let without = capture(&window);
+    mo_ui::songs::show_bitwig_first(&app, true);
+    if without == with_template {
+        return Err("songs-no-template.png: the card's buttons don't follow the Bitwig template".into());
+    }
+    shots.push(("songs-no-template.png".into(), without));
+    // The mouse on it first, so only the menu under it changes the picture.
+    hover(&window, COPY_BUTTON.0, COPY_BUTTON.1);
+    let before = capture(&window);
+    click(&window, COPY_BUTTON.0, COPY_BUTTON.1);
+    let menu = capture(&window);
+    if same_in(&before, &menu, COPY_MENU) || app.global::<mo_ui::SongsData>().get_copies_menu().row_count() != 2 {
+        return Err("songs-copy-menu.png: \"Open a copy in\" opened nothing; has the button moved?".into());
+    }
+    shots.push(("songs-copy-menu.png".into(), menu));
+    // Away again: a click above the page shuts the menu.
+    click(&window, 600.0, 20.0);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
     // The board: a column a status, Archived folded; then a card picked, its panel over the board's right.
     let data = app.global::<mo_ui::SongsData>();
@@ -4972,6 +4998,11 @@ const CARD_WAVE: (f32, f32) = (1200.0, 292.0);
 /// The right edges of the Sounds filter column and its folder tree (open), halfway down.
 const FILTERS_SEAM: (f32, f32) = (436.0, 500.0);
 const TREE_SEAM: (f32, f32) = (732.0, 500.0);
+/// "Open a copy in…" on the card of Night Drive (an FL Studio song, so it has a button for each of Bitwig and FL Studio
+/// before it).
+const COPY_BUTTON: (f32, f32) = (1235.0, 341.0);
+/// Where the menu it opens shows: its two lines, below the button (past a tip's height).
+const COPY_MENU: (u32, u32, u32, u32) = (1170, 395, 200, 30);
 /// The gap between the Songs list and its panel, halfway down, and the list's width there (a third of the room).
 const SONGS_SEAM: (f32, f32) = (844.0, 500.0);
 const SONGS_LIST_WIDTH: f32 = 380.0;
@@ -5593,7 +5624,7 @@ fn edit_shots(
 }
 
 /// The Edit strip in the narrowest window the app allows, on the drum loop [`edit_shots`] leaves with a long list of
-/// edits: the keys are narrower, the sound's name and the tools that wait for the stretcher give way to them, the
+/// edits: the keys are narrower, the sound's name gives way to them, the
 /// ruler counts every other beat, and the oldest of its four edits' chips run off the left. Then its Slices, whose
 /// choices take a row of their own under the tools.
 fn edit_narrow_shots(

@@ -1,7 +1,7 @@
 // The Curves page's side card: the curve editor (the screen design of 14 Nov 2026, built on the plan Solomon
 // approved that day). From the top, as every card reads: the name plate with Undo and Redo, the picked curve's facts,
-// the ruler, the picture, the drag strip, then Hear, the grid and Save as new curve, and the picked curve's own
-// buttons. The picture's still layers (grid, fill, curve) are one picture drawn off the window's thread
+// the ruler, the picture, its most used tools, the drag strip, then Hear, the grid and Save as new curve, and the picked
+// curve's own buttons. The picture's still layers (grid, fill, curve) are one picture drawn off the window's thread
 // (mo_app::curve_picture, mo-ui/src/curve_editor.rs); what moves with the mouse or the sound is laid over it here.
 // Only shared parts from studio.slint.
 import { Theme, CutText, Motion, MenuItem, RightClickMenu, AppKeys, Type, Space, Well, SearchBox, ToggleChip, DragHandle, StudioButton, TempoStepper, FilterName, Tip, CardAction, CardActions, SidePanel, MouseField, MenuArrow, Icons } from "../studio.slint";
@@ -41,6 +41,15 @@ export struct ClipTile {
     pin-hot: bool,
     // It's a clip wide enough for a pin.
     can-pin: bool,
+}
+
+// One of the buttons under the picture: its short name, the right-click menu's words for it as its tip, and its key.
+export struct PartTool {
+    text: string,
+    tip: string,
+    key: string,
+    id: string,
+    enabled: bool,
 }
 
 export global CurveEditorData {
@@ -145,6 +154,9 @@ export global CurveEditorData {
     callback strip(int, length, bool, bool, bool);
     // The right-click menu on the picture and the strip: asked for just before it opens, and what was chosen.
     in property <[MenuItem]> part-menu;
+    // The menu's most used lines as buttons under the picture, in the app (the plugin shows its whole menu as
+    // buttons); a click is `menu-chosen` too.
+    in property <[PartTool]> part-tools;
     callback menu-opens();
     callback menu-chosen(string);
     callback undo();
@@ -906,6 +918,19 @@ export component CurveEditor inherits SidePanel {
         }
     }
     CurveBench { }
+    // The right-click menu's most used lines, in sight (Solomon, 23 Dec 2026), as the plugin has its own.
+    FlexboxLayout {
+        spacing-horizontal: Space.sm;
+        spacing-vertical: Space.sm;
+        vertical-stretch: 0;
+        for tool in CurveEditorData.part-tools: StudioButton {
+            text: tool.text;
+            tip: tool.tip;
+            key: tool.key;
+            enabled: tool.enabled;
+            clicked => { CurveEditorData.menu-chosen(tool.id); }
+        }
+    }
     // Where to take the curve from to drag it onto an automation lane: its file in the app's Curves folder.
     DragHandle {
         text: "Drag onto a Bitwig automation lane";
