@@ -106,6 +106,18 @@ pub const SONGS_ACTIONS: &[Action] = &[
         "Make a copy of the picked song for Ableton Live and open it (the song stays as it is)",
         "Alt+L",
     ),
+    // Which saves are one song (Solomon, 23 Dec 2026): the save picked on the Saves tab, or a song's only one.
+    action(
+        "projects.ownSong",
+        "Make the picked save a song of its own, or put it back in the song it came from",
+        "Alt+E",
+    ),
+    action(
+        "projects.join",
+        "Join another song to the picked one: they're saves of one song (no file changes)",
+        "Alt+J",
+    ),
+    action("projects.takeOut", "Take the song the picked save came with out again", "Shift+Alt+E"),
 ];
 
 /// The Sounds page's own actions, with the C# Sound Lab's ids and keys. Esc stops the sound playing as it does on every

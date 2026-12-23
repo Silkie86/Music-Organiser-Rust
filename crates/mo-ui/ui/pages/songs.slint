@@ -130,11 +130,23 @@ export struct OlderLine {
     path: string,
 }
 
-// One line of the song's Health strip, with its button when `action` isn't empty.
+// One line of the song's Health strip, with its button when `action` isn't empty. A question (whether another song is
+// this one, or a save of it a song of its own) has a button that says yes (`yes`), then No, then `action`.
 export struct HealthLine {
     text: string,
     why: string,
     action: string,
+    yes: string,
+}
+
+// A song offered under "Join a song…" on the Saves tab, by its key.
+export struct JoinLine {
+    key: string,
+    name: string,
+    daw: string,
+    // "2 saves, nearly the same plugins".
+    about: string,
+    date: string,
 }
 
 export struct DetailPair {
@@ -246,8 +258,28 @@ export global SongsData {
     // The Health strip: folded to its summary line until opened.
     in property <string> health-summary;
     in property <[HealthLine]> health;
+    // They're all questions.
+    in property <bool> health-asks;
     in-out property <bool> health-open;
     callback health-go(int);
+    // A question on it was answered: its line, and yes (true) or no.
+    callback health-answer(int, bool);
+    // The strip was opened or folded by hand: one with questions opens by itself until you fold one.
+    callback health-shown(bool);
+    // "Join a song…" on the Saves tab: `join-opened` fills the songs offered, the likeliest apart; `join-searched` keeps
+    // those a search finds; `join-picked` joins one to the picked song, by its key ("" for the first offered). Its key
+    // (projects.join) goes to the tab and sets `join-wanted`, which opens the list.
+    in property <ActionKey> join-key;
+    in property <[JoinLine]> join-likely;
+    in property <[JoinLine]> join-rest;
+    in-out property <bool> join-wanted;
+    callback join-opened();
+    callback join-searched(string);
+    callback join-picked(string);
+    // What was just said of which saves are one song ("NDrive demo is part of Night Drive now"), with its Undo; "" once
+    // another song is picked.
+    in property <string> said;
+    callback undo-said();
     callback search-edited(string);
     // A filter's choice was picked or unpicked: which filter ("daw", "status", "tag") and the choice's words; or its
     // menu's Any was.
@@ -1153,6 +1185,156 @@ component SongsBoard inherits Rectangle {
     }
 }
 
+// A song in the list under "Join a song…": its DAW's colour, its name with how many saves it has and why it may be this
+// one, and the day it was last saved.
+component JoinRow inherits ListLine {
+    in property <JoinLine> song;
+    height: 46px;
+    Rectangle {
+        x: Space.sm;
+        width: 3px;
+        height: 28px;
+        border-radius: 1.5px;
+        background: Theme.daw(root.song.daw);
+    }
+    HorizontalLayout {
+        padding-left: Space.xl;
+        padding-right: Space.md;
+        spacing: Space.md;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.song.name;
+                color: Theme.text;
+                font-size: Type.body;
+                font-weight: 500;
+                overflow: elide;
+            }
+            Text {
+                text: root.song.about;
+                color: Theme.muted;
+                font-size: Type.meta;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.song.date;
+            color: Theme.muted;
+            font-family: Theme.number-font;
+            font-size: Type.meta;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// "Join a song…" on the Saves tab: the songs another of which may be this one, the likeliest first, with a search. The
+// one clicked is part of this song from then on (Undo is on the card).
+component JoinSong inherits StudioButton {
+    // How wide the card is: the list is no wider.
+    in property <length> room;
+    text: "Join a song\u{2026}";
+    sign: Icons.add;
+    tip: SongsData.join-key.what;
+    key: SongsData.join-key.key;
+    clicked => { root.show-songs(); }
+    function show-songs() {
+        SongsData.join-opened();
+        songs.show();
+    }
+    // Its key, from any tab: opened once the tab is there.
+    Timer {
+        interval: 1ms;
+        running: SongsData.join-wanted;
+        triggered => {
+            SongsData.join-wanted = false;
+            root.show-songs();
+        }
+    }
+    songs := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + Space.xs;
+        width: min(420px, max(260px, root.room - 2 * Space.xl));
+        close-policy: close-on-click-outside;
+        MenuCard {
+            search := SearchBox {
+                in-menu: true;
+                hint: "Which song?";
+                edited(words) => { SongsData.join-searched(words); }
+                key(key) => {
+                    if (key == Key.Return) {
+                        if (SongsData.join-likely.length + SongsData.join-rest.length > 0) {
+                            songs.close();
+                            SongsData.join-picked("");
+                        }
+                        return true;
+                    }
+                    if (key == Key.Escape) {
+                        songs.close();
+                        return true;
+                    }
+                    false
+                }
+            }
+            // The keys go straight to it once the list is open, as in PicksChip's menu.
+            Timer {
+                interval: 1ms;
+                triggered => {
+                    self.running = false;
+                    search.focus-all();
+                }
+            }
+            if SongsData.join-likely.length > 0: VerticalLayout {
+                padding-left: Space.sm;
+                padding-top: Space.sm;
+                padding-bottom: Space.xs;
+                Caps { text: "MOST LIKE IT"; }
+            }
+            for song in SongsData.join-likely: JoinRow {
+                song: song;
+                // Not on a right press, which picks a line for its menu (it has none).
+                clicked => {
+                    if (!AppKeys.picking-for-menu) {
+                        songs.close();
+                        SongsData.join-picked(song.key);
+                    }
+                }
+            }
+            if SongsData.join-likely.length > 0 && SongsData.join-rest.length > 0: VerticalLayout {
+                padding-left: Space.sm;
+                padding-top: Space.sm;
+                padding-bottom: Space.xs;
+                Caps { text: "ALL SONGS"; }
+            }
+            // Only the lines in sight are made (rule 12): eight songs in all at most, so a short window has room.
+            if SongsData.join-rest.length > 0: ListView {
+                // What's found starts at its best: Enter takes the first.
+                property <string> words: search.text;
+                changed words => { self.to-top(); }
+                height: min(SongsData.join-rest.length, 8 - SongsData.join-likely.length) * 46px;
+                for song in SongsData.join-rest: JoinRow {
+                    song: song;
+                    // Not on a right press, which picks a line for its menu (it has none).
+                    clicked => {
+                        if (!AppKeys.picking-for-menu) {
+                            songs.close();
+                            SongsData.join-picked(song.key);
+                        }
+                    }
+                }
+            }
+            if SongsData.join-likely.length + SongsData.join-rest.length == 0: VerticalLayout {
+                padding: Space.md;
+                Text {
+                    text: "No other song has that in its name";
+                    color: Theme.muted;
+                    font-size: Type.body;
+                }
+            }
+        }
+    }
+}
+
 // The picked song: what it is, its counts and its tabs. Its status, stars, heart and tags are the song's, on all its
 // saves (rule 14), and are kept in songs.db.
 component SongPanel inherits Panel {
@@ -1455,10 +1637,58 @@ component SongPanel inherits Panel {
             }
             if SongsData.health-summary != "": NoticeStrip {
                 text: SongsData.health-summary;
+                asks: SongsData.health-asks;
                 open <=> SongsData.health-open;
+                turned(open) => { SongsData.health-shown(open); }
                 if SongsData.health-open: VerticalLayout {
                     spacing: Space.sm;
-                    for h[i] in SongsData.health: HorizontalLayout {
+                    for h[i] in SongsData.health: VerticalLayout {
+                      // A question: its answers under it, so they fit a narrow card, and a line over it.
+                      if h.yes != "": VerticalLayout {
+                        spacing: Space.xs;
+                        padding-right: Space.sm;
+                        padding-bottom: Space.xs;
+                        Rectangle {
+                            height: 1px + Space.sm;
+                            Rectangle {
+                                y: 0px;
+                                height: 1px;
+                                background: Theme.stroke;
+                            }
+                        }
+                        Text {
+                            text: h.text;
+                            color: Theme.text;
+                            font-size: Type.body;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: h.why;
+                            color: Theme.muted;
+                            font-size: Type.meta;
+                            wrap: word-wrap;
+                        }
+                        FlexboxLayout {
+                            spacing: Space.sm;
+                            padding-top: Space.xs;
+                            StudioButton {
+                                text: h.yes;
+                                clicked => { SongsData.health-answer(i, true); }
+                            }
+                            StudioButton {
+                                text: "No";
+                                tip: "Leave them as they are, and don't ask again";
+                                clicked => { SongsData.health-answer(i, false); }
+                            }
+                            StudioButton {
+                                text: h.action;
+                                quiet: true;
+                                clicked => { SongsData.health-go(i); }
+                            }
+                        }
+                      }
+                      if h.yes == "": HorizontalLayout {
                         spacing: Space.sm;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -1483,6 +1713,35 @@ component SongPanel inherits Panel {
                                 clicked => { SongsData.health-go(i); }
                             }
                         }
+                      }
+                    }
+                }
+            }
+            // What was just said of which saves are one song, to take back if it was a slip.
+            if SongsData.said != "": Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.radius;
+                background: Theme.accent.transparentize(88%);
+                HorizontalLayout {
+                    padding-left: Space.md;
+                    padding-right: Space.sm;
+                    padding-top: Space.xs;
+                    padding-bottom: Space.xs;
+                    spacing: Space.sm;
+                    CutText {
+                        own-mouse: true;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: SongsData.said;
+                        color: Theme.text;
+                        font-size: Type.body;
+                        vertical-alignment: center;
+                    }
+                    StudioButton {
+                        horizontal-stretch: 0;
+                        text: "Undo";
+                        quiet: true;
+                        clicked => { SongsData.undo-said(); }
                     }
                 }
             }
@@ -1576,7 +1835,18 @@ component SongPanel inherits Panel {
                         items: SongsData.save-menu;
                         chosen(id) => { SongsData.save-menu-chosen(id); }
                     }
-                    Caps { text: SongsData.saves-heading; }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        Caps {
+                            text: SongsData.saves-heading;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        JoinSong {
+                            horizontal-stretch: 0;
+                            room: root.width;
+                        }
+                    }
                     ListView {
                         // A few lines, and never fewer: in a narrow window the panel scrolls instead. As tall as the
                         // room left otherwise.

@@ -28,8 +28,14 @@ fn main() {
     });
     println!("cargo:rustc-env=MO_BUILD={}", build.unwrap_or_default());
     println!("cargo:rerun-if-env-changed=MO_BUILD");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs/heads");
+    // Where git keeps them: a second working folder (`git worktree`) has no .git folder of its own, and a file that isn't
+    // there would build all this again every time.
+    for name in ["HEAD", "refs/heads"] {
+        let out = std::process::Command::new("git").args(["rev-parse", "--git-path", name]).output().ok();
+        let kept = out.filter(|out| out.status.success());
+        let place = kept.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        println!("cargo:rerun-if-changed={}", place.unwrap_or_else(|| format!("../../.git/{name}")));
+    }
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
     // The Rust that built it, for the log's first lines ("Rust:", a line of its own: the self-check reads "Build:"):

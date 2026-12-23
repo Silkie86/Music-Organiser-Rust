@@ -127,6 +127,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(2).as_deref() == Some("backup") {
         return backup_shots(&app, &window, &out, 2);
     }
+    // `mo-screens <folder> songs`: joining and splitting songs, close up too.
+    if std::env::args().nth(2).as_deref() == Some("songs") {
+        join_shots(&app, &window, &out, 2)?;
+        show_song_panel(&app, 0, Tab::Saves);
+        capture_sized(&window, (WIDTH * 2, HEIGHT * 2), Duration::from_millis(100));
+        return pick_older_save(&app, &window);
+    }
     // The Space page, from made-up drives: it only reads the real ones when it's shown in the app.
     mo_ui::space::connect(&app, out.join("no library.db"), feed.clone());
     mo_ui::space::show_sample(&app, sample_space(), "");
@@ -750,10 +757,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // A click on an older save picks it for the song's own buttons (the UX review of 10 Nov, B10); another song
     // lets go of it.
-    click(&window, SECOND_SAVE.0, SECOND_SAVE.1);
-    if app.global::<mo_ui::SongsData>().get_picked_save().is_empty() {
-        return Err("song-panel-save-picked.png: no save was picked; has the Saves tab's second line moved?".into());
-    }
+    pick_older_save(&app, &window)?;
     shots.push(("song-panel-save-picked.png".into(), capture(&window)));
     show_song_panel(&app, 1, Tab::Saves);
     if !app.global::<mo_ui::SongsData>().get_picked_save().is_empty() {
@@ -996,6 +1000,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     click(&window, 300.0, 880.0);
     hover(&window, -1.0, -1.0);
     app.global::<mo_ui::SongsData>().invoke_close_panel();
+    join_shots(&app, &window, &out, 1)?;
 
     finder_shots(&app, &window, &mut shots);
 
@@ -1924,6 +1929,117 @@ fn shortcuts_keys(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Res
         press(app, Key::Escape, false);
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
+/// Saying which saves are one song: the questions on a card, one answered, the Saves tab's menu, and "Join a song…"
+/// open; from made-up songs, their pictures saved `scale` times the size. The songs shown before come back after.
+fn join_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let size = (WIDTH * scale, HEIGHT * scale);
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+    window.set_size(PhysicalSize::new(size.0, size.1));
+    let save = |name: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        // Once to lay the lists out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        let pixels = capture_sized(window, size, Duration::from_millis(400));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(pixels)
+    };
+    mo_ui::songs::show_sample(app, sample_joins());
+    app.set_place(Place::Songs.index() as i32);
+    let data = app.global::<mo_ui::SongsData>();
+    let night = mo_ui::songs::sample_row("Night Drive").ok_or("songs-questions.png: no song called Night Drive")?;
+    // The app isn't sure of two things: its card asks by itself.
+    show_song_panel(app, night, Tab::Overview);
+    if !data.get_health_open() || data.get_health().row_count() != 2 {
+        let asked: Vec<_> = data.get_health().iter().map(|h| h.text).collect();
+        return Err(format!("songs-questions.png: Night Drive's card should ask two questions, not {asked:?}").into());
+    }
+    save("songs-questions.png")?;
+    // One answered: what was done, with its Undo.
+    data.invoke_health_answer(0, true);
+    if data.get_said() != "NDrive demo is part of Night Drive now" {
+        return Err(format!("songs-joined.png: the card says {:?}", data.get_said()).into());
+    }
+    data.set_health_open(false);
+    save("songs-joined.png")?;
+    // The Saves tab: a right click on an older save, then the songs to join from.
+    show_song_panel(app, night + 1, Tab::Saves);
+    show_song_panel(app, night, Tab::Saves);
+    data.set_health_open(false);
+    let tab = save("songs-saves.png")?;
+    right_click(window, SAVE_TO_SPLIT.0, SAVE_TO_SPLIT.1);
+    if !data.get_save_menu().iter().any(|line| line.id == "projects.ownSong") {
+        return Err("songs-split-off.png: no menu to split a save off; have the Saves tab's lines moved?".into());
+    }
+    save("songs-split-off.png")?;
+    click(window, 600.0, 20.0);
+    data.set_join_wanted(true);
+    if save("songs-join.png")? == tab || data.get_join_likely().row_count() == 0 {
+        return Err("songs-join.png: \"Join a song\" listed nothing".into());
+    }
+    click(window, 600.0, 20.0);
+    data.invoke_close_panel();
+    mo_ui::songs::show_sample(app, sample_songs());
+    Ok(())
+}
+
+/// Clicks the second line of the Saves tab, on show: that save is picked.
+fn pick_older_save(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow) -> Result<(), Box<dyn std::error::Error>> {
+    click(window, SECOND_SAVE.0, SECOND_SAVE.1);
+    if app.global::<mo_ui::SongsData>().get_picked_save().is_empty() {
+        return Err("song-panel-save-picked.png: no save was picked; has the Saves tab's second line moved?".into());
+    }
+    Ok(())
+}
+
+/// An older save on the Saves tab of [`sample_joins`]' Night Drive, for the right click.
+const SAVE_TO_SPLIT: (f32, f32) = (1050.0, 684.0);
+
+/// Made-up songs the app isn't sure about: one made like Night Drive under another name, and a save of it marked as
+/// something else by its own name.
+fn sample_joins() -> mo_app::songs::Songs {
+    use mo_library::Save;
+    let now = chrono::Local::now().naive_local();
+    let save = |id: i64, name: &str, daw: &str, days: i64, plugins: &[&str]| Save {
+        id,
+        name: name.into(),
+        daw: daw.into(),
+        folder: format!(r"C:\Music\{daw}"),
+        path: format!(r"C:\Music\{daw}\{name}"),
+        modified: now - chrono::Duration::days(days),
+        size: 1,
+        tempo: Some(140.0),
+        track_count: 12,
+        note_count: 480,
+        plugin_names: plugins.iter().map(|p| (*p).to_owned()).collect(),
+        ..Save::default()
+    };
+    let kit = ["Serum", "Vital", "Kickstart", "Pro-Q 3"];
+    let saves = [
+        save(1, "Night Drive_14", "FL Studio", 2, &kit),
+        save(2, "Night Drive_13", "FL Studio", 4, &kit),
+        save(3, "Glass Harbour_4", "Bitwig Studio", 5, &["Phase Plant"]),
+        save(4, "Glass Harbour_3", "Bitwig Studio", 9, &["Phase Plant"]),
+        save(5, "Slow Orbit v3", "Studio One", 13, &[]),
+        save(6, "Slow Orbit v2", "Studio One", 20, &[]),
+        save(7, "Night Drive bitwig", "Bitwig Studio", 39, &[]),
+        save(8, "Night Drive final", "FL Studio", 50, &["Serum", "Omnisphere", "Kontakt"]),
+        save(9, "NDrive demo", "FL Studio", 51, &kit),
+        save(10, "NDrive demo_2", "FL Studio", 52, &kit),
+        save(11, "Afterglow_6", "FL Studio", 137, &[]),
+        save(12, "Copper Lines", "FL Studio", 160, &[]),
+        save(13, "Paper Moons_31", "FL Studio", 200, &[]),
+        save(14, "Low Tide", "Bitwig Studio", 420, &[]),
+        save(15, "Fieldwork_9", "FL Studio", 800, &[]),
+    ];
+    mo_app::songs::Songs::from_saves(&saves, &mo_library::SongChoices::default(), Vec::new(), 3, Some(false))
 }
 
 /// The Backup page from made-up data, in each of its states, its pictures saved `scale` times the size (nothing on them
@@ -5022,7 +5138,7 @@ const TAG_BOX: (f32, f32) = (1130.0, 467.0);
 const SHORT_LIST: (u32, u32, u32, u32) = (230, 200, 760, 400);
 /// The mouse over each of those lists (Songs' is narrow beside its panel; Plugins' starts low), for the wheel.
 /// The second line of a song's Saves tab (an older save), at 1440 x 900.
-const SECOND_SAVE: (f32, f32) = (1025.0, 588.0);
+const SECOND_SAVE: (f32, f32) = (1025.0, 609.0);
 const SHORT_LIST_WHEEL: (f32, f32) = (600.0, 540.0);
 /// A short wheel turn: less than those lists show, so turning back down goes through lines the list has made.
 const SHORT_TURN: f32 = 100.0;

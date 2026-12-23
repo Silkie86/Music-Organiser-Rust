@@ -69,35 +69,25 @@ impl SongRow {
         let saved = song.saves().map(|s| s.modified).filter(|m| real.local(*m)).max();
         let made = songs::first_made(song.saves(), real);
         let runs = songs::runs(song.saves(), gap_months, real);
-        let earlier = earlier_saves(&song, real);
+        let yours = saves_for_fields(&song, real);
         let latest = &song.latest;
-        let pick = |own: &str, of: fn(&mo_library::Save) -> &str| -> String {
-            if !own.trim().is_empty() {
-                return own.to_owned();
-            }
-            earlier.iter().map(|s| of(s)).find(|v| !v.trim().is_empty()).unwrap_or(own).to_owned()
+        let pick = |of: fn(&mo_library::Save) -> &str| -> String {
+            yours.iter().map(|s| of(s)).find(|v| !v.trim().is_empty()).unwrap_or_default().to_owned()
         };
-        let status = if latest.status != STATUSES[0] {
-            latest.status.clone()
-        } else {
-            earlier.iter().find(|s| s.status != STATUSES[0]).map_or_else(|| latest.status.clone(), |s| s.status.clone())
-        };
-        let rating = if latest.rating > 0 {
-            latest.rating
-        } else {
-            earlier.iter().find(|s| s.rating > 0).map_or(0, |s| s.rating)
-        };
+        let status =
+            yours.iter().find(|s| s.status != STATUSES[0]).map_or_else(|| latest.status.clone(), |s| s.status.clone());
+        let rating = yours.iter().find(|s| s.rating > 0).map_or(0, |s| s.rating);
         let mut row = SongRow {
             saved,
             made,
             runs,
             status,
             rating,
-            favourite: latest.favourite || earlier.iter().any(|s| s.favourite),
-            musical_key: pick(&latest.musical_key, |s| &s.musical_key),
-            notes: pick(&latest.notes, |s| &s.notes),
-            tags: tags_of(latest, &earlier),
-            todos: todos_of(latest, &earlier),
+            favourite: yours.iter().any(|s| s.favourite),
+            musical_key: pick(|s| &s.musical_key),
+            notes: pick(|s| &s.notes),
+            tags: tags_of(&yours),
+            todos: todos_of(&yours),
             minutes: song.saves().filter_map(|s| s.minutes_spent).max(),
             bounces: Vec::new(),
             guess: None,
@@ -279,44 +269,43 @@ pub const DUST_OFF_CARD: usize = 3;
 /// How long "Not now" puts a song off the card, in days (about three months).
 pub const NOT_NOW_DAYS: i64 = 91;
 
-/// The older saves a song's fields come from while its newest save hasn't got them: newest first, and a save with no
-/// real date after the rest, as the fields a new save takes over (live.rs).
-fn earlier_saves<'a>(song: &'a Song, real: &RealDates) -> Vec<&'a Save> {
-    let mut earlier: Vec<&Save> = song.older.iter().collect();
-    earlier.sort_by_key(|s| std::cmp::Reverse((real.local(s.modified), s.modified)));
-    earlier
+/// The saves a song's fields (its status, stars, tags…) come from, the first that has one giving it: the save it opens,
+/// then the older ones, newest first, a save with no real date after the rest, as the fields a new save takes over
+/// (live.rs). The saves of a song you joined to it come after all its own, so what you gave this song stays, and theirs
+/// shows only where it has nothing.
+fn saves_for_fields<'a>(song: &'a Song, real: &RealDates) -> Vec<&'a Save> {
+    let mut saves: Vec<&Save> = song.saves().collect();
+    if let Some(older) = saves.get_mut(1..) {
+        older.sort_by_key(|s| std::cmp::Reverse((real.local(s.modified), s.modified)));
+    }
+    if !song.joined.is_empty() {
+        saves.sort_by_key(|s| song.joined.contains(&s.id));
+    }
+    saves
 }
 
 /// The tags a song shows: its newest save's, or while that has none, the newest older save's that has some. The row
 /// shows them ([`SongRow::new`]), and a tag put on goes to every save with them ([`crate::live::Live::give`], review
 /// SG-1), or the newest save would hold the new tag alone and hide the rest.
 pub(crate) fn shown_tags(song: &Song, real: &RealDates) -> Vec<String> {
-    tags_of(&song.latest, &earlier_saves(song, real))
+    tags_of(&saves_for_fields(song, real))
 }
 
 /// The to-dos a song shows: its newest save's, or while that has none, the newest older save's that has some. A to-do
 /// added, ticked or taken off goes with them to every save ([`crate::live::Live::give`]), so a save that hasn't got the
 /// list yet can't keep an older one.
 pub(crate) fn shown_todos(song: &Song, real: &RealDates) -> Vec<Todo> {
-    todos_of(&song.latest, &earlier_saves(song, real))
+    todos_of(&saves_for_fields(song, real))
 }
 
-/// [`shown_todos`], with the older saves already in order.
-fn todos_of(latest: &Save, earlier: &[&Save]) -> Vec<Todo> {
-    if latest.todos.is_empty() {
-        earlier.iter().find(|s| !s.todos.is_empty()).map_or_else(Vec::new, |s| s.todos.clone())
-    } else {
-        latest.todos.clone()
-    }
+/// [`shown_todos`], with the saves already in order ([`saves_for_fields`]).
+fn todos_of(saves: &[&Save]) -> Vec<Todo> {
+    saves.iter().find(|s| !s.todos.is_empty()).map_or_else(Vec::new, |s| s.todos.clone())
 }
 
-/// [`shown_tags`], with the older saves already in order ([`earlier_saves`]).
-fn tags_of(latest: &Save, earlier: &[&Save]) -> Vec<String> {
-    if latest.tags.is_empty() {
-        earlier.iter().find(|s| !s.tags.is_empty()).map_or_else(Vec::new, |s| s.tags.clone())
-    } else {
-        latest.tags.clone()
-    }
+/// [`shown_tags`], with the saves already in order ([`saves_for_fields`]).
+fn tags_of(saves: &[&Save]) -> Vec<String> {
+    saves.iter().find(|s| !s.tags.is_empty()).map_or_else(Vec::new, |s| s.tags.clone())
 }
 
 /// The search box's text, made ready once for every row it is tried on.
@@ -426,6 +415,8 @@ pub struct Songs {
     pub daws: Vec<String>,
     /// Songs that may be saves of one, for the Health strip, newest first.
     pub doubts: Vec<Doubt>,
+    /// What you've said of which saves are one song, as the rows are grouped by it.
+    pub choices: SongChoices,
     /// The songs put off the Dust off card ("Not now"), by key, with when they may come back (Unix seconds).
     pub later: HashMap<String, i64>,
     /// The saves whose stage guess you put away ("not for this save"), as `(id, time)` ([`mo_library::stage::not_now`]).
@@ -453,8 +444,8 @@ pub struct Doubt {
 pub enum Other {
     /// Another song, by its place in [`Songs::rows`].
     Song(usize),
-    /// One save inside `a` that a mark put there ("final", "v2", a date): its name.
-    Save(String),
+    /// One save inside `a` that a mark put there ("final", "v2", a date): its name, and where it is.
+    Save { name: String, path: String },
 }
 
 /// The settings that turn the questions off, or on across folders: the C# app's.
@@ -506,11 +497,17 @@ impl Songs {
         let doubts = found
             .into_iter()
             .filter_map(|(pair, why)| match pair {
-                songs::Pair::Songs(a, b) => Some(Doubt { a: *at.get(a)?, other: Other::Song(*at.get(b)?), why }),
+                songs::Pair::Songs(a, b) => {
+                    let (a, b) = (*at.get(a)?, *at.get(b)?);
+                    // One whose files are gone can't be looked at to say.
+                    let there = |row: usize| rows.get(row).is_some_and(|r| r.song.saves().any(|s| !s.file_missing));
+                    (there(a) && there(b)).then_some(Doubt { a, other: Other::Song(b), why })
+                }
                 songs::Pair::Save(a, save) => {
                     let row = rows.get(*at.get(a)?)?;
-                    let name = row.song.saves().nth(save)?.name.clone();
-                    Some(Doubt { a: *at.get(a)?, other: Other::Save(name), why })
+                    let save = row.song.saves().nth(save).filter(|s| !s.file_missing)?;
+                    let other = Other::Save { name: save.name.clone(), path: save.path.clone() };
+                    Some(Doubt { a: *at.get(a)?, other, why })
                 }
             })
             .collect();
@@ -525,6 +522,7 @@ impl Songs {
             tags,
             daws,
             doubts,
+            choices: choices.clone(),
             later: HashMap::new(),
             not_now: HashSet::new(),
             real,

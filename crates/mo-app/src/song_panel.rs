@@ -6,6 +6,7 @@
 
 use mo_formats::dates::RealDates;
 use mo_formats::paths::file_name;
+use mo_library::songs::{self, Say};
 use mo_library::{PluginKind, ProjectPlugin, ProjectSample, Save, SaveDetail, SaveRun};
 
 use crate::shell::folder_of;
@@ -326,6 +327,37 @@ pub struct HealthItem {
     /// Why, in a few words, or "".
     pub why: String,
     pub go: Go,
+    /// What it asks of you, when it's a question.
+    pub ask: Option<Ask>,
+}
+
+/// A question on the Health strip: which saves are one song, when the app isn't sure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Whether two songs are one, by their keys. `a`, the one saved last, keeps its name when they are.
+    Same { a: String, b: String },
+    /// Whether the save at `save`, in the song `song` by a mark in its name, is a song of its own.
+    Own { save: String, song: String },
+}
+
+impl Ask {
+    /// The button that says yes, in full: it's what happens.
+    pub fn yes(&self) -> &'static str {
+        match self {
+            Ask::Same { .. } => "Yes, join them",
+            Ask::Own { .. } => "Yes, split it off",
+        }
+    }
+
+    /// What saying yes or no keeps.
+    pub fn answer(&self, yes: bool) -> Say {
+        match (self.clone(), yes) {
+            (Ask::Same { a, b }, true) => Say::Join { song: b, into: a },
+            (Ask::Same { a, b }, false) => Say::Different { a, b },
+            (Ask::Own { save, song }, true) => Say::Own { save, song },
+            (Ask::Own { save, song }, false) => Say::Belongs { save, song },
+        }
+    }
 }
 
 /// Where a Health line's button takes you.
@@ -336,6 +368,8 @@ pub enum Go {
     Tab(Tab),
     /// The other song, by its place in [`Songs::rows`].
     Song(usize),
+    /// Opens the save asked about ([`Ask::Own`]), to see what it is.
+    Open,
 }
 
 impl Go {
@@ -349,26 +383,32 @@ impl Go {
             Go::Tab(Tab::Overview) => "See overview",
             Go::Tab(Tab::Details) => "See details",
             Go::Song(_) => "Show it",
+            Go::Open => "Open it",
         }
     }
 }
 
 /// The song's Health strip, worst first: a file that can't be read or has gone, what's missing, then the questions
-/// about songs that may be saves of one, when they're asked: not yet, as nothing on the card answers them
-/// (`crate::live::Live` says when). The counts come from the save as just read when there is one
-/// (`detail`), so they agree with the tabs.
+/// about songs that may be saves of one, each answered beside it ([`Ask`]). The counts come from the save as just read
+/// when there is one (`detail`), so they agree with the tabs.
 pub fn health(songs: &Songs, row: usize, detail: Option<&SaveDetail>) -> Vec<HealthItem> {
     let Some(r) = songs.rows.get(row) else { return Vec::new() };
     let l = detail.map_or(&r.song.latest, |d| &d.save);
     let mut out = Vec::new();
     if let Some(e) = l.error.as_deref().filter(|e| !e.trim().is_empty()) {
-        out.push(HealthItem { text: "The newest save couldn't be read".into(), why: e.to_owned(), go: Go::Nowhere });
+        out.push(HealthItem {
+            text: "The newest save couldn't be read".into(),
+            why: e.to_owned(),
+            go: Go::Nowhere,
+            ask: None,
+        });
     }
     if l.file_missing {
         out.push(HealthItem {
             text: "The newest save's file has moved or gone".into(),
             why: "since the library last looked".into(),
             go: Go::Nowhere,
+            ask: None,
         });
     }
     if l.missing_plugins > 0 {
@@ -380,6 +420,7 @@ pub fn health(songs: &Songs, row: usize, detail: Option<&SaveDetail>) -> Vec<Hea
             ),
             why: String::new(),
             go: Go::Tab(Tab::Plugins),
+            ask: None,
         });
     }
     if l.missing_samples > 0 {
@@ -391,33 +432,71 @@ pub fn health(songs: &Songs, row: usize, detail: Option<&SaveDetail>) -> Vec<Hea
             ),
             why: String::new(),
             go: Go::Tab(Tab::Samples),
+            ask: None,
         });
     }
     for d in songs.doubts_of(row) {
-        let item = match &d.other {
-            Other::Save(name) => HealthItem {
-                text: format!("{name} might be a song of its own"),
+        let key = |at: usize| songs.rows.get(at).map(|o| o.song.key.clone()).unwrap_or_default();
+        out.push(match &d.other {
+            Other::Save { name, path } => HealthItem {
+                text: format!("Is {name} a song of its own?"),
                 why: d.why.clone(),
-                go: Go::Tab(Tab::Saves),
+                go: Go::Open,
+                ask: Some(Ask::Own { save: path.clone(), song: r.song.key.clone() }),
             },
             Other::Song(b) => {
                 let other = if *b == row { d.a } else { *b };
                 let name = songs.rows.get(other).map_or("", |o| o.song.name.as_str());
                 HealthItem {
-                    text: format!("Might be the same song as {name}"),
+                    text: format!("Is {name} the same song?"),
                     why: d.why.clone(),
                     go: Go::Song(other),
+                    ask: Some(Ask::Same { a: key(d.a), b: key(*b) }),
                 }
             }
-        };
-        out.push(item);
+        });
     }
     out
 }
 
-/// The strip's folded line: "Health · 3 things to look at", or "" when there's nothing.
+/// Where a save of the picked song stands, for the lines of its menu that say which saves are one song.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// It can be made a song of its own: it isn't the song's only save.
+    pub can_leave: bool,
+    /// The song it was split off from, to be put back: its key, and its name. Only while it's a song of its own, and that
+    /// song is still there.
+    pub back_to: Option<(String, String)>,
+    /// The song it came with when that was joined to this one: its key, and its name.
+    pub came_with: Option<(String, String)>,
+}
+
+/// Where the save at `path` stands in the song at `row` ([`Standing`]).
+pub fn standing(songs: &Songs, row: usize, path: &str) -> Standing {
+    let choices = &songs.choices;
+    let Some(r) = songs.rows.get(row) else { return Standing::default() };
+    let Some(save) = r.song.saves().find(|s| s.path == path) else { return Standing::default() };
+    let came_with = choices.joined_with(save).map(|key| {
+        // Its name, off one of the saves that came with it: the key's own first.
+        let came = || r.song.saves().filter(|s| choices.joined_with(s).as_deref() == Some(key.as_str()));
+        let own = came().find(|s| choices.first_key(s) == key).or_else(|| came().next()).unwrap_or(save);
+        let name =
+            if choices.is_split(&own.path) { songs::without_fixed(&own.name) } else { songs::split(&own.name).0 };
+        (key, name)
+    });
+    // Its name's song, for one split off that hasn't been joined to another since.
+    let back_to = (choices.is_split(&save.path) && came_with.is_none())
+        .then(|| choices.follow(&songs::key(&save.folder, &save.daw, &save.name)))
+        .and_then(|home| songs.rows.iter().find(|o| o.song.key == home && o.song.key != r.song.key))
+        .map(|o| (o.song.key.clone(), o.song.name.clone()));
+    Standing { can_leave: r.song.save_count() > 1, back_to, came_with }
+}
+
+/// The strip's folded line: "Health · 3 things to look at", "2 things to check" when they're all questions, or ""
+/// when there's nothing.
 pub fn health_summary(items: &[HealthItem]) -> String {
     match items.len() {
+        n if n > 0 && items.iter().all(|i| i.ask.is_some()) => format!("{} to check", plural(n, "thing")),
         0 => String::new(),
         1 => "Health · 1 thing to look at".to_owned(),
         n => format!("Health · {n} things to look at"),
@@ -632,34 +711,41 @@ mod tests {
     fn health_lists_problems_then_questions() {
         let broken =
             Save { missing_plugins: 1, missing_samples: 3, file_missing: true, ..save("Sunrise", day(2025, 2, 1)) };
-        let s = Songs::from_saves(
-            &[broken, save("Sunrize", day(2025, 1, 1))],
-            &SongChoices::default(),
-            Vec::new(),
-            3,
-            Some(false),
-        );
+        let made = |saves: &[Save]| Songs::from_saves(saves, &SongChoices::default(), Vec::new(), 3, Some(false));
+        let texts = |items: &[HealthItem]| items.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        // With its file gone it can't be looked at to say, so it isn't asked about.
+        let gone = made(&[broken.clone(), save("Sunrize", day(2025, 1, 1))]);
+        let lone = gone.rows.iter().position(|r| r.song.name == "Sunrise").unwrap();
+        let missing =
+            ["The newest save's file has moved or gone", "1 plugin is not installed", "3 samples can't be found"];
+        assert_eq!(texts(&health(&gone, lone, None)), missing);
+        let s = made(&[Save { file_missing: false, ..broken }, save("Sunrize", day(2025, 1, 1))]);
         let sunrise = s.rows.iter().position(|r| r.song.name == "Sunrise").unwrap();
         let sunrize = s.rows.iter().position(|r| r.song.name == "Sunrize").unwrap();
         let items = health(&s, sunrise, None);
-        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(
-            texts,
-            [
-                "The newest save's file has moved or gone",
-                "1 plugin is not installed",
-                "3 samples can't be found",
-                "Might be the same song as Sunrize",
-            ]
+            texts(&items),
+            ["1 plugin is not installed", "3 samples can't be found", "Is Sunrize the same song?"]
         );
-        assert_eq!(items[3].go, Go::Song(sunrize));
+        assert_eq!(items[2].go, Go::Song(sunrize));
         assert_eq!(
-            (items[1].go.label(), items[2].go.label(), items[3].go.label()),
+            (items[0].go.label(), items[1].go.label(), items[2].go.label()),
             ("See plugins", "See samples", "Show it")
         );
         // The other song asks the same question the other way round.
-        assert_eq!(health(&s, sunrize, None)[0].text, "Might be the same song as Sunrise");
-        assert_eq!(health_summary(&items), "Health · 4 things to look at");
+        let there = health(&s, sunrize, None);
+        assert_eq!(
+            (there[0].text.as_str(), health_summary(&there).as_str()),
+            ("Is Sunrise the same song?", "1 thing to check")
+        );
+        // On either card yes joins the older to the newer, whose name stays; no keeps them apart.
+        assert_eq!(there[0].ask, items[2].ask);
+        let ask = items[2].ask.clone().unwrap();
+        let (new, old) = (s.rows[sunrise].song.key.clone(), s.rows[sunrize].song.key.clone());
+        assert_eq!(ask.answer(true), Say::Join { song: old.clone(), into: new.clone() });
+        assert_eq!(ask.answer(false), Say::Different { a: new, b: old });
+        assert_eq!((ask.yes(), items[0].ask.is_none()), ("Yes, join them", true));
+        assert_eq!(health_summary(&items), "Health · 3 things to look at");
         assert_eq!(health_summary(&[]), "");
         // Not asked when Settings turned the questions off.
         let quiet = Songs::from_saves(
@@ -670,6 +756,42 @@ mod tests {
             None,
         );
         assert!(quiet.doubts.is_empty());
+    }
+
+    #[test]
+    fn a_save_says_what_can_be_done_with_it() {
+        let saves = [
+            save("Night_14", day(2025, 2, 1)),
+            save("Night final", day(2025, 1, 5)),
+            save("Demo_2", day(2025, 1, 4)),
+            save("Glass", day(2025, 1, 1)),
+        ];
+        let mut choices = SongChoices::default();
+        let made = |choices: &SongChoices| Songs::from_saves(&saves, choices, Vec::new(), 3, Some(false));
+        let at = |songs: &Songs, name: &str| songs.rows.iter().position(|r| r.song.name == name).unwrap();
+        let songs = made(&choices);
+        let (night, demo) =
+            (songs.rows[at(&songs, "Night")].song.key.clone(), songs.rows[at(&songs, "Demo")].song.key.clone());
+        // A mark put it there: the card asks, and yes splits it off.
+        let asked = health(&songs, at(&songs, "Night"), None);
+        assert_eq!((asked[0].text.as_str(), asked[0].go.label()), ("Is Night final a song of its own?", "Open it"));
+        let ask = asked[0].ask.clone().unwrap();
+        assert_eq!(ask.yes(), "Yes, split it off");
+        assert_eq!(ask.answer(false), Say::Belongs { save: saves[1].path.clone(), song: night.clone() });
+        assert_eq!(
+            standing(&songs, at(&songs, "Night"), &saves[1].path),
+            Standing { can_leave: true, ..Standing::default() }
+        );
+        assert_eq!(standing(&songs, at(&songs, "Glass"), &saves[3].path), Standing::default(), "its song's only save");
+
+        choices.change(&choices.rows_for(&ask.answer(true)));
+        choices.change(&choices.rows_for(&Say::Join { song: demo.clone(), into: night.clone() }));
+        let songs = made(&choices);
+        let split = standing(&songs, at(&songs, "Night final"), &saves[1].path);
+        assert_eq!(split, Standing { back_to: Some((night, "Night".into())), ..Standing::default() });
+        let came = standing(&songs, at(&songs, "Night"), &saves[2].path);
+        assert_eq!(came, Standing { can_leave: true, back_to: None, came_with: Some((demo, "Demo".into())) });
+        assert!(standing(&songs, at(&songs, "Night"), &saves[0].path).came_with.is_none());
     }
 
     #[test]

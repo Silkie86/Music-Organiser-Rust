@@ -25,14 +25,14 @@ use mo_library::samples::SampleLocator;
 use mo_library::scan::{self, Found, KnownFile, Walked};
 use mo_library::song_fields::{self, Change, KeepCopy, SaveRow};
 use mo_library::song_writes::{self, Batch, Missing, Put, Written};
-use mo_library::songs;
+use mo_library::songs::{self, ChoiceRows, Say};
 use mo_library::watch::Changes;
 use mo_library::{Library, LibraryError, Save, SaveDetail, SongChoices};
 use mo_library::{plugin_writes, sample_writes};
 use rayon::prelude::*;
 
 use crate::background::{on_bulk_pool, on_pool};
-use crate::songs::{RUN_GAP, Songs, run_gap, shown_tags, shown_todos};
+use crate::songs::{ASK_DOUBTS, DOUBTS_ACROSS_FOLDERS, RUN_GAP, Songs, run_gap, shown_tags, shown_todos};
 use crate::space_bitwig::STILL_LOOKING;
 use crate::space_fix_note;
 
@@ -60,9 +60,8 @@ pub struct Live {
     choices: SongChoices,
     tags: Vec<String>,
     gap_months: u32,
-    /// Whether to ask which songs may be saves of one ([`Songs::from_saves`]), and across folders. Not yet: the card
-    /// has no way to answer (join them, keep them apart, split a save off), and a question that can't be answered or
-    /// turned off is only noise (the whole-app review of 19 Dec, ZD-2). Once it has, the C# app's settings say
+    /// Whether to ask which songs may be saves of one ([`Songs::from_saves`]), and across folders: on the song's card,
+    /// where each is answered ([`Live::say`]), unless a library from the C# app has the questions turned off
     /// ([`crate::songs::ASK_DOUBTS`]).
     asking: Option<bool>,
     roots: Vec<String>,
@@ -129,6 +128,12 @@ pub struct Live {
     /// Notes that a song is shown from a save that moved before the library had it ([`Batch::moved_notes`], review
     /// SS-1): kept with the next batch.
     moved_notes: Vec<(String, String)>,
+    /// What you said of which saves are one song, gone with saves that moved ([`Batch::choices`]): kept with the next
+    /// batch.
+    moved_choices: ChoiceRows,
+    /// The saves that moved to a song's key from one you've said something of, by the key they have now: a folder's
+    /// files can move in several batches, and what you said goes with the last.
+    moved_in: HashMap<String, HashSet<i64>>,
     /// The old C# app's fixed copies its Keep or Delete never answered ([`Listed`]): the library has them, and the list
     /// leaves them out, however they're found.
     pending: mo_library::PathSet,
@@ -390,6 +395,27 @@ struct Given {
     keep: Vec<KeepCopy>,
 }
 
+/// The saves of `song` that `change` goes to: all of them, its copies too. Those of a song you joined to it only when
+/// the change leaves its own with nothing (its stars taken off, its last tag or to-do), as theirs would show then:
+/// else theirs don't show, and stay as they are for when that song is taken out again.
+fn given_ids(song: &songs::Song, change: &Change, real: &RealDates) -> Vec<i64> {
+    let gives = match change {
+        Change::Status(status) => status != mo_library::STATUSES[0],
+        Change::Rating(stars) => *stars > 0,
+        Change::Favourite(on) => *on,
+        Change::Key(text) | Change::Notes(text) => !text.trim().is_empty(),
+        Change::AddTag(_) | Change::AddTodo(_) | Change::TickTodo { .. } => true,
+        Change::RemoveTag(tag) => {
+            shown_tags(song, real).iter().any(|t| song_fields::same_tag(t) != song_fields::same_tag(tag))
+        }
+        Change::Todos(todos) => !todos.is_empty(),
+        Change::RemoveTodo { .. } => shown_todos(song, real).len() > 1,
+    };
+    let all = || song.saves().chain(&song.copies).map(|s| s.id);
+    let own: Vec<i64> = all().filter(|id| !song.joined.contains(id)).collect();
+    if gives && !own.is_empty() { own } else { all().collect() }
+}
+
 /// Of `song`'s files found in other folders too, the copy it's shown from and the file's other places, for each that
 /// another of its copies would take over from once `changes` are made to them all ([`songs::shown_over`]), unless
 /// `choices` notes it already ([`SongChoices::is_kept`], review SS-1). Most songs have no copies, and none; nor does a
@@ -440,13 +466,15 @@ impl Live {
         saves.retain(|s| listed.follows(&s.path));
         let Listed { pending, roots, export } = listed;
         let gap_months = run_gap(library.setting(RUN_GAP)?.as_deref(), gap_months);
+        let is = |key: &str, value: &str| library.setting(key).map(|v| v.as_deref().map(str::trim) == Some(value));
+        let asking = if is(ASK_DOUBTS, "0")? { None } else { Some(is(DOUBTS_ACROSS_FOLDERS, "1")?) };
         let kept_as = saves.iter().map(|s| (s.id, s.path.clone())).collect();
         Ok(Live {
             saves,
             choices: library.song_choices()?,
             tags: library.all_tags()?.into_iter().map(|(t, _)| t).collect(),
             gap_months,
-            asking: None,
+            asking,
             roots,
             export,
             installed: library.installed()?,
@@ -471,6 +499,8 @@ impl Live {
             reread: HashSet::new(),
             reread_put: HashSet::new(),
             moved_notes: Vec::new(),
+            moved_choices: ChoiceRows::default(),
+            moved_in: HashMap::new(),
             pending,
             fix_note: None,
             as_fixed: HashMap::new(),
@@ -633,7 +663,7 @@ impl Live {
         let Some(song) = grouped.iter().find(|s| s.key == key) else {
             return Ok(Given { ids: save_ids.to_vec(), changes: vec![change.clone()], keep: Vec::new() });
         };
-        let ids: Vec<i64> = song.saves().chain(&song.copies).map(|s| s.id).collect();
+        let ids = given_ids(song, change, &real);
         // The tags the song shows, to put on every save: not the hardware tags the newest save holds for hardware it
         // uses, which stay on it by themselves, so a save that doesn't use that hardware isn't tagged with it. One the
         // song shows from an older save goes on the newest too, or it would stop showing. One an older library holds
@@ -703,6 +733,115 @@ impl Live {
             self.tags.push(tag);
         }
         differs
+    }
+
+    /// Keeps what you say on a song's card of which saves are one song: in the library first, then here, so the list
+    /// shows what's kept. No file changes, and nothing you gave a song is lost: each save keeps its own, shown again
+    /// if it's taken out. Call it as [`Live::give`] is.
+    pub fn say(&mut self, say: &Say) -> Result<Said, LibraryError> {
+        let rows = self.rows_for(say);
+        let undo = self.choices.undo_of(&rows);
+        let held_only = self.change_choices(&rows)?;
+        let show = match say {
+            Say::Join { into, .. } => Some(self.choices.follow(into)),
+            Say::Back { save } => {
+                let at = self.saves.iter().find(|s| case::eq_ignore_case(&s.path, save));
+                at.map(|s| self.choices.key_of(&s.path, &s.folder, &s.daw, &s.name))
+            }
+            _ => None,
+        };
+        Ok(Said { undo, show, held_only })
+    }
+
+    /// Puts back what `undo` ([`Said::undo`]) says. Whether it's held here only, till the app closes.
+    pub fn take_back(&mut self, undo: &ChoiceRows) -> Result<bool, LibraryError> {
+        self.change_choices(undo)
+    }
+
+    fn change_choices(&mut self, rows: &ChoiceRows) -> Result<bool, LibraryError> {
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        if let Some(songs_db) = &self.writes {
+            song_fields::keep_choices(songs_db, rows)?;
+        }
+        self.choices.change(rows);
+        // What went with saves that moved is still to be kept: this comes after it, not before.
+        if !self.moved_choices.is_empty() {
+            self.moved_choices.and(rows.clone());
+        }
+        Ok(self.writes.is_none())
+    }
+
+    /// The rows that keep what you say of the songs as they group now ([`SongChoices::rows_for`]). A song found in
+    /// several folders (a copied project folder) goes by several keys, and is joined, or taken out, by all of them:
+    /// its copies left behind would pull it back.
+    fn rows_for(&self, say: &Say) -> ChoiceRows {
+        let mut choices = self.choices.clone();
+        let mut rows = ChoiceRows::default();
+        let mut add = |choices: &mut SongChoices, say: &Say| {
+            let more = choices.rows_for(say);
+            choices.change(&more);
+            rows.and(more);
+        };
+        let grouped = songs::group_songs(&self.saves, &self.choices, &RealDates::now());
+        let of = |key: &str| grouped.iter().find(|g| g.key == key);
+        match say {
+            Say::Join { song, into } => {
+                let from = of(song);
+                // A save split off that song goes back into it, rather than being joined to it.
+                let own = from.and_then(|g| g.saves().find(|s| songs::split_key(&s.path) == *song));
+                if let Some(s) = own.filter(|s| choices.follow(&songs::key(&s.folder, &s.daw, &s.name)) == *into)
+                    && from.is_some_and(|g| g.save_count() == 1)
+                {
+                    add(&mut choices, &Say::Back { save: s.path.clone() });
+                } else {
+                    let mut keys = vec![song.clone()];
+                    let all: Vec<&Save> = from.iter().flat_map(|g| g.saves().chain(&g.copies)).collect();
+                    let files = songs::file_ids(&all);
+                    // A copy of a save split off goes with it by itself: its own key is the whole song's it's from.
+                    let split = |s: &Save| choices.is_split(&s.path);
+                    let goes =
+                        |file: &Option<_>| file.is_some() && all.iter().zip(&files).any(|(s, f)| f == file && split(s));
+                    let named: Vec<&Save> =
+                        (all.iter().zip(&files)).filter(|(s, file)| split(s) || !goes(file)).map(|(s, _)| *s).collect();
+                    for s in named {
+                        let key = choices.follow(&choices.first_key(s));
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                    for song in keys {
+                        add(&mut choices, &Say::Join { song, into: into.clone() });
+                    }
+                }
+            }
+            Say::Leave { song } => {
+                let mut keys = vec![song.clone()];
+                let with = |s: &Save| self.choices.joined_with(s);
+                if let Some(g) = grouped.iter().find(|g| g.saves().any(|s| with(s).as_deref() == Some(song.as_str()))) {
+                    let all: Vec<&Save> = g.saves().chain(&g.copies).collect();
+                    let files = songs::file_ids(&all);
+                    let came: Vec<Option<String>> = all.iter().map(|s| with(s)).collect();
+                    // Until no more of its copies' songs turn up.
+                    while let Some(more) = came.iter().zip(&files).find_map(|(key, file)| {
+                        let key = key.as_ref().filter(|k| !keys.contains(k))?;
+                        file.as_ref()?;
+                        let same = |(k, f): (&Option<String>, &Option<_>)| {
+                            f == file && k.as_ref().is_some_and(|k| keys.contains(k))
+                        };
+                        came.iter().zip(&files).any(same).then(|| key.clone())
+                    }) {
+                        keys.push(more);
+                    }
+                }
+                for song in keys {
+                    add(&mut choices, &Say::Leave { song });
+                }
+            }
+            _ => add(&mut choices, say),
+        }
+        rows
     }
 
     /// The list, grouped into songs.
@@ -1415,6 +1554,7 @@ impl Live {
         self.to_put.clear();
         self.to_mark.clear();
         self.moved_notes.clear();
+        self.moved_choices = ChoiceRows::default();
         self.note_caught_up();
         // Saves read again for a plugin that isn't found now, kept: off the library's note of them (review P-2). One
         // not taken off is only read again at the next start.
@@ -1499,6 +1639,7 @@ impl Live {
             }
         }
         batch.moved_notes = self.moved_notes.clone();
+        batch.choices = self.moved_choices.clone();
         batch
     }
 
@@ -1838,6 +1979,9 @@ impl Live {
         });
         done.stopped = self.stopping();
         let mut renamed = HashSet::new();
+        // Songs whose saves moved, by the keys they had and have, that you've said something of ([`SongChoices`]).
+        let mut moved_songs: Vec<(String, String)> = Vec::new();
+        let first_new = self.next_id;
         for (path, at, detail) in read {
             let Some(mut detail) = detail else { continue };
             let mut unopened = false;
@@ -1903,7 +2047,15 @@ impl Live {
                         {
                             self.moved_notes.push((old.path.clone(), detail.save.path.clone()));
                         }
-                        self.choices.moved(&old.path, &detail.save.path);
+                        self.moved_choices.and(self.choices.moved(&old.path, &detail.save.path));
+                        let song = |s: &Save| songs::key(&s.folder, &s.daw, &s.name);
+                        let (from, to) = (song(old), song(&detail.save));
+                        if from != to && self.choices.speaks_of(&from) {
+                            self.moved_in.entry(to.clone()).or_default().insert(old.id);
+                            if !moved_songs.contains(&(from.clone(), to.clone())) {
+                                moved_songs.push((from, to));
+                            }
+                        }
                         index.remove(&case::key(&old.path));
                         index.insert(case::key(&detail.save.path), i);
                         // Marked gone a moment ago: it moved, so it's counted once, as moved.
@@ -1957,6 +2109,19 @@ impl Live {
             }
             if let Ok(mut d) = self.details.lock() {
                 d.insert(detail.save.id, detail);
+            }
+        }
+        // A song whose saves all moved (its folder was moved or renamed): what you said of it goes with it. One that
+        // still has a save where it was stays that song.
+        for (from, to) in moved_songs {
+            let song = |s: &Save| songs::key(&s.folder, &s.daw, &s.name);
+            if self.saves.iter().any(|s| !s.file_missing && song(s) == from) {
+                continue;
+            }
+            // Moved in with another song of that name, it's that song's: what you said of it isn't said of the other.
+            let came = self.moved_in.remove(&to).unwrap_or_default();
+            if !self.saves.iter().any(|s| s.id < first_new && !came.contains(&s.id) && song(s) == to) {
+                self.moved_choices.and(self.choices.moved_song(&from, &to));
             }
         }
         done
@@ -2069,7 +2234,10 @@ impl Live {
         let song = |s: &Save| self.choices.key_of(&s.path, &s.folder, &s.daw, &s.name);
         let to = song(new);
         let anothers = || self.saves.iter().enumerate().any(|(n, s)| !renamed.contains(&n) && song(s) == to);
-        (song(old) == to || !anothers()).then_some(i)
+        // One you split off its song, renamed to another name of that song, is still the one you split off.
+        let named = |s: &Save| songs::key(&s.folder, &s.daw, &s.name);
+        let split_off = || self.choices.is_split(&old.path) && named(old) == named(new);
+        (song(old) == to || split_off() || !anothers()).then_some(i)
     }
 
     /// A new save of a song (Song_12 next to Song_11) takes over the status, rating, notes and tags you gave the song,
@@ -2094,6 +2262,11 @@ impl Live {
             .filter(|s| s.daw == new.daw && s.id != new.id && inside(&s.folder))
             .filter(|s| self.choices.key_of(&s.path, &s.folder, &s.daw, &s.name) == song)
             .collect();
+        // From the song its name says before one you joined to that, whose numbers have nothing to do with its own: what
+        // you gave this song stays.
+        let first = self.choices.first_key(new);
+        let own: Vec<&Save> = candidates.iter().copied().filter(|s| self.choices.first_key(s) == first).collect();
+        let candidates = if own.is_empty() { candidates } else { own };
         let real = RealDates::now();
         let saved = |s: &Save| (real.seconds(s.mtime), s.mtime);
         let made_from = songs::is_fixed_copy(&new.name).then(|| case::key(&songs::without_fixed(&new.name)));
@@ -2173,6 +2346,17 @@ impl Look {
     }
 }
 
+/// What saying which saves are one song did ([`Live::say`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    /// What puts it back ([`Live::take_back`]); nothing when it changed nothing.
+    pub undo: ChoiceRows,
+    /// The song the card shows now, by its key, when it's another than the one it was said on.
+    pub show: Option<String>,
+    /// Held here only, until the app closes ([`ChangeMade::held_only`]).
+    pub held_only: bool,
+}
+
 /// What a change given to a song did ([`Live::give`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChangeMade {
@@ -2201,7 +2385,7 @@ pub struct Kept {
 /// library found damaged, which is what's wrong then, not the save.
 fn one_by_one(songs_db: &std::path::Path, batch: Batch) -> Result<Kept, LibraryError> {
     let mut kept = Kept::default();
-    let Batch { put, missing, mended, owed, moved_notes } = batch;
+    let Batch { put, missing, mended, owed, moved_notes, choices } = batch;
     let alone = put
         .into_iter()
         .map(|p| (p.detail.save.path.clone(), Batch { put: vec![p], ..Batch::default() }))
@@ -2223,13 +2407,14 @@ fn one_by_one(songs_db: &std::path::Path, batch: Batch) -> Result<Kept, LibraryE
         .into_iter()
         .filter(|(_, to)| !kept.not_kept.iter().any(|(path, _)| case::eq_ignore_case(path, to)))
         .collect();
-    if !moved_notes.is_empty()
-        && let Err(e) = song_writes::write(songs_db, &Batch { moved_notes, ..Batch::default() })
+    let notes = Batch { moved_notes, choices, ..Batch::default() };
+    if !notes.is_empty()
+        && let Err(e) = song_writes::write(songs_db, &notes)
     {
         if e.is_busy() {
             return Err(e);
         }
-        crate::log::warning("Songs", &format!("Couldn't move in songs.db which copy a song is shown from: {e}"));
+        crate::log::warning("Songs", &format!("Couldn't move in songs.db what was said of saves that moved: {e}"));
     }
     // The note that the muted samples were mended goes last, on its own, and only if the library took every save (a
     // save it refused may be one of them): if it isn't kept, they're mended again at the next start.
@@ -2376,6 +2561,8 @@ mod tests {
             reread: HashSet::new(),
             reread_put: HashSet::new(),
             moved_notes: Vec::new(),
+            moved_choices: ChoiceRows::default(),
+            moved_in: HashMap::new(),
             pending: mo_library::PathSet::default(),
             fix_note: None,
             as_fixed: HashMap::new(),
@@ -3280,6 +3467,238 @@ mod tests {
         }
     }
 
+    /// Which saves are one song, said on the card (Solomon, 23 Dec 2026): kept in the library, undone, and gone with a
+    /// folder that's renamed. A song with a copy of its folder is joined and taken out with it.
+    #[test]
+    fn songs_are_joined_and_saves_split_off_and_it_stays_so() {
+        let (_dir, projects, songs) = library_in("mo-live-say", &[]);
+        for folder in ["Songs", "Copy"] {
+            std::fs::create_dir_all(projects.join(folder)).unwrap();
+        }
+        let file = |folder: &str, name: &str| projects.join(folder).join(name);
+        // Different sizes, so each is a file of its own.
+        let write = |folder: &str, name: &str, n: usize| {
+            let mut bytes = tiny_flp();
+            bytes.extend(vec![0; n]);
+            write_at(&file(folder, name), &bytes, n as u64);
+        };
+        for (n, name) in ["Night_1.flp", "Night_2.flp", "Night final.flp", "Sketch.flp", "Riff.flp"].iter().enumerate()
+        {
+            write("Songs", name, n + 1);
+        }
+        write("Copy", "Sketch.flp", 4);
+        let mut live = open(&songs);
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let names = |live: &Live| {
+            let mut names: Vec<(String, usize)> =
+                live.songs().rows.iter().map(|r| (r.song.name.clone(), r.song.save_count())).collect();
+            names.sort();
+            names
+        };
+        let row = |live: &Live, name: &str| live.songs().rows.into_iter().find(|r| r.song.name == name).unwrap();
+        let said = |live: &mut Live, say: Say| live.say(&say).unwrap();
+        let listed = |of: &[(&str, usize)]| of.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<Vec<_>>();
+        assert_eq!(names(&live), listed(&[("Night", 3), ("Riff", 1), ("Sketch", 1)]));
+
+        // Stars for both, then the sketch is joined to the night, with its copy: the night's stars stay.
+        let (night, sketch) = (row(&live, "Night").song.key, row(&live, "Sketch").song.key);
+        live.give(&night, &[], &Change::Rating(4)).unwrap();
+        live.give(&sketch, &[], &Change::Rating(2)).unwrap();
+        let joined = said(&mut live, Say::Join { song: sketch.clone(), into: night.clone() });
+        assert_eq!((joined.show.as_deref(), joined.held_only), (Some(night.as_str()), false));
+        assert_eq!(names(&live), listed(&[("Night", 4), ("Riff", 1)]));
+        assert_eq!(row(&live, "Night").rating, 4, "though the sketch was saved last");
+        // The same after a start.
+        assert_eq!(names(&open(&songs)), listed(&[("Night", 4), ("Riff", 1)]));
+        // Undone: both as they were, stars too.
+        assert!(!live.take_back(&joined.undo).unwrap());
+        assert_eq!((row(&live, "Night").rating, row(&live, "Sketch").rating), (4, 2));
+        // Joined again and taken out by its card: its copy comes with it.
+        said(&mut live, Say::Join { song: sketch.clone(), into: night.clone() });
+        said(&mut live, Say::Leave { song: sketch.clone() });
+        assert_eq!(names(&live), listed(&[("Night", 3), ("Riff", 1), ("Sketch", 1)]));
+
+        // "Night final" split off, joined back to the song it's from: put back, not joined.
+        let last = file("Songs", "Night final.flp").to_string_lossy().into_owned();
+        let own = songs::split_key(&last);
+        said(&mut live, Say::Own { save: last.clone(), song: night.clone() });
+        assert_eq!(names(&live), listed(&[("Night", 2), ("Night final", 1), ("Riff", 1), ("Sketch", 1)]));
+        said(&mut live, Say::Join { song: own.clone(), into: night.clone() });
+        assert_eq!(names(&live), listed(&[("Night", 3), ("Riff", 1), ("Sketch", 1)]));
+        assert!(!live.choices.is_split(&last) && live.choices.follow(&own) == own);
+        let back = said(&mut live, Say::Own { save: last.clone(), song: night.clone() });
+        assert_eq!(back.show, None, "the card stays on the song it was split from");
+        assert_eq!(said(&mut live, Say::Back { save: last.clone() }).show, Some(night.clone()));
+
+        // The folder renamed with everything in it, a save split off and a song joined: it holds, now and at the next
+        // start.
+        said(&mut live, Say::Own { save: last, song: night.clone() });
+        let riff = row(&live, "Riff").song.key;
+        said(&mut live, Say::Join { song: riff, into: night });
+        let before = names(&live);
+        assert_eq!(before, listed(&[("Night", 3), ("Night final", 1), ("Sketch", 1)]));
+        std::fs::rename(projects.join("Songs"), projects.join("Tunes")).unwrap();
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let there = |live: &Live| -> Vec<(String, usize)> {
+            let rows = live.songs().rows;
+            let mut names: Vec<(String, usize)> = rows
+                .iter()
+                .filter(|r| !r.song.latest.file_missing)
+                .map(|r| (r.song.name.clone(), r.song.saves().filter(|s| !s.file_missing).count()))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(there(&live), before);
+        assert_eq!(there(&open(&songs)), before);
+    }
+
+    /// The names of the songs whose files are there, and how many saves each has.
+    fn songs_there(live: &Live) -> Vec<(String, usize)> {
+        let there = |r: &crate::songs::SongRow| r.song.saves().filter(|s| !s.file_missing).count();
+        let mut names: Vec<(String, usize)> =
+            live.songs().rows.iter().map(|r| (r.song.name.clone(), there(r))).filter(|(_, saves)| *saves > 0).collect();
+        names.sort();
+        names
+    }
+
+    /// `n` more bytes than another, so each is a file of its own.
+    fn write_song(path: &Path, n: usize) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = tiny_flp();
+        bytes.extend(vec![0; n]);
+        write_at(path, &bytes, n as u64);
+    }
+
+    fn there(of: &[(&str, usize)]) -> Vec<(String, usize)> {
+        of.iter().map(|(name, saves)| ((*name).to_owned(), *saves)).collect()
+    }
+
+    fn row_of(live: &Live, name: &str) -> crate::songs::SongRow {
+        live.songs().rows.into_iter().find(|r| r.song.name == name).unwrap()
+    }
+
+    /// The code review of 23 Dec: a save split off a song whose folder has a copy, joined to another song, took the
+    /// whole song along by the copy's name.
+    #[test]
+    fn a_save_split_off_a_copied_song_is_joined_alone() {
+        let (dir, projects, songs) = library_in("mo-live-say-copy", &[]);
+        for folder in ["Songs", "Copy"] {
+            for (n, name) in ["Night_1.flp", "Night_2.flp", "Night final.flp"].iter().enumerate() {
+                write_song(&projects.join(folder).join(name), n + 1);
+            }
+        }
+        write_song(&projects.join("Songs").join("Riff.flp"), 9);
+        let mut live = open(&songs);
+        live.catch_up();
+        assert_eq!(songs_there(&live), there(&[("Night", 3), ("Riff", 1)]));
+        let night = row_of(&live, "Night").song;
+        let last = night.saves().find(|s| s.name == "Night final").unwrap().path.clone();
+        live.say(&Say::Own { save: last.clone(), song: night.key }).unwrap();
+        assert_eq!(songs_there(&live), there(&[("Night", 2), ("Night final", 1), ("Riff", 1)]));
+        let riff = row_of(&live, "Riff").song.key;
+        live.say(&Say::Join { song: songs::split_key(&last), into: riff }).unwrap();
+        assert_eq!(songs_there(&live), there(&[("Night", 2), ("Riff", 2)]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The code review of 23 Dec: what a song was given is its own while it's joined to another (rule 14). A change to
+    /// the one it's in overwrote it, and that one's next save took its stars.
+    #[test]
+    fn a_joined_song_keeps_what_you_gave_it() {
+        let (dir, projects, songs) = library_in("mo-live-say-fields", &[]);
+        for (n, name) in ["Night_1.flp", "Night_3.flp", "Demo_7.flp"].iter().enumerate() {
+            write_song(&projects.join(name), n + 1);
+        }
+        let mut live = open(&songs);
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let (night, demo) = (row_of(&live, "Night").song.key, row_of(&live, "Demo").song.key);
+        let todo = |text: &str| mo_library::Todo { text: text.into(), done: false, added: 5 };
+        live.give(&night, &[], &Change::Rating(4)).unwrap();
+        live.give(&night, &[], &Change::AddTodo(todo("mix"))).unwrap();
+        live.give(&demo, &[], &Change::Rating(2)).unwrap();
+        live.give(&demo, &[], &Change::AddTodo(todo("write hook"))).unwrap();
+        live.give(&demo, &[], &Change::AddTag("dark".into())).unwrap();
+        let undo = live.say(&Say::Join { song: demo, into: night.clone() }).unwrap().undo;
+        live.give(&night, &[], &Change::TickTodo { text: "mix".into(), added: 5, done: true }).unwrap();
+        live.give(&night, &[], &Change::Rating(5)).unwrap();
+        // Shown from the demo until the song has a tag of its own.
+        assert_eq!(row_of(&live, "Night").tags, ["dark"]);
+        live.give(&night, &[], &Change::AddTag("live".into())).unwrap();
+        assert_eq!(row_of(&live, "Night").tags, ["dark", "live"]);
+        // Its next save takes the song's own stars, not those of the higher-numbered demo.
+        write_song(&projects.join("Night_8.flp"), 20);
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        assert_eq!(row_of(&live, "Night").rating, 5);
+
+        // Undone, the demo is as it was, here and in the library.
+        live.take_back(&undo).unwrap();
+        for live in [&live, &open(&songs)] {
+            let (night, demo) = (row_of(live, "Night"), row_of(live, "Demo"));
+            assert_eq!((night.rating, night.todos[0].done, night.tags.len()), (5, true, 2));
+            assert_eq!((demo.rating, demo.todos, demo.tags), (2, vec![todo("write hook")], vec!["dark".to_owned()]));
+        }
+
+        // Taken off, it's off the joined song's saves too, or theirs would show.
+        let demo = row_of(&live, "Demo").song.key;
+        live.say(&Say::Join { song: demo, into: night.clone() }).unwrap();
+        live.give(&night, &[], &Change::Rating(0)).unwrap();
+        assert_eq!(row_of(&live, "Night").rating, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The code review of 23 Dec: a joined song moved in with another of its name took that one along, and a save split
+    /// off and renamed went back in its song.
+    #[test]
+    fn what_you_said_stays_with_the_files_it_was_said_of() {
+        let (dir, projects, songs) = library_in("mo-live-say-moved", &[]);
+        let at = |path: &str| path.split('/').fold(projects.clone(), |p, part| p.join(part));
+        let saves =
+            ["A/Demo_1.flp", "A/Night_1.flp", "A/Night_2.flp", "A/Night final.flp", "B/Demo_5.flp", "B/Demo_6.flp"];
+        for (n, name) in saves.iter().enumerate() {
+            write_song(&at(name), n + 1);
+        }
+        let mut live = open(&songs);
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let rows = live.songs().rows;
+        let key = |name: &str, saves: usize| {
+            let row = rows.iter().find(|r| r.song.name == name && r.song.save_count() == saves);
+            row.unwrap().song.key.clone()
+        };
+        live.say(&Say::Join { song: key("Demo", 1), into: key("Night", 3) }).unwrap();
+        let last = at("A/Night final.flp").to_string_lossy().into_owned();
+        live.say(&Say::Own { save: last.clone(), song: key("Night", 3) }).unwrap();
+        assert_eq!(songs_there(&live), there(&[("Demo", 2), ("Night", 3), ("Night final", 1)]));
+
+        std::fs::rename(at("A/Demo_1.flp"), at("B/Demo_1.flp")).unwrap();
+        std::fs::rename(at("A/Night final.flp"), at("A/Night v2.flp")).unwrap();
+        live.catch_up();
+        live.keep().unwrap().unwrap();
+        let after = there(&[("Demo", 3), ("Night", 2), ("Night v2", 1)]);
+        assert_eq!(songs_there(&live), after);
+        assert_eq!(songs_there(&open(&songs)), after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The code review of 23 Dec: a choice that went with a renamed folder, still to be kept, was kept over what you
+    /// said since.
+    #[test]
+    fn what_you_said_last_is_what_s_kept() {
+        let mut live = live(vec![save(1, "C:\\Music", "Night_1"), save(2, "C:\\Music", "Demo_1")]);
+        let key = |name: &str| songs::key("C:\\Music", "FL Studio", name);
+        let joined = live.choices.rows_for(&Say::Join { song: key("Demo"), into: key("Night") });
+        live.choices.change(&joined);
+        live.moved_choices = joined;
+        live.say(&Say::Leave { song: key("Demo") }).unwrap();
+        let kept = |kind| live.moved_choices.put.iter().any(|(k, ..)| *k == kind);
+        assert!(!kept(songs::Kind::Join) && kept(songs::Kind::Apart));
+    }
+
     /// The whole-app review of 19 Dec, ZD-1, ZD-2 and ZD-5, with saves as the app reads them.
     #[test]
     fn a_copied_folder_is_one_song_and_a_renamed_one_keeps_what_you_gave_it() {
@@ -3298,8 +3717,8 @@ mod tests {
         for row in &list.rows {
             assert_eq!(row.song.copies.len(), row.song.save_count());
         }
-        // "Dub" and "Dubb" are close, but nothing on the card could answer, so it isn't asked.
-        assert!(list.doubts.is_empty());
+        // "Dub" and "Dubb" are close, so it's asked, once: the copies are the same songs.
+        assert_eq!(list.doubts.len(), 1);
 
         // Stars for Dub, and both its saves renamed in Explorer (and the copy of the folder removed).
         std::fs::remove_dir_all(projects.join("Copy")).unwrap();

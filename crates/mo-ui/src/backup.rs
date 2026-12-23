@@ -1183,6 +1183,19 @@ pub fn songs_changed(app: &AppWindow) {
     catch_up(&weak);
 }
 
+/// The ticks to change now that you've said other saves are one song ([`Settings::ticks_after`]), for [`tick_songs`].
+pub fn ticks_after(before: &[mo_app::songs::SongRow], after: &[mo_app::songs::SongRow]) -> Vec<(u64, bool)> {
+    let (before, after) = (before.iter().map(|r| &r.song), after.iter().map(|r| &r.song));
+    SECTION.with(|s| s.borrow().settings.ticks_after(before, after))
+}
+
+/// Ticks (true) or unticks songs, and keeps it.
+pub fn tick_songs(ticks: Vec<(u64, bool)>) {
+    if !ticks.is_empty() {
+        keep(|s| ticks.into_iter().for_each(|(id, on)| s.set_songs([id], on)));
+    }
+}
+
 fn in_front(app: &AppWindow) -> bool {
     app.global::<AppKeys>().get_window_active()
 }

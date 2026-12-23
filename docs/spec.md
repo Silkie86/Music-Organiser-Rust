@@ -104,8 +104,8 @@ part: kept, folded into something else, or rethought.
 - Finds projects in your folders; skips DAW autosave/backup folders and the DAW's own demo, tutorial and template
   folders, FL "(autosave)" and "(overwritten at …)" files, and `._` files.
 - **One row per song**: numbered saves in one folder (`Song.flp`, `Song_2.flp` … `Song_77.flp`) are one song.
-  "Doubts" pairs (close names) can be joined or kept apart (table `song_choices`). The Saves tab moves saves between
-  songs; Reset undoes.
+  "Doubts" pairs (close names) can be joined or kept apart (table `song_choices`): the song's card asks. The Saves tab
+  makes a save a song of its own and joins another song to this one; both have an Undo. (Solomon, 23 Dec 2026)
 - **When made**: the earliest of the oldest save's date and FL's own created date (event 237). Grouped by time
   ("This week", "2019"…), with a year scrubber.
 - **Runs** of saves split by a 3-month gap (setting `version_gap_months`), labelled "YYYY original / rework /

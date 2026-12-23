@@ -22,6 +22,7 @@ use mo_formats::{Confidence, PluginKind};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::song_fields::same_tag;
+use crate::songs::ChoiceRows;
 use crate::{LibraryError, SaveDetail};
 
 /// A save read (for the first time, again, or in a new place), with what its reader found.
@@ -58,11 +59,18 @@ pub struct Batch {
     /// (the path the note is under, the save's path now), for saves that moved before the library had them. One the
     /// library has moves its note with its row ([`Put::known_as`]).
     pub moved_notes: Vec<(String, String)>,
+    /// What you said of which saves are one song, gone with saves and songs that moved
+    /// ([`crate::songs::SongChoices::moved`]).
+    pub choices: ChoiceRows,
 }
 
 impl Batch {
     pub fn is_empty(&self) -> bool {
-        self.put.is_empty() && self.missing.is_empty() && !self.mended && self.moved_notes.is_empty()
+        self.put.is_empty()
+            && self.missing.is_empty()
+            && !self.mended
+            && self.moved_notes.is_empty()
+            && self.choices.is_empty()
     }
 }
 
@@ -507,6 +515,9 @@ pub fn write(songs_db: &Path, batch: &Batch) -> Result<Written, LibraryError> {
     }
     for (from, to) in &batch.moved_notes {
         crate::song_fields::move_kept(&tx, from, to).map_err(sql)?;
+    }
+    if !crate::song_fields::make_choices(&tx, &batch.choices).map_err(sql)? {
+        return Err(write_error("which saves are one song didn't read back the same".to_owned()));
     }
     if batch.mended {
         tx.execute(
