@@ -15,9 +15,7 @@ export struct SongLine {
     details: string,
     date: string,
     date-tip: string,
-    // What's missing: "1 plugin, 3 samples", for the wide list's column, and said in full ("1 plugin, 3 samples
-    // missing") for after the details in the narrow one.
-    missing: string,
+    // What's missing, in words ("1 plugin, 3 samples missing"), for its sign's tooltip; empty when nothing is.
     missing-words: string,
     rating: int,
     favourite: bool,
@@ -29,6 +27,8 @@ export struct SongLine {
     time: string,
     // Its bounce, which the line's speaker button plays: the first on its card. Empty when it has none.
     bounce: string,
+    // Its arrangement has been read, so its line shows the small picture of it (`SongsData.sketch`).
+    sketched: bool,
 }
 
 // One of the picked song's bounces: the file, its name, and the day it was written.
@@ -394,6 +394,9 @@ export global SongsData {
     callback board-put-away(int);
     // A column's "Show more", by its place; -1 for the Idea column's "Show all" (or back to the last year).
     callback board-show(int);
+    // The small picture of the arrangement of the song at that row: its size in the screen's own pixels, the gap between
+    // its rows, the grey it's drawn from, and whether it's in its tracks' colours (the line picked).
+    pure callback sketch(row: int, width: int, height: int, gap: int, ink: color, lit: bool, light: bool) -> image;
     // Headings and songs are one height. Slint's ListView places a far jump by the average height of the lines on
     // screen, so with two heights "Show it" landed hundreds of lines away from the song in a big library; with one,
     // a song's place is simply its line number times this.
@@ -2198,9 +2201,16 @@ export component SongsPage inherits Rectangle {
                         y: 0;
                         height: parent.height;
                         width: parent.width;
-                        // Narrow beside the panel: the status goes beside the name and what's missing after the details,
-                        // so the name keeps its room.
+                        // Narrow beside the panel: the name, a small picture and the date, and the column the list
+                        // goes by if that's another. The song's card has the rest.
                         property <bool> wide: self.width > 640px;
+                        property <bool> status-shown: self.wide || SongsData.order-column == "Status";
+                        property <bool> stars-shown: self.wide || SongsData.order-column == "Stars";
+                        property <bool> time-shown: self.wide || SongsData.order-column == "Time";
+                        // The widest the pictures may be: the name and details keep 250 px beside the other columns.
+                        property <length> sketch-most: max(48px, self.width - 250px - Widths.songs-status - Widths.songs-stars
+                            - Widths.songs-time - Widths.songs-saved - 7 * Space.md - 2 * Space.xs - 10px);
+                        property <length> sketch-width: !self.wide ? 48px : min(Widths.songs-sketch, self.sketch-most);
                         if SongsData.message != "": EmptyState {
                             title: SongsData.message;
                             text: SongsData.message-text;
@@ -2234,19 +2244,44 @@ export component SongsPage inherits Rectangle {
                                             up: !SongsData.order-reversed;
                                             clicked => { SongsData.order-picked("Song"); }
                                         }
-                                        if list-well.wide: ColumnHead {
+                                        // Over the arrangements' pictures: nothing to order by, only their width to drag.
+                                        Rectangle {
+                                            width: list-well.sketch-width;
+                                            if list-well.wide: Seam {
+                                                x: -Space.md;
+                                                width: Space.md;
+                                                height: parent.height;
+                                                part: "songs.sketch";
+                                                now: list-well.sketch-width;
+                                                most: min(Widths.most("songs.sketch"), list-well.sketch-most);
+                                                grows: -1;
+                                                follow: true;
+                                                resizing(w) => { Widths.songs-sketch = w; }
+                                            }
+                                        }
+                                        if list-well.status-shown: ColumnHead {
                                             width: Widths.songs-status;
                                             part: "songs.status";
                                             resizing(w) => { Widths.songs-status = w; }
                                             // Never so wide the name column beside it gets under 120 px.
                                             most: self.width + max(0px, name-head.width - 120px);
-                                            right: true;
                                             text: "STATUS";
                                             on: SongsData.order-column == "Status";
                                             up: SongsData.order-reversed;
                                             clicked => { SongsData.order-picked("Status"); }
                                         }
-                                        ColumnHead {
+                                        if list-well.stars-shown: ColumnHead {
+                                            width: Widths.songs-stars;
+                                            part: "songs.stars";
+                                            resizing(w) => { Widths.songs-stars = w; }
+                                            most: self.width + max(0px, name-head.width - 120px);
+                                            text: "STARS";
+                                            on: SongsData.order-column == "Stars";
+                                            // Most first.
+                                            up: SongsData.order-reversed;
+                                            clicked => { SongsData.order-picked("Stars"); }
+                                        }
+                                        if list-well.time-shown: ColumnHead {
                                             width: Widths.songs-time;
                                             part: "songs.time";
                                             resizing(w) => { Widths.songs-time = w; }
@@ -2266,7 +2301,8 @@ export component SongsPage inherits Rectangle {
                                             // Never so wide the name column beside it gets under 120 px.
                                             most: self.width + max(0px, name-head.width - 120px);
                                             right: true;
-                                            text: "LAST SAVED";
+                                            text: "SAVED";
+                                            tip: "When it was last saved";
                                             on: SongsData.order-column == "Last saved";
                                             up: SongsData.order-reversed;
                                             clicked => { SongsData.order-picked("Last saved"); }
@@ -2339,6 +2375,26 @@ export component SongsPage inherits Rectangle {
                                                                 font-weight: 500;
                                                             }
                                                             if line.favourite: Heart { y: (parent.height - self.height) / 2; }
+                                                            // Something it needs isn't found: a small sign, its words in
+                                                            // the tooltip (Solomon, 15 Nov 2026: "should be able to see
+                                                            // if a song has something missing without seeing its card").
+                                                            // A click on it picks the line, as anywhere on it, so the
+                                                            // tooltip goes by where the line says the mouse is.
+                                                            if line.missing-words != "": missing-sign := Rectangle {
+                                                                SignCount {
+                                                                    icon: Icons.warn;
+                                                                    tint: Theme.warning;
+                                                                }
+                                                                Tip {
+                                                                    text: line.missing-words;
+                                                                    hovering: song-line.resting
+                                                                        && song-line.mouse.x >= missing-sign.absolute-position.x
+                                                                        && song-line.mouse.x < missing-sign.absolute-position.x + missing-sign.width
+                                                                        && song-line.mouse.y >= missing-sign.absolute-position.y
+                                                                        && song-line.mouse.y < missing-sign.absolute-position.y + missing-sign.height;
+                                                                    at-y: parent.height + Space.xs;
+                                                                }
+                                                            }
                                                             // A bounce to play: a click plays the first on its card on
                                                             // the player bar (or pauses it), the line not picked. Lit
                                                             // in the accent while it's what plays. It hangs in a box as
@@ -2360,76 +2416,51 @@ export component SongsPage inherits Rectangle {
                                                                     clicked => { SongsData.play-row(line.row); }
                                                                 }
                                                             }
-                                                            // To-dos left: the list sign and how many.
-                                                            if line.todos > 0: SignCount {
+                                                            // To-dos left: the list sign and how many. Beside the song's
+                                                            // card, which has them all, the name takes the room.
+                                                            if line.todos > 0 && list-well.wide: SignCount {
                                                                 icon: Icons.todo;
                                                                 text: line.todos;
                                                             }
-                                                            // Its status as a small tag beside the name (the UX review of 10 Nov,
-                                                            // C5): one of the main things the list is filtered by. A wide list
-                                                            // has it in a column of its own.
-                                                            if line.status != "" && !list-well.wide: Rectangle {
-                                                                y: (parent.height - self.height) / 2;
-                                                                width: status-tag.preferred-width + 2 * Space.sm;
-                                                                height: 18px;
-                                                                border-radius: 9px;
-                                                                border-width: 1px;
-                                                                border-color: Theme.edge;
-                                                                status-tag := Text {
-                                                                    text: line.status;
-                                                                    color: Theme.muted;
-                                                                    font-size: Type.tiny;
-                                                                }
-                                                            }
                                                         }
-                                                        // Then what's missing, in red (Solomon, 15 Nov 2026: "should be
-                                                        // able to see if a song has something missing without seeing
-                                                        // its card"). The details give way to it first. A wide list has
-                                                        // it in a column of its own.
-                                                        HorizontalLayout {
-                                                            alignment: start;
-                                                            spacing: Space.xs;
-                                                            CutText {
-                                                                over: song-line.resting;
-                                                                mouse: song-line.mouse;
-                                                                text: line.details
-                                                                    + (line.missing-words != "" && !list-well.wide && line.details != "" ? " ·" : "");
-                                                                color: Theme.muted;
-                                                                font-size: Type.meta;
-                                                                // A text's stretch is 0 unless it's given one: both
-                                                                // would give way alike.
-                                                                horizontal-stretch: 1;
-                                                            }
-                                                            if line.missing-words != "" && !list-well.wide: CutText {
-                                                                over: song-line.resting;
-                                                                mouse: song-line.mouse;
-                                                                text: line.missing-words;
-                                                                color: Theme.missing;
-                                                                font-size: Type.meta;
-                                                                horizontal-stretch: 0;
-                                                            }
-                                                        }
-                                                    }
-                                                    if list-well.wide: VerticalLayout {
-                                                        alignment: center;
-                                                        spacing: Space.xs;
-                                                        width: Widths.songs-status;
                                                         CutText {
                                                             over: song-line.resting;
                                                             mouse: song-line.mouse;
-                                                            text: line.missing;
-                                                            color: Theme.missing;
-                                                            font-size: Type.meta;
-                                                            horizontal-alignment: right;
-                                                        }
-                                                        if line.status != "": Text {
-                                                            text: line.status;
+                                                            text: line.details;
                                                             color: Theme.muted;
                                                             font-size: Type.meta;
-                                                            horizontal-alignment: right;
                                                         }
                                                     }
-                                                    Rectangle {
+                                                    sketch-room := Rectangle {
+                                                        width: list-well.sketch-width;
+                                                        if line.sketched: Image {
+                                                            y: (parent.height - self.height) / 2;
+                                                            width: parent.width;
+                                                            height: 28px;
+                                                            // Each of its pixels on one of the screen's.
+                                                            image-fit: fill;
+                                                            source: SongsData.sketch(line.row, round(self.width / 1phx), round(self.height / 1phx),
+                                                                max(1, round(1px / 1phx)), Theme.text, song-line.selected, Theme.light);
+                                                        }
+                                                    }
+                                                    if list-well.status-shown: Text {
+                                                        width: Widths.songs-status;
+                                                        text: line.status;
+                                                        overflow: elide;
+                                                        color: Theme.muted;
+                                                        font-size: Type.meta;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if list-well.stars-shown: Rectangle {
+                                                        width: Widths.songs-stars;
+                                                        if line.rating > 0: Stars {
+                                                            x: 0;
+                                                            y: (parent.height - self.height) / 2;
+                                                            height: self.preferred-height;
+                                                            rating: line.rating;
+                                                        }
+                                                    }
+                                                    if list-well.time-shown: Rectangle {
                                                         width: Widths.songs-time;
                                                         Text {
                                                             x: 0;
@@ -2458,10 +2489,6 @@ export component SongsPage inherits Rectangle {
                                                                 font-family: Theme.number-font;
                                                                 font-size: Type.meta;
                                                             }
-                                                        }
-                                                        if line.rating > 0: HorizontalLayout {
-                                                            alignment: end;
-                                                            Stars { rating: line.rating; }
                                                         }
                                                     }
                                                 }

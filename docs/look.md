@@ -117,9 +117,16 @@ light that means something. It should feel like a rack unit on a desk, not a web
 - Column headings order a list (the UX review of 10 Nov, B5): a click on a heading (`ColumnHead` in `studio.slint`)
   puts the list in that column's order, a second click turns it round; the heading the list goes by is lit in the
   accent with a small arrow. A page whose headings do this has no "Order" row of chips. On Plugins, MIDI,
-  Presets, Songs and Sounds (Presets: a third click puts the list back as it was found; Songs: by name or status
-  the time headings step aside; Sounds: its List view's Sound, Type and Key, and an "Order" drop-down stays in
+  Presets, Songs and Sounds (Presets: a third click puts the list back as it was found; Songs: by anything but the
+  date the time headings step aside; Sounds: its List view's Sound, Type and Key, and an "Order" drop-down stays in
   the top row beside the search, since tiles have no headings and Shuffled, Most liked and Newest have no column).
+
+- A song is known by its picture (Solomon, 23 Dec 2026: "Build it like this"): every line of the Songs list has its
+  arrangement as a small picture (`mo_formats::sketch`, painted by `mo_app::song_sketch`), grey, and in its tracks'
+  own colours on the line picked, so colour says where you are. A longer song's picture is longer (160 bars fill the
+  width). Beside the song's card the line is only its name, picture and date, and the column the list goes by; with
+  room to spare, status, stars and time have columns too. What a song misses is one small amber sign, its words in the
+  tooltip.
 
 - Light spills (the frontend-design pass of 14 Nov 2026, step 1): what's on doesn't only change colour, its light
   falls on what's beside it, so "on" reads from across the room and the app looks like gear, not a dark web page.

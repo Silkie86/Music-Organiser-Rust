@@ -134,6 +134,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         capture_sized(&window, (WIDTH * 2, HEIGHT * 2), Duration::from_millis(100));
         return pick_older_save(&app, &window);
     }
+    // `mo-screens <folder> list`: the Songs list, narrow and wide, close up.
+    if std::env::args().nth(2).as_deref() == Some("list") {
+        return list_shots(&app, &window, &out, 2);
+    }
     // `mo-screens <folder> guide`: the quick start guide, close up too.
     if std::env::args().nth(2).as_deref() == Some("guide") {
         return guide_shots(&app, &window, &out, 2);
@@ -2116,6 +2120,36 @@ fn join_shots(
     data.invoke_close_panel();
     mo_ui::songs::show_sample(app, sample_songs());
     Ok(())
+}
+
+/// The Songs list with a song picked, `scale` times the size: as wide as it starts, then dragged wide enough for its
+/// columns in a wider window, in a dark theme and a light one.
+fn list_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+    let save = |name: &str, width: u32| -> Result<(), Box<dyn std::error::Error>> {
+        let size = (width * scale, HEIGHT * scale);
+        window.set_size(PhysicalSize::new(size.0, size.1));
+        // Once to lay the list out at this size, then for real.
+        capture_sized(window, size, Duration::from_millis(100));
+        let pixels = capture_sized(window, size, Duration::from_millis(400));
+        let path = out.join(name);
+        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    mo_ui::songs::show_sample(app, sample_songs());
+    app.set_place(Place::Songs.index() as i32);
+    show_song_panel(app, 1, Tab::Overview);
+    save("songs-list.png", WIDTH)?;
+    app.global::<mo_ui::Widths>().set_songs_list(SONGS_WIDE_LIST);
+    save("songs-list-columns.png", 2 * SONGS_WIDE_LIST as u32)?;
+    mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
+    save("songs-list-columns-paper.png", 2 * SONGS_WIDE_LIST as u32)
 }
 
 /// Clicks the second line of the Saves tab, on show: that save is picked.
@@ -4931,15 +4965,37 @@ fn sample_songs() -> mo_app::songs::Songs {
     let mut shapes = std::collections::HashMap::new();
     for r in &songs.rows {
         let guessed = match r.song.name.as_str() {
-            "Night Drive" => shape(232.0, 12, 9, 7, 2, 14),
-            "Copper Lines" => shape(150.0, 6, 1, 0, 1, 0),
-            _ => continue,
+            "Night Drive" => Some(shape(232.0, 12, 9, 7, 2, 14)),
+            "Copper Lines" => Some(shape(150.0, 6, 1, 0, 1, 0)),
+            // One nothing has been read of: its line has no picture.
+            "Old Tapes" => continue,
+            _ => None,
         };
         let save = mo_app::board::newest(&r.song);
-        shapes.insert(save.id, mo_app::board::KeptShape { mtime: save.mtime, size: save.size, shape: Some(guessed) });
+        let found = mo_formats::shape::Found { shape: guessed, sketch: Some(sample_sketch(&r.song.name)) };
+        shapes.insert(save.id, mo_app::board::KeptShape { mtime: save.mtime, size: save.size, found });
     }
     songs.set_shapes(&shapes);
     songs
+}
+
+/// A made-up arrangement for a sample song, the same every run: tracks that come in one after another, with gaps.
+fn sample_sketch(name: &str) -> mo_formats::sketch::Sketch {
+    const COLOURS: [u32; 7] = [0xE0605C, 0xE8A14B, 0x5B9CF0, 0xA87BE8, 0x3FBF9F, 0xD977A8, 0xD8C24A];
+    // Small steps of a fixed sum over the name, so each song looks its own.
+    let mut seed = name.bytes().fold(7_u64, |s, b| s.wrapping_mul(31).wrapping_add(u64::from(b)));
+    let mut next = |most: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % most
+    };
+    let tracks = 4 + next(4) as usize;
+    let rows = COLOURS.iter().take(tracks).map(|&colour| {
+        // Sixteen parts of four blocks: silent until it comes in, then on, with one part in five left out.
+        let first = next(5);
+        let blocks = (0..16).filter(|&p| p >= first && next(5) > 0).fold(1 << 32, |all, p| all | 0b1111 << (4 * p));
+        mo_formats::sketch::Row { colour, blocks }
+    });
+    mo_formats::sketch::Sketch { rows: rows.collect(), bars: 32.0 + 8.0 * next(15) as f32 }
 }
 
 /// A made-up record for the first sample song's newest save.
@@ -5253,7 +5309,9 @@ const SONGS_LIST_WIDTH: f32 = 380.0;
 /// The left edge of the Songs list's Last saved heading (in the gap before it), the list made `SONGS_WIDER_LIST`
 /// wider than its third (as far as the page lets it).
 const SONGS_WIDER_LIST: f32 = 220.0;
-const SONGS_SAVED_SEAM: (f32, f32) = (750.0, 130.0);
+/// Wide enough for every column of the Songs list, in a window twice as wide.
+const SONGS_WIDE_LIST: f32 = 900.0;
+const SONGS_SAVED_SEAM: (f32, f32) = (774.0, 130.0);
 /// The seam between the Sounds list and its card (the card at its usual width), halfway down.
 const CARD_SEAM: (f32, f32) = (1009.0, 500.0);
 /// The path on the Sounds card, on its one line (Boom Kick's, cut short at its start).

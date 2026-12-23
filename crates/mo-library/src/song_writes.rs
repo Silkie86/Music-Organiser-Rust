@@ -438,16 +438,16 @@ pub(crate) fn begin_own<'c>(conn: &'c mut Connection, songs_db: &Path) -> Result
 }
 
 /// One save's shape to keep ([`keep_shapes`]): the save's id, its file as it was when the shape was read (its time
-/// and size, as the library has them), and the shape, or `None` when it has none.
+/// and size, as the library has them), and what was read of it: its shape and its sketch, each `None` when it has none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapeRead {
     pub id: i64,
     pub mtime: i64,
     pub size: i64,
-    pub shape: Option<mo_formats::shape::Shape>,
+    pub found: mo_formats::shape::Found,
 }
 
-/// Keeps these saves' shapes in the app's own `songs.db` at `songs_db`, all or none, each with the file it's of (its
+/// Keeps these saves' shapes and sketches in the app's own `songs.db` at `songs_db`, all or none, each with the file it's of (its
 /// time and size) and the shape reader's version ([`mo_formats::shape::VERSION`]). A save the library has read again
 /// since (its time or size differ now) or no longer has is left out: its shape would be of another file. Says how many
 /// were kept.
@@ -466,10 +466,12 @@ pub fn keep_shapes(songs_db: &Path, shapes: &[ShapeRead]) -> Result<usize, Libra
                  WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND mtime = ?11 AND size = ?12)",
             )
             .map_err(sql)?;
+        let mut no_sketch = tx.prepare("DELETE FROM sketches WHERE project_id = ?1").map_err(sql)?;
+        let mut sketch = tx.prepare("INSERT OR REPLACE INTO sketches VALUES (?1, ?2)").map_err(sql)?;
         for r in shapes {
-            let s = r.shape.as_ref();
+            let s = r.found.shape.as_ref();
             let n = |f: fn(&mo_formats::shape::Shape) -> u32| s.map(|s| f(s) as i64);
-            kept += st
+            let put = st
                 .execute(params![
                     r.id,
                     s.map(|s| s.seconds),
@@ -486,6 +488,15 @@ pub fn keep_shapes(songs_db: &Path, shapes: &[ShapeRead]) -> Result<usize, Libra
                     mo_formats::shape::VERSION,
                 ])
                 .map_err(sql)?;
+            // Only beside a shape that was kept.
+            if put == 1 {
+                match &r.found.sketch {
+                    Some(s) => sketch.execute(params![r.id, s.to_bytes()]),
+                    None => no_sketch.execute([r.id]),
+                }
+                .map_err(sql)?;
+            }
+            kept += put;
         }
     }
     tx.commit().map_err(sql)?;

@@ -2,8 +2,9 @@
 //! compression on its tracks, send tracks, effects on the master). The Songs board guesses a song's stage from it
 //! (`mo_library::stage`): an idea, in progress, arranging, mixing or finished.
 //!
-//! Read from the save's bytes, once, and never written to the file. FL Studio and Bitwig only for now; a Studio One song
-//! has no shape yet (`None`), so its stage is never guessed.
+//! Read from the save's bytes, once, and never written to the file, and the song's sketch ([`crate::sketch`]) with it.
+//! The shape is for FL Studio and Bitwig only for now; a Studio One or Ableton song has none yet (`None`), so its stage is
+//! never guessed, but it has a sketch.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -11,12 +12,22 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::arrangement::{Arrangement, LaneKind};
+use crate::sketch::Sketch;
 
 /// Goes up by one whenever what a shape is read as changes (rule 7): the library reads every kept shape again. 3 (the
 /// whole-app review of Dec 2026) measures a Bitwig song kept only in the clip launcher as one with nothing arranged
 /// (AB-7), leaves the tracks of a deactivated group out of its mixer (ZF#6), and gives an FL song whose playlist can't be
-/// read no shape (ZF#1).
-pub const VERSION: u32 = 3;
+/// read no shape (ZF#1). 4 reads the song's sketch too.
+pub const VERSION: u32 = 4;
+
+/// What one read of a save gives.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    /// `None` for a save of another DAW than FL Studio and Bitwig, or one too damaged to measure.
+    pub shape: Option<Shape>,
+    /// `None` for a song with nothing arranged, or one too damaged to read.
+    pub sketch: Option<Sketch>,
+}
 
 /// What a save holds, counted.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -61,58 +72,67 @@ pub(crate) struct Chains {
     pub master: Vec<String>,
 }
 
-/// The shape of a save, from its bytes, by its file's ending; `None` for a file of another kind (or a Studio One song)
-/// or one too damaged to read. A Bitwig project's bytes are moved in, not copied ([`crate::bitwig::FileBytes`]).
-pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>) -> Option<Shape> {
+/// The shape and sketch of a save, from its bytes, by its file's ending; neither for a file of another kind or one too
+/// damaged to read. A Bitwig project's bytes are moved in, not copied ([`crate::bitwig::FileBytes`]).
+pub fn read_bytes(path: &Path, raw: impl crate::bitwig::FileBytes + AsRef<[u8]>) -> Found {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
-    match ext.as_str() {
-        "flp" => {
-            let flp = crate::fl::events::load(raw.as_ref()).ok()?;
-            let song = crate::fl::song::read_song_with(&flp, false);
-            // A playlist that couldn't be read has no arrangement to measure: no shape, rather than an empty song's.
-            if song.playlist_unread {
-                return None;
-            }
-            let view = crate::fl::arrangement::playlist_of(&flp, &song);
-            // Each setting moved once, however many clips move it.
-            let mut moving: Vec<String> = song
-                .automation
-                .iter()
-                .filter(|a| moves(a.points.iter().map(|p| p.value)))
-                .map(|a| format!("{:?}/{:?}/{:?}/{:?}/{}", a.channel, a.insert, a.slot, a.control, a.parameter))
-                .collect();
-            moving.sort_unstable();
-            moving.dedup();
-            Some(shape(&view, moving.len() as u32, fl_chains(&song)))
-        }
-        "bwproject" => {
-            let doc = crate::bitwig::decode(raw).ok()?;
-            // A file whose objects didn't all decode has no arrangement to measure: no shape, rather than a wrong one.
-            if doc.root.is_none() || doc.body_error.is_some() {
-                return None;
-            }
-            let views = crate::bitwig::arrangement::read(&doc);
-            // The arranger, never the clip launcher's scenes: they come first when nothing is arranged, one after
-            // another as if they were a song, and an idea in the launcher looked like a whole arrangement (AB-7).
-            let view = views.iter().find(|v| v.view == crate::bitwig::arrangement::VIEW)?;
-            // Lanes on a muted or deactivated track, and muted clips, move nothing.
-            let automation = view
-                .lanes
-                .iter()
-                .filter(|l| l.kind == LaneKind::Automation && !l.muted)
-                .filter(|l| moves(l.clips.iter().filter(|c| !c.muted).flat_map(|c| &c.points).map(|p| p.value)))
-                .count() as u32;
-            // A save from before Bitwig 6 keeps its automation elsewhere, and has no lanes like these.
-            let old =
-                crate::bitwig::reader::old_automation(&doc).into_iter().filter(|v| moves(v.iter().copied())).count();
-            Some(shape(view, automation + old as u32, crate::bitwig::reader::chains(&doc)))
+    let measured = match ext.as_str() {
+        "flp" => fl(raw.as_ref()),
+        "bwproject" => bitwig(raw),
+        "song" | "als" => {
+            let views = crate::arrangement::read_bytes(path, raw.as_ref());
+            return Found { shape: None, sketch: views.first().and_then(Sketch::of) };
         }
         _ => None,
+    };
+    let (shape, sketch) = measured.unzip();
+    Found { shape, sketch: sketch.flatten() }
+}
+
+fn fl(raw: &[u8]) -> Option<(Shape, Option<Sketch>)> {
+    let flp = crate::fl::events::load(raw).ok()?;
+    let song = crate::fl::song::read_song_with(&flp, false);
+    // A playlist that couldn't be read has no arrangement to measure: no shape, rather than an empty song's.
+    if song.playlist_unread {
+        return None;
     }
+    let view = crate::fl::arrangement::playlist_of(&flp, &song);
+    // Each setting moved once, however many clips move it.
+    let mut moving: Vec<String> = song
+        .automation
+        .iter()
+        .filter(|a| moves(a.points.iter().map(|p| p.value)))
+        .map(|a| format!("{:?}/{:?}/{:?}/{:?}/{}", a.channel, a.insert, a.slot, a.control, a.parameter))
+        .collect();
+    moving.sort_unstable();
+    moving.dedup();
+    Some((shape(&view, moving.len() as u32, fl_chains(&song)), Sketch::of(&view)))
+}
+
+fn bitwig(raw: impl crate::bitwig::FileBytes) -> Option<(Shape, Option<Sketch>)> {
+    let doc = crate::bitwig::decode(raw).ok()?;
+    // A file whose objects didn't all decode has no arrangement to measure: no shape, rather than a wrong one.
+    if doc.root.is_none() || doc.body_error.is_some() {
+        return None;
+    }
+    let views = crate::bitwig::arrangement::read(&doc);
+    // The arranger, never the clip launcher's scenes: they come first when nothing is arranged, one after
+    // another as if they were a song, and an idea in the launcher looked like a whole arrangement (AB-7).
+    let view = views.iter().find(|v| v.view == crate::bitwig::arrangement::VIEW)?;
+    // Lanes on a muted or deactivated track, and muted clips, move nothing.
+    let automation = view
+        .lanes
+        .iter()
+        .filter(|l| l.kind == LaneKind::Automation && !l.muted)
+        .filter(|l| moves(l.clips.iter().filter(|c| !c.muted).flat_map(|c| &c.points).map(|p| p.value)))
+        .count() as u32;
+    // A save from before Bitwig 6 keeps its automation elsewhere, and has no lanes like these.
+    let old = crate::bitwig::reader::old_automation(&doc).into_iter().filter(|v| moves(v.iter().copied())).count();
+    Some((shape(view, automation + old as u32, crate::bitwig::reader::chains(&doc)), Sketch::of(view)))
 }
 
 /// [`read_bytes`] for a file on disk, read once.
-pub fn read(path: &Path) -> std::io::Result<Option<Shape>> {
+pub fn read(path: &Path) -> std::io::Result<Found> {
     Ok(read_bytes(path, std::fs::read(path)?))
 }
 

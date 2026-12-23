@@ -111,6 +111,8 @@ fn give(app: &AppWindow, name: &str, width: f32) {
         "plugins.songs" => app.global::<crate::Widths>().set_plugins_songs(width),
         "plugins.last" => app.global::<crate::Widths>().set_plugins_last(width),
         "plugins.size" => app.global::<crate::Widths>().set_plugins_size(width),
+        "songs.sketch" => app.global::<crate::Widths>().set_songs_sketch(width),
+        "songs.stars" => app.global::<crate::Widths>().set_songs_stars(width),
         "songs.status" => app.global::<crate::Widths>().set_songs_status(width),
         "songs.saved" => app.global::<crate::Widths>().set_songs_saved(width),
         "songs.time" => app.global::<crate::Widths>().set_songs_time(width),

@@ -865,7 +865,7 @@ impl Live {
         songs
     }
 
-    /// Each song's newest save (FL Studio or Bitwig) by its file's time, for the stage guess.
+    /// Each song's newest save by its file's time, for the stage guess and the song's sketch.
     fn newest_with_shape(&self) -> Vec<&Save> {
         let real = RealDates::now();
         let newest: HashSet<i64> = songs::group_songs(&self.saves, &self.choices, &real)
@@ -895,8 +895,8 @@ impl Live {
         // The library only gives a shape that's of the save's file as it has it, and the list is the library's as
         // it was loaded: the same file.
         for (id, mtime, size) in asking {
-            if let Some(shape) = found.remove(&id) {
-                self.shapes.insert(id, crate::board::KeptShape { mtime, size, shape });
+            if let Some(found) = found.remove(&id) {
+                self.shapes.insert(id, crate::board::KeptShape { mtime, size, found });
             }
         }
         Ok(any)
@@ -927,14 +927,14 @@ impl Live {
         };
         let changed = !read.is_empty();
         for r in read {
-            self.shapes.insert(r.id, crate::board::KeptShape { mtime: r.mtime, size: r.size, shape: r.shape });
+            self.shapes.insert(r.id, crate::board::KeptShape { mtime: r.mtime, size: r.size, found: r.found });
         }
         kept.map(|()| changed)
     }
 
     /// The shape kept for save `id`, while the save's file is still as it was read (`mtime`, `size`).
     pub fn shape_of(&self, id: i64, mtime: i64, size: i64) -> Option<mo_formats::shape::Shape> {
-        self.shapes.get(&id).filter(|k| k.mtime == mtime && k.size == size)?.shape.clone()
+        self.shapes.get(&id).filter(|k| k.mtime == mtime && k.size == size)?.found.shape.clone()
     }
 
     /// Puts away the stage guess made from save `id` as it is at `mtime` ("not for this save"): kept in the library
@@ -3105,9 +3105,8 @@ mod tests {
         let to_read = live.shapes_to_read();
         assert_eq!(to_read.iter().map(|t| t.id).collect::<Vec<_>>(), [2], "only the newest save");
         let shape = Shape { seconds: 200.0, bars: 100.0, markers: 4, tracks: 2, ..Shape::default() };
-        assert!(
-            live.set_shapes(vec![ShapeRead { id: 2, mtime: 1_700_000_002, size: 1000, shape: Some(shape) }]).unwrap()
-        );
+        let found = mo_formats::shape::Found { shape: Some(shape), sketch: None };
+        assert!(live.set_shapes(vec![ShapeRead { id: 2, mtime: 1_700_000_002, size: 1000, found }]).unwrap());
         assert!(live.shapes_to_read().is_empty(), "read once");
         let songs = live.songs();
         assert_eq!(songs.rows[0].guess.as_ref().map(|g| g.stage), Some("Arranging"));
