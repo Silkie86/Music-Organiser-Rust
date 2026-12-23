@@ -101,7 +101,9 @@ fn a_saves_sketch_comes_with_its_shape() {
         assert!((f64::from(sketch.bars) - f.shape.unwrap().bars).abs() < 1e-3, "{name}");
         assert!(sketch.rows.iter().all(|r| r.blocks != 0), "{name}: {sketch:?}");
     }
-    let songs = std::fs::read_dir(dir.join("studioone")).or_else(|_| std::fs::read_dir(dir.join("studio-one")));
-    let any = songs.unwrap().flatten().any(|e| shape::read(&e.path()).unwrap().sketch.is_some());
+    // Only the songs: the folder has others in it, and Windows won't open a folder as a file.
+    let songs = std::fs::read_dir(dir.join("studio-one")).unwrap().flatten().map(|e| e.path());
+    let mut songs = songs.filter(|p| p.extension().is_some_and(|e| e == "song"));
+    let any = songs.any(|p| shape::read(&p).unwrap().sketch.is_some());
     assert!(any, "no Studio One recipe has a sketch");
 }
