@@ -1311,6 +1311,9 @@ component JoinSong inherits StudioButton {
             }
             // Only the lines in sight are made (rule 12): eight songs in all at most, so a short window has room.
             if SongsData.join-rest.length > 0: ListView {
+                // What's found starts at its best: Enter takes the first.
+                property <string> words: search.text;
+                changed words => { self.to-top(); }
                 height: min(SongsData.join-rest.length, 8 - SongsData.join-likely.length) * 46px;
                 for song in SongsData.join-rest: JoinRow {
                     song: song;

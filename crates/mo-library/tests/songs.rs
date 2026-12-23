@@ -186,7 +186,7 @@ fn songs_whose_names_are_close_are_asked_about_but_not_ones_you_said_are_differe
     assert_eq!((doubts[0].a.name.as_str(), doubts[0].b.name.as_str()), ("Sunrize", "Sunrise"));
     assert_eq!(doubts[0].why, "The names are one letter apart");
     assert_eq!((doubts[1].a.name.as_str(), doubts[1].b.name.as_str()), ("track", "track nd"));
-    assert_eq!(doubts[1].why, "The names differ only by \"nd\"");
+    assert_eq!(doubts[1].why, "The names differ only by \u{201c}nd\u{201d}");
 
     // Across folders only when asked for.
     assert!(songs::doubts(&groups, &none, true, 200).iter().any(|d| d.why == "Same name in different folders"));
@@ -835,4 +835,85 @@ fn the_likeliest_song_is_the_one_named_or_made_like_it() {
     assert!(of("Untitled").inside && !of("Untitled").name, "the same plugins at the same tempo, no real name");
     assert!(of("Nite Drive").name);
     assert_eq!((of("Glass Harbour").score, of("Slow").score), (0, 0), "a folder alone says nothing");
+}
+
+/// The code review of 23 Dec: joining a song asked about its saves, and about the ones that all carry one mark.
+#[test]
+fn a_joined_song_s_saves_aren_t_asked_about() {
+    let saves = [
+        Save { id: 1, ..song("Night v1", r"C:\beats", 1) },
+        Save { id: 2, ..song("Night v2", r"C:\beats", 2) },
+        Save { id: 3, ..song("Night v3", r"C:\beats", 3) },
+        Save { id: 4, ..song("Sketch final", r"C:\beats", 4) },
+    ];
+    let start = group(&saves);
+    let mut choices = SongChoices::default();
+    let asked = |c: &SongChoices| songs::doubts(&grouped(&saves, c), c, false, 9).len();
+    assert_eq!((start.len(), asked(&choices)), (2, 0));
+    let (sketch, night) = (found(&start, "Sketch").key.clone(), found(&start, "Night").key.clone());
+    say(&mut choices, &Say::Join { song: sketch, into: night });
+    assert_eq!((grouped(&saves, &choices).len(), asked(&choices)), (1, 0));
+}
+
+/// The code review of 23 Dec: a song with a copy of its folder goes by the copy last saved in, and its answers were
+/// kept under the other's key.
+#[test]
+fn an_answer_holds_when_the_song_s_copy_is_worked_on() {
+    let mut id = 0;
+    let mut same = |name: &str, folder: &str, d: u32| {
+        id += 1;
+        Save { id, size: 1000 + i64::from(d), mtime: i64::from(d), track_count: 3, ..song(name, folder, d) }
+    };
+    let mut saves = vec![
+        same("Night_1", r"C:\beats", 1),
+        same("Night final", r"C:\beats", 2),
+        same("Nights_1", r"C:\beats", 3),
+        same("Night_1", r"D:\copy", 1),
+        same("Night final", r"D:\copy", 2),
+    ];
+    let start = grouped(&saves, &SongChoices::default());
+    let night = found(&start, "Night");
+    assert_eq!((night.save_count(), night.copies.len()), (2, 2));
+    let mut choices = SongChoices::default();
+    let asked = |saves: &[Save], c: &SongChoices| {
+        songs::doubts(&grouped(saves, c), c, false, 9)
+            .into_iter()
+            .map(|d| d.b.name + "/" + &d.a.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&saves, &choices).len(), 2);
+    let last = night.saves().find(|s| s.name == "Night final").unwrap();
+    say(&mut choices, &Say::Belongs { save: last.path.clone(), song: night.key.clone() });
+    say(&mut choices, &Say::Different { a: night.key.clone(), b: found(&start, "Nights").key.clone() });
+    assert_eq!(asked(&saves, &choices), [""; 0]);
+    // Saved in the copy next, which the list now has first.
+    saves.insert(0, same("Night_2", r"D:\copy", 9));
+    let now = grouped(&saves, &choices);
+    assert_ne!(found(&now, "Night").key, night.key, "it goes by the copy's key");
+    assert_eq!(asked(&saves, &choices), [""; 0]);
+}
+
+/// The code review of 23 Dec: a song renamed to one that was joined into it, by way of another, would have been joined
+/// to itself.
+#[test]
+fn a_rename_never_joins_a_song_to_itself() {
+    let mut choices = SongChoices::default();
+    say(&mut choices, &Say::Join { song: "a".into(), into: "b".into() });
+    say(&mut choices, &Say::Join { song: "b".into(), into: "c".into() });
+    choices.moved_song("c", "a");
+    assert_eq!((choices.follow("a"), choices.follow("b")), ("b".to_owned(), "b".to_owned()));
+}
+
+/// A song joined to a save you split off, then the save made a song of its own again: both are songs.
+#[test]
+fn a_save_on_its_own_can_let_go_of_what_was_joined_to_it() {
+    let saves = [song("Night_1", r"C:\beats", 1), song("Night final", r"C:\beats", 2)];
+    let night = group(&saves)[0].key.clone();
+    let own = split_key(&saves[1].path);
+    let mut choices = SongChoices::default();
+    say(&mut choices, &Say::Own { save: saves[1].path.clone(), song: night.clone() });
+    say(&mut choices, &Say::Join { song: night, into: own.clone() });
+    assert_eq!(grouped(&saves, &choices).len(), 1);
+    say(&mut choices, &Say::Own { save: saves[1].path.clone(), song: own });
+    assert_eq!(grouped(&saves, &choices).len(), 2);
 }

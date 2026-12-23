@@ -464,9 +464,9 @@ pub fn health(songs: &Songs, row: usize, detail: Option<&SaveDetail>) -> Vec<Hea
 pub struct Standing {
     /// It can be made a song of its own: it isn't the song's only save.
     pub can_leave: bool,
-    /// The song it was split off from, by name, to be put back: only while it's a song of its own, and that song is
-    /// still there.
-    pub back_to: Option<String>,
+    /// The song it was split off from, to be put back: its key, and its name. Only while it's a song of its own, and that
+    /// song is still there.
+    pub back_to: Option<(String, String)>,
     /// The song it came with when that was joined to this one: its key, and its name.
     pub came_with: Option<(String, String)>,
 }
@@ -488,7 +488,7 @@ pub fn standing(songs: &Songs, row: usize, path: &str) -> Standing {
     let back_to = (choices.is_split(&save.path) && came_with.is_none())
         .then(|| choices.follow(&songs::key(&save.folder, &save.daw, &save.name)))
         .and_then(|home| songs.rows.iter().find(|o| o.song.key == home && o.song.key != r.song.key))
-        .map(|o| o.song.name.clone());
+        .map(|o| (o.song.key.clone(), o.song.name.clone()));
     Standing { can_leave: r.song.save_count() > 1, back_to, came_with }
 }
 
@@ -711,29 +711,25 @@ mod tests {
     fn health_lists_problems_then_questions() {
         let broken =
             Save { missing_plugins: 1, missing_samples: 3, file_missing: true, ..save("Sunrise", day(2025, 2, 1)) };
-        let s = Songs::from_saves(
-            &[broken, save("Sunrize", day(2025, 1, 1))],
-            &SongChoices::default(),
-            Vec::new(),
-            3,
-            Some(false),
-        );
+        let made = |saves: &[Save]| Songs::from_saves(saves, &SongChoices::default(), Vec::new(), 3, Some(false));
+        let texts = |items: &[HealthItem]| items.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        // With its file gone it can't be looked at to say, so it isn't asked about.
+        let gone = made(&[broken.clone(), save("Sunrize", day(2025, 1, 1))]);
+        let lone = gone.rows.iter().position(|r| r.song.name == "Sunrise").unwrap();
+        let missing =
+            ["The newest save's file has moved or gone", "1 plugin is not installed", "3 samples can't be found"];
+        assert_eq!(texts(&health(&gone, lone, None)), missing);
+        let s = made(&[Save { file_missing: false, ..broken }, save("Sunrize", day(2025, 1, 1))]);
         let sunrise = s.rows.iter().position(|r| r.song.name == "Sunrise").unwrap();
         let sunrize = s.rows.iter().position(|r| r.song.name == "Sunrize").unwrap();
         let items = health(&s, sunrise, None);
-        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(
-            texts,
-            [
-                "The newest save's file has moved or gone",
-                "1 plugin is not installed",
-                "3 samples can't be found",
-                "Is Sunrize the same song?",
-            ]
+            texts(&items),
+            ["1 plugin is not installed", "3 samples can't be found", "Is Sunrize the same song?"]
         );
-        assert_eq!(items[3].go, Go::Song(sunrize));
+        assert_eq!(items[2].go, Go::Song(sunrize));
         assert_eq!(
-            (items[1].go.label(), items[2].go.label(), items[3].go.label()),
+            (items[0].go.label(), items[1].go.label(), items[2].go.label()),
             ("See plugins", "See samples", "Show it")
         );
         // The other song asks the same question the other way round.
@@ -743,13 +739,13 @@ mod tests {
             ("Is Sunrise the same song?", "1 thing to check")
         );
         // On either card yes joins the older to the newer, whose name stays; no keeps them apart.
-        assert_eq!(there[0].ask, items[3].ask);
-        let ask = items[3].ask.clone().unwrap();
+        assert_eq!(there[0].ask, items[2].ask);
+        let ask = items[2].ask.clone().unwrap();
         let (new, old) = (s.rows[sunrise].song.key.clone(), s.rows[sunrize].song.key.clone());
         assert_eq!(ask.answer(true), Say::Join { song: old.clone(), into: new.clone() });
         assert_eq!(ask.answer(false), Say::Different { a: new, b: old });
         assert_eq!((ask.yes(), items[0].ask.is_none()), ("Yes, join them", true));
-        assert_eq!(health_summary(&items), "Health · 4 things to look at");
+        assert_eq!(health_summary(&items), "Health · 3 things to look at");
         assert_eq!(health_summary(&[]), "");
         // Not asked when Settings turned the questions off.
         let quiet = Songs::from_saves(
@@ -789,10 +785,10 @@ mod tests {
         assert_eq!(standing(&songs, at(&songs, "Glass"), &saves[3].path), Standing::default(), "its song's only save");
 
         choices.change(&choices.rows_for(&ask.answer(true)));
-        choices.change(&choices.rows_for(&Say::Join { song: demo.clone(), into: night }));
+        choices.change(&choices.rows_for(&Say::Join { song: demo.clone(), into: night.clone() }));
         let songs = made(&choices);
         let split = standing(&songs, at(&songs, "Night final"), &saves[1].path);
-        assert_eq!(split, Standing { back_to: Some("Night".into()), ..Standing::default() });
+        assert_eq!(split, Standing { back_to: Some((night, "Night".into())), ..Standing::default() });
         let came = standing(&songs, at(&songs, "Night"), &saves[2].path);
         assert_eq!(came, Standing { can_leave: true, back_to: None, came_with: Some((demo, "Demo".into())) });
         assert!(standing(&songs, at(&songs, "Night"), &saves[0].path).came_with.is_none());

@@ -106,7 +106,7 @@ pub const SONGS_ACTIONS: &[Action] = &[
         "Make a copy of the picked song for Ableton Live and open it (the song stays as it is)",
         "Alt+L",
     ),
-    // Which saves are one song (Solomon, 23 Dec 2026). The save picked on the Saves tab, else the newest.
+    // Which saves are one song (Solomon, 23 Dec 2026): the save picked on the Saves tab, or a song's only one.
     action(
         "projects.ownSong",
         "Make the picked save a song of its own, or put it back in the song it came from",

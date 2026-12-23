@@ -144,6 +144,40 @@ impl SongChoices {
         self.apart.contains(&pair(a, b))
     }
 
+    /// Whether you said these two songs are different, by any key their saves go by: a song with a copied folder goes by
+    /// the one last saved in, which can be another tomorrow.
+    pub fn apart_songs(&self, a: &Song, b: &Song) -> bool {
+        if self.apart.is_empty() {
+            return false;
+        }
+        let (a, b) = (self.keys_of(a), self.keys_of(b));
+        a.iter().any(|a| b.iter().any(|b| self.apart(a, b)))
+    }
+
+    /// Whether you said this save of the song belongs in it, or took it out and put it back, by any key and any of the
+    /// file's places, as [`SongChoices::apart_songs`].
+    fn answered(&self, song: &Song, save: &Save) -> bool {
+        if self.apart.is_empty() {
+            return false;
+        }
+        let places =
+            std::iter::once(save).chain(song.copies.iter().filter(|c| case::eq_ignore_case(&c.name, &save.name)));
+        let own: Vec<String> = places.map(|s| split_key(&s.path)).collect();
+        self.keys_of(song).iter().any(|key| own.iter().any(|own| self.apart(key, own)))
+    }
+
+    /// Every key the saves of a song go by.
+    fn keys_of(&self, song: &Song) -> Vec<String> {
+        let mut keys = vec![song.key.clone()];
+        for s in song.saves().chain(&song.copies) {
+            let key = self.first_key(s);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     /// Whether the save at `path` is the copy its song is shown from, of the same file found in several places: the
     /// one the song showed when you gave it a change (review SS-1). The change goes to every copy (rule 14), which
     /// leaves them all as organised as each other, so without this the copy the library found first would take over,
@@ -219,7 +253,28 @@ impl SongChoices {
                 rows.put.push((Kind::Apart, pair(&now(a), &now(b)), String::new()));
             }
         }
+        // Not one that would join a song to itself by way of others: neither would be a song any more.
+        let mut after = self.clone();
+        after.change(&rows);
+        let (put, loops) = std::mem::take(&mut rows.put)
+            .into_iter()
+            .partition(|(kind, a, b): &(Kind, String, String)| *kind != Kind::Join || !after.leads_to(b, a));
+        rows.put = put;
+        rows.out.extend(loops.into_iter().map(|(kind, a, _)| (kind, a)));
         rows
+    }
+
+    /// Whether the joins lead from the song `key` to the song `to`.
+    fn leads_to(&self, key: &str, to: &str) -> bool {
+        let mut key = key;
+        for _ in 0..32 {
+            if key == to {
+                return true;
+            }
+            let Some(next) = self.joined.get(key) else { return false };
+            key = next;
+        }
+        false
     }
 
     /// The rows that keep what you say, over the ones there are. None when it changes nothing (a song joined to
@@ -234,7 +289,11 @@ impl SongChoices {
                 if self.joined.contains_key(&own) {
                     rows.out.push((Kind::Join, own.clone()));
                 }
-                if own != *song {
+                if own == *song {
+                    // Its own already, and songs were joined to it since: they're songs again.
+                    let came = self.joined.iter().filter(|(_, b)| **b == own);
+                    rows.out.extend(came.map(|(a, _)| (Kind::Join, a.clone())));
+                } else {
                     rows.put.push((Kind::Apart, pair(song, &own), String::new()));
                 }
             }
@@ -1117,20 +1176,25 @@ pub enum Pair {
 
 /// [`doubts`] by place: the same questions, in the same order, with why each is asked.
 pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, most: usize) -> Vec<(Pair, String)> {
-    // Each song's folder and skeleton, worked out once rather than for every pair.
+    // Asked at every read of the list, and every pair in a folder is looked at: what tells most of them apart comes first,
+    // and each song's folder, skeleton and letters are worked out once rather than for every pair.
     let folders: Vec<String> =
         songs.iter().map(|g| case::to_lower(&song_folder(&g.latest.folder, &g.latest.name))).collect();
-    let named: Vec<(usize, Vec<u16>)> = songs
+    let named: Vec<(usize, Vec<u16>, u64)> = songs
         .iter()
         .enumerate()
         .filter(|(_, g)| !is_daw_default(g.name.trim()))
         .map(|(i, g)| (i, skeleton(&g.name)))
         .filter(|(_, s)| s.len() >= 3)
+        .map(|(i, s)| {
+            let letters = letters_in(&s);
+            (i, s, letters)
+        })
         .collect();
     let mut found: Vec<(NaiveDateTime, Pair, String)> = Vec::new();
     let mut add = |i: usize, j: usize, why: String| {
         let (Some(a), Some(b)) = (songs.get(i), songs.get(j)) else { return };
-        if a.key != b.key && !choices.apart(&a.key, &b.key) {
+        if a.key != b.key && !choices.apart_songs(a, b) {
             // The newer song first (its name is the first offered), or the one with more saves.
             let a_first = if a.latest.modified != b.latest.modified {
                 a.latest.modified > b.latest.modified
@@ -1143,10 +1207,12 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
     };
     let folder = |i: usize| folders.get(i).map_or("", String::as_str);
     let daw = |i: usize| songs.get(i).map_or("", |g| g.latest.daw.as_str());
-    for bucket in buckets(&named, |(i, _)| (folder(*i), daw(*i))) {
-        for (n, (a, sa)) in bucket.iter().enumerate() {
-            for (b, sb) in bucket.iter().skip(n + 1) {
-                if let Some(why) = close(sa, sb) {
+    for bucket in buckets(&named, |(i, ..)| (folder(*i), daw(*i))) {
+        for (n, (a, sa, la)) in bucket.iter().enumerate() {
+            for (b, sb, lb) in bucket.iter().skip(n + 1) {
+                if (la ^ lb).count_ones() <= CLOSE_LETTERS
+                    && let Some(why) = close(sa, sb)
+                {
                     add(*a, *b, why);
                 }
             }
@@ -1163,25 +1229,29 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
         .filter(|(_, plugins)| plugins.len() >= 3)
         .collect();
     let tempo = |i: usize| songs.get(i).and_then(|g| g.latest.tempo).map_or(0, |t| (t * 2.0).round() as i64);
-    let skeletons: HashMap<usize, &Vec<u16>> = named.iter().map(|(i, s)| (*i, s)).collect();
+    let skeletons: HashMap<usize, &Vec<u16>> = named.iter().map(|(i, s, _)| (*i, s)).collect();
     let mut alike: Vec<(usize, usize)> = Vec::new();
     for bucket in buckets(&by_content, |(i, _)| (folder(*i), daw(*i), tempo(*i))) {
         for (n, (a, pa)) in bucket.iter().enumerate() {
             for (b, pb) in bucket.iter().skip(n + 1) {
                 let (Some(ga), Some(gb)) = (songs.get(*a), songs.get(*b)) else { continue };
                 let (la, lb) = (&ga.latest, &gb.latest);
+                let notes_moved = i64::from(la.note_count) - i64::from(lb.note_count);
+                if la.track_count.abs_diff(lb.track_count) > 1
+                    || notes_moved.abs() * 5 > i64::from(la.note_count.max(lb.note_count).max(1))
+                {
+                    continue;
+                }
+                let shared = pa.intersection(pb).count();
+                if shared * 5 < (pa.len() + pb.len() - shared) * 4 {
+                    continue;
+                }
                 // Names that are close were asked about above.
                 let named_alike = match (skeletons.get(a), skeletons.get(b)) {
                     (Some(sa), Some(sb)) => sa == sb || close(sa, sb).is_some(),
                     _ => false,
                 };
-                let shared = pa.intersection(pb).count();
-                let notes_moved = i64::from(la.note_count) - i64::from(lb.note_count);
-                if !named_alike
-                    && shared * 5 >= (pa.len() + pb.len() - shared) * 4
-                    && la.track_count.abs_diff(lb.track_count) <= 1
-                    && notes_moved.abs() * 5 <= i64::from(la.note_count.max(lb.note_count).max(1))
-                {
+                if !named_alike {
                     alike.push((*a, *b));
                 }
             }
@@ -1216,9 +1286,9 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
     }
     let copies_of = |a: &str, b: &str| copied.get(a).is_some_and(|f| f.contains(b));
     if across_folders || !copied.is_empty() {
-        for bucket in buckets(&named, |(i, s)| (daw(*i), s.clone())) {
-            for (n, (a, _)) in bucket.iter().enumerate() {
-                for (b, _) in bucket.iter().skip(n + 1) {
+        for bucket in buckets(&named, |(i, s, _)| (daw(*i), s.as_slice())) {
+            for (n, (a, ..)) in bucket.iter().enumerate() {
+                for (b, ..) in bucket.iter().skip(n + 1) {
                     let (fa, fb) = (folder(*a), folder(*b));
                     if fa == fb {
                         continue;
@@ -1233,14 +1303,17 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
         }
     }
     // Saves a mark put with their song ("Night Drive final" with Night Drive_2 … _14): asked once each. A song whose
-    // saves all carry the same mark ("Night Drive v2", "v3") has nothing to ask.
+    // saves all carry the same mark ("Night Drive v2", "v3") has nothing to ask. Nor has one with a song you joined to
+    // it: you put those saves there, not a mark.
     for (gi, g) in songs.iter().enumerate().filter(|(_, g)| g.save_count() > 1) {
-        let plain: Vec<String> = g.saves().map(|s| case::key(&plain_song(&s.name))).collect();
+        let plain: Vec<Option<String>> =
+            g.saves().map(|s| (!g.joined.contains(&s.id)).then(|| case::key(&plain_song(&s.name)))).collect();
         for (si, (save, p)) in g.saves().zip(&plain).enumerate() {
+            let Some(p) = p else { continue };
             if !marked(&save.name)
                 || choices.is_split(&save.path)
-                || choices.apart(&g.key, &split_key(&save.path))
-                || plain.iter().all(|q| q == p)
+                || plain.iter().flatten().all(|q| q == p)
+                || choices.answered(g, save)
             {
                 continue;
             }
@@ -1260,9 +1333,9 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
 }
 
 /// Items grouped by a key, each group in the order its first item comes, the groups in that order too.
-fn buckets<T, K: std::hash::Hash + Eq>(items: &[T], key: impl Fn(&T) -> K) -> Vec<Vec<&T>> {
+fn buckets<'a, T, K: std::hash::Hash + Eq>(items: &'a [T], key: impl Fn(&'a T) -> K) -> Vec<Vec<&'a T>> {
     let mut index: HashMap<K, usize> = HashMap::new();
-    let mut out: Vec<Vec<&T>> = Vec::new();
+    let mut out: Vec<Vec<&'a T>> = Vec::new();
     for item in items {
         let i = *index.entry(key(item)).or_insert_with(|| {
             out.push(Vec::new());
@@ -1303,6 +1376,14 @@ fn skeleton(song: &str) -> Vec<u16> {
     letters.encode_utf16().collect()
 }
 
+/// Which letters a skeleton holds, a bit for each (some share one).
+fn letters_in(skeleton: &[u16]) -> u64 {
+    skeleton.iter().fold(0, |bits, u| bits | 1 << (u % 64))
+}
+
+/// The most letters that only one of two [`close`] names holds: two swapped for others are four.
+const CLOSE_LETTERS: u32 = 4;
+
 /// Why two names (as skeletons) may be one song, or none when they're plainly different or the same.
 fn close(a: &[u16], b: &[u16]) -> Option<String> {
     if a == b {
@@ -1313,10 +1394,10 @@ fn close(a: &[u16], b: &[u16]) -> Option<String> {
     let text = |u: &[u16]| String::from_utf16_lossy(u);
     let extra = longer.len() - shorter.len();
     if longer.starts_with(shorter) && extra <= 3 {
-        return Some(format!("The names differ only by \"{}\"", text(longer.get(shorter.len()..)?)));
+        return Some(format!("The names differ only by \u{201c}{}\u{201d}", text(longer.get(shorter.len()..)?)));
     }
     if longer.ends_with(shorter) && extra <= 3 {
-        return Some(format!("The names differ only by \"{}\"", text(longer.get(..extra)?)));
+        return Some(format!("The names differ only by \u{201c}{}\u{201d}", text(longer.get(..extra)?)));
     }
     let most = if longer.len() >= 8 { 2 } else { 1 };
     if shorter.len() >= 4 && extra <= most {
@@ -1426,6 +1507,15 @@ fn distance(a: &[u16], b: &[u16], most: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_names_hold_nearly_the_same_letters() {
+        for (a, b) in [("night", "nightabc"), ("abcnight", "night"), ("nightfall", "xightfaly"), ("wave", "wafe")] {
+            let (a, b) = (skeleton(a), skeleton(b));
+            assert!(close(&a, &b).is_some());
+            assert!((letters_in(&a) ^ letters_in(&b)).count_ones() <= CLOSE_LETTERS);
+        }
+    }
 
     #[test]
     fn every_pattern_builds() {

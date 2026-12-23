@@ -497,10 +497,15 @@ impl Songs {
         let doubts = found
             .into_iter()
             .filter_map(|(pair, why)| match pair {
-                songs::Pair::Songs(a, b) => Some(Doubt { a: *at.get(a)?, other: Other::Song(*at.get(b)?), why }),
+                songs::Pair::Songs(a, b) => {
+                    let (a, b) = (*at.get(a)?, *at.get(b)?);
+                    // One whose files are gone can't be looked at to say.
+                    let there = |row: usize| rows.get(row).is_some_and(|r| r.song.saves().any(|s| !s.file_missing));
+                    (there(a) && there(b)).then_some(Doubt { a, other: Other::Song(b), why })
+                }
                 songs::Pair::Save(a, save) => {
                     let row = rows.get(*at.get(a)?)?;
-                    let save = row.song.saves().nth(save)?;
+                    let save = row.song.saves().nth(save).filter(|s| !s.file_missing)?;
                     let other = Other::Save { name: save.name.clone(), path: save.path.clone() };
                     Some(Doubt { a: *at.get(a)?, other, why })
                 }
