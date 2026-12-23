@@ -1187,12 +1187,9 @@ component SongsBoard inherits Rectangle {
 
 // A song in the list under "Join a song…": its DAW's colour, its name with how many saves it has and why it may be this
 // one, and the day it was last saved.
-component JoinRow inherits Rectangle {
+component JoinRow inherits ListLine {
     in property <JoinLine> song;
-    callback clicked;
     height: 46px;
-    border-radius: Theme.radius;
-    background: touch.has-hover ? Theme.hover : transparent;
     Rectangle {
         x: Space.sm;
         width: 3px;
@@ -1201,7 +1198,7 @@ component JoinRow inherits Rectangle {
         background: Theme.daw(root.song.daw);
     }
     HorizontalLayout {
-        padding-left: Space.sm + 3px + Space.md;
+        padding-left: Space.xl;
         padding-right: Space.md;
         spacing: Space.md;
         VerticalLayout {
@@ -1228,9 +1225,6 @@ component JoinRow inherits Rectangle {
             font-size: Type.meta;
             vertical-alignment: center;
         }
-    }
-    touch := TouchArea {
-        clicked => { root.clicked(); }
     }
 }
 
