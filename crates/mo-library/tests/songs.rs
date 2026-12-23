@@ -217,7 +217,7 @@ fn an_old_final_save_doesnt_open_over_newer_saves_and_the_app_asks_about_it() {
     asked_names.sort();
     assert_eq!(asked_names, ["Night Drive final", "Night Drive_70 - Copy"]);
     assert!(asked.iter().all(|d| d.one_save));
-    assert!(asked.iter().any(|d| d.why == "It was put with Night Drive because its name adds \"final\""));
+    assert!(asked.iter().any(|d| d.why == "It was put with Night Drive because its name adds \u{201c}final\u{201d}"));
 
     // Answered: final is a save of the song (not asked again); the copy is its own song.
     let final_key = &asked.iter().find(|d| d.b.name == "Night Drive final").unwrap().b.key;

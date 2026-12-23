@@ -491,6 +491,33 @@ impl Settings {
         }
     }
 
+    /// The ticks to change ([`Settings::set_songs`]) so that each save goes as it did, once you've said that other saves
+    /// are one song (joined two, or split one off): `before` and `after` are the songs as they were and as they are now.
+    /// A song's id is its first save's, so without this one you'd ticked would stop being backed up as it was joined
+    /// to one you'd unticked. A song goes when any of its saves did.
+    pub fn ticks_after<'a>(
+        &self,
+        before: impl IntoIterator<Item = &'a Song>,
+        after: impl IntoIterator<Item = &'a Song>,
+    ) -> Vec<(u64, bool)> {
+        if self.skip_songs.is_empty() {
+            return Vec::new();
+        }
+        let ids = |song: &'a Song| song.saves().chain(&song.copies).map(|v| v.id);
+        let mut went: HashMap<i64, bool> = HashMap::new();
+        for song in before {
+            let on = self.song_on(song_id(song));
+            went.extend(ids(song).map(|id| (id, on)));
+        }
+        let ticks = after.into_iter().filter_map(|song| {
+            // One with only new saves is as any new song: it goes.
+            let on = ids(song).filter_map(|id| went.get(&id)).copied().reduce(|a, b| a || b)?;
+            let id = song_id(song);
+            (on != self.song_on(id)).then_some((id, on))
+        });
+        ticks.collect()
+    }
+
     pub fn set_mode(&mut self, index: usize, mode: Mode) {
         if let Some(f) = self.folders.get_mut(index) {
             if mode == Mode::Off && f.mode == Mode::Whole {
@@ -2089,6 +2116,36 @@ mod tests {
         let run = back.last_run.unwrap();
         assert_eq!((run.ok, run.only_away, run.line.as_str()), (false, true, "3,881 checked · 12 new"));
         assert_eq!(Settings::load(&dir.join("none.txt")), Settings::default());
+    }
+
+    /// Joining a song to one you unticked, or splitting it, leaves each save going as it did.
+    #[test]
+    fn a_song_joined_to_one_that_doesn_t_go_still_goes() {
+        let song = |ids: &[i64]| {
+            let saves: Vec<mo_library::Save> = ids
+                .iter()
+                .map(|&id| mo_library::Save { id, name: format!("Beat_{id}"), ..mo_library::Save::default() })
+                .collect();
+            mo_library::songs::group_songs(
+                &saves,
+                &mo_library::SongChoices::default(),
+                &mo_formats::dates::RealDates::now(),
+            )
+            .remove(0)
+        };
+        let mut s = Settings::default();
+        let (apart, joined) = ([song(&[2, 3]), song(&[5, 6]), song(&[9])], [song(&[2, 3, 5, 6]), song(&[9])]);
+        assert!(s.ticks_after(&apart, &joined).is_empty(), "every song goes: nothing to change");
+        s.set_songs([2, 9], false);
+        assert_eq!(s.ticks_after(&apart, &joined), [(2, true)], "5 and 6 went, so the song they're in goes");
+        s.set_songs([5], false);
+        assert!(s.ticks_after(&apart, &joined).is_empty(), "neither went");
+
+        // One that doesn't go, split: neither part does, whichever has its first save; a save new since changes nothing.
+        let mut s = Settings::default();
+        s.set_songs([2], false);
+        assert_eq!(s.ticks_after(&joined, &[song(&[2]), song(&[3, 5, 6, 7]), song(&[9])]), [(3, false)]);
+        assert!(s.ticks_after(&joined, &[song(&[2, 3, 5, 6, 7]), song(&[8]), song(&[9])]).is_empty());
     }
 
     #[test]

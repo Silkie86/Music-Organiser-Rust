@@ -67,6 +67,8 @@ struct Page {
     asks_folded: bool,
     /// What puts back what was last said on the card of which saves are one song.
     unsay: Option<ChoiceRows>,
+    /// The backup's ticks that change with it, as they were ([`crate::backup::tick_songs`]).
+    unticks: Vec<(u64, bool)>,
     /// How like the picked song each other is, by row, while its "Join a song…" list is up.
     alike: Vec<Alike>,
     /// The library, for Open in Bitwig's settings.
@@ -121,6 +123,7 @@ impl Default for Page {
             health: Vec::new(),
             asks_folded: false,
             unsay: None,
+            unticks: Vec::new(),
             alike: Vec::new(),
             db: PathBuf::new(),
             bitwig_first: false,
@@ -426,29 +429,7 @@ pub fn connect(app: &AppWindow, ahead: Ahead, feed: Feed) {
         }
     });
     data.on_open_save(|path| with_save(&path, |_, s| open_save(s)));
-    let weak = app.as_weak();
-    data.on_save_menu_for(move |path| {
-        let Some(app) = weak.upgrade() else { return };
-        let mut items = Vec::new();
-        with_picked(|p, r| {
-            let Some(s) = r.song.saves().find(|s| s.path == path.as_str()) else { return };
-            let standing = p.picked.map(|row| panel::standing(&p.songs, row, &path)).unwrap_or_default();
-            items = save_menu(&s.daw, &standing, &crate::shortcuts());
-        });
-        MENU_SAVE.with(|m| *m.borrow_mut() = path.to_string());
-        app.global::<SongsData>().set_save_menu(ModelRc::new(VecModel::from(items)));
-    });
-    let weak = app.as_weak();
-    data.on_save_menu_chosen(move |id| {
-        let path = MENU_SAVE.with(|m| m.borrow().clone());
-        if id.starts_with("projects.") {
-            if let Some(app) = weak.upgrade() {
-                regroup_save(&app, &path, &id);
-            }
-            return;
-        }
-        do_to_save(&path, &id);
-    });
+    wire_save_menu(app);
     wire_joins(app);
     // The same, from the buttons on the save's line.
     data.on_save_chosen(|path, id| do_to_save(&path, &id));
@@ -968,9 +949,12 @@ fn watch(live: &mut Live, weak: &slint::Weak<AppWindow>, library: &Path) {
         let years = songs.year_counts();
         let offered = fit_songs(&songs);
         let _ = weak.upgrade_in_event_loop(move |app| {
+            // As both lists are here only now: what goes on the backup is by song.
+            let ticks =
+                said.as_ref().map(|_| PAGE.with(|p| crate::backup::ticks_after(&p.borrow().songs.rows, &songs.rows)));
             show_again(&app, songs, years, said.as_ref().and_then(|(s, _)| s.show.as_deref()));
             if let Some((said, line)) = said {
-                regrouped(&app, said, &line);
+                regrouped(&app, said, &line, ticks.unwrap_or_default());
             }
             crate::finder::add_source(&app, "songs", found);
             crate::midi::songs_offered(&app, offered);
@@ -1739,6 +1723,8 @@ pub fn show_sample(app: &AppWindow, songs: Songs) {
     SAMPLE.with(|s| s.set(true));
     wire_filters(app);
     wire_list(app);
+    wire_save_menu(app);
+    wire_joins(app);
     finder_opens();
     // A handful of songs: counted here.
     let years = songs.year_counts();
@@ -2076,6 +2062,34 @@ fn bounce_to_play(r: &SongRow) -> Option<(String, String)> {
     r.bounces.first().map(|b| (b.path.clone(), r.song.name.clone()))
 }
 
+/// Wires the right-click menu of a line on the Saves tab.
+fn wire_save_menu(app: &AppWindow) {
+    let data = app.global::<SongsData>();
+    let weak = app.as_weak();
+    data.on_save_menu_for(move |path| {
+        let Some(app) = weak.upgrade() else { return };
+        let mut items = Vec::new();
+        with_picked(|p, r| {
+            let Some(s) = r.song.saves().find(|s| s.path == path.as_str()) else { return };
+            let standing = p.picked.map(|row| panel::standing(&p.songs, row, &path)).unwrap_or_default();
+            items = save_menu(&s.daw, &standing, &crate::shortcuts());
+        });
+        MENU_SAVE.with(|m| *m.borrow_mut() = path.to_string());
+        app.global::<SongsData>().set_save_menu(ModelRc::new(VecModel::from(items)));
+    });
+    let weak = app.as_weak();
+    data.on_save_menu_chosen(move |id| {
+        let path = MENU_SAVE.with(|m| m.borrow().clone());
+        if id.starts_with("projects.") {
+            if let Some(app) = weak.upgrade() {
+                regroup_save(&app, &path, &id);
+            }
+            return;
+        }
+        do_to_save(&path, &id);
+    });
+}
+
 /// Wires "Join a song…" on the Saves tab, the Health strip's questions, and the card's Undo.
 fn wire_joins(app: &AppWindow) {
     let data = app.global::<SongsData>();
@@ -2236,10 +2250,18 @@ fn speak(app: &AppWindow, word: Word, line: String) {
 }
 
 /// Which saves are one song has changed, and the list shows it: the card says so with its Undo, and the pages that count
-/// songs hear of it.
-fn regrouped(app: &AppWindow, said: Said, line: &str) {
+/// songs hear of it. Each save goes on the backup as it did (`ticks`), and after an Undo as before that.
+fn regrouped(app: &AppWindow, said: Said, line: &str, ticks: Vec<(u64, bool)>) {
     let undo = !said.undo.is_empty();
-    PAGE.with(|p| p.borrow_mut().unsay = undo.then_some(said.undo));
+    let back = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.unsay = undo.then_some(said.undo);
+        let before = if undo { ticks.iter().map(|&(id, on)| (id, !on)).collect() } else { Vec::new() };
+        let last = std::mem::replace(&mut p.unticks, before);
+        if undo { Vec::new() } else { last }
+    });
+    crate::backup::tick_songs(ticks);
+    crate::backup::tick_songs(back);
     app.global::<SongsData>().set_said(if undo { line.into() } else { SharedString::new() });
     // Its bounces are those beside its saves, which are others now.
     look_for_bounces(app);
@@ -2727,6 +2749,7 @@ fn fill_detail(app: &AppWindow) {
         let health = panel::health(&p.songs, picked, p.detail.as_ref());
         p.health = health.iter().map(|h| (h.go, h.ask.clone())).collect();
         data.set_health_summary(panel::health_summary(&health).into());
+        data.set_health_asks(health.iter().all(|h| h.ask.is_some()));
         data.set_health(model(health.into_iter().map(|h| HealthLine {
             text: h.text.into(),
             why: h.why.into(),
@@ -3554,6 +3577,22 @@ mod tests {
         let named = ["Double-click", "Ctrl+B", "Alt+S", "Alt+L", "", "Ctrl+Shift+E", "Ctrl+Shift+C"];
         assert_eq!(shown, named.map(mo_app::shortcuts::shown));
         assert_eq!(save_menu("Bitwig Studio", &none, &keys)[1].key, mo_app::shortcuts::shown("Alt+F"));
+        // Which song the save is part of, only what can be done of it.
+        let whose = |standing: panel::Standing| {
+            let lines = save_menu(FL, &standing, &keys).into_iter();
+            lines.filter(|i| i.id.starts_with("projects.")).map(|i| format!("{} {}", i.what, i.key)).collect::<Vec<_>>()
+        };
+        let key = mo_app::shortcuts::shown;
+        let own = format!("Make it a song of its own {}", key("Alt+E"));
+        assert_eq!(whose(panel::Standing { can_leave: true, ..panel::Standing::default() }), [own.clone()]);
+        let joined = panel::Standing {
+            can_leave: true,
+            came_with: Some(("a key".into(), "NDrive demo".into())),
+            ..panel::Standing::default()
+        };
+        assert_eq!(whose(joined), [own, format!("Take NDrive demo out again {}", key("Shift+Alt+E"))]);
+        let split = panel::Standing { back_to: Some("Night Drive".into()), ..panel::Standing::default() };
+        assert_eq!(whose(split), [format!("Put it back in Night Drive {}", key("Alt+E"))]);
     }
 
     /// Review X3-24: a song line's menu has the panel's buttons, each line with its key (rule 15), and each id an

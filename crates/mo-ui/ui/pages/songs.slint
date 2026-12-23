@@ -258,6 +258,8 @@ export global SongsData {
     // The Health strip: folded to its summary line until opened.
     in property <string> health-summary;
     in property <[HealthLine]> health;
+    // They're all questions.
+    in property <bool> health-asks;
     in-out property <bool> health-open;
     callback health-go(int);
     // A question on it was answered: its line, and yes (true) or no.
@@ -1307,9 +1309,9 @@ component JoinSong inherits StudioButton {
                 padding-bottom: Space.xs;
                 Caps { text: "ALL SONGS"; }
             }
-            // Only the lines in sight are made (rule 12).
+            // Only the lines in sight are made (rule 12): eight songs in all at most, so a short window has room.
             if SongsData.join-rest.length > 0: ListView {
-                height: min(SongsData.join-rest.length, 6) * 46px;
+                height: min(SongsData.join-rest.length, 8 - SongsData.join-likely.length) * 46px;
                 for song in SongsData.join-rest: JoinRow {
                     song: song;
                     clicked => {
@@ -1632,14 +1634,25 @@ component SongPanel inherits Panel {
             }
             if SongsData.health-summary != "": NoticeStrip {
                 text: SongsData.health-summary;
+                asks: SongsData.health-asks;
                 open <=> SongsData.health-open;
                 turned(open) => { SongsData.health-shown(open); }
                 if SongsData.health-open: VerticalLayout {
                     spacing: Space.sm;
                     for h[i] in SongsData.health: VerticalLayout {
-                      // A question: its answers under it, so they fit a narrow card.
+                      // A question: its answers under it, so they fit a narrow card, and a line over it.
                       if h.yes != "": VerticalLayout {
                         spacing: Space.xs;
+                        padding-right: Space.sm;
+                        padding-bottom: Space.xs;
+                        Rectangle {
+                            height: 1px + Space.sm;
+                            Rectangle {
+                                y: 0px;
+                                height: 1px;
+                                background: Theme.stroke;
+                            }
+                        }
                         Text {
                             text: h.text;
                             color: Theme.text;
@@ -1722,6 +1735,7 @@ component SongPanel inherits Panel {
                         vertical-alignment: center;
                     }
                     StudioButton {
+                        horizontal-stretch: 0;
                         text: "Undo";
                         quiet: true;
                         clicked => { SongsData.undo-said(); }
@@ -1826,6 +1840,7 @@ component SongPanel inherits Panel {
                             vertical-alignment: center;
                         }
                         JoinSong {
+                            horizontal-stretch: 0;
                             room: root.width;
                         }
                     }

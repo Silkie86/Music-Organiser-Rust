@@ -1249,7 +1249,7 @@ pub fn doubt_pairs(songs: &[Song], choices: &SongChoices, across_folders: bool, 
             let why = if mark.is_empty() {
                 format!("It was put with {} by a save mark in its name", g.name)
             } else {
-                format!("It was put with {} because its name adds \"{mark}\"", g.name)
+                format!("It was put with {} because its name adds \u{201c}{mark}\u{201d}", g.name)
             };
             found.push((g.latest.modified, Pair::Save(gi, si), why));
         }

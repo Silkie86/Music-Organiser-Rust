@@ -4310,10 +4310,12 @@ export component MenuItems inherits MenuCard {
 }
 
 // A strip that warns about something, folded to its line until opened (Show, Hide), in the warning colour; `quiet`
-// for news that needs no care, in the page's own colours. What it shows when opened goes inside it, after its line.
+// for news that needs no care, in the page's own colours; `asks` for questions, in those colours with a sign by its
+// line. What it shows when opened goes inside it, after its line.
 export component NoticeStrip inherits Rectangle {
     in property <string> text;
-    in property <bool> quiet;
+    in property <bool> asks;
+    in property <bool> quiet: root.asks;
     in-out property <bool> open;
     // Opened (true) or folded by a click on it.
     callback turned(bool);
@@ -4329,11 +4331,23 @@ export component NoticeStrip inherits Rectangle {
         spacing: Space.sm;
         HorizontalLayout {
             spacing: Space.sm;
+            if root.asks: VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: Icons.info;
+                    stroke: Theme.warning;
+                    stroke-width: 1.5px;
+                }
+            }
             // A long line is cut short with dots, not run under Show, and shows whole under the mouse.
             CutText {
                 own-mouse: true;
                 text: root.text;
-                color: root.quiet ? Theme.muted : Theme.warning;
+                color: root.asks ? Theme.text : root.quiet ? Theme.muted : Theme.warning;
                 font-size: Type.body;
                 font-weight: 500;
                 horizontal-stretch: 1;
