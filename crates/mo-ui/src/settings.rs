@@ -193,7 +193,8 @@ pub fn load(folder: &Path, library: &Path) -> app_settings::Loaded {
             None
         }
     };
-    let loaded = AppSettings::load(folder, lib.as_ref());
+    let mut loaded = AppSettings::load(folder, lib.as_ref());
+    loaded.settings.settle_autoplay();
     for p in &loaded.problems {
         log::warning("Settings", p);
     }

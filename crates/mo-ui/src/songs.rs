@@ -64,6 +64,12 @@ struct Page {
     health: Vec<Go>,
     /// The library, for Open in Bitwig's settings.
     db: PathBuf,
+    /// There's a Bitwig template, so the main Open button takes an FL Studio song to Bitwig ([`look_for_template`]).
+    /// Until then it opens the song in FL Studio, with Open in Bitwig beside it (Solomon, 23 Dec 2026: on a new
+    /// install the main button only ever failed).
+    bitwig_first: bool,
+    /// When the template was last looked for.
+    template_looked: Option<Instant>,
     /// The board shows the ideas saved more than a year ago too ("Show all").
     all_ideas: bool,
     /// How many cards each of the board's columns shows, by status ("Show more" adds [`BOARD_CARDS`]).
@@ -107,6 +113,8 @@ impl Default for Page {
             detail: None,
             health: Vec::new(),
             db: PathBuf::new(),
+            bitwig_first: false,
+            template_looked: None,
             all_ideas: false,
             board_cards: [BOARD_CARDS; STATUSES.len()],
             moved: None,
@@ -391,8 +399,15 @@ pub fn connect(app: &AppWindow, ahead: Ahead, feed: Feed) {
     let data = app.global::<SongsData>();
     FEED.with(|f| *f.borrow_mut() = Some(feed));
     PAGE.with(|p| p.borrow_mut().db = path.clone());
+    look_for_template(app);
     data.on_open(|| with_picked(|p, r| open_main(p, aimed(r))));
     data.on_open_own(|| with_picked(|_, r| open_save(aimed(r))));
+    let weak = app.as_weak();
+    data.on_open_in_bitwig(move || {
+        if let Some(app) = weak.upgrade() {
+            run_action(&app, "projects.openInBitwig");
+        }
+    });
     data.on_open_save(|path| with_save(&path, |_, s| open_save(s)));
     let weak = app.as_weak();
     data.on_save_menu_for(move |path| {
@@ -1599,12 +1614,20 @@ fn wire_list(app: &AppWindow) {
     let weak = app.as_weak();
     data.on_song_menu_for(move |row| {
         let Some(app) = weak.upgrade() else { return };
-        let daw = PAGE.with(|p| {
+        let items = PAGE.with(|p| {
             let p = p.borrow();
-            usize::try_from(row).ok().and_then(|i| p.songs.rows.get(i)).map(|r| r.song.latest.daw.clone())
+            let row = usize::try_from(row).ok().and_then(|i| p.songs.rows.get(i));
+            row.map(|r| song_menu(&r.song.latest.daw, p.bitwig_first, &crate::shortcuts())).unwrap_or_default()
         });
-        let items = daw.map(|daw| song_menu(&daw, &crate::shortcuts())).unwrap_or_default();
         app.global::<SongsData>().set_song_menu(ModelRc::new(VecModel::from(items)));
+    });
+    // The card's "Open a copy in…" button: the DAWs a copy of the picked song (or save) can be made for.
+    let weak = app.as_weak();
+    data.on_copies_menu_for(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let mut items = Vec::new();
+        with_picked(|_, r| items = copies_menu(&aimed(r).daw, &crate::shortcuts()));
+        app.global::<SongsData>().set_copies_menu(ModelRc::new(VecModel::from(items)));
     });
     let weak = app.as_weak();
     data.on_song_menu_chosen(move |id| {
@@ -2324,6 +2347,7 @@ fn pick(app: &AppWindow, row: Option<usize>) {
     data.set_tab(Tab::Overview.index() as i32);
     data.set_health_open(false);
     data.set_detail_message("Reading…".into());
+    look_for_template(app);
     fill_panel(app);
     look_for_bounces(app);
     with_picked(|_, r| {
@@ -2641,31 +2665,43 @@ fn save_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
     items
 }
 
+/// A menu line that runs the Songs action `id`, with its key from `keys` (rule 15).
+fn action_line(what: String, id: &str, keys: &Shortcuts) -> MenuItem {
+    MenuItem { what: what.into(), key: keys.shown_key(id).into(), id: id.into(), enabled: true }
+}
+
+/// The DAWs a copy of a song made in `daw` can be made for, by the name each line starts with `words` and its action.
+fn copy_lines(daw: &str, words: &str, keys: &Shortcuts) -> Vec<MenuItem> {
+    [
+        (daw_copy::Daw::FlStudio, "projects.copyFl"),
+        (daw_copy::Daw::StudioOne, "projects.copyStudioOne"),
+        (daw_copy::Daw::AbletonLive, "projects.copyLive"),
+    ]
+    .into_iter()
+    .filter(|(copy, _)| makes_copy_for(daw, *copy))
+    .map(|(copy, id)| action_line(format!("{words}{}", copy.name()), id, keys))
+    .collect()
+}
+
+/// The lines under the card's "Open a copy in…" button: just the DAWs, as the button says the rest.
+fn copies_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
+    copy_lines(daw, "", keys)
+}
+
 /// The lines of a song's right-click menu: the panel's buttons, each with its key from `keys` (rule 15; review X3-24).
-/// Open, as Ctrl+O does (an FL Studio song goes to Bitwig), an FL Studio song also in FL Studio itself, then the
-/// card's heart and tag box (Favourite, or not; Add a tag…), then Show in folder and Copy path. Each line's id is its
-/// action's, so choosing it runs what its key does ([`run_action`]).
-fn song_menu(daw: &str, keys: &Shortcuts) -> Vec<MenuItem> {
-    let item = |what: String, id: &str| MenuItem {
-        what: what.into(),
-        key: keys.shown_key(id).into(),
-        id: id.into(),
-        enabled: true,
-    };
-    let mut items = if daw == FL {
+/// Open, as Ctrl+O does (an FL Studio song goes to Bitwig when `bitwig_first`), an FL Studio song also in the other of
+/// the two, then the card's heart and tag box (Favourite, or not; Add a tag…), then Show in folder and Copy path. Each
+/// line's id is its action's, so choosing it runs what its key does ([`run_action`]).
+fn song_menu(daw: &str, bitwig_first: bool, keys: &Shortcuts) -> Vec<MenuItem> {
+    let item = |what: String, id: &str| action_line(what, id, keys);
+    let mut items = if daw == FL && bitwig_first {
         vec![item(format!("Open in {BITWIG}"), "projects.open"), item(format!("Open in {FL}"), "projects.openOwn")]
+    } else if daw == FL {
+        vec![item(format!("Open in {FL}"), "projects.open"), item(format!("Open in {BITWIG}"), "projects.openInBitwig")]
     } else {
         vec![item(format!("Open in {daw}"), "projects.open")]
     };
-    if makes_copy_for(daw, daw_copy::Daw::FlStudio) {
-        items.push(item("Open a copy in FL Studio".into(), "projects.copyFl"));
-    }
-    if makes_copy_for(daw, daw_copy::Daw::StudioOne) {
-        items.push(item("Open a copy in Studio One".into(), "projects.copyStudioOne"));
-    }
-    if makes_copy_for(daw, daw_copy::Daw::AbletonLive) {
-        items.push(item("Open a copy in Ableton Live".into(), "projects.copyLive"));
-    }
+    items.extend(copy_lines(daw, "Open a copy in ", keys));
     // The card's heart and tag box, as the Sounds menu has them: Add a tag gives the box the keys.
     items.push(item("Favourite, or not".into(), "projects.favourite"));
     items.push(item("Add a tag…".into(), "projects.tag"));
@@ -2822,9 +2858,54 @@ impl Drop for Converting {
     }
 }
 
-/// The main Open button: FL Studio songs go to Bitwig (as in the C# app), the rest open in their own DAW.
+/// The main Open button: FL Studio songs go to Bitwig (as in the C# app) once there's a Bitwig template to convert them
+/// with, and the rest open in their own DAW.
 fn open_main(page: &Page, save: &mo_library::Save) {
-    if save.daw == FL { open_in_bitwig(page, save) } else { open_save(save) }
+    if goes_to_bitwig(&save.daw, page.bitwig_first) { open_in_bitwig(page, save) } else { open_save(save) }
+}
+
+/// Whether the main Open button takes a save made in `daw` to Bitwig, by whether there's a template (`bitwig_first`).
+fn goes_to_bitwig(daw: &str, bitwig_first: bool) -> bool {
+    daw == FL && bitwig_first
+}
+
+/// What the main Open button (and Ctrl+Enter in Ctrl+K) says it opens a song made in `daw` in: Bitwig for an FL Studio
+/// song once there's a template, else the DAW it was made in.
+pub(crate) fn opens_in(daw: &str) -> &str {
+    if goes_to_bitwig(daw, PAGE.with(|p| p.borrow().bitwig_first)) { BITWIG } else { daw }
+}
+
+/// How long after the Bitwig template was looked for a pick looks again: it may be saved while the app is open.
+const TEMPLATE_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// Looks for a Bitwig template in the background (as the page is made, then as songs are picked), and gives the main
+/// Open button and the menus what it opens an FL Studio song in ([`show_bitwig_first`]).
+fn look_for_template(app: &AppWindow) {
+    let db = PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        let due = p.template_looked.is_none_or(|at| at.elapsed() >= TEMPLATE_AGAIN_AFTER);
+        due.then(|| {
+            p.template_looked = Some(Instant::now());
+            p.db.clone()
+        })
+    });
+    let Some(db) = db.filter(|db| !db.as_os_str().is_empty()) else { return };
+    let weak = app.as_weak();
+    let started = background::spawn("Bitwig template", move || {
+        // A library that can't be read just now leaves the app's own copy to look for, which is where it nearly always is.
+        let picked = Library::open_read_only(&db).ok().and_then(|lib| lib.setting(bitwig::BITWIG_TEMPLATE_KEY).ok());
+        let there = bitwig::template_path(&paths::data_dir(), picked.flatten().as_deref()).is_some();
+        let _ = weak.upgrade_in_event_loop(move |app| show_bitwig_first(&app, there));
+    });
+    if let Err(e) = started {
+        log::warning("Songs", &format!("Couldn't look for a Bitwig template: {e}"));
+    }
+}
+
+/// The main Open button opens an FL Studio song in Bitwig from now on, or in FL Studio.
+pub fn show_bitwig_first(app: &AppWindow, bitwig_first: bool) {
+    PAGE.with(|p| p.borrow_mut().bitwig_first = bitwig_first);
+    app.global::<SongsData>().set_bitwig_first(bitwig_first);
 }
 
 /// Writes a copy of a save for `daw` into the export folder and opens it there, on a background thread; the card says
@@ -3198,7 +3279,8 @@ mod tests {
     #[test]
     fn a_song_s_menu_has_the_panel_s_buttons_with_their_keys() {
         let lines = |daw: &str, keys: &Shortcuts| {
-            song_menu(daw, keys).iter().map(|i| (i.what.to_string(), i.key.to_string(), i.id.to_string())).collect()
+            let lines = song_menu(daw, true, keys);
+            lines.iter().map(|i| (i.what.to_string(), i.key.to_string(), i.id.to_string())).collect()
         };
         // Each key as this computer names it (Cmd on a Mac).
         let line = |what: &str, key: &str, id: &str| (what.to_owned(), mo_app::shortcuts::shown(key), id.to_owned());
@@ -3228,9 +3310,37 @@ mod tests {
         for (_, _, id) in fl.iter().filter(|(_, _, id)| !id.is_empty()) {
             assert!(mo_app::shortcuts::SONGS_ACTIONS.iter().any(|a| a.id == id), "{id}");
         }
+        // With no Bitwig template the main button opens an FL Studio song in FL Studio, and Bitwig has its own key.
+        let no_template: Vec<_> = song_menu(FL, false, &keys).iter().map(|i| (i.what.clone(), i.id.clone())).collect();
+        assert_eq!(no_template[0], ("Open in FL Studio".into(), "projects.open".into()));
+        assert_eq!(no_template[1], ("Open in Bitwig".into(), "projects.openInBitwig".into()));
+        assert_eq!(no_template[2..], fl[2..].iter().map(|(w, _, i)| (w.into(), i.into())).collect::<Vec<_>>());
+        assert!(goes_to_bitwig(FL, true) && !goes_to_bitwig(FL, false) && !goes_to_bitwig(BITWIG_STUDIO, true));
+        // Ctrl+K says the same.
+        PAGE.with(|p| p.borrow_mut().bitwig_first = false);
+        assert_eq!((opens_in(FL), opens_in("Studio One"), opens_in("")), (FL, "Studio One", ""));
+        PAGE.with(|p| p.borrow_mut().bitwig_first = true);
+        assert_eq!((opens_in(FL), opens_in(BITWIG_STUDIO)), (BITWIG, BITWIG_STUDIO));
         // A key changed in Settings shows on its line.
         let changed = Shortcuts::from_setting(Some(r#"{"projects.reveal":"Ctrl+R"}"#));
         assert_eq!(lines(BITWIG_STUDIO, &changed)[7], line("Show in folder", "Ctrl+R", "projects.reveal"));
+    }
+
+    /// "Open a copy in…" lists every DAW a copy can be made for but the song's own, each with its key (rule 15), and
+    /// a line does what the same line of the right-click menu does.
+    #[test]
+    fn the_copy_button_lists_the_other_daws_with_their_keys() {
+        let keys = Shortcuts::default();
+        for daw in [FL, BITWIG_STUDIO, "Studio One", "Ableton Live"] {
+            let copies = copies_menu(daw, &keys);
+            let right_click = song_menu(daw, true, &keys);
+            assert!(copies.len() >= 2 && copies.iter().all(|c| c.what != daw && !c.key.is_empty()), "{daw}");
+            for c in &copies {
+                let same = right_click.iter().find(|i| i.id == c.id).expect("on the right-click menu too");
+                assert_eq!((same.what.to_string(), &same.key), (format!("Open a copy in {}", c.what), &c.key));
+            }
+        }
+        assert_eq!(copies_menu(BITWIG_STUDIO, &keys)[0].what, "FL Studio");
     }
 
     #[test]

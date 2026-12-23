@@ -127,11 +127,13 @@ pub(crate) fn setting(data: &Path, key: &str) -> Option<String> {
     settings.get(key).map(str::to_owned)
 }
 
-/// The SoundFont parts play with: the one picked on the app's MIDI page, else the one the app keeps in its data
-/// folder; none when neither is there. Reads files: call it off the panel's thread.
+/// The SoundFont parts play with: the one picked on the app's MIDI page, else the one in its data folder, else the one
+/// the app brought with it, where the app last saw it; none when none of them is there. Reads files: call it off the
+/// panel's thread.
 pub fn soundfont() -> Option<PathBuf> {
     let data = mo_app::paths::data_dir();
-    page::soundfont_path(setting(&data, page::SOUNDFONT_KEY).as_deref(), &data)
+    let brought = setting(&data, page::BROUGHT_SOUNDFONT_KEY).map(PathBuf::from);
+    page::soundfont_path(setting(&data, page::SOUNDFONT_KEY).as_deref(), &data, brought.as_deref())
 }
 
 /// What's said when there's no SoundFont to play parts with.

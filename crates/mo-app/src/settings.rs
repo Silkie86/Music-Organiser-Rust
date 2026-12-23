@@ -617,7 +617,6 @@ pub const KEYS_NOTE: &str = "Keys that work on every page come first, then each 
                              one you want (Esc stops listening); the same idea has the same key on every page. F12 \
                              writes a note, and F1 or ? on a page shows its help and keys.";
 
-/// The credit Slint's royalty-free licence asks for (decided 2026-10-30), with what it means.
 /// How a DAW's link stands, for a row on the DAWs tab: a short state, whether it's working, and the facts under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DawStatus {
@@ -1111,8 +1110,8 @@ pub const PROGRAMS_TITLE: &str = "Opening your songs";
 pub fn programs_intro(os: Os) -> String {
     format!(
         "The program each DAW's songs open in. With none chosen, {} picks, as it does when you open the file \
-         yourself. Open on an FL Studio song converts it for Bitwig, so it goes to Bitwig Studio's; Open in FL Studio \
-         goes to FL Studio's.",
+         yourself. An FL Studio song opened in Bitwig is converted first and goes to Bitwig Studio's; Open in FL \
+         Studio goes to FL Studio's.",
         os.name()
     )
 }
@@ -1205,6 +1204,7 @@ pub const DAWS_NOTE: &str = "The app's links to Bitwig and FL Studio, and its DA
     plugin's row the plugin (Windows asks first). Take out asks first, then takes only the app's own files out again \
     (FL Studio's setting goes with them); what you take out stays out until you press Install.";
 
+/// The credit Slint's royalty-free licence asks for (decided 2026-10-30), with what it means.
 pub const SLINT_CREDIT: &str =
     concat!(crate::product::name_literal!(), "'s screens are made with Slint, under its royalty-free licence.");
 
@@ -1747,7 +1747,7 @@ mod tests {
             )
         );
         assert!(programs_intro(Os::Windows).contains("With none chosen, Windows picks"));
-        assert!(programs_intro(Os::Windows).contains("Open on an FL Studio song converts it for Bitwig"));
+        assert!(programs_intro(Os::Windows).contains("An FL Studio song opened in Bitwig is converted first"));
         assert_eq!(program_pick("FL Studio", Os::Windows), ("Choose the FL Studio program".to_owned(), &["exe"][..]));
         assert_eq!(program_pick("Bitwig Studio", Os::Mac).1, ["app"]);
         assert!(program_pick("Bitwig Studio", Os::Linux).1.is_empty());

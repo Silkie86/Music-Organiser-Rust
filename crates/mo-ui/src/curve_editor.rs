@@ -14,16 +14,17 @@ use mo_app::curve_card::{self, Card, Heard};
 use mo_app::curve_hear::{self, Hear};
 use mo_app::curve_picture::{self, Colours};
 use mo_app::curve_random;
+use mo_app::curve_strip;
 use mo_app::curve_touch::Keys;
 use mo_app::log;
 use mo_app::presets::Offer;
 use mo_formats::bitwig::curve::CurvePoint;
 use mo_presets::curves::Curve;
-use slint::{ComponentHandle, Image, ModelRc, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 
 use crate::canvas::{self, Canvas, Kind, colour};
 use crate::gpu;
-use crate::{AppWindow, ClipTile, CurveEditorData, EditorDot, RulerMark, Theme};
+use crate::{AppWindow, ClipTile, CurveEditorData, EditorDot, PartTool, RulerMark, Theme};
 
 /// How often the play line moves while the tone plays.
 const PLAY_TICK: Duration = Duration::from_millis(33);
@@ -232,8 +233,9 @@ pub fn connect(app: &AppWindow) {
         if let Some(app) = weak.upgrade() {
             show_grid(&app);
             redraw(&app);
-            // The swing marks stand on the grid's lines.
+            // The swing marks stand on the grid's lines, and Quantise needs one.
             show_touch(&app);
+            show_tools(&app);
         }
     });
     let weak = app.as_weak();
@@ -268,8 +270,9 @@ pub fn open(app: &AppWindow, curve: Option<(&Curve, String)>) {
     };
     data.set_name(curve.name.as_str().into());
     if !card(|c| c.open(&curve.id, &curve.name, &curve.points, curve.length_beats)) {
-        // Its name may be new (renamed): the strip's tile says it too.
+        // Its name may be new (renamed): the strip's tile says it too. And a key may be (Settings changed it).
         show_touch_quietly(app);
+        show_tools(app);
         return;
     }
     // For a note of a freeze or slow frames: which curve was on the card.
@@ -281,6 +284,7 @@ pub fn open(app: &AppWindow, curve: Option<(&Curve, String)>) {
     // The page is in the middle of showing its card: it reads `changed` itself and isn't told. (A curve left with
     // edits comes back changed: telling the page here asked it for its list while it held it.)
     show_touch_quietly(app);
+    show_tools(app);
     // Its tone may be playing already (picked again while it goes round): the play line follows it again.
     if crate::sounds::player().playing().as_deref() == Some(tone_key.as_str()) {
         follow_tone(app, tone_key, None);
@@ -317,6 +321,7 @@ fn mouse(app: &AppWindow, kind: i32, x: f64, y: f64, keys: Keys) {
             redraw(app);
         }
         show_touch(app);
+        show_tools_after(app, kind);
     });
 }
 
@@ -327,6 +332,7 @@ fn ruler(app: &AppWindow, kind: i32, x: f64, keys: Keys) {
             redraw(app);
         }
         show_touch(app);
+        show_tools_after(app, kind);
     });
 }
 
@@ -337,6 +343,7 @@ fn strip(app: &AppWindow, kind: i32, x: f64, keys: Keys) {
             redraw(app);
         }
         show_touch(app);
+        show_tools_after(app, kind);
     });
 }
 
@@ -364,6 +371,7 @@ pub fn act(app: &AppWindow, id: &str) -> bool {
         // Shown again either way: a drag may have been put back.
         redraw(app);
         show_touch(app);
+        show_tools(app);
         done
     })
 }
@@ -380,6 +388,7 @@ pub fn randomise(
     // Drawn again either way: a drag in hand was given up, even when nothing could be rolled.
     redraw(app);
     show_touch(app);
+    show_tools(app);
     done
 }
 
@@ -390,6 +399,7 @@ pub fn add(app: &AppWindow, piece: mo_app::curve_edit::Piece) -> Result<(), &'st
     // Drawn again either way: a drag in hand was given up.
     redraw(app);
     show_touch(app);
+    show_tools(app);
     done
 }
 
@@ -400,6 +410,7 @@ fn step_back(app: &AppWindow, back: bool) {
         redraw(app);
     }
     show_touch(app);
+    show_tools(app);
     if stepped {
         // "Added ..." on the card may no longer be so. (After the touch is shown: the card reads it.)
         crate::presets::curve_stepped(app);
@@ -412,6 +423,7 @@ pub fn escape(app: &AppWindow) -> bool {
     if done {
         redraw(app);
         show_touch(app);
+        show_tools(app);
     }
     done
 }
@@ -450,6 +462,7 @@ pub fn forget(app: &AppWindow, id: &str, saved: &(Vec<mo_formats::bitwig::curve:
     if card(|c| c.forget(id, saved)) {
         redraw(app);
         show_touch(app);
+        show_tools(app);
     }
 }
 
@@ -471,6 +484,41 @@ fn show_touch_quietly(app: &AppWindow) -> bool {
     mo_app::show_curve_card!(data, now, EditorDot, ClipTile);
     data.set_changed(changed);
     changed
+}
+
+/// [`show_tools`] after the mouse did `kind` (one of `curve_card::mouse`), unless it only moved: working out what can
+/// be done tries each on the curve, which isn't for every step of a drag. Letting go brings them up to date.
+fn show_tools_after(app: &AppWindow, kind: i32) {
+    if kind != curve_card::mouse::MOVED {
+        show_tools(app);
+    }
+}
+
+/// The buttons under the picture (Quantise, Reverse, Flip, Steps), as they'd do to the curve now, each with its key.
+fn show_tools(app: &AppWindow) {
+    let keys = crate::shortcuts();
+    let offers = part_offers();
+    let tools: Vec<PartTool> = curve_strip::tools(&offers)
+        .map(|o| PartTool {
+            text: curve_strip::short_name(o).into(),
+            tip: o.text.as_str().into(),
+            key: keys.shown_key(o.id).into(),
+            id: o.id.into(),
+            enabled: o.enabled,
+        })
+        .collect();
+    let data = app.global::<CurveEditorData>();
+    let shown = data.get_part_tools();
+    // Changed in place: the buttons stay the same ones, so a click on one goes on lighting it.
+    if shown.row_count() == tools.len() {
+        for (i, tool) in tools.into_iter().enumerate() {
+            if shown.row_data(i).as_ref() != Some(&tool) {
+                shown.set_row_data(i, tool);
+            }
+        }
+    } else {
+        data.set_part_tools(ModelRc::new(VecModel::from(tools)));
+    }
 }
 
 /// The window's theme has new colours: the picture is drawn again in them.

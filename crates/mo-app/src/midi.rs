@@ -995,18 +995,38 @@ pub fn other_files(e: &Entry, most: usize) -> (Vec<String>, usize) {
 
 /// The SoundFont you picked to play parts with (the C# app's setting); none: the one in the app's folder.
 pub const SOUNDFONT_KEY: &str = "midi_soundfont";
-/// Where the C# app downloaded GeneralUser GS, in the app's folder: `sounds\GeneralUser-GS.sf2`.
+/// The SoundFont the app brought with it ([`brought_soundfont`]), as the app last saw it: kept for the plugin, which
+/// runs in the DAW and can't tell where the app is.
+pub const BROUGHT_SOUNDFONT_KEY: &str = "midi_soundfont_brought";
+/// Where the C# app downloaded GeneralUser GS, in the app's folder: `sounds\GeneralUser-GS.sf2`. The installer puts it
+/// beside the app under the same names.
 pub const SOUNDFONT_FOLDER: &str = "sounds";
 pub const SOUNDFONT_FILE: &str = "GeneralUser-GS.sf2";
 /// The tempo a part plays at when its file doesn't say.
 pub const PLAY_TEMPO: f64 = 120.0;
 
-/// The SoundFont parts play with: the one picked, while it's there, else GeneralUser GS in the app's folder, else
-/// none.
-pub fn soundfont_path(chosen: Option<&str>, app_folder: &std::path::Path) -> Option<std::path::PathBuf> {
+/// The SoundFont parts play with: the one picked, while it's there, else GeneralUser GS in the app's folder, else the
+/// one the app `brought` with it, else none. Looks at the disk.
+pub fn soundfont_path(
+    chosen: Option<&str>,
+    app_folder: &std::path::Path,
+    brought: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
     let chosen = chosen.map(str::trim).filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
     let usual = app_folder.join(SOUNDFONT_FOLDER).join(SOUNDFONT_FILE);
-    chosen.filter(|c| c.is_file()).or_else(|| usual.is_file().then_some(usual))
+    let brought = brought.map(std::path::Path::to_path_buf);
+    [chosen, Some(usual), brought].into_iter().flatten().find(|f| f.is_file())
+}
+
+/// The SoundFont the app (its program is `app`) brought with it, if it's there: the installer puts GeneralUser GS beside
+/// the app, in `sounds`, so a new PC hears its MIDI at once (Solomon, 23 Dec 2026); a Mac app bundle keeps it in
+/// `Contents/Resources/sounds`. An app run from a build has none.
+pub fn brought_soundfont(app: &std::path::Path) -> Option<std::path::PathBuf> {
+    let folder = match mo_dawlink::scripts::mac_app_contents(app) {
+        Some(contents) => contents.join("Resources"),
+        None => app.parent()?.to_path_buf(),
+    };
+    Some(folder.join(SOUNDFONT_FOLDER).join(SOUNDFONT_FILE)).filter(|f| f.is_file())
 }
 
 /// The General MIDI sound a part plays with, matched to it (`mo_midi::gm`): drums, a MIDI file's own program, its
@@ -2192,14 +2212,39 @@ pub(crate) mod tests {
     fn the_soundfont_is_the_picked_one_else_the_one_in_the_app_folder() {
         let dir = std::env::temp_dir().join(format!("mo-app-soundfont-{}", std::process::id()));
         let usual = dir.join(SOUNDFONT_FOLDER).join(SOUNDFONT_FILE);
-        assert_eq!(soundfont_path(None, &dir), None);
+        assert_eq!(soundfont_path(None, &dir, None), None);
+        // The one the app brought, when there's nothing else.
+        let brought = dir.join("app").join(SOUNDFONT_FOLDER).join(SOUNDFONT_FILE);
+        assert_eq!(soundfont_path(None, &dir, Some(&brought)), None, "not there");
+        std::fs::create_dir_all(brought.parent().unwrap()).unwrap();
+        std::fs::write(&brought, b"x").unwrap();
+        assert_eq!(soundfont_path(None, &dir, Some(&brought)), Some(brought.clone()));
         std::fs::create_dir_all(usual.parent().unwrap()).unwrap();
         std::fs::write(&usual, b"x").unwrap();
         let picked = dir.join("mine.sf2");
-        assert_eq!(soundfont_path(Some(picked.to_str().unwrap()), &dir), Some(usual.clone()));
+        assert_eq!(soundfont_path(Some(picked.to_str().unwrap()), &dir, Some(&brought)), Some(usual.clone()));
         std::fs::write(&picked, b"x").unwrap();
-        assert_eq!(soundfont_path(Some(picked.to_str().unwrap()), &dir), Some(picked));
-        assert_eq!(soundfont_path(Some("  "), &dir), Some(usual));
+        assert_eq!(soundfont_path(Some(picked.to_str().unwrap()), &dir, Some(&brought)), Some(picked));
+        assert_eq!(soundfont_path(Some("  "), &dir, Some(&brought)), Some(usual));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_app_finds_the_soundfont_it_brought() {
+        let dir = std::env::temp_dir().join(format!("mo-app-soundfont-brought-{}", std::process::id()));
+        let app = dir.join("DAWmate").join("music-organiser.exe");
+        assert_eq!(brought_soundfont(&app), None);
+        // Windows: beside the app, where installer/setup.iss puts it.
+        let beside = dir.join("DAWmate").join("sounds").join("GeneralUser-GS.sf2");
+        // A Mac: inside the app's bundle, where installer/mac/package.sh puts it.
+        let contents = dir.join("DAWmate.app").join("Contents");
+        let inside = contents.join("Resources").join("sounds").join("GeneralUser-GS.sf2");
+        for f in [&beside, &inside] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        assert_eq!(brought_soundfont(&app), Some(beside));
+        assert_eq!(brought_soundfont(&contents.join("MacOS").join("music-organiser")), Some(inside));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

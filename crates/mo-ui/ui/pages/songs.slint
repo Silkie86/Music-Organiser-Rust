@@ -264,6 +264,7 @@ export global SongsData {
     // The buttons' tooltips and keys, from the shortcut list.
     in property <ActionKey> open-key;
     in property <ActionKey> open-own-key;
+    in property <ActionKey> open-in-bitwig-key;
     in property <ActionKey> reveal-key;
     in property <ActionKey> copy-key;
     // The card's heart's and tag box's keys (Ctrl+D and Ctrl+T, as on Sounds); Ctrl+T bumps `tag-asked`, and the tag
@@ -271,10 +272,18 @@ export global SongsData {
     in property <ActionKey> favourite-key;
     in property <ActionKey> tag-key;
     in property <int> tag-asked;
-    // Opens the picked song's newest save: FL Studio songs go to Bitwig, the rest to their own DAW.
+    // Opens the picked song's newest save: FL Studio songs go to Bitwig once there's a Bitwig template to convert them
+    // with (`bitwig-first`), the rest to their own DAW.
     callback open();
+    in property <bool> bitwig-first;
     // Opens the picked song's newest save in its own DAW (FL Studio's "Open in FL Studio").
     callback open-own();
+    // Opens an FL Studio song in Bitwig (its button while there's no template: a card then says what it needs).
+    callback open-in-bitwig();
+    // "Open a copy in…": `copies-menu-for` fills `copies-menu` with the DAWs a copy of the song can be made for; a line
+    // chosen runs as the right-click menu's do (`song-menu-chosen`).
+    in property <[MenuItem]> copies-menu;
+    callback copies-menu-for();
     // Opens one save of the picked song, by its path.
     callback open-save(string);
     // A save right-clicked on the Saves tab: `save-menu-for` fills `save-menu` for it, `save-menu-chosen` runs a line.
@@ -1193,6 +1202,11 @@ component SongPanel inherits Panel {
     property <int> tag-asked: SongsData.tag-asked;
     changed tag-asked => { tag-box.focus-all(); }
 
+    copies-menu := RightClickMenu {
+        items: SongsData.copies-menu;
+        chosen(id) => { SongsData.song-menu-chosen(id); }
+    }
+
     // Scrolls when what it holds is taller than the panel, as the other pages' panels do: in a narrow window its
     // rows wrap, and the tab below keeps the room it needs. Otherwise it fills the panel, and the tab's well takes
     // the room that's left.
@@ -1357,17 +1371,32 @@ component SongPanel inherits Panel {
                 vertical-stretch: 0;
                 padding-bottom: Space.xs;
                 StudioButton {
-                    text: SongsData.song.daw == "FL Studio" ? "Open in Bitwig" : "Open in " + SongsData.song.daw;
+                    text: SongsData.song.daw == "FL Studio" && SongsData.bitwig-first ? "Open in Bitwig" : "Open in " + SongsData.song.daw;
                     main: true;
                     tip: SongsData.open-key.what;
                     key: SongsData.open-key.key;
                     clicked => { SongsData.open(); }
                 }
-                if SongsData.song.daw == "FL Studio": StudioButton {
+                if SongsData.song.daw == "FL Studio" && SongsData.bitwig-first: StudioButton {
                     text: "Open in FL Studio";
                     tip: SongsData.open-own-key.what;
                     key: SongsData.open-own-key.key;
                     clicked => { SongsData.open-own(); }
+                }
+                if SongsData.song.daw == "FL Studio" && !SongsData.bitwig-first: StudioButton {
+                    text: "Open in Bitwig";
+                    tip: SongsData.open-in-bitwig-key.what + ". It needs a Bitwig template first.";
+                    key: SongsData.open-in-bitwig-key.key;
+                    clicked => { SongsData.open-in-bitwig(); }
+                }
+                copy-button := StudioButton {
+                    text: "Open a copy in\u{2026}";
+                    menu: true;
+                    tip: "Make a copy of this song for another DAW and open it there. The song stays as it is.";
+                    clicked => {
+                        SongsData.copies-menu-for();
+                        copies-menu.open-at(self.absolute-position.x, self.absolute-position.y + self.height + Space.xs);
+                    }
                 }
                 if SongsData.older.length > 0: HorizontalLayout {
                     older-button := StudioButton {

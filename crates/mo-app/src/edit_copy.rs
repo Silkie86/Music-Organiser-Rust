@@ -438,9 +438,11 @@ pub fn read_part(path: &Path, from: f64, to: f64) -> Result<mo_audio::AudioData,
 }
 
 /// Writes `audio` to `copy` (its folder made if need be), dated `changed` (the original's date): 24-bit, or 32-bit
-/// float when it goes over full scale (so nothing is clipped). Written under a name of this program's own and then
-/// given its own ([`name_copy`]), so two programs making the same copy never write into one file, a half-made copy
-/// never takes the copy's name, and no copy is written over. One that isn't `wanted` any more never gets its name.
+/// float when it goes over full scale (so nothing is clipped). The copy keeps the original's root note, so a sampler
+/// puts it on the same key; not its tempo or loop, which an edit may have changed (Solomon, 23 Dec 2026). Written under
+/// a name of this program's own and then given its own ([`name_copy`]), so two programs making the same copy never
+/// write into one file, a half-made copy never takes the copy's name, and no copy is written over. One that isn't
+/// `wanted` any more never gets its name.
 fn write_new(
     audio: &mo_audio::AudioData,
     copy: &Path,
@@ -453,7 +455,8 @@ fn write_new(
     }
     let bits = if edit::peak(audio) > 1.0 { 32 } else { 24 };
     let mine = copy.with_extension(format!("{}.wav", std::process::id()));
-    let written = mo_audio::write_wav(&mine, &audio.channels, audio.sample_rate, bits)
+    let root = audio.embedded_root_note;
+    let written = mo_audio::write_wav_with_root(&mine, &audio.channels, audio.sample_rate, bits, root)
         .map_err(|e| e.to_string())
         .and_then(|()| check(&mine, audio))
         .and_then(|()| stamp(&mine, changed).map_err(|e| e.to_string()))
@@ -681,6 +684,26 @@ mod tests {
         assert_eq!(tail.len(), 500);
         assert_eq!(tail.channels[0][0], 0.0);
         assert!((tail.channels[0][499] - 0.5).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Solomon, 23 Dec 2026 (ES-4, YD-4): an edited copy keeps the note the original says it plays, and that only.
+    #[test]
+    fn a_copy_keeps_the_original_s_root_note() {
+        let dir = folder("root");
+        let original = dir.join("Bass.wav");
+        let ch: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
+        mo_audio::write_wav_with_root(&original, &[ch], 1_000, 24, Some(41)).unwrap();
+        let copies = dir.join("Edited sounds");
+        let part = part_in(&original, 0.25, 0.5, &copies, &|| true).unwrap();
+        let part = mo_audio::read(&part, 60.0).unwrap();
+        assert_eq!((part.embedded_root_note, part.len()), (Some(41), 250));
+        assert_eq!((part.embedded_tempo, part.embedded_is_loop), (None, None));
+        // The whole sound edited, as the Edit strip saves it.
+        let reversed = edit::apply(&mo_audio::read(&original, 60.0).unwrap(), &[edit::Edit::Reverse(None)]);
+        let copy = copies.join("Bass (edited).wav");
+        write_new(&reversed, &copy, None, &|| true).unwrap();
+        assert_eq!(mo_audio::read(&copy, 60.0).unwrap().embedded_root_note, Some(41));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

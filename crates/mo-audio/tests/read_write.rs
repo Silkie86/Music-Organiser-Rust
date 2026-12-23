@@ -4,7 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
-use mo_audio::{AudioError, EMPTY_FILE, frame_at, read, read_from, read_parts, read_parts_from, read_span, write_wav};
+use mo_audio::{
+    AudioError, EMPTY_FILE, frame_at, read, read_from, read_parts, read_parts_from, read_span, write_wav,
+    write_wav_with_root,
+};
 
 fn fixture(name: &str, bytes: &[u8]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mo-audio");
@@ -250,6 +253,46 @@ fn an_odd_length_wav_is_padded() {
     assert_eq!(bytes.len(), 44 + 3 + 1);
     assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, bytes.len() - 8);
     assert_eq!(read(&path, 60.0).unwrap().channels, [vec![(0.5f32 * 8_388_607.0).round_ties_even() / 8_388_608.0]]);
+}
+
+/// An edited copy keeps the note its original plays at (Solomon, 23 Dec 2026): a sampler's chunk after the sound, in a
+/// file otherwise the same, byte for byte, as one written without it.
+#[test]
+fn a_wav_keeps_its_root_note() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mo-audio");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plain, noted) = (dir.join("no-root.wav"), dir.join("root.wav"));
+    // Three samples: an odd number of bytes at 24 bits, so the sound is padded before the chunk.
+    let sound = [vec![0.5f32, -0.25, 0.125]];
+    for bits in [16u16, 24, 32] {
+        write_wav(&plain, &sound, 48000, bits).unwrap();
+        let without = std::fs::read(&plain).unwrap();
+        // None, and what isn't a MIDI note: no chunk at all.
+        for root in [None, Some(-1), Some(128)] {
+            write_wav_with_root(&noted, &sound, 48000, bits, root).unwrap();
+            assert!(std::fs::read(&noted).unwrap() == without, "{root:?} at {bits} bits");
+        }
+        // (0 and 60 are what files with no note of their own say, so the reader takes them for none.)
+        for root in [1, 41, 127] {
+            write_wav_with_root(&noted, &sound, 48000, bits, Some(root)).unwrap();
+            let with = std::fs::read(&noted).unwrap();
+            assert_eq!(with.len(), without.len() + 44, "{bits} bits");
+            assert_eq!(u32::from_le_bytes(with[4..8].try_into().unwrap()) as usize, with.len() - 8);
+            assert!(with[8..without.len()] == without[8..], "the sound is the same at {bits} bits");
+            let chunk = &with[without.len()..];
+            assert_eq!((&chunk[..4], &chunk[4..8]), (&b"smpl"[..], &36u32.to_le_bytes()[..]));
+            // The time between two samples, in nanoseconds; then the note; no loops.
+            assert_eq!(u32::from_le_bytes(chunk[16..20].try_into().unwrap()), 20_833);
+            assert_eq!(i32::from_le_bytes(chunk[20..24].try_into().unwrap()), root);
+            assert!(chunk[24..].iter().all(|b| *b == 0));
+            let a = read(&noted, 60.0).unwrap();
+            assert_eq!((a.embedded_root_note, a.embedded_tempo, a.embedded_is_loop), (Some(root), None, None));
+            assert_eq!(a.channels, read(&plain, 60.0).unwrap().channels);
+            // A part of it plays at the same note.
+            assert_eq!(read_span(&noted, 1.0 / 48000.0, 1.0).unwrap().embedded_root_note, Some(root));
+            assert_eq!(read_span(&plain, 0.0, 1.0).unwrap().embedded_root_note, None);
+        }
+    }
 }
 
 /// The tones in tests/fixtures, made with ffmpeg (see its README).

@@ -867,13 +867,11 @@ export component EditStrip inherits Rectangle {
     property <bool> on: SoundEdit.ready;
     // What the row of tools has room for, by how wide the strip is. Its parts are as wide whatever the sound, so
     // each of these is where they stop fitting, added up: Play 36, the name (240 beside the edit's tools, 200 beside
-    // the Slices' choices, and at least 120), the edit's tools 407 (505 with the three that wait for the stretcher),
-    // the Slices key and choices up to 594 (with the longest of the choices' words, "to the sound's end") and the
+    // the Slices' choices, and at least 120), the edit's tools 407 (505 once Tempo, Pitch and Tail are back), the
+    // Slices key and choices up to 594 (with the longest of the choices' words, "to the sound's end") and the
     // Sensitivity's track, undo to close 263 (snap to hits 30 among them), 8 between each two, and 12 at each end.
     //   The name: it would be squeezed under 120 below this (the Slices' own row always has room for it).
     property <bool> named: SoundEdit.slicing || self.width >= 890px;
-    //   The three tools that wait for the stretcher, beside the name at its full width.
-    property <bool> roomy: self.width >= 1118px;
     //   So little room that the keys are narrower (a small window), and Whole and Zoom share a place: the one that
     //   can be used shows. Then undo to close is 214, as it was before snap to hits: the row fits the narrowest
     //   window the app allows.
@@ -1046,24 +1044,8 @@ export component EditStrip inherits Rectangle {
                                 clicked => { SoundEdit.tool("sounds.editSlices"); }
                             }
                         }
-                        // Waiting for the stretcher (the 1.1 plan's step 5): faint, with why in their tips.
-                        if root.roomy: HorizontalLayout {
-                            IconKey {
-                                icon: Icons.tempo;
-                                tip: "Tempo: once you've picked the stretcher by ear";
-                                enabled: false;
-                            }
-                            IconKey {
-                                icon: Icons.pitch;
-                                tip: "Pitch: once you've picked the stretcher by ear";
-                                enabled: false;
-                            }
-                            IconKey {
-                                icon: Icons.tail;
-                                tip: "Tail: once you've picked the stretcher by ear";
-                                enabled: false;
-                            }
-                        }
+                        // Tempo, Pitch and Tail come here once the stretcher works (the 1.1 plan's step 5): hidden until
+                        // then, as keys that never do anything only puzzle (Solomon, 23 Dec 2026).
                     }
                 }
                 // The Slices' choices: the Slices key, lit, to go back to the tools; then what the cuts go by, how big a

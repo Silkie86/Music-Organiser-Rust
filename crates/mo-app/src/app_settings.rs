@@ -254,6 +254,17 @@ impl AppSettings {
         true
     }
 
+    /// Sounds' Autoplay starts on for a new install (Solomon, 23 Dec 2026): before, a click on a sound was silent until it
+    /// was turned on. Settings from before then that never chose were made with it off, so there it stays off. Which it
+    /// is goes in the settings, so it's told only once: at the next start a new install has settings of its own too.
+    pub fn settle_autoplay(&mut self) {
+        let key = crate::sounds::AUTOPLAY_KEY;
+        if self.get(key).is_none() {
+            let new = self.own.is_empty() && self.csharp.is_empty();
+            self.own.insert(key.to_owned(), if new { "1" } else { "0" }.to_owned());
+        }
+    }
+
     /// The file's text.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&self.own).unwrap_or_else(|_| "{}".to_owned())
@@ -355,6 +366,30 @@ pub fn start_place(settings: &AppSettings) -> places::Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoplay_starts_on_for_a_new_install_only() {
+        let key = crate::sounds::AUTOPLAY_KEY;
+        let settled = |own: Option<&str>, csharp: &[(&str, &str)]| {
+            let csharp = csharp.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let mut s = AppSettings::from_parts(own, csharp).unwrap();
+            s.settle_autoplay();
+            s
+        };
+        let new = settled(None, &[]);
+        assert_eq!(new.get(key), Some("1"));
+        // Its next start, with settings of its own by then: still on, as it was written down.
+        let mut kept = new;
+        kept.set(themes::THEME_KEY, "Graphite");
+        assert_eq!(settled(Some(&kept.to_json()), &[]).get(key), Some("1"));
+        // Settings from before, here or in the C# app's, that never chose: off, as it was.
+        assert_eq!(settled(Some(r#"{"theme": "Graphite"}"#), &[]).get(key), Some("0"));
+        assert_eq!(settled(None, &[(themes::THEME_KEY, "Graphite")]).get(key), Some("0"));
+        // What was chosen stays.
+        assert_eq!(settled(Some(&format!(r#"{{"{key}": "0"}}"#)), &[]).get(key), Some("0"));
+        let chosen = settled(None, &[(key, "1")]);
+        assert_eq!((chosen.get(key), chosen.changed_here(key)), (Some("1"), false));
+    }
 
     #[test]
     fn the_window_opens_maximised_unless_f11_last_turned_full_screen_on() {

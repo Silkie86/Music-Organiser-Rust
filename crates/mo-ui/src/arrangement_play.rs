@@ -471,7 +471,7 @@ fn play_song(
     wanted: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let path = found
-        .or_else(|| mo_app::midi::soundfont_path(chosen, &mo_app::paths::data_dir()))
+        .or_else(|| crate::midi::soundfont_on_disk(chosen, &mo_app::paths::data_dir()))
         .ok_or("To hear the song's MIDI, choose a General MIDI SoundFont (.sf2) on the MIDI page first.")?;
     let font = crate::midi::font_at(&path)?;
     let tempo = play::bpm(a);

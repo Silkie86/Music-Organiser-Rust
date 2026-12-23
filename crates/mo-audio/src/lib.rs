@@ -32,7 +32,7 @@ pub use read::{
     read_span, reads_exactly,
 };
 pub use wma::WMA_EXTENSIONS;
-pub use write::write_wav;
+pub use write::{write_wav, write_wav_with_root};
 
 /// Which files this reader can read, as a number: raise it by one whenever it learns to read files it couldn't
 /// before (a new kind, or a fix that turns an error into sound). The sound library notes the number its unread

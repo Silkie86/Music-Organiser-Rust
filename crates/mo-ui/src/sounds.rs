@@ -269,7 +269,7 @@ impl Default for Page {
             came: Vec::new(),
             picking_alike: false,
             to_pick: None,
-            autoplay: false,
+            autoplay: true,
             chose_view: false,
             chose_autoplay: false,
             step: Duration::from_millis(list::STEP_MS),
@@ -321,9 +321,9 @@ impl Page {
         if !self.chose_view {
             self.view = opening_view(view);
         }
-        // As in the C# app: off unless it was turned on.
+        // On until it's turned off, for a new install (`AppSettings::settle_autoplay` says who else has it off).
         if !self.chose_autoplay {
-            self.autoplay = autoplay == Some("1");
+            self.autoplay = autoplay != Some("0");
         }
     }
 
@@ -6765,19 +6765,23 @@ mod tests {
 
     #[test]
     fn a_view_and_autoplay_chosen_while_the_sounds_are_read_stay_when_they_arrive() {
-        // Nothing chosen: the page opens on the settings, and on Tiles with Autoplay off without them.
+        // Nothing chosen: the page opens on the settings, and on Tiles with Autoplay on without them.
         let mut p = Page::default();
         p.open_on(Some("List"), Some("1"));
         assert_eq!((p.view, p.autoplay), (LIST, true));
         let mut p = Page::default();
         p.open_on(None, None);
-        assert_eq!((p.view, p.autoplay), (TILES, false));
-        // Galaxy picked and Autoplay turned on while the sounds were read: they stay, over the settings.
+        assert_eq!((p.view, p.autoplay), (TILES, true));
+        // Turned off, it stays off.
+        let mut p = Page::default();
+        p.open_on(None, Some("0"));
+        assert!(!p.autoplay);
+        // Galaxy picked and Autoplay turned off while the sounds were read: they stay, over the settings.
         let mut p = Page::default();
         p.pick_view(GALAXY);
-        assert!(p.toggle_autoplay());
-        p.open_on(Some("List"), Some("0"));
-        assert_eq!((p.view, p.autoplay), (GALAXY, true));
+        assert!(!p.toggle_autoplay());
+        p.open_on(Some("List"), Some("1"));
+        assert_eq!((p.view, p.autoplay), (GALAXY, false));
         // Only what was chosen stays: a view picked leaves Autoplay to its setting.
         let mut p = Page::default();
         p.pick_view(KITS);

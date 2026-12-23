@@ -339,7 +339,7 @@ fn finder_line(app: &AppWindow, line: &Line) -> FinderLine {
             icon: icon(app, h),
             place: place_of(h).map_or(-1, |p| p.index() as i32),
             plays: h.plays,
-            daw: h.opens_in.as_str().into(),
+            daw: crate::songs::opens_in(&h.opens_in).into(),
         },
     }
 }
@@ -381,7 +381,7 @@ fn show_selected(app: &AppWindow) {
                 .sum()
         });
         let picked = s.selected.and_then(|at| match s.lines.get(at) {
-            Some(Line::Hit(h)) => Some(h.clone()),
+            Some(Line::Hit(h)) => Some(Hit { opens_in: crate::songs::opens_in(&h.opens_in).to_owned(), ..h.clone() }),
             _ => None,
         });
         (s.selected, y, picked, s.moved)

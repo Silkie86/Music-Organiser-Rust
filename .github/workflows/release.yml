@@ -168,13 +168,17 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      # GeneralUser GS from its maker's repository, one fixed version checked by its fingerprint (31 MB, so not in ours).
+      - name: Fetch the MIDI sounds
+        shell: bash
+        run: installer/midi-sounds.sh midi-sounds
       - name: Build the setup
         shell: pwsh
         run: |
           $ext = Get-ChildItem bitwig -Filter *.bwextension | Select-Object -First 1
           if (-not $ext) { throw 'no Bitwig extension came from the first job' }
           $setup = installer\build.ps1 -Exe target\dist\music-organiser.exe -BitwigExtension $ext.FullName `
-            -ClapPlugin target\dist\mo_plugin.dll -Out dist
+            -ClapPlugin target\dist\mo_plugin.dll -MidiSounds midi-sounds -Out dist
           "SETUP=$setup" >> $env:GITHUB_ENV
       - name: Try the setup
         shell: pwsh
@@ -184,7 +188,7 @@ jobs:
           name: setup
           path: dist/*.exe
 
-  # The Mac download (installer/mac): DAWmate.app with its CLAP plugin and Bitwig extension inside, each program one
+  # The Mac download (installer/mac): DAWmate.app with its CLAP plugin, Bitwig extension and MIDI sounds inside, each program one
   # universal file for Apple silicon and Intel, signed ad hoc (no Apple Developer ID yet, so not notarised), in a .zip kept as
   # this run's download. Tried by installer/mac/check.sh (the app starts, runs and closes) and clap-validator. Not put on
   # the release yet: Mac testers get it from the run's downloads until it's signed (docs/installer.md).
@@ -255,11 +259,15 @@ jobs:
         with:
           name: bitwig-extension
           path: bitwig
+      # GeneralUser GS from its maker's repository, one fixed version checked by its fingerprint (31 MB, so not in ours).
+      - name: Fetch the MIDI sounds
+        shell: bash
+        run: installer/midi-sounds.sh midi-sounds
       - name: Make the .zip
         shell: bash
         run: |
           ext=$(ls bitwig/*.bwextension | head -n 1)
-          installer/mac/package.sh dist "$ext"
+          installer/mac/package.sh dist "$ext" midi-sounds
           zip=$(ls dist/*-mac.zip)
           echo "ZIP=$zip" >> "$GITHUB_ENV"
       - name: Try it

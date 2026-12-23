@@ -887,6 +887,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
         p.fit_picks = midi_fits::YourPicks::read(&picks);
     });
     app.global::<MidiData>().set_fit_with_song(with_song);
+    keep_brought_soundfont();
     wire(app);
     crate::piano_roll::connect(app);
     show_keys(app, shortcuts);
@@ -3852,6 +3853,34 @@ fn soundfont() -> Option<PathBuf> {
     SOUNDFONT.with(|s| s.borrow().clone().flatten())
 }
 
+/// The SoundFont parts play with, looked for now: the one picked (`chosen`), else GeneralUser GS in the app's `folder`,
+/// else the one the app brought with it. Looks at the disk, so off the window's thread.
+pub fn soundfont_on_disk(chosen: Option<&str>, folder: &Path) -> Option<PathBuf> {
+    page::soundfont_path(chosen, folder, brought_soundfont().as_deref())
+}
+
+/// The SoundFont this copy of the app brought with it (the installer's), if it's there.
+fn brought_soundfont() -> Option<PathBuf> {
+    page::brought_soundfont(&std::env::current_exe().ok()?)
+}
+
+/// Keeps where the app's own SoundFont is, for the plugin: it plays MIDI in the DAW and can't tell where the app is
+/// (`mo_plugin`'s `midi::soundfont`). Nothing is written when it's kept already, or this copy of the app brought none.
+fn keep_brought_soundfont() {
+    let kept = crate::settings::value(page::BROUGHT_SOUNDFONT_KEY);
+    let started = background::spawn("Look for the app's own SoundFont", move || {
+        let Some(path) = brought_soundfont().map(|p| p.to_string_lossy().into_owned()) else { return };
+        if kept.as_deref() != Some(path.as_str()) {
+            let _ = slint::invoke_from_event_loop(move || {
+                crate::settings::remember(page::BROUGHT_SOUNDFONT_KEY, &path);
+            });
+        }
+    });
+    if let Err(e) = started {
+        log::error("MIDI", &format!("Couldn't look for the app's own SoundFont: {e}"));
+    }
+}
+
 /// Looks for the SoundFont off the window's thread, unless it's been found already; the card follows when it's
 /// done.
 fn look_for_soundfont(app: &AppWindow) {
@@ -3862,13 +3891,13 @@ fn look_for_soundfont(app: &AppWindow) {
     let chosen = crate::settings::value(page::SOUNDFONT_KEY);
     if HERE.with(|h| *h.borrow()) {
         // The screenshots: at once, so the picture shows the answer.
-        SOUNDFONT.with(|s| *s.borrow_mut() = Some(page::soundfont_path(chosen.as_deref(), &folder)));
+        SOUNDFONT.with(|s| *s.borrow_mut() = Some(page::soundfont_path(chosen.as_deref(), &folder, None)));
         return;
     }
     LOOKING.with(|l| l.set(true));
     let weak = app.as_weak();
     let started = background::spawn("Look for the SoundFont", move || {
-        let found = page::soundfont_path(chosen.as_deref(), &folder);
+        let found = soundfont_on_disk(chosen.as_deref(), &folder);
         let _ = slint::invoke_from_event_loop(move || {
             LOOKING.with(|l| l.set(false));
             // One chosen meanwhile wins.

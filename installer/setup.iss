@@ -1,9 +1,9 @@
 ; The Windows installer (docs/installer.md). Built with Inno Setup 6 by installer/build.ps1, which passes the defines
 ; below from product.toml and Cargo.toml, so the name, logo and version are never typed here.
 ;
-; What it does: puts the app (one .exe), the Bitwig extension and the CLAP plugin it puts into the DAWs in the user's
-; own Programs folder (Solomon, 2026-11-15: no Windows Yes, for the install or any update), adds Start menu and optional Desktop
-; shortcuts and the Apps list entry, and asks where the data folder goes (Solomon, 2026-11-15). It never writes to a
+; What it does: puts the app (one .exe), the Bitwig extension and the CLAP plugin it puts into the DAWs, and the sounds
+; MIDI plays with, in the user's own Programs folder (Solomon, 2026-11-15: no Windows Yes, for the install or any
+; update), adds Start menu and optional Desktop shortcuts and the Apps list entry, and asks where the data folder goes (Solomon, 2026-11-15). It never writes to a
 ; data folder's files, a DAW's folders, or anything else the user made: the app does all of that itself.
 ;
 ; Plain ASCII on purpose, like the other scripts.
@@ -72,6 +72,12 @@ Source: "{#BitwigExtension}"; DestDir: "{app}\extensions"; Flags: ignoreversion
 ; each version, so the setup needs no administrator and a DAW that has the plugin open can't stop the install.
 Source: "{#ClapPlugin}"; DestDir: "{app}\plugins"; DestName: "DAWmate.clap"; Flags: ignoreversion
 #endif
+#ifdef MidiSounds
+; The sounds MIDI plays with (GeneralUser GS, with its licence): beside the app, where it looks when you haven't picked
+; a SoundFont of your own (mo_app::midi::brought_soundfont), so MIDI plays on a new PC (Solomon, 23 Dec 2026).
+Source: "{#MidiSounds}\GeneralUser-GS.sf2"; DestDir: "{app}\sounds"; Flags: ignoreversion
+Source: "{#MidiSounds}\GeneralUser-GS-licence.txt"; DestDir: "{app}\sounds"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"; Comment: "{#AppDescription}"
@@ -83,10 +89,11 @@ Filename: "{app}\{#ExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flag
 Filename: "{app}\{#ExeName}"; Flags: nowait; Check: StartAfterUpdate
 
 [UninstallDelete]
-; Only what the installer put in: the extensions and plugins folders (if the app left nothing else in them) and the
-; app's folder.
+; Only what the installer put in: the extensions, plugins and sounds folders (if the app left nothing else in them) and
+; the app's folder.
 Type: dirifempty; Name: "{app}\extensions"
 Type: dirifempty; Name: "{app}\plugins"
+Type: dirifempty; Name: "{app}\sounds"
 Type: dirifempty; Name: "{app}"
 
 [Code]

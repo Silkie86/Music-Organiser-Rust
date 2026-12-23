@@ -63,3 +63,6 @@ __pycache__/
 # What the Bitwig extension's build and the Bitwig script's checks make
 /extensions/bitwig-java/target/
 /extensions/bitwig/node_modules/
+
+# The sounds MIDI plays with, fetched for a setup built by hand (installer/midi-sounds.sh)
+/midi-sounds/
