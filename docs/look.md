@@ -67,8 +67,9 @@ light that means something. It should feel like a rack unit on a desk, not a web
   song whose card was open last opens again with the app. Settings stops at a list's width.
   Space's lines and its card stop at the same widths (the card still shows only when a line is picked: the drives
   need the room at 1440), Settings stops at a list's width, and Backup at a list and a card's.
-  On Sounds the card stops at 760 px and the views made of lines (List, History, Rediscover) at 1280 px; Tiles and
-  the Galaxy take all the room, since more of them is the point.
+  Sounds' views made of lines (List, History, Rediscover) go as Songs' list does: a third of the room beside a card, all
+  of it with none (Solomon, 23 Dec 2026: "Build them like this"). Tiles and the Galaxy take all the card leaves, since
+  more of them is the point.
 
 - One top row and one side card on every page (the UX review of 10 Nov, A5, A6, B2 to B4). The top row reads: views
   (where a page has them), search, how the list is ordered (only what no column heading can do, such as Shuffle), and

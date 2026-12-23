@@ -768,12 +768,14 @@ component SoundLineView inherits ListLine {
     in property <length> strip-width;
     // A click on it, so the page can take the keys (arrows, Space) from the search box.
     callback chosen();
-    // Under the name, the empty ones left out: in a narrow list what it is and its folder, as
-    // "Bass · Am · Loops"; beside its columns only what they don't say. On History when it was played comes
-    // first, and on Rediscover its reason, as that's why the sound is there: the line is cut short after it.
+    // Under the name, the empty ones left out: in a narrow list what it is and its folder, "Bass · Am · Loops", and
+    // how much it's used where there's room for that (beside the card there isn't, and the card says it); beside its
+    // columns only what they don't say. On History when it was played comes first, and on Rediscover its reason, as
+    // that's why the sound is there: the line is cut short after it.
     property <string> facts: root.then(root.then(root.rediscover ? root.line.reason
             : root.narrow && root.history && root.line.when != "" ? "Played " + root.line.when : "",
-        root.narrow ? root.about : ""), root.rediscover ? "" : root.line.folder);
+        root.narrow ? root.about : ""), root.rediscover ? ""
+        : root.then(root.line.folder, root.narrow && !root.history && root.width >= 520px ? root.line.used-words : ""));
     // What it is: its type, key and tempo.
     property <string> about: root.then(root.then(root.line.sound-type, root.line.key), root.line.bpm);
     pure function then(first: string, next: string) -> string {
@@ -1552,7 +1554,7 @@ component SoundPanel inherits SidePanel {
     HorizontalLayout {
         spacing: Space.sm;
         // Clear of the card's ×.
-        padding-right: 2 * Space.lg;
+        padding-right: Space.xl;
         Text {
             text: SoundsData.picked.sound-type;
             // Darker on a light theme, where the colours are too pale for words.
@@ -1911,18 +1913,22 @@ export component SoundsPage inherits Rectangle {
                 width: split.width - self.x;
                 height: split.height - (strip.visible ? strip.height : 0px);
                 // In a wide window (the UX review of 10 Nov, A1) the views made of lines (List, History, Rediscover)
-                // stop at `Fit.list-max`, so a line's name and its numbers stay within one look of each other, and the
-                // card takes the room that's left. Tiles and the Galaxy take all the room: more of them is the point.
+                // stop at `Fit.list-max` beside a card, so a line's name and its numbers stay within one look of each
+                // other, and the card takes the room that's left. With no card there's no empty place for one: the list
+                // has the room, as on Songs. Tiles and the Galaxy take all the room: more of them is the point.
                 property <bool> has-lines: SoundsData.view == 1 || SoundsData.view == 3 || SoundsData.view == 4;
                 property <length> lines-max: SoundsData.view == 1 || SoundsData.view == 3 ? Fit.list-max
                     : SoundsData.view == 4 ? Fit.list-max + 300px
                     : self.width;
                 property <length> list-width: SoundsData.panel-shown || SoundsData.bitwig-shown
-                    ? (SoundsData.panel-width == 0px && self.has-lines
+                    ? (SoundsData.panel-width == 0px && self.has-lines && !self.beside-folders
                         // Beside a card nobody has dragged, a list of lines takes a third of the room, as on Songs.
                         ? clamp((self.width - divider.width) / 3, 380px, Fit.narrow-max)
                         : Widths.list-width("sounds.card", SoundsData.panel-width, self.width - divider.width, 380px, self.lines-max))
-                    : min(self.lines-max, self.width);
+                    : self.width;
+                // Rediscover's list has its forgotten folders in it too, beside a card at its usual width.
+                property <bool> beside-folders: SoundsData.view == 4 && SoundsData.folders.length > 0
+                    && self.width - divider.width - Widths.usual("sounds.card") >= 900px;
                 property <length> card-width: self.width - self.list-width - divider.width;
                 // Rediscover's forgotten folders take the list's right side when there's room.
                 property <length> folders-width: SoundsData.view == 4 && SoundsData.folders.length > 0 && self.list-width >= 900px
@@ -2518,6 +2524,7 @@ export component SoundsPage inherits Rectangle {
                     width: area.card-width;
                     height: parent.height;
                     tag-keys <=> root.card-keys;
+                    keys-left => { keys.focus(); }
                 }
                 menu := RightClickMenu {
                     items: SoundsData.menu;

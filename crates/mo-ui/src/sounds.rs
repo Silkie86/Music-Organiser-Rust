@@ -7131,9 +7131,7 @@ mod tests {
         assert_eq!((line.id, line.name.as_str(), line.daw.as_str()), (5, "Night drive", "FL Studio"));
         let save = card.every_save.row_data(0).unwrap_or_default();
         assert_eq!((save.id, save.name.as_str(), card.more_saves), (5, "Night drive_3", false));
-        let facts: Vec<(String, String)> =
-            card.facts.iter().map(|f| (f.name.to_string(), f.value.to_string())).collect();
-        assert!(facts.contains(&("Used".to_owned(), "1 song".to_owned())), "{facts:?}");
+        assert_eq!(card.facts, "used in 1 song");
         // The second, which no project uses: none, until Rediscover says it sounds like the first.
         let card = picked_sound(&p, 1);
         assert_eq!((card.projects_count.as_str(), card.projects.row_count()), ("0", 0));
