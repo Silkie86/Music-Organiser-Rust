@@ -1895,7 +1895,7 @@ mod tests {
         b.pick(0);
         b.read(None, &[]);
         assert!(b.data().get_snap_on(), "on as it starts");
-        assert_eq!(b.data().get_snap_key(), "Alt+H");
+        assert_eq!(b.data().get_snap_key(), shortcuts::shown("Alt+H"), "\"Option+H\" on a Mac");
         // The app's settings read (as each window does): the app left it off.
         let app_says = |host: &OnPanel, on: bool| {
             *lock(&host.answers.keys) = Some((Shortcuts::default(), on));
