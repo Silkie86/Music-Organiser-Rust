@@ -50,8 +50,8 @@ use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedSt
 
 use crate::filters::FilterModels;
 use crate::{
-    ActionKey, AppWindow, CardAction, CurveEditorData, CurveLineInfo, MenuItem, PartChip, PresetCard, PresetFact,
-    PresetLine, PresetsData, YearBar,
+    ActionKey, AppWindow, CardAction, CurveEditorData, CurveLineInfo, MenuItem, PresetCard, PresetFact, PresetLine,
+    PresetsData, RelatedSound, RelatedSounds, YearBar,
 };
 
 mod drag_out;
@@ -103,6 +103,8 @@ struct Page {
     serum2_running: bool,
     /// How many of the lines shown are songs' Serum 1 sounds (the To Serum 2 button shows when there are some).
     serum_1_shown: usize,
+    /// There are any, shown or not: To Serum 2 keeps its place while the filters change.
+    any_serum_1: bool,
     message: String,
     /// An explanation that goes behind the "i" beside a message, and the message it's for: it goes when another one is
     /// said.
@@ -206,6 +208,8 @@ struct FilterAnswer {
     plugins: Vec<logic::PluginUse>,
     /// How many of the lines shown are songs' Serum 1 sounds (for the To Serum 2 button).
     serum_1: usize,
+    /// Any at all, filtered out or not.
+    any_serum_1: bool,
 }
 
 impl FilterAsk {
@@ -214,7 +218,8 @@ impl FilterAsk {
         let found = logic::filtered_with(&self.items, &self.filters, &self.fixes);
         let chips = logic::filter_chips(&found.counts, &plugins, &self.filters);
         let serum_1 = logic::serum_1_count(&self.items, &found.shown);
-        FilterAnswer { id: self.id, shown: found.shown, years: found.years, chips, plugins, serum_1 }
+        let any_serum_1 = serum_1 > 0 || self.items.iter().any(logic::is_serum_1);
+        FilterAnswer { id: self.id, shown: found.shown, years: found.years, chips, plugins, serum_1, any_serum_1 }
     }
 }
 
@@ -511,6 +516,23 @@ fn wire(app: &AppWindow) {
         if let Some(app) = weak.upgrade() {
             let at = PAGE.with(|p| usize::try_from(row).ok().and_then(|r| p.borrow().shown.get(r).copied()));
             pick(&app, at);
+        }
+    });
+    // Another sound from the card's lists: its card, and its line where the filters show it.
+    let weak = app.as_weak();
+    data.on_related_picked(move |at| {
+        let at = usize::try_from(at).ok().filter(|&at| PAGE.with(|p| at < p.borrow().items.len()));
+        if let (Some(app), Some(at)) = (weak.upgrade(), at) {
+            pick(&app, Some(at));
+        }
+    });
+    data.set_part_choices(ModelRc::new(VecModel::from(
+        logic::part_choices().into_iter().map(SharedString::from).collect::<Vec<_>>(),
+    )));
+    let weak = app.as_weak();
+    data.on_part_picked(move |label| {
+        if let (Some(app), Some(id)) = (weak.upgrade(), logic::part_pick_id(&label)) {
+            run_sound_action(&app, &id);
         }
     });
     let weak = app.as_weak();
@@ -962,6 +984,7 @@ fn take_filtered(p: &mut Page, a: FilterAnswer) -> bool {
     p.chips = a.chips;
     p.plugins = a.plugins;
     p.serum_1_shown = a.serum_1;
+    p.any_serum_1 = a.any_serum_1;
     if let Some(at) = p.to_pick.take()
         && p.shown.contains(&at)
     {
@@ -1030,6 +1053,7 @@ fn show_everything(app: &AppWindow) {
         data.set_unused(f.unused);
         data.set_shown(p.shown.len() as i32);
         data.set_serum1_shown(p.serum_1_shown as i32);
+        data.set_serum1_any(p.any_serum_1);
         let reading = p.reading.is_some();
         let (mut title, mut text) = logic::empty_words(
             p.items.len() + p.pending.len(),
@@ -1131,13 +1155,13 @@ fn show_card(app: &AppWindow) {
         let c = logic::card(item);
         data.set_panel_shown(true);
         data.set_card(PresetCard {
-            over: c.over.into(),
+            about: c.about.into(),
             name: c.name.into(),
-            plugin: c.plugin.into(),
             part: c.part.into(),
             colour: c.colour,
+            picked_part: c.picked_part.into(),
             reason: c.reason.into(),
-            fixed: c.fixed.into(),
+            yours: c.yours,
             hint: c.hint.into(),
             path: c.path.into(),
             fixable: c.fixable,
@@ -1147,34 +1171,27 @@ fn show_card(app: &AppWindow) {
         )));
         let offers = logic::offers(item, p.exporting, hearing_of(&p, item));
         let key = |id: &str| SharedString::from(p.shortcuts.shown_key(id));
-        data.set_actions(ModelRc::new(VecModel::from(crate::icons_last(
-            offers
-                .iter()
-                .map(|o| CardAction {
-                    text: o.text.as_str().into(),
-                    tip: what_of(o.id).into(),
-                    key: key(o.id),
-                    id: o.id.into(),
-                    enabled: o.enabled,
-                    main: o.id == act::AUDITION,
-                    danger: false,
-                    quiet: mo_app::themes::quiet_button(o.text.as_str()),
-                    icon: mo_app::themes::button_icon(o.text.as_str()).into(),
-                })
-                .collect::<Vec<_>>(),
-        ))));
+        let button = |o: &logic::Offer| CardAction {
+            text: o.text.as_str().into(),
+            tip: what_of(o.id).into(),
+            key: key(o.id),
+            id: o.id.into(),
+            enabled: o.enabled,
+            main: o.id == act::AUDITION,
+            danger: false,
+            quiet: mo_app::themes::quiet_button(o.text.as_str()),
+            icon: mo_app::themes::button_icon(o.text.as_str()).into(),
+        };
+        // The buttons with words (the lit one first), the signs beside them, and Show in Songs by the song's name.
+        let (songs, rest): (Vec<_>, Vec<_>) = offers.iter().partition(|o| o.id == act::SHOW_IN_SONGS);
+        let (signs, lead): (Vec<_>, Vec<_>) = rest.into_iter().map(button).partition(|a| !a.icon.is_empty());
+        let songs: Vec<CardAction> = songs.into_iter().map(button).collect();
+        data.set_lead_actions(ModelRc::new(VecModel::from(lead)));
+        data.set_actions(ModelRc::new(VecModel::from(signs)));
+        data.set_song_actions(ModelRc::new(VecModel::from(songs)));
         let parts = logic::part_offers(item);
-        let shown_role = item.role();
-        data.set_parts(ModelRc::new(VecModel::from(
-            parts
-                .iter()
-                .map(|(text, id, _)| PartChip {
-                    text: text.as_str().into(),
-                    id: id.as_str().into(),
-                    on: logic::part_of(id).is_some_and(|r| Some(r) == shown_role),
-                })
-                .collect::<Vec<_>>(),
-        )));
+        let related = p.picked.map(|at| logic::related(&p.items, &p.fixed_now, at)).unwrap_or_default();
+        data.set_related(ModelRc::new(VecModel::from(related.into_iter().map(related_list).collect::<Vec<_>>())));
         let mut menu: Vec<MenuItem> = offers
             .iter()
             .map(|o| MenuItem { what: o.text.as_str().into(), key: key(o.id), id: o.id.into(), enabled: o.enabled })
@@ -1192,6 +1209,27 @@ fn show_card(app: &AppWindow) {
         let (of, tip) = &p.message_tip;
         data.set_message_tip(if *of == p.message { tip.as_str() } else { "" }.into());
     });
+}
+
+/// One of the card's lists of other sounds, as its tab shows it.
+fn related_list(r: logic::Related) -> RelatedSounds {
+    let note = if r.count > r.lines.len() {
+        format!("The first {} of {}", r.lines.len(), mo_app::backup::thousands(r.count))
+    } else {
+        String::new()
+    };
+    let lines = r.lines.into_iter().map(|l| RelatedSound {
+        at: i32::try_from(l.at).unwrap_or(-1),
+        name: l.name.into(),
+        colour: l.colour,
+        side: l.side.into(),
+    });
+    RelatedSounds {
+        head: r.head.into(),
+        count: mo_app::backup::thousands(r.count).into(),
+        note: note.into(),
+        lines: ModelRc::new(VecModel::from(lines.collect::<Vec<_>>())),
+    }
 }
 
 /// The id of a line in the "found in" menu: this, then the line's place among the picked curve's places.

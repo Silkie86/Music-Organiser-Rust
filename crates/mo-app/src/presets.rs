@@ -24,7 +24,7 @@ use mo_presets::filter::{self, Choice, Maker, Type};
 use crate::curve_groups::{self, Feel, Groups, Rhythm, Shape};
 use crate::filters::{self as chips, Filter};
 use mo_presets::library::{PresetRow, Source};
-use mo_presets::role::{Basis, Role};
+use mo_presets::role::Role;
 
 /// The page's two sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1376,11 +1376,13 @@ pub fn part_reason(i: &Item) -> String {
 pub fn line(i: &Item) -> Line {
     let role = i.role();
     let weak = i.row.fixed.is_none() && i.row.guess.weak && role.is_some();
-    let under = [i.row.plugin.as_str(), i.row.place.as_str()]
+    // A preset file's folder is where it's from, which the line says already.
+    let track = if i.is_file() { "" } else { i.row.place.as_str() };
+    let under = [i.row.plugin.as_str(), track]
         .into_iter()
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&i.row.name))
         .fold(Vec::<&str>::new(), |mut out, s| {
-            // A preset file's folder is often named after its plugin: "Vital · Vital" says it once.
+            // A track is often named after its plugin: "Vital · Vital" says it once.
             if !out.iter().any(|o| o.eq_ignore_ascii_case(s)) {
                 out.push(s);
             }
@@ -1403,17 +1405,18 @@ pub fn line(i: &Item) -> Line {
 /// The picked line's card, in words.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Card {
-    /// "SYNTH · FL STUDIO PLUGIN", over the name.
-    pub over: String,
+    /// What it is, after its part: "Vital · synth · in a song".
+    pub about: String,
     pub name: String,
-    pub plugin: String,
-    /// The part shown and its colour, or "No part guessed".
+    /// The part shown, with "?" for a weak guess, or "" for none; and its colour.
     pub part: String,
     pub colour: i32,
+    /// The part as the card's menu has it ([`part_choices`]): with no "?".
+    pub picked_part: String,
     pub reason: String,
-    /// The part you set, as its label, or "" when the guess stands.
-    pub fixed: String,
-    /// What it is, in pairs: ("SONG", "Didums 77"), ("ON", "Insert 3 · Vocals")…
+    /// You set the part.
+    pub yours: bool,
+    /// What it is, in pairs: ("Song", "Didums"), ("Track", "Insert 3 · Vocals")…
     pub facts: Vec<(String, String)>,
     /// Where a file of its type loads.
     pub hint: String,
@@ -1426,51 +1429,139 @@ pub struct Card {
 pub fn card(i: &Item) -> Card {
     let role = i.role();
     let ext = i.row.extension.to_lowercase();
-    let mut over: Vec<&str> = Vec::new();
+    let mut about: Vec<String> = Vec::new();
+    if !i.row.plugin.is_empty() && !i.row.plugin.eq_ignore_ascii_case(&i.row.name) {
+        about.push(i.row.plugin.clone());
+    }
     if !kind_word(i.row.kind).is_empty() {
-        over.push(kind_word(i.row.kind));
+        about.push(kind_word(i.row.kind).to_lowercase());
     }
     if i.row.native {
-        over.push(if ext == ".bwpreset" || i.path().to_lowercase().ends_with(".bwproject") {
-            "Bitwig device"
-        } else {
-            "FL Studio plugin"
-        });
+        about.push(
+            if ext == ".bwpreset" || i.path().to_lowercase().ends_with(".bwproject") {
+                "Bitwig device"
+            } else {
+                "FL Studio plugin"
+            }
+            .to_owned(),
+        );
     }
-    over.push(if i.is_file() { "Preset file" } else { "In a song" });
+    about.push(if i.is_file() { "preset file" } else { "in a song" }.to_owned());
     let mut facts: Vec<(String, String)> = Vec::new();
     if i.is_file() {
-        facts.push(("FOLDER".into(), i.row.place.clone()));
+        facts.push(("Folder".into(), i.row.place.clone()));
     } else {
-        facts.push(("SONG".into(), i.song.clone()));
+        facts.push(("Song".into(), i.song.clone()));
         if !i.row.place.is_empty() {
-            facts.push(("ON".into(), i.row.place.clone()));
+            facts.push(("Track".into(), i.row.place.clone()));
         }
     }
-    facts.push(("TYPE".into(), ext.trim_start_matches('.').to_owned()));
+    facts.push(("File".into(), ext.trim_start_matches('.').to_owned()));
     if let Some(y) = i.year {
-        facts.push(("YEAR".into(), y.to_string()));
+        facts.push(("Year".into(), y.to_string()));
     }
-    let basis = match (i.row.fixed, i.row.guess.basis) {
-        (Some(_), _) => "",
-        (None, _) if role.is_none() => "",
-        (None, Basis::Notes) => " (from its notes)",
-        (None, Basis::Name) => " (from a name)",
-        (None, Basis::Track) => " (from its track)",
-    };
+    // A capital first where the plugin's name, which has its own way of writing, doesn't lead.
+    if (i.row.plugin.is_empty() || i.row.plugin.eq_ignore_ascii_case(&i.row.name))
+        && let Some(first) = about.first_mut()
+    {
+        let mut c = first.chars();
+        *first = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    }
     Card {
-        over: over.join(" · ").to_uppercase(),
+        about: about.join(" · "),
         name: i.row.name.clone(),
-        plugin: if i.row.plugin.eq_ignore_ascii_case(&i.row.name) { String::new() } else { i.row.plugin.clone() },
-        part: role.map_or_else(|| "No part guessed".to_owned(), |r| format!("{}{basis}", r.label())),
+        part: line(i).part,
         colour: role_colour(role),
+        picked_part: role.map(|r| r.label().to_owned()).unwrap_or_default(),
         reason: part_reason(i),
-        fixed: i.row.fixed.map(|r| r.label().to_owned()).unwrap_or_default(),
+        yours: i.row.fixed.is_some(),
         facts,
         hint: load_hint(&ext),
         path: i.path().to_owned(),
         fixable: !i.row.hash.is_empty(),
     }
+}
+
+/// The most lines each of the card's lists of other sounds shows; its count says how many there are.
+pub const RELATED_UP_TO: usize = 50;
+
+/// One of the card's lists of other sounds: from the picked one's song (or folder), or of its plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Related {
+    /// "More from Didums", "More Vital".
+    pub head: String,
+    /// How many there are, those past [`RELATED_UP_TO`] too.
+    pub count: usize,
+    pub lines: Vec<RelatedLine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelatedLine {
+    /// Its place among the items, for picking it.
+    pub at: usize,
+    pub name: String,
+    pub colour: i32,
+    /// What the list doesn't say of it already: its plugin (or where it sits), or its song or folder.
+    pub side: String,
+}
+
+/// The sounds related to the one at `at`: the others from its song (for a preset file, its folder), then the others
+/// made with its plugin. A list with nothing in it is left out. Synths that play nothing aren't in them, as they
+/// aren't in the list until asked for.
+pub fn related(items: &[Item], fixes: &Fixes, at: usize) -> Vec<Related> {
+    let Some(picked) = items.get(at) else { return Vec::new() };
+    let home = |i: &Item| if i.is_file() { folder_of(i.path()).to_owned() } else { i.path().to_owned() };
+    let its_home = home(picked);
+    let same_home = |i: &Item| {
+        i.is_file() == picked.is_file()
+            && if i.is_file() { folder_of(i.path()) == its_home } else { i.path() == its_home }
+    };
+    let plugin = picked.row.plugin.as_str();
+    let from = line(picked).from;
+    let others = |head: String, with: &dyn Fn(&Item) -> bool, side: &dyn Fn(&Line, &Item) -> String| {
+        let mut list = Related { head, ..Related::default() };
+        for (i, item) in items.iter().enumerate() {
+            if i == at || item.row.plays_nothing || !with(item) {
+                continue;
+            }
+            list.count += 1;
+            if list.lines.len() < RELATED_UP_TO {
+                let l = line(&item.as_fixed(fixes));
+                list.lines.push(RelatedLine { at: i, side: side(&l, item), name: l.name, colour: l.colour });
+            }
+        }
+        list
+    };
+    let mut lists = Vec::new();
+    lists.push(others(format!("More from {}", short(&from)), &same_home, &|l, item| {
+        // A device named as its plugin is says where it sits instead.
+        if item.row.plugin.is_empty() || item.row.plugin.eq_ignore_ascii_case(&l.name) {
+            item.row.place.clone()
+        } else {
+            item.row.plugin.clone()
+        }
+    }));
+    if !plugin.is_empty() {
+        let same = |i: &Item| i.row.plugin.eq_ignore_ascii_case(plugin);
+        lists.push(others(format!("More {}", short(plugin)), &same, &|l, _| l.from.clone()));
+    }
+    lists.retain(|l| l.count > 0);
+    lists
+}
+
+/// The folder a file is in, whichever system wrote its path.
+fn folder_of(path: &str) -> &str {
+    path.rfind(['\\', '/']).map_or("", |at| &path[..at])
+}
+
+/// A name cut to fit on a tab.
+fn short(name: &str) -> String {
+    const MOST: usize = 24;
+    if name.chars().count() <= MOST {
+        return name.to_owned();
+    }
+    let cut: String = name.chars().take(MOST - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// Where a file of a type can be loaded, as a sentence.
@@ -1669,6 +1760,19 @@ pub fn part_offers(i: &Item) -> Vec<(String, String, bool)> {
         out.push(("Use the guess".into(), act::USE_GUESS.into(), false));
     }
     out
+}
+
+/// The parts the card's menu lists.
+pub fn part_choices() -> Vec<&'static str> {
+    Role::ALL.iter().map(|r| r.label()).collect()
+}
+
+/// The fix a pick on the card's part menu asks for: that part, or the guess again for "".
+pub fn part_pick_id(label: &str) -> Option<String> {
+    if label.is_empty() {
+        return Some(act::USE_GUESS.to_owned());
+    }
+    Role::ALL.iter().find(|r| r.label() == label).map(|r| format!("{}{}", act::PART, r.key()))
 }
 
 /// The part a fix id names ("presets.part.bass" is Bass).
@@ -2497,7 +2601,13 @@ mod tests {
             native: false,
             place: name.into(),
             extension: ".fxp".into(),
-            guess: Guess { role, basis: Basis::Notes, reason: "low notes".into(), octave_checked: true, weak: false },
+            guess: Guess {
+                role,
+                basis: mo_presets::role::Basis::Notes,
+                reason: "low notes".into(),
+                octave_checked: true,
+                weak: false,
+            },
             plays_nothing: false,
             hash: format!("h-{name}-{plugin}"),
             fixed: None,
@@ -2784,12 +2894,61 @@ mod tests {
         weak.row.guess.weak = true;
         assert_eq!(line(&weak).part, "Lead?");
         let c = card(&all[2]);
-        assert_eq!(c.over, "EFFECT · FL STUDIO PLUGIN · IN A SONG");
-        assert_eq!(c.part, "No part guessed");
+        assert_eq!(c.about, "Fruity Limiter · effect · FL Studio plugin · in a song");
+        // Named as its plugin is: the plugin isn't said twice.
+        let mut same = all[2].clone();
+        same.row.name = "fruity limiter".into();
+        assert_eq!(card(&same).about, "Effect · FL Studio plugin · in a song");
+        assert_eq!((c.part.as_str(), c.picked_part.as_str()), ("", ""));
         assert_eq!(c.hint, "Load into the VST2 version of the plugin.");
         let f = card(&all[3]);
-        assert!(!f.fixable && f.facts[0] == ("FOLDER".into(), "Presets".into()));
-        assert_eq!(card(&all[0]).part, "Bass (from its notes)");
+        assert!(!f.fixable && f.facts[0] == ("Folder".into(), "Presets".into()));
+        let sub = card(&all[0]);
+        assert_eq!((sub.about.as_str(), sub.part.as_str(), sub.yours), ("Serum · synth · in a song", "Bass", false));
+        let lead = card(&weak);
+        assert_eq!((lead.part.as_str(), lead.picked_part.as_str()), ("Lead?", "Lead"));
+    }
+
+    #[test]
+    fn a_card_lists_the_others_from_its_song_and_of_its_plugin() {
+        let mut all = items();
+        let didums = all[0].path().to_owned();
+        all.push(Item::new(row("Air", "serum", Some(Role::Pad), &didums), "Didums".into(), None));
+        all.push(Item::new(row("Far", "Serum", None, "/s/Other.flp"), "Other".into(), None));
+        let mut unused = Item::new(row("Idle", "Serum", None, &didums), "Didums".into(), None);
+        unused.row.plays_nothing = true;
+        all.push(unused);
+        let mut fixes = Fixes::new();
+        fixes.insert(all[4].row.hash.clone(), Some(Role::Bass));
+        let lists = related(&all, &fixes, 0);
+        assert_eq!((lists[0].head.as_str(), lists[1].head.as_str()), ("More from Didums", "More Serum"));
+        for list in &lists {
+            assert_eq!(list.count, list.lines.len());
+            assert!(list.lines.iter().all(|l| l.at != 0 && l.name != "Idle"), "{list:?}");
+        }
+        let air = lists[0].lines.iter().find(|l| l.at == 4).unwrap();
+        assert_eq!((air.side.as_str(), air.colour), ("serum", role_colour(Some(Role::Bass))), "your part for it");
+        assert!(lists[0].lines.iter().all(|l| l.at != 5));
+        let far = lists[1].lines.iter().find(|l| l.at == 5).unwrap();
+        assert_eq!((far.name.as_str(), far.side.as_str()), ("Far", "Other"));
+        // A sound on its own has no lists, and a place that's gone none either.
+        assert!(related(&all[..1], &fixes, 0).is_empty() && related(&all, &fixes, 99).is_empty());
+        // Hundreds of them are counted, not all shown; a long name is cut to fit its tab.
+        let song = "A song with a very long name indeed";
+        let many: Vec<_> = (0..200)
+            .map(|i| Item::new(row(&format!("S{i}"), "Vital", None, "/s/Long.flp"), song.into(), None))
+            .collect();
+        let lists = related(&many, &fixes, 0);
+        assert_eq!((lists[0].count, lists[0].lines.len()), (199, RELATED_UP_TO));
+        assert_eq!(lists[0].head, "More from A song with a very long…");
+    }
+
+    #[test]
+    fn the_part_menu_sets_a_part_or_goes_back_to_the_guess() {
+        assert!(part_choices().contains(&"Pad"));
+        assert_eq!(part_pick_id("Pad").and_then(|id| part_of(&id)), Some(Role::Pad));
+        assert_eq!(part_pick_id("").as_deref(), Some(act::USE_GUESS));
+        assert_eq!(part_pick_id("Kazoo"), None);
     }
 
     #[test]
