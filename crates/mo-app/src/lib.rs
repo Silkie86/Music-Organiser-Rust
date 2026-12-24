@@ -55,6 +55,7 @@ pub mod log;
 pub mod midi;
 pub mod midi_fits;
 pub mod note;
+pub mod note_strip;
 pub mod old_databases;
 pub mod one_copy;
 pub mod paths;

@@ -41,7 +41,9 @@ use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedSt
 
 use crate::filters::FilterModels;
 use crate::sounds::{new_seed, strings};
-use crate::{AppWindow, CardAction, MenuItem, MidiData, MidiFact, MidiLine, PickedPart, YearBar};
+use crate::{AppWindow, CardAction, MenuItem, MidiData, MidiLine, PartFile, PickedPart, YearBar};
+
+mod strips;
 
 /// Where a part's notes are read from.
 #[derive(Clone)]
@@ -832,22 +834,22 @@ impl Model for Lines {
         let p = self.page.borrow();
         let hit = p.shown.get(row)?;
         let e = p.cat.entry(hit.entry)?;
-        let mut details = page::details(e);
-        if let Some(l) = hit.likeness {
-            details = format!("{:.0}% alike · {details}", l * 100.0);
-        }
-        // In a "Fits my song" list: how well it fits, and how far to move it.
+        // Before the rest, what the list is ranked by: how alike it is, or in a "Fits my song" list how well it fits
+        // and how far to move it.
+        let mut ranked = hit.likeness.map(|l| format!("{:.0}% alike · ", l * 100.0)).unwrap_or_default();
         if let Some(fit) = p.fits.as_ref().and_then(|fits| fits.get(row)) {
-            details = format!("{} · {details}", midi_fits::fit_text(fit));
+            ranked = format!("{} · {ranked}", midi_fits::fit_text(fit));
         }
         Some(MidiLine {
             row: row as i32,
+            place: hit.entry as i32,
             title: page::title(e).into(),
             from: page::from_text(e).into(),
-            details: details.into(),
-            phrase: page::phrase_text(e).into(),
+            details: format!("{ranked}{}", page::line_details(e, true)).into(),
+            narrow_details: format!("{ranked}{}", page::line_details(e, false)).into(),
             key: page::key_text(e).into(),
             date: page::date_text(&p.cat.dates, e.phrase.source.mtime).into(),
+            short_date: page::short_date_text(&p.cat.dates, e.phrase.source.mtime).into(),
             bars: if e.phrase.bars > 0 { e.phrase.bars.to_string() } else { String::new() }.into(),
             files: thousands(e.copies()).into(),
             colour: page::role_colour(e.role()),
@@ -889,6 +891,7 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
     app.global::<MidiData>().set_fit_with_song(with_song);
     keep_brought_soundfont();
     wire(app);
+    strips::connect(app);
     crate::piano_roll::connect(app);
     show_keys(app, shortcuts);
     let data = app.global::<MidiData>();
@@ -1022,10 +1025,12 @@ pub fn show_keys(app: &AppWindow, shortcuts: &Shortcuts) {
 fn show_actions(data: &MidiData, p: &Page) {
     let Some(e) = p.picked.and_then(|at| p.cat.entry(at)) else { return };
     let fit = p.card_fit();
-    let (card, octave, menu) = actions(e, &p.shortcuts, fit.octave, fit.put);
-    data.set_actions(ModelRc::new(VecModel::from(card)));
-    data.set_octave_actions(ModelRc::new(VecModel::from(octave)));
-    data.set_menu(ModelRc::new(VecModel::from(menu)));
+    let a = actions(e, &p.shortcuts, fit.octave, fit.put);
+    data.set_lead_actions(ModelRc::new(VecModel::from(a.lead)));
+    data.set_actions(ModelRc::new(VecModel::from(a.signs)));
+    data.set_more_actions(ModelRc::new(VecModel::from(a.more)));
+    data.set_octave_actions(ModelRc::new(VecModel::from(a.octaves)));
+    data.set_menu(ModelRc::new(VecModel::from(a.menu)));
 }
 
 /// Puts what the page says about the picked part's fit on its card ([`Page::card_fit`]): the line over the roll, the
@@ -1503,6 +1508,7 @@ pub fn show(app: &AppWindow, loaded: Result<Loaded, String>) {
     if loop_gone {
         stop_playing(app);
     }
+    strips::new_index(app);
     LINES.with(|l| l.notify.reset());
     data.set_shown(0);
     data.set_summary(format!("{summary}{}", loaded.hidden).into());
@@ -2627,16 +2633,11 @@ fn pick_as(app: &AppWindow, picked: Option<(usize, Option<usize>)>, follow: bool
         // Counted even when there's nothing to ask for, so an older ask's answer isn't taken.
         let ask = p.notes_ask(at);
         let e = p.cat.entry(at)?;
-        let mut card = card(e);
+        let mut card = card(e, &p.cat.dates);
         let fit = p.card_fit();
         card.fit = fit.text.as_str().into();
         card.fit_moved = fit.moved;
-        let facts: Vec<MidiFact> = page::facts(e, &p.cat.dates)
-            .into_iter()
-            .map(|(n, v)| MidiFact { name: n.into(), value: v.into() })
-            .collect();
         data.set_picked(card);
-        data.set_facts(ModelRc::new(VecModel::from(facts)));
         // Its own tempo follows with the notes (it's read from its song or file); with the song, it's the song's,
         // known already.
         p.card_alone = None;
@@ -2887,7 +2888,7 @@ fn notes_read(app: &AppWindow, id: u64, read: Result<NotesRead, String>) {
 }
 
 /// The card for a part, before its notes are read (the roll and, without a stored reading, the key follow).
-fn card(e: &mo_midi::Entry) -> PickedPart {
+fn card(e: &mo_midi::Entry, dates: &mo_formats::dates::RealDates) -> PickedPart {
     let p = &e.phrase;
     let words = page::key_card(p.key_fact.as_ref(), p.drums || e.role() == Role::Drums);
     let (key, sure, why, from) = if p.key_fact.is_some() || p.drums || e.role() == Role::Drums {
@@ -2895,14 +2896,19 @@ fn card(e: &mo_midi::Entry) -> PickedPart {
     } else {
         (READING.to_owned(), String::new(), String::new(), "")
     };
-    let (others, more) = page::other_files(e, 6);
+    let (files, more) = page::files(e, dates, 8);
+    let file = |f: page::PartFile| PartFile {
+        name: f.name.into(),
+        path: f.path.into(),
+        daw: f.daw.into(),
+        saved: f.saved.into(),
+    };
     PickedPart {
         kind: page::role_label(e.role()).into(),
         kind_why: why_text(p).into(),
         colour: page::role_colour(e.role()),
         title: page::title(e).into(),
-        from: page::from_text(e).into(),
-        path: mo_app::shell::wrappable_path(&p.source.path).into(),
+        facts: page::facts(e).into(),
         key: key.into(),
         key_sure: sure.into(),
         key_why: why.into(),
@@ -2914,24 +2920,37 @@ fn card(e: &mo_midi::Entry) -> PickedPart {
         roll_note: "".into(),
         chords: "".into(),
         chords_why: "".into(),
-        others: strings(others),
-        others_more: if more > 0 { format!("and {} more", thousands(more)).into() } else { "".into() },
+        files: ModelRc::new(files.into_iter().map(file).collect::<VecModel<_>>()),
+        files_count: thousands(e.copies()).into(),
+        files_more: if more > 0 { format!("and {} more", thousands(more)).into() } else { "".into() },
+        in_keys: page::in_keys_text(e).into(),
         // The page's to say ([`pick`]): it knows the list the part was picked in.
         fit: "".into(),
         fit_moved: false,
     }
 }
 
-/// The card's buttons, its octave buttons (`octave`, [`CardFit::octave`]: a fitted part's, by the line that says how
-/// it's moved) and the line's right-click menu, which has both: one list (rule 15: each shows its key). `put`
-/// ([`CardFit::put`]): Put in the song, beside Send to Bitwig, for a part fitted to bars Bitwig's arranger has; while
-/// one is being put in, the same button stops the recording.
+/// What the picked part's card and the line's right-click menu offer: one list (rule 15: each shows its key).
+struct PartActions {
+    /// The buttons with words that put it in the DAW, the first lit: Send to Bitwig, and Put in the song.
+    lead: Vec<CardAction>,
+    /// The signs beside them, about its file.
+    signs: Vec<CardAction>,
+    /// At the card's foot, what finds other parts or its song.
+    more: Vec<CardAction>,
+    /// By the line that says how a fitted part is moved ([`CardFit::octave`]).
+    octaves: Vec<CardAction>,
+    menu: Vec<MenuItem>,
+}
+
+/// The picked part's [`PartActions`]. `put` ([`CardFit::put`]): Put in the song, beside Send to Bitwig, for a part
+/// fitted to bars Bitwig's arranger has; while one is being put in, the same button stops the recording.
 fn actions(
     e: &mo_midi::Entry,
     shortcuts: &Shortcuts,
     octave: Option<OctaveButtons>,
     put: Option<PutButton>,
-) -> (Vec<CardAction>, Vec<CardAction>, Vec<MenuItem>) {
+) -> PartActions {
     // Down then up, as they sit side by side; the app's pick is offered back once the octave is yours.
     let mut octaves: Vec<(&str, &str, bool)> = Vec::new();
     if let Some(can) = octave {
@@ -2947,28 +2966,25 @@ fn actions(
         key: shortcuts.shown_key(id).into(),
         id: id.into(),
         enabled,
-        main: false,
+        main: id == "midi.toBitwig",
         danger: false,
         quiet: mo_app::themes::quiet_button(text),
         icon: mo_app::themes::button_icon(text).into(),
     };
-    // Into your DAW first, by the drag handle above them; then finding more.
-    let mut list: Vec<(&str, &str, bool)> = vec![("midi.toBitwig", "Send to Bitwig", true)];
+    let mut lead: Vec<(&str, &str, bool)> = vec![("midi.toBitwig", "Send to Bitwig", true)];
     if let Some(put) = put {
         let (text, can) = put.reads();
-        list.push(("midi.putInSong", text, can));
+        lead.push(("midi.putInSong", text, can));
     }
-    list.push(("midi.moreLike", "More like this", true));
+    let mut more: Vec<(&str, &str, bool)> = vec![("midi.moreLike", "More like this", true)];
     if !e.within.is_empty() {
-        list.push(("midi.within", "Show the whole phrase", true));
+        more.push(("midi.within", "Show the whole phrase", true));
     }
     // A part from one of your songs: its song on the Songs page (Solomon's note, 11 Nov).
     if e.is_project() {
-        list.push(("midi.showInSongs", "Show in Songs", true));
+        more.push(("midi.showInSongs", "Show in Songs", true));
     }
-    list.push(("midi.source", "Show in folder", true));
-    list.push(("midi.copyPath", "Copy path", true));
-    let card = crate::icons_last(list.iter().map(button).collect());
+    let signs = [("midi.source", "Show in folder", true), ("midi.copyPath", "Copy path", true)];
     // The right-click menu starts with playing it, as Sounds' does: the card has those in its play row.
     let play = [
         ("app.play", "Play or stop the loop", true),
@@ -2981,7 +2997,9 @@ fn actions(
     let menu = play
         .iter()
         .chain(&octaves)
-        .chain(&list)
+        .chain(&lead)
+        .chain(&more)
+        .chain(&signs)
         .chain(&sound)
         .map(|&(id, text, enabled)| MenuItem {
             what: text.into(),
@@ -2990,7 +3008,8 @@ fn actions(
             enabled,
         })
         .collect();
-    (card, octaves.iter().map(button).collect(), menu)
+    let buttons = |list: &[(&str, &str, bool)]| list.iter().map(button).collect::<Vec<CardAction>>();
+    PartActions { lead: buttons(&lead), signs: buttons(&signs), more: buttons(&more), octaves: buttons(&octaves), menu }
 }
 
 /// Opens the Songs page on the song a part's project belongs to, by the save's path, as Presets' Show in Songs does.
@@ -3619,7 +3638,7 @@ pub fn sample() -> Loaded {
     let mut notes = HashMap::new();
     // Path, part, clip, kind, key (tonic, minor), bars, days old, keys played.
     type Made<'a> = (&'a str, &'a str, &'a str, Role, u8, bool, i32, i64, &'a [u8]);
-    let parts: [Made; 9] = [
+    let parts: [Made; 12] = [
         (
             "I:\\Fl Studio Data\\FL Studio\\Projects\\Night drive\\Night drive 12.flp",
             "Keys",
@@ -3707,6 +3726,40 @@ pub fn sample() -> Loaded {
             2,
             60,
             &[36, 42, 38, 42, 36, 36, 38, 42],
+        ),
+        // Enough parts that the list is longer than a short window.
+        (
+            "L:\\New Midi\\Drums\\Trap hats 140.mid",
+            "Drums",
+            "Trap hats 140",
+            Role::Drums,
+            0,
+            false,
+            2,
+            90,
+            &[42, 42, 46, 42, 42, 42, 46, 42],
+        ),
+        (
+            "L:\\New Midi\\Drums\\House kick 124.mid",
+            "Drums",
+            "House kick 124",
+            Role::Drums,
+            0,
+            false,
+            1,
+            120,
+            &[36, 36, 36, 36],
+        ),
+        (
+            "L:\\New Midi\\Drums\\Break 170.mid",
+            "Drums",
+            "Break 170",
+            Role::Drums,
+            0,
+            false,
+            2,
+            150,
+            &[36, 38, 36, 36, 38, 42, 38],
         ),
         (
             "L:\\New Midi\\Melodies\\Flute hook A.mid",
@@ -5643,8 +5696,8 @@ mod tests {
         let keys = Shortcuts::default();
         let e = p.cat.entry(4).unwrap();
         let ids = |list: &[CardAction]| list.iter().map(|a| a.id.to_string()).collect::<Vec<_>>();
-        let (card, _, menu) = actions(e, &keys, None, Some(PutButton::Put));
-        assert_eq!(ids(&card)[..3], ["midi.toBitwig", "midi.putInSong", "midi.moreLike"]);
+        let PartActions { lead: card, menu, .. } = actions(e, &keys, None, Some(PutButton::Put));
+        assert_eq!(ids(&card), ["midi.toBitwig", "midi.putInSong"]);
         let put = &card[1];
         assert_eq!((put.text.as_str(), put.key.as_str(), put.enabled), ("Put in the song", "", true));
         assert!(put.tip.contains("record the picked part into your song's arranger"), "{}", put.tip);
@@ -5652,7 +5705,7 @@ mod tests {
         assert!(menu.iter().any(|m| m.id == "midi.putInSong" && m.enabled));
         // The same button, and the same key, while one is being put in.
         let reads = |put| {
-            let (card, _, menu) = actions(e, &keys, None, Some(put));
+            let PartActions { lead: card, menu, .. } = actions(e, &keys, None, Some(put));
             assert!(menu.iter().any(|m| m.id == "midi.putInSong" && m.enabled == card[1].enabled));
             (card[1].id.to_string(), card[1].text.to_string(), card[1].enabled)
         };
@@ -5661,7 +5714,7 @@ mod tests {
             reads(PutButton::Stopping),
             ("midi.putInSong".to_owned(), "Stopping the recording\u{2026}".to_owned(), false)
         );
-        let (card, _, menu) = actions(e, &keys, None, None);
+        let PartActions { lead: card, menu, .. } = actions(e, &keys, None, None);
         assert!(!ids(&card).contains(&"midi.putInSong".to_owned()));
         assert!(menu.iter().all(|m| m.id != "midi.putInSong"));
         // Every part's menu ends with choosing the SoundFont, which the card's own button is only there for while
@@ -6138,7 +6191,7 @@ mod tests {
         let said = |list: &[CardAction]| -> Vec<(String, String, bool)> {
             list.iter().map(|a| (a.text.to_string(), a.key.to_string(), a.enabled)).collect()
         };
-        let (card, octave, menu) = actions(e, &keys, can(false, true, true), None);
+        let PartActions { lead: card, octaves: octave, menu, .. } = actions(e, &keys, can(false, true, true), None);
         assert_eq!(
             said(&octave),
             [
@@ -6154,8 +6207,8 @@ mod tests {
         );
         assert!(card.iter().all(|a| !a.id.starts_with("midi.octave")), "the card's own buttons stay as they were");
         // The app's pick still stands: nothing to give back. A part that isn't fitted: no octave buttons at all.
-        assert_eq!(actions(e, &keys, can(true, true, false), None).1.len(), 2);
-        let (_, octave, menu) = actions(e, &keys, None, None);
+        assert_eq!(actions(e, &keys, can(true, true, false), None).octaves.len(), 2);
+        let PartActions { octaves: octave, menu, .. } = actions(e, &keys, None, None);
         assert!(octave.is_empty() && menu.iter().all(|m| !m.id.starts_with("midi.octave")));
 
         // Drums aren't moved by octaves (their notes pick pads), wherever they turn up.

@@ -662,7 +662,7 @@ pub fn instrument_of(p: &StoredPhrase) -> Option<InstrumentGuess> {
 }
 
 /// A file's name without its ending, with either separator before it: the files come from Windows, wherever this runs.
-fn file_stem(path: &str) -> &str {
+pub fn file_stem(path: &str) -> &str {
     paths::stem(paths::file_name(path))
 }
 

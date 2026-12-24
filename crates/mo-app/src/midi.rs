@@ -667,20 +667,41 @@ pub fn key_text(e: &Entry) -> String {
 /// The line's details: "Piano · Chords · Cm · 8 bars · 64 notes", with what's unknown left out (and the instrument
 /// when it only says the kind again).
 pub fn details(e: &Entry) -> String {
-    let role = role_label(e.role());
-    let instrument = e.instrument.map(|family| family.name()).filter(|n| {
-        // "Bass" says nothing "Bassline" doesn't.
-        let (n, r) = (n.to_lowercase(), role.to_lowercase());
-        !r.starts_with(&n) && n != e.role().name().to_lowercase()
-    });
     let key = key_text(e);
-    let bars = bars_text(e.phrase.bars);
-    let notes = format!("{} notes", thousands(e.phrase.notes.max(0) as usize));
-    [instrument.unwrap_or(""), role, key.as_str(), bars.as_str(), notes.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    joined(&[instrument_said(e), role_label(e.role()), &key, &bars_text(e.phrase.bars), &notes_text(e)])
+}
+
+/// Its instrument, when that says more than its kind does; else "".
+fn instrument_said(e: &Entry) -> &'static str {
+    let role = role_label(e.role()).to_lowercase();
+    let said = e.instrument.map(|family| family.name()).filter(|n| {
+        // "Bass" says nothing "Bassline" doesn't.
+        let n = n.to_lowercase();
+        !role.starts_with(&n) && n != e.role().name().to_lowercase()
+    });
+    said.unwrap_or("")
+}
+
+/// Under a part's name on the MIDI page's line: "Chords · Cm · 8 bars" in a narrow list; "Chords · Piano" beside
+/// `columns` for the rest. Then how it's joined to other parts ([`phrase_text`]).
+pub fn line_details(e: &Entry, columns: bool) -> String {
+    let role = role_label(e.role());
+    if columns {
+        joined(&[role, instrument_said(e), &phrase_text(e)])
+    } else {
+        joined(&[role, &key_text(e), &bars_text(e.phrase.bars), &phrase_text(e)])
+    }
+}
+
+fn joined(parts: &[&str]) -> String {
+    parts.iter().copied().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+fn notes_text(e: &Entry) -> String {
+    match e.phrase.notes.max(0) {
+        1 => "1 note".to_owned(),
+        n => format!("{} notes", thousands(n as usize)),
+    }
 }
 
 pub fn bars_text(bars: i32) -> String {
@@ -706,10 +727,19 @@ pub fn phrase_text(e: &Entry) -> String {
 /// The date its newest file was saved: "3 Nov 2026"; nothing for a date that isn't real by `dates` (one still to come,
 /// as a pack whose files all say 31 Dec 2027, or one before 1981, as a file with no date has).
 pub fn date_text(dates: &RealDates, mtime: i64) -> String {
+    date_as(dates, mtime, "%-d %b %Y")
+}
+
+/// The same, shorter: "3 Nov 26".
+pub fn short_date_text(dates: &RealDates, mtime: i64) -> String {
+    date_as(dates, mtime, "%-d %b %y")
+}
+
+fn date_as(dates: &RealDates, mtime: i64, format: &str) -> String {
     if !dates.seconds(mtime) {
         return String::new();
     }
-    Local.timestamp_opt(mtime, 0).single().map(|t| t.format("%-d %b %Y").to_string()).unwrap_or_default()
+    Local.timestamp_opt(mtime, 0).single().map(|t| t.format(format).to_string()).unwrap_or_default()
 }
 
 /// A MIDI key's name, middle C (60) as C4: the MIDI standard's numbers (FL calls it C5, Bitwig C3).
@@ -970,16 +1000,11 @@ pub fn result_text(
     }
 }
 
-/// The card's facts, as (name, value): Bars, Notes, Range, Saved.
-pub fn facts(e: &Entry, dates: &RealDates) -> Vec<(&'static str, String)> {
+/// The card's facts beside its kind and key: "8 bars · 16 notes · C2 to G4".
+pub fn facts(e: &Entry) -> String {
     let p = &e.phrase;
-    let mut out = vec![("BARS", p.bars.max(0).to_string()), ("NOTES", thousands(p.notes.max(0) as usize))];
-    if p.notes > 0 && !p.drums {
-        out.push(("RANGE", range_text(p.lowest, p.highest)));
-    }
-    let saved = date_text(dates, p.source.mtime);
-    out.push(("SAVED", if saved.is_empty() { "Unknown".to_owned() } else { saved }));
-    out
+    let range = if p.notes > 0 && !p.drums { range_text(p.lowest, p.highest) } else { String::new() };
+    joined(&[&bars_text(p.bars), &notes_text(e), &range])
 }
 
 /// What the instrument guess says and why: "Piano: its track is called Keys".
@@ -987,10 +1012,37 @@ pub fn instrument_text(e: &Entry) -> String {
     e.instrument_why().map(|i| format!("{}: {}", i.family.name(), i.why)).unwrap_or_default()
 }
 
-/// The other files with these notes, newest first, as names, at most `most` (and how many more).
-pub fn other_files(e: &Entry, most: usize) -> (Vec<String>, usize) {
-    let names = e.other_sources.iter().take(most).map(|s| mo_formats::paths::file_name(&s.path).to_owned()).collect();
-    (names, e.other_sources.len().saturating_sub(most))
+/// A file with a part's notes in it, as its card lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartFile {
+    /// Its name without its ending.
+    pub name: String,
+    pub path: String,
+    /// "FL Studio", "Bitwig" and so on, or "MIDI" for a MIDI file.
+    pub daw: String,
+    /// When it was saved ([`date_text`]).
+    pub saved: String,
+}
+
+/// The files with these notes, the newest (the part's own) first, at most `most`; and how many more there are.
+pub fn files(e: &Entry, dates: &RealDates, most: usize) -> (Vec<PartFile>, usize) {
+    let all = std::iter::once(&e.phrase.source).chain(&e.other_sources);
+    let file = |s: &std::sync::Arc<mo_midi::Source>| PartFile {
+        name: mo_midi::catalogue::file_stem(&s.path).to_owned(),
+        path: s.path.clone(),
+        daw: s.daw.to_string(),
+        saved: date_text(dates, s.mtime),
+    };
+    (all.take(most).map(file).collect(), (e.other_sources.len() + 1).saturating_sub(most))
+}
+
+/// Said under the card's files when the same loop is in other keys: "The same loop is in 12 keys"; else "".
+pub fn in_keys_text(e: &Entry) -> String {
+    match e.in_keys() {
+        Some(mo_midi::InKeys::Keys(n)) => format!("The same loop is in {n} keys."),
+        Some(mo_midi::InKeys::Octaves(n)) => format!("The same loop is in {n} octaves."),
+        None => String::new(),
+    }
 }
 
 /// The SoundFont you picked to play parts with (the C# app's setting); none: the one in the app's folder, else the one
@@ -1916,10 +1968,10 @@ pub(crate) mod tests {
         // year: neither on the strip nor let through by a span of years.
         let d = &cat.dates;
         assert!(date_text(d, 4_102_401_600).is_empty() && date_text(d, 0).is_empty() && date_text(d, -1).is_empty());
-        let saved = |hash: &str| facts(cat.entry(cat.find(hash).unwrap()).unwrap(), d).pop().unwrap();
-        assert_eq!(saved("C"), ("SAVED", "Unknown".to_owned()));
-        assert_eq!(saved("D"), ("SAVED", "Unknown".to_owned()));
-        assert_eq!(saved("A"), ("SAVED", date_text(d, 1_760_000_000)));
+        let saved = |hash: &str| files(cat.entry(cat.find(hash).unwrap()).unwrap(), d, 6).0.remove(0).saved;
+        assert_eq!((saved("C"), saved("D")), (String::new(), String::new()));
+        assert_eq!(saved("A"), date_text(d, 1_760_000_000));
+        assert!(short_date_text(d, 1_760_000_000).ends_with(" 25") && short_date_text(d, 0).is_empty());
         assert!(date_text(d, 1_760_000_000).ends_with(" 2025"), "{}", date_text(d, 1_760_000_000));
         assert_eq!((year_of(d, 4_102_401_600), year_of(d, 0)), (0, 0));
         assert_eq!(year_counts(&cat).iter().map(|(_, n)| n).sum::<usize>(), 2);
@@ -1933,6 +1985,13 @@ pub(crate) mod tests {
         let bass = cat.entry(cat.find("A").unwrap()).unwrap();
         assert_eq!(from_text(bass), "Night drive 12 · FL Studio · in 2 files");
         assert_eq!(details(bass), "Bassline · Am · 4 bars · 16 notes");
+        assert_eq!(line_details(bass, false), "Bassline · Am · 4 bars");
+        assert!(line_details(bass, true).starts_with("Bassline"), "{}", line_details(bass, true));
+        assert!(facts(bass).starts_with("4 bars · 16 notes · "), "{}", facts(bass));
+        // Its own file first, then the other with the same notes.
+        let (own, more) = files(bass, &cat.dates, 6);
+        assert_eq!((own.len(), more, own[0].name.as_str(), own[0].daw.as_str()), (2, 0, "Night drive 12", "FL Studio"));
+        assert_eq!((files(bass, &cat.dates, 1).0.len(), files(bass, &cat.dates, 1).1), (1, 1));
         let keys = cat.entry(cat.find("B").unwrap()).unwrap();
         assert_eq!(from_text(keys), "MIDI file in Dark Keys");
         assert_eq!(range_text(48, 67), "C3 to G4");

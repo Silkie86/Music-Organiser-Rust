@@ -506,6 +506,7 @@ export global Widths {
     in-out property <length> presets-part: 96px;
     in-out property <length> presets-kind: 56px;
     in-out property <length> presets-file: 72px;
+    in-out property <length> midi-strip: 180px;
     in-out property <length> midi-from: 180px;
     in-out property <length> midi-bars: 44px;
     in-out property <length> midi-files: 44px;
@@ -1902,8 +1903,10 @@ component MenuChipFace inherits Rectangle {
     // Says only what's picked, without the name before it, where the name is already written above it (FilterList).
     in property <bool> bare;
     in property <string> tip;
+    // The widest it may be, its words cut short with "…" past that; 0 for as wide as they are.
+    in property <length> most-wide;
     callback clicked;
-    width: label.preferred-width + 34px;
+    width: root.most-wide > 0px ? min(root.most-wide, label.preferred-width + 34px) : label.preferred-width + 34px;
     height: 28px;
     border-top-left-radius: joined-left ? 0 : 14px;
     border-bottom-left-radius: joined-left ? 0 : 14px;
@@ -1921,6 +1924,8 @@ component MenuChipFace inherits Rectangle {
         font-weight: 500;
         vertical-alignment: center;
         height: parent.height;
+        width: parent.width - 34px;
+        overflow: elide;
     }
     Path {
         x: parent.width - 18px;
@@ -4699,6 +4704,50 @@ export component OptionsButton inherits StudioButton {
                 @children
             }
         }
+    }
+}
+
+// One of the card's lists, under its tab or, in a wide card, in a column beside the others with its name over it
+// (`wide`). It says how tall it wants to be at its real width (as Songs' `CardPane`), so the card scrolls far enough.
+export component CardPane inherits VerticalLayout {
+    in property <bool> wide;
+    in property <string> head;
+    in property <string> count;
+    in-out property <length> wants;
+    spacing: Space.xs;
+    alignment: start;
+    init => { self.wants = self.preferred-height; }
+    changed preferred-height => { self.wants = self.preferred-height; }
+    if root.wide: HorizontalLayout {
+        height: 32px;
+        spacing: Space.sm;
+        Text {
+            text: root.head;
+            color: Theme.text;
+            font-size: Type.body;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.count;
+            color: Theme.faint;
+            font-size: Type.meta;
+            vertical-alignment: center;
+        }
+    }
+    @children
+}
+
+// A thin bar in a colour at the start of one of those lists' lines (a sound's type, a song's DAW).
+export component LineMark inherits VerticalLayout {
+    in property <color> tint;
+    alignment: center;
+    Rectangle {
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: root.tint;
     }
 }
 
