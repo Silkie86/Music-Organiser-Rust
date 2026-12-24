@@ -154,6 +154,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         made?;
         return Ok(stopping_by_click(&app, &window)?);
     }
+    // `mo-screens <folder> midi`: the MIDI page, the same way.
+    if std::env::args().nth(2).as_deref() == Some("midi") {
+        midi_close_up(&app, &window, &out, 2)?;
+        mo_ui::apply_look(&app, &graphite);
+        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        capture(&window);
+        let mut shots = Vec::new();
+        let made = midi_shots(&app, &window, &out, &graphite, &mut shots);
+        for (name, pixels) in shots {
+            image::save_buffer(out.join(name), &pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        }
+        return made;
+    }
     // `mo-screens <folder> card`: a song's card, as wide as it comes and as narrow, close up.
     if std::env::args().nth(2).as_deref() == Some("card") {
         // Its menu first, at the size its button's place is known for.
@@ -197,280 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         show_place(&app, place);
         shots.push((format!("{}-graphite.png", slug(place.name())), capture(&window)));
     }
-    // The MIDI page with a part picked: its card, piano roll and key; then parts shaped like it.
-    app.set_place(Place::Midi.index() as i32);
-    mo_ui::midi::pick_row(&app, 0);
-    shots.push(("midi-picked.png".into(), capture(&window)));
-    // Its loop playing, with the sound matched to it (no SoundFont here, so the card also says how to choose one).
-    app.global::<mo_ui::MidiData>().set_playing(true);
-    shots.push(("midi-playing.png".into(), capture(&window)));
-    app.global::<mo_ui::MidiData>().set_playing(false);
-    midi_right_click_while_playing(&app)?;
-    // A part's right-click menu, as wide as its longest line (Play in FL Studio, with its key).
-    let before = capture(&window);
-    right_click(&window, 600.0, 210.0);
-    let menu = capture(&window);
-    if before == menu {
-        return Err("midi-menu.png: the right click on the first part opened nothing; has the list moved?".into());
-    }
-    shots.push(("midi-menu.png".into(), menu));
-    click(&window, 600.0, 20.0);
-    hover(&window, -1.0, -1.0);
-    // Playing through the track selected in Bitwig.
-    mo_ui::midi::run_action(&app, "midi.playBitwig");
-    app.global::<mo_ui::MidiData>().set_daw_note("Playing through \u{201c}Bass\u{201d} in Bitwig.".into());
-    shots.push(("midi-playing-in-bitwig.png".into(), capture(&window)));
-    mo_ui::midi::run_action(&app, "midi.playBitwig");
-    // A part dragged out to a DAW from its line: dimmed while it's carried, with the card that follows the mouse.
-    let still = capture(&window);
-    app.global::<mo_ui::MidiData>().set_lifted_row(1);
-    let lifted = capture(&window);
-    let card = mo_ui::midi::card_at_row(&app, 1).ok_or("midi-drag.png: no part on the second line")?;
-    let (x, y, w, h) = changed_box(&still, &lifted).ok_or("midi-drag.png: the second line didn't dim")?;
-    shots.push(("midi-drag.png".into(), with_card(lifted, &card, &graphite, (x + w / 3, y + h / 2 + 20))));
-    app.global::<mo_ui::MidiData>().set_lifted_row(-1);
-    // The roll with each note's name on it (it grows so each row has room).
-    app.global::<mo_ui::MidiData>().set_roll_names(true);
-    shots.push(("midi-note-names.png".into(), capture(&window)));
-    app.global::<mo_ui::MidiData>().set_roll_names(false);
-    mo_ui::midi::run_action(&app, "midi.moreLike");
-    shots.push(("midi-more-like.png".into(), capture(&window)));
-    // Esc: back to the whole list (nothing plays now), as the page's one step back.
-    mo_ui::midi::escape(&app);
-    // Two kinds and a place picked on the shared filter chips, each choice with its count.
-    let midi = app.global::<mo_ui::MidiData>();
-    midi.invoke_toggle("kind".into(), "Basslines".into());
-    midi.invoke_toggle("kind".into(), "Chords".into());
-    midi.invoke_toggle("from".into(), "MIDI folders".into());
-    shots.push(("midi-filters.png".into(), capture(&window)));
-    midi.invoke_clear();
-    // "Fits my song": the parts that go with a made-up song, the best fit first, each with how far to move it. Off
-    // again after, with no songs offered, so the pictures that follow have the page as it was.
-    mo_ui::midi::fit_sample(&app, true);
-    if midi.get_fit_song().is_empty() || midi.get_shown() == 0 {
-        return Err("midi-fits.png: no part was found to fit the made-up song".into());
-    }
-    // The best fit picked: its card says how it's moved to fit, and its roll and chords show it moved so.
-    mo_ui::midi::pick_row(&app, 0);
-    let moved = midi.get_picked();
-    if !moved.fit.starts_with("Moved ") {
-        return Err("midi-fits.png: the card of the part picked doesn't say how it's moved to fit".into());
-    }
-    // It plays with the song's parts it fits, as the chip, the Play button and the card's sound line say.
-    let with_song = midi.get_sound_line();
-    if !midi.get_fit_with_song()
-        || !midi.get_play_with_song()
-        || !with_song.contains(" · with Sub from Night drive (bars 1–8), at the song's ")
-    {
-        return Err(format!("midi-fits.png: the part picked doesn't play with the song: \"{with_song}\"").into());
-    }
-    // Night drive is an FL Studio song: Play in Bitwig's tip doesn't promise its bars going round there.
-    if midi.get_bitwig_with_song() {
-        return Err("midi-fits.png: Play in Bitwig says it plays with a song that isn't a Bitwig project".into());
-    }
-    // Off, it stays picked as it is in the library: the card no longer says it's moved, and its roll and chords are
-    // its own.
-    mo_ui::midi::fit_sample(&app, false);
-    let own = midi.get_picked();
-    if !midi.get_fit_song().is_empty() || !midi.get_fit_none_title().is_empty() {
-        return Err("midi-fits.png: \"Fits my song\" didn't go off".into());
-    }
-    if own.title != moved.title || !own.fit.is_empty() || own.roll_low == moved.roll_low || own.chords == moved.chords {
-        return Err("midi-fits.png: the part picked is still shown moved with \"Fits my song\" off".into());
-    }
-    if midi.get_play_with_song() || midi.get_sound_line().contains("Night drive") {
-        return Err("midi-fits.png: the part picked still plays with the song with \"Fits my song\" off".into());
-    }
-    // On again with the part still picked: its card follows the list.
-    mo_ui::midi::fit_sample(&app, true);
-    let again = midi.get_picked();
-    if (&again.fit, &again.roll_low, &again.chords) != (&moved.fit, &moved.roll_low, &moved.chords) {
-        return Err("midi-fits.png: the part picked isn't shown moved when the list becomes \"Fits my song\"'s".into());
-    }
-    if !midi.get_play_with_song() || midi.get_sound_line() != with_song {
-        return Err(
-            "midi-fits.png: the part picked doesn't play with the song once the list is its song's again".into()
-        );
-    }
-    shots.push(("midi-fits.png".into(), capture(&window)));
-    // What of the song the list is fitted to is under the switch, to pick by hand: its parts as chips, the app's
-    // lit (the bassline), and its bars on the slider (all eight). None of it is yours yet.
-    let parts = || {
-        let chips = midi.get_fit_parts().chips;
-        chips.iter().map(|c| format!("{}{} {}", if c.on { '+' } else { '-' }, c.text, c.count)).collect::<Vec<_>>()
-    };
-    let bars = || (midi.get_fit_bars_from(), midi.get_fit_bars_to(), midi.get_fit_bars_length());
-    let picker =
-        || format!("{:?} {:?} \"{}\" yours: {}", parts(), bars(), midi.get_fit_bars_text(), midi.get_fit_pick_yours());
-    let apps = picker();
-    if !midi.get_fit_pick_shown()
-        || apps != r#"["-Keys melody", "+Sub bassline", "-Lead melody"] (0, 8, 8) "Bars 1–8 of 8" yours: false"#
-    {
-        return Err(format!("midi-fits-pick.png: the app's pick of the song isn't shown: {apps}").into());
-    }
-    // The parts lit are the app's (the menu's "The app's pick" is the line ticked), and the slider is there.
-    if midi.get_fit_parts_yours() || !midi.get_fit_bars_shown() {
-        return Err("midi-fits-pick.png: the app's parts are said to be yours, or the bars have no slider".into());
-    }
-    let apps_list = (midi.get_result(), midi.get_shown());
-    // The lead's chip pressed, and the slider's higher handle dragged to the fifth bar line: the list is fitted to
-    // the bassline and the lead over bars 1 to 4, and the app's pick is offered back.
-    midi.invoke_fit_part_toggled("Lead".into());
-    midi.invoke_fit_bars_picked(0, 4);
-    let yours = picker();
-    if yours != r#"["-Keys melody", "+Sub bassline", "+Lead melody"] (0, 4, 8) "Bars 1–4 of 8" yours: true"#
-        || !midi.get_fit_parts_yours()
-        || !midi.get_result().starts_with("To play over Sub and Lead, bars 1–4 · ")
-    {
-        return Err(format!("midi-fits-pick.png: a pick by hand isn't shown or fitted to: {yours}").into());
-    }
-    shots.push(("midi-fits-pick.png".into(), capture(&window)));
-    // The narrowest window has no room for the chips beside the slider: the parts are in the filter's menu.
-    save_narrow(&window, &out, "midi-fits-pick-narrow.png")?;
-    // Off and on again, the song is fitted to what you picked of it: it's remembered for the song.
-    mo_ui::midi::fit_sample(&app, false);
-    if midi.get_fit_pick_shown() {
-        return Err("midi-fits-pick.png: the picker is still shown with \"Fits my song\" off".into());
-    }
-    mo_ui::midi::fit_sample(&app, true);
-    if picker() != yours {
-        return Err(format!("midi-fits-pick.png: the song's pick wasn't remembered: {}", picker()).into());
-    }
-    // The switch pressed: the parts go back to the app (the song's melodies now, to put chords under), the bars
-    // stay yours.
-    midi.invoke_fit_wants_picked(1);
-    if picker() != r#"["+Keys melody", "-Sub bassline", "+Lead melody"] (0, 4, 8) "Bars 1–4 of 8" yours: true"# {
-        return Err(
-            format!("midi-fits-pick.png: the switch didn't give the parts back to the app: {}", picker()).into()
-        );
-    }
-    // "The app's pick": all of it is the app's again, and so is the list once the switch is back too.
-    midi.invoke_fit_apps_pick();
-    midi.invoke_fit_wants_picked(0);
-    if picker() != apps || (midi.get_result(), midi.get_shown()) != apps_list {
-        return Err(format!("midi-fits-pick.png: The app's pick didn't bring the app's back: {}", picker()).into());
-    }
-    // "Play with the song" off: it plays alone at its own tempo, still moved to fit; and on again.
-    midi.invoke_fit_with_song_toggled();
-    let alone = midi.get_sound_line();
-    if midi.get_fit_with_song()
-        || midi.get_play_with_song()
-        || alone.contains("Night drive")
-        || !alone.contains("BPM")
-        || midi.get_picked().fit != moved.fit
-    {
-        return Err(format!("midi-fits.png: with the chip off the part doesn't play alone: \"{alone}\"").into());
-    }
-    midi.invoke_fit_with_song_toggled();
-    if !midi.get_fit_with_song() || !midi.get_play_with_song() || midi.get_sound_line() != with_song {
-        return Err("midi-fits.png: the chip on again didn't bring the song back".into());
-    }
-    // Dragged out from its line it goes moved too, under a name that says so.
-    let carried = mo_ui::midi::card_at_row(&app, 0).and_then(|c| c.cards.first().map(|c| c.title.clone()));
-    if carried != Some(format!("{} (3 semitones up)", moved.title)) {
-        return Err(format!("midi-fits.png: the best fit is dragged out as {carried:?}, not moved").into());
-    }
-    // A part that goes to another octave as well (the flute hook: 5 up for the key and an octave down) goes out
-    // with the whole move.
-    let carried = |row| mo_ui::midi::card_at_row(&app, row).and_then(|c| c.cards.first().map(|c| c.title.clone()));
-    let lines = usize::try_from(midi.get_shown()).unwrap_or(0);
-    if !(0..lines)
-        .filter_map(carried)
-        .any(|title| title.starts_with("Flute hook") && title.ends_with("(7 semitones down)"))
-    {
-        return Err("midi-fits.png: no part of the list is dragged out moved to another octave".into());
-    }
-    // The octave by hand, on the picked part's card (the best fit, 3 semitones up for the key): Octave down takes
-    // it an octave under that. Its card, its roll, its buttons and its line's drag all say so, a list worked out
-    // again keeps it there, Shift+Alt+Up takes it back up, and The app's octave makes it the app's again.
-    let octave_buttons = || midi.get_octave_actions().iter().map(|a| a.text.to_string()).collect::<Vec<_>>();
-    if octave_buttons() != ["Octave down", "Octave up"] {
-        return Err("midi-fits-octave.png: the card of a part that's fitted has no octave buttons".into());
-    }
-    if !mo_ui::midi::run_action(&app, "midi.octaveDown") {
-        return Err("midi-fits-octave.png: Octave down did nothing".into());
-    }
-    let lower = midi.get_picked();
-    if carried(0) != Some(format!("{} (9 semitones down)", moved.title))
-        || !lower.fit.starts_with("Moved 9 semitones down")
-        || !lower.fit.contains("at the octave you chose")
-        || lower.roll_low == moved.roll_low
-        || octave_buttons() != ["Octave down", "Octave up", "The app's octave"]
-    {
-        return Err("midi-fits-octave.png: the part isn't an octave down everywhere after Octave down".into());
-    }
-    shots.push(("midi-fits-octave.png".into(), capture(&window)));
-    // The song saved again (the Songs page gives its list again): the list follows it, by its saves, and in the
-    // list worked out again the part is still where you put it.
-    if !mo_ui::midi::fit_sample_follows(&app) || midi.get_shown() == 0 {
-        return Err("midi-fits.png: the list didn't follow its song when the songs were given again".into());
-    }
-    if carried(0) != Some(format!("{} (9 semitones down)", moved.title)) || midi.get_picked().fit != lower.fit {
-        return Err("midi-fits-octave.png: a list worked out again lost the octave chosen".into());
-    }
-    // Shift+Alt+Up, as a key: up an octave, back where the app had it, and still yours. Held down it steps once only.
-    let alt_up = |repeat| {
-        let up = char::from(slint::platform::Key::UpArrow).to_string();
-        app.global::<mo_ui::AppKeys>().invoke_key(up.into(), false, true, true, false, repeat)
-    };
-    let pressed = alt_up(false);
-    let upper = midi.get_picked();
-    if !pressed
-        || !upper.fit.starts_with("Moved 3 semitones up")
-        || !upper.fit.contains("at the octave you chose")
-        || upper.roll_low != moved.roll_low
-        || octave_buttons().len() != 3
-    {
-        return Err("midi-fits-octave.png: Shift+Alt+Up didn't take the part up an octave".into());
-    }
-    if !alt_up(true) || midi.get_picked().fit != upper.fit {
-        return Err("midi-fits-octave.png: Shift+Alt+Up held down went on stepping, or wasn't the page's key".into());
-    }
-    // Up to the last octave (3 up): there the key is still the page's, and does nothing rather than something else.
-    let stepped = (0..3).all(|_| alt_up(false));
-    let top = midi.get_picked();
-    if !stepped || !top.fit.starts_with("Moved 3 octaves and 3 semitones up") {
-        return Err(format!("midi-fits-octave.png: three more Shift+Alt+Up gave \"{}\"", top.fit).into());
-    }
-    if !alt_up(false) || midi.get_picked().fit != top.fit {
-        return Err("midi-fits-octave.png: at the last octave Shift+Alt+Up wasn't the page's key any more".into());
-    }
-    let back = mo_ui::midi::run_action(&app, "midi.octaveApp");
-    let again = midi.get_picked();
-    if !back || (&again.fit, &again.roll_low) != (&moved.fit, &moved.roll_low) || octave_buttons().len() != 2 {
-        return Err("midi-fits-octave.png: The app's octave didn't bring the part back".into());
-    }
-    // Fitted to a Bitwig song read by its arranger: Bitwig has the bars a part was found for, so its card offers Put
-    // in the song beside Send to Bitwig, and Play in Bitwig plays it with those bars going round. (Nothing leaves
-    // the page here: no Bitwig is asked.)
-    mo_ui::midi::fit_sample_bitwig(&app);
-    if midi.get_fit_song() != "Glass" || midi.get_shown() == 0 {
-        return Err("midi-fits-bitwig.png: no part was found to fit the made-up Bitwig song".into());
-    }
-    mo_ui::midi::pick_row(&app, 0);
-    let buttons = || midi.get_actions().iter().map(|a| (a.id.to_string(), a.enabled)).collect::<Vec<_>>();
-    if buttons().get(..2) != Some(&[("midi.toBitwig".to_owned(), true), ("midi.putInSong".to_owned(), true)]) {
-        return Err(format!("midi-fits-bitwig.png: the card doesn't offer Put in the song: {:?}", buttons()).into());
-    }
-    if !midi.get_bitwig_with_song() {
-        return Err("midi-fits-bitwig.png: Play in Bitwig doesn't say it plays with the Bitwig song's bars".into());
-    }
-    if !mo_ui::midi::run_action(&app, "midi.putInSong") {
-        return Err("midi-fits-bitwig.png: Put in the song isn't one of the page's actions".into());
-    }
-    shots.push(("midi-fits-bitwig.png".into(), capture(&window)));
-    // An FL Studio song has no bars in Bitwig: no such button on its parts' cards.
-    mo_ui::midi::fit_sample(&app, true);
-    mo_ui::midi::pick_row(&app, 0);
-    if buttons().iter().any(|(id, _)| id == "midi.putInSong") {
-        return Err("midi-fits.png: Put in the song is offered for a song that isn't a Bitwig project".into());
-    }
-    mo_ui::midi::fit_sample(&app, false);
-    if !midi.get_fit_song().is_empty() || !midi.get_fit_none_title().is_empty() || !midi.get_picked().fit.is_empty() {
-        return Err("midi-fits.png: \"Fits my song\" didn't go off".into());
-    }
-    // The first part picked again, as the pictures that follow have the page.
-    mo_ui::midi::pick_row(&app, 0);
+    midi_shots(&app, &window, &out, &graphite, &mut shots)?;
 
     // The Backup page, in each of its states.
     backup_shots(&app, &window, &out, 1)?;
@@ -2228,6 +1969,344 @@ fn list_shots(
     save("songs-list-columns-paper.png", 2 * SONGS_WIDE_LIST as u32)
 }
 
+/// The MIDI page's usual pictures, and what's checked with them.
+fn midi_shots(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    graphite: &Look,
+    shots: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The MIDI page with a part picked: its card, piano roll and key; then parts shaped like it.
+    app.set_place(Place::Midi.index() as i32);
+    mo_ui::midi::pick_row(app, 0);
+    shots.push(("midi-picked.png".into(), capture(window)));
+    // Its loop playing, with the sound matched to it (no SoundFont here, so the card also says how to choose one).
+    app.global::<mo_ui::MidiData>().set_playing(true);
+    shots.push(("midi-playing.png".into(), capture(window)));
+    app.global::<mo_ui::MidiData>().set_playing(false);
+    midi_right_click_while_playing(app)?;
+    // A part's right-click menu, as wide as its longest line (Play in FL Studio, with its key).
+    let before = capture(window);
+    right_click(window, 600.0, 140.0);
+    let menu = capture(window);
+    if before == menu {
+        return Err("midi-menu.png: the right click on the first part opened nothing; has the list moved?".into());
+    }
+    shots.push(("midi-menu.png".into(), menu));
+    click(window, 600.0, 20.0);
+    hover(window, -1.0, -1.0);
+    // Playing through the track selected in Bitwig.
+    mo_ui::midi::run_action(app, "midi.playBitwig");
+    app.global::<mo_ui::MidiData>().set_daw_note("Playing through \u{201c}Bass\u{201d} in Bitwig.".into());
+    shots.push(("midi-playing-in-bitwig.png".into(), capture(window)));
+    mo_ui::midi::run_action(app, "midi.playBitwig");
+    // A part dragged out to a DAW from its line: dimmed while it's carried, with the card that follows the mouse.
+    let still = capture(window);
+    app.global::<mo_ui::MidiData>().set_lifted_row(1);
+    let lifted = capture(window);
+    let card = mo_ui::midi::card_at_row(app, 1).ok_or("midi-drag.png: no part on the second line")?;
+    let (x, y, w, h) = changed_box(&still, &lifted).ok_or("midi-drag.png: the second line didn't dim")?;
+    shots.push(("midi-drag.png".into(), with_card(lifted, &card, graphite, (x + w / 3, y + h / 2 + 20))));
+    app.global::<mo_ui::MidiData>().set_lifted_row(-1);
+    // The roll with each note's name on it (it grows so each row has room).
+    app.global::<mo_ui::MidiData>().set_roll_names(true);
+    shots.push(("midi-note-names.png".into(), capture(window)));
+    app.global::<mo_ui::MidiData>().set_roll_names(false);
+    mo_ui::midi::run_action(app, "midi.moreLike");
+    shots.push(("midi-more-like.png".into(), capture(window)));
+    // Esc: back to the whole list (nothing plays now), as the page's one step back.
+    mo_ui::midi::escape(app);
+    // Two kinds and a place picked on the shared filter chips, each choice with its count.
+    let midi = app.global::<mo_ui::MidiData>();
+    midi.invoke_toggle("kind".into(), "Basslines".into());
+    midi.invoke_toggle("kind".into(), "Chords".into());
+    midi.invoke_toggle("from".into(), "MIDI folders".into());
+    shots.push(("midi-filters.png".into(), capture(window)));
+    midi.invoke_clear();
+    // "Fits my song": the parts that go with a made-up song, the best fit first, each with how far to move it. Off
+    // again after, with no songs offered, so the pictures that follow have the page as it was.
+    mo_ui::midi::fit_sample(app, true);
+    if midi.get_fit_song().is_empty() || midi.get_shown() == 0 {
+        return Err("midi-fits.png: no part was found to fit the made-up song".into());
+    }
+    // The best fit picked: its card says how it's moved to fit, and its roll and chords show it moved so.
+    mo_ui::midi::pick_row(app, 0);
+    let moved = midi.get_picked();
+    if !moved.fit.starts_with("Moved ") {
+        return Err("midi-fits.png: the card of the part picked doesn't say how it's moved to fit".into());
+    }
+    // It plays with the song's parts it fits, as the chip, the Play button and the card's sound line say.
+    let with_song = midi.get_sound_line();
+    if !midi.get_fit_with_song()
+        || !midi.get_play_with_song()
+        || !with_song.contains(" · with Sub from Night drive (bars 1–8), at the song's ")
+    {
+        return Err(format!("midi-fits.png: the part picked doesn't play with the song: \"{with_song}\"").into());
+    }
+    // Night drive is an FL Studio song: Play in Bitwig's tip doesn't promise its bars going round there.
+    if midi.get_bitwig_with_song() {
+        return Err("midi-fits.png: Play in Bitwig says it plays with a song that isn't a Bitwig project".into());
+    }
+    // Off, it stays picked as it is in the library: the card no longer says it's moved, and its roll and chords are
+    // its own.
+    mo_ui::midi::fit_sample(app, false);
+    let own = midi.get_picked();
+    if !midi.get_fit_song().is_empty() || !midi.get_fit_none_title().is_empty() {
+        return Err("midi-fits.png: \"Fits my song\" didn't go off".into());
+    }
+    if own.title != moved.title || !own.fit.is_empty() || own.roll_low == moved.roll_low || own.chords == moved.chords {
+        return Err("midi-fits.png: the part picked is still shown moved with \"Fits my song\" off".into());
+    }
+    if midi.get_play_with_song() || midi.get_sound_line().contains("Night drive") {
+        return Err("midi-fits.png: the part picked still plays with the song with \"Fits my song\" off".into());
+    }
+    // On again with the part still picked: its card follows the list.
+    mo_ui::midi::fit_sample(app, true);
+    let again = midi.get_picked();
+    if (&again.fit, &again.roll_low, &again.chords) != (&moved.fit, &moved.roll_low, &moved.chords) {
+        return Err("midi-fits.png: the part picked isn't shown moved when the list becomes \"Fits my song\"'s".into());
+    }
+    if !midi.get_play_with_song() || midi.get_sound_line() != with_song {
+        return Err(
+            "midi-fits.png: the part picked doesn't play with the song once the list is its song's again".into()
+        );
+    }
+    shots.push(("midi-fits.png".into(), capture(window)));
+    // What of the song the list is fitted to is under the switch, to pick by hand: its parts as chips, the app's
+    // lit (the bassline), and its bars on the slider (all eight). None of it is yours yet.
+    let parts = || {
+        let chips = midi.get_fit_parts().chips;
+        chips.iter().map(|c| format!("{}{} {}", if c.on { '+' } else { '-' }, c.text, c.count)).collect::<Vec<_>>()
+    };
+    let bars = || (midi.get_fit_bars_from(), midi.get_fit_bars_to(), midi.get_fit_bars_length());
+    let picker =
+        || format!("{:?} {:?} \"{}\" yours: {}", parts(), bars(), midi.get_fit_bars_text(), midi.get_fit_pick_yours());
+    let apps = picker();
+    if !midi.get_fit_pick_shown()
+        || apps != r#"["-Keys melody", "+Sub bassline", "-Lead melody"] (0, 8, 8) "Bars 1–8 of 8" yours: false"#
+    {
+        return Err(format!("midi-fits-pick.png: the app's pick of the song isn't shown: {apps}").into());
+    }
+    // The parts lit are the app's (the menu's "The app's pick" is the line ticked), and the slider is there.
+    if midi.get_fit_parts_yours() || !midi.get_fit_bars_shown() {
+        return Err("midi-fits-pick.png: the app's parts are said to be yours, or the bars have no slider".into());
+    }
+    let apps_list = (midi.get_result(), midi.get_shown());
+    // The lead's chip pressed, and the slider's higher handle dragged to the fifth bar line: the list is fitted to
+    // the bassline and the lead over bars 1 to 4, and the app's pick is offered back.
+    midi.invoke_fit_part_toggled("Lead".into());
+    midi.invoke_fit_bars_picked(0, 4);
+    let yours = picker();
+    if yours != r#"["-Keys melody", "+Sub bassline", "+Lead melody"] (0, 4, 8) "Bars 1–4 of 8" yours: true"#
+        || !midi.get_fit_parts_yours()
+        || !midi.get_result().starts_with("To play over Sub and Lead, bars 1–4 · ")
+    {
+        return Err(format!("midi-fits-pick.png: a pick by hand isn't shown or fitted to: {yours}").into());
+    }
+    shots.push(("midi-fits-pick.png".into(), capture(window)));
+    // The narrowest window has no room for the chips beside the slider: the parts are in the filter's menu.
+    save_narrow(window, out, "midi-fits-pick-narrow.png")?;
+    // Off and on again, the song is fitted to what you picked of it: it's remembered for the song.
+    mo_ui::midi::fit_sample(app, false);
+    if midi.get_fit_pick_shown() {
+        return Err("midi-fits-pick.png: the picker is still shown with \"Fits my song\" off".into());
+    }
+    mo_ui::midi::fit_sample(app, true);
+    if picker() != yours {
+        return Err(format!("midi-fits-pick.png: the song's pick wasn't remembered: {}", picker()).into());
+    }
+    // The switch pressed: the parts go back to the app (the song's melodies now, to put chords under), the bars
+    // stay yours.
+    midi.invoke_fit_wants_picked(1);
+    if picker() != r#"["+Keys melody", "-Sub bassline", "+Lead melody"] (0, 4, 8) "Bars 1–4 of 8" yours: true"# {
+        return Err(
+            format!("midi-fits-pick.png: the switch didn't give the parts back to the app: {}", picker()).into()
+        );
+    }
+    // "The app's pick": all of it is the app's again, and so is the list once the switch is back too.
+    midi.invoke_fit_apps_pick();
+    midi.invoke_fit_wants_picked(0);
+    if picker() != apps || (midi.get_result(), midi.get_shown()) != apps_list {
+        return Err(format!("midi-fits-pick.png: The app's pick didn't bring the app's back: {}", picker()).into());
+    }
+    // "Play with the song" off: it plays alone at its own tempo, still moved to fit; and on again.
+    midi.invoke_fit_with_song_toggled();
+    let alone = midi.get_sound_line();
+    if midi.get_fit_with_song()
+        || midi.get_play_with_song()
+        || alone.contains("Night drive")
+        || !alone.contains("BPM")
+        || midi.get_picked().fit != moved.fit
+    {
+        return Err(format!("midi-fits.png: with the chip off the part doesn't play alone: \"{alone}\"").into());
+    }
+    midi.invoke_fit_with_song_toggled();
+    if !midi.get_fit_with_song() || !midi.get_play_with_song() || midi.get_sound_line() != with_song {
+        return Err("midi-fits.png: the chip on again didn't bring the song back".into());
+    }
+    // Dragged out from its line it goes moved too, under a name that says so.
+    let carried = mo_ui::midi::card_at_row(app, 0).and_then(|c| c.cards.first().map(|c| c.title.clone()));
+    if carried != Some(format!("{} (3 semitones up)", moved.title)) {
+        return Err(format!("midi-fits.png: the best fit is dragged out as {carried:?}, not moved").into());
+    }
+    // A part that goes to another octave as well (the flute hook: 5 up for the key and an octave down) goes out
+    // with the whole move.
+    let carried = |row| mo_ui::midi::card_at_row(app, row).and_then(|c| c.cards.first().map(|c| c.title.clone()));
+    let lines = usize::try_from(midi.get_shown()).unwrap_or(0);
+    if !(0..lines)
+        .filter_map(carried)
+        .any(|title| title.starts_with("Flute hook") && title.ends_with("(7 semitones down)"))
+    {
+        return Err("midi-fits.png: no part of the list is dragged out moved to another octave".into());
+    }
+    // The octave by hand, on the picked part's card (the best fit, 3 semitones up for the key): Octave down takes
+    // it an octave under that. Its card, its roll, its buttons and its line's drag all say so, a list worked out
+    // again keeps it there, Shift+Alt+Up takes it back up, and The app's octave makes it the app's again.
+    let octave_buttons = || midi.get_octave_actions().iter().map(|a| a.text.to_string()).collect::<Vec<_>>();
+    if octave_buttons() != ["Octave down", "Octave up"] {
+        return Err("midi-fits-octave.png: the card of a part that's fitted has no octave buttons".into());
+    }
+    if !mo_ui::midi::run_action(app, "midi.octaveDown") {
+        return Err("midi-fits-octave.png: Octave down did nothing".into());
+    }
+    let lower = midi.get_picked();
+    if carried(0) != Some(format!("{} (9 semitones down)", moved.title))
+        || !lower.fit.starts_with("Moved 9 semitones down")
+        || !lower.fit.contains("at the octave you chose")
+        || lower.roll_low == moved.roll_low
+        || octave_buttons() != ["Octave down", "Octave up", "The app's octave"]
+    {
+        return Err("midi-fits-octave.png: the part isn't an octave down everywhere after Octave down".into());
+    }
+    shots.push(("midi-fits-octave.png".into(), capture(window)));
+    // The song saved again (the Songs page gives its list again): the list follows it, by its saves, and in the
+    // list worked out again the part is still where you put it.
+    if !mo_ui::midi::fit_sample_follows(app) || midi.get_shown() == 0 {
+        return Err("midi-fits.png: the list didn't follow its song when the songs were given again".into());
+    }
+    if carried(0) != Some(format!("{} (9 semitones down)", moved.title)) || midi.get_picked().fit != lower.fit {
+        return Err("midi-fits-octave.png: a list worked out again lost the octave chosen".into());
+    }
+    // Shift+Alt+Up, as a key: up an octave, back where the app had it, and still yours. Held down it steps once only.
+    let alt_up = |repeat| {
+        let up = char::from(slint::platform::Key::UpArrow).to_string();
+        app.global::<mo_ui::AppKeys>().invoke_key(up.into(), false, true, true, false, repeat)
+    };
+    let pressed = alt_up(false);
+    let upper = midi.get_picked();
+    if !pressed
+        || !upper.fit.starts_with("Moved 3 semitones up")
+        || !upper.fit.contains("at the octave you chose")
+        || upper.roll_low != moved.roll_low
+        || octave_buttons().len() != 3
+    {
+        return Err("midi-fits-octave.png: Shift+Alt+Up didn't take the part up an octave".into());
+    }
+    if !alt_up(true) || midi.get_picked().fit != upper.fit {
+        return Err("midi-fits-octave.png: Shift+Alt+Up held down went on stepping, or wasn't the page's key".into());
+    }
+    // Up to the last octave (3 up): there the key is still the page's, and does nothing rather than something else.
+    let stepped = (0..3).all(|_| alt_up(false));
+    let top = midi.get_picked();
+    if !stepped || !top.fit.starts_with("Moved 3 octaves and 3 semitones up") {
+        return Err(format!("midi-fits-octave.png: three more Shift+Alt+Up gave \"{}\"", top.fit).into());
+    }
+    if !alt_up(false) || midi.get_picked().fit != top.fit {
+        return Err("midi-fits-octave.png: at the last octave Shift+Alt+Up wasn't the page's key any more".into());
+    }
+    let back = mo_ui::midi::run_action(app, "midi.octaveApp");
+    let again = midi.get_picked();
+    if !back || (&again.fit, &again.roll_low) != (&moved.fit, &moved.roll_low) || octave_buttons().len() != 2 {
+        return Err("midi-fits-octave.png: The app's octave didn't bring the part back".into());
+    }
+    // Fitted to a Bitwig song read by its arranger: Bitwig has the bars a part was found for, so its card offers Put
+    // in the song beside Send to Bitwig, and Play in Bitwig plays it with those bars going round. (Nothing leaves
+    // the page here: no Bitwig is asked.)
+    mo_ui::midi::fit_sample_bitwig(app);
+    if midi.get_fit_song() != "Glass" || midi.get_shown() == 0 {
+        return Err("midi-fits-bitwig.png: no part was found to fit the made-up Bitwig song".into());
+    }
+    mo_ui::midi::pick_row(app, 0);
+    let buttons = || midi.get_lead_actions().iter().map(|a| (a.id.to_string(), a.enabled)).collect::<Vec<_>>();
+    if buttons().get(..2) != Some(&[("midi.toBitwig".to_owned(), true), ("midi.putInSong".to_owned(), true)]) {
+        return Err(format!("midi-fits-bitwig.png: the card doesn't offer Put in the song: {:?}", buttons()).into());
+    }
+    if !midi.get_bitwig_with_song() {
+        return Err("midi-fits-bitwig.png: Play in Bitwig doesn't say it plays with the Bitwig song's bars".into());
+    }
+    if !mo_ui::midi::run_action(app, "midi.putInSong") {
+        return Err("midi-fits-bitwig.png: Put in the song isn't one of the page's actions".into());
+    }
+    shots.push(("midi-fits-bitwig.png".into(), capture(window)));
+    // An FL Studio song has no bars in Bitwig: no such button on its parts' cards.
+    mo_ui::midi::fit_sample(app, true);
+    mo_ui::midi::pick_row(app, 0);
+    if buttons().iter().any(|(id, _)| id == "midi.putInSong") {
+        return Err("midi-fits.png: Put in the song is offered for a song that isn't a Bitwig project".into());
+    }
+    mo_ui::midi::fit_sample(app, false);
+    if !midi.get_fit_song().is_empty() || !midi.get_fit_none_title().is_empty() || !midi.get_picked().fit.is_empty() {
+        return Err("midi-fits.png: \"Fits my song\" didn't go off".into());
+    }
+    // The first part picked again, as the pictures that follow have the page.
+    mo_ui::midi::pick_row(app, 0);
+    Ok(())
+}
+
+/// The MIDI page close up (`scale` 2): the list alone, then beside a part's card on each of its tabs, fitted to a
+/// song, in a window as wide as Solomon's, in the narrowest one, and on a light theme.
+fn midi_close_up(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = |name: &str, size, scale| save_close_up(window, out, name, size, scale);
+    let usual = (WIDTH, HEIGHT);
+    app.set_place(Place::Midi.index() as i32);
+    let data = app.global::<mo_ui::MidiData>();
+    save("midi-list-close.png", usual, scale)?;
+    save("midi-list-wide.png", (3440, 1300), 1)?;
+    mo_ui::midi::pick_row(app, 0);
+    save("midi-card-close.png", usual, scale)?;
+    data.set_card_tab(1);
+    save("midi-card-key-close.png", usual, scale)?;
+    data.set_card_tab(0);
+    mo_ui::midi::fit_sample(app, true);
+    mo_ui::midi::pick_row(app, 0);
+    data.set_card_tab(2);
+    save("midi-card-song-close.png", usual, scale)?;
+    save("midi-card-wide.png", (3440, 1300), 1)?;
+    save("midi-card-narrow-close.png", (NARROW, HEIGHT), scale)?;
+    mo_ui::midi::fit_sample(app, false);
+    data.set_card_tab(0);
+    mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
+    save("midi-card-paper.png", usual, scale)?;
+    data.invoke_close_panel();
+    Ok(())
+}
+
+/// Saves the window at a size, `scale` times as sharp.
+fn save_close_up(
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    name: &str,
+    (width, height): (u32, u32),
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+    let size = (width * scale, height * scale);
+    window.set_size(PhysicalSize::new(size.0, size.1));
+    // Once to lay the page out at this size, then for real.
+    capture_sized(window, size, Duration::from_millis(100));
+    let pixels = capture_sized(window, size, Duration::from_millis(400));
+    let path = out.join(name);
+    image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
 /// The Sounds page, close up (`scale` 2): the tiles and the list with all the room, then beside a sound's card on each
 /// of its tabs, in a window as wide as Solomon's, in the narrowest, and in a light theme.
 fn sounds_close_up(
@@ -2236,18 +2315,7 @@ fn sounds_close_up(
     out: &std::path::Path,
     scale: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let save = |name: &str, (width, height): (u32, u32), scale: u32| -> Result<(), Box<dyn std::error::Error>> {
-        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
-        let size = (width * scale, height * scale);
-        window.set_size(PhysicalSize::new(size.0, size.1));
-        // Once to lay the page out at this size, then for real.
-        capture_sized(window, size, Duration::from_millis(100));
-        let pixels = capture_sized(window, size, Duration::from_millis(400));
-        let path = out.join(name);
-        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
-        println!("{}", path.display());
-        Ok(())
-    };
+    let save = |name: &str, size, scale| save_close_up(window, out, name, size, scale);
     let usual = (WIDTH, HEIGHT);
     app.set_place(Place::Sounds.index() as i32);
     let data = app.global::<mo_ui::SoundsData>();
@@ -2280,18 +2348,7 @@ fn card_shots(
     out: &std::path::Path,
     scale: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let save = |name: &str, (width, height): (u32, u32), scale: u32| -> Result<(), Box<dyn std::error::Error>> {
-        window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
-        let size = (width * scale, height * scale);
-        window.set_size(PhysicalSize::new(size.0, size.1));
-        // Once to lay the card out at this size, then for real.
-        capture_sized(window, size, Duration::from_millis(100));
-        let pixels = capture_sized(window, size, Duration::from_millis(400));
-        let path = out.join(name);
-        image::save_buffer(&path, &pixels, size.0, size.1, image::ExtendedColorType::Rgb8)?;
-        println!("{}", path.display());
-        Ok(())
-    };
+    let save = |name: &str, size, scale| save_close_up(window, out, name, size, scale);
     mo_ui::songs::show_sample(app, sample_songs());
     app.set_place(Place::Songs.index() as i32);
     let copper = mo_ui::songs::sample_row("Copper Lines").ok_or("no song called Copper Lines")?;
@@ -2675,8 +2732,8 @@ fn wide_shots(
     let path = out.join("wide-presets-card-dragged.png");
     image::save_buffer(&path, &narrower, WIDE.0, WIDE.1, image::ExtendedColorType::Rgb8)?;
     println!("{}", path.display());
-    // A 1920 px laptop screen at Windows' 125%, the window filling it: the MIDI list is 620 px wide there, too narrow
-    // for the From column beside the part's name, so it takes the narrow layout (the 26 Nov review's MZ-2).
+    // A 1920 px laptop screen at Windows' 125%, the window filling it: the MIDI list has no room for its columns beside
+    // a card there, so what they say is under each part's name (the 26 Nov review's MZ-2).
     const LAPTOP: (u32, u32) = (1536, 864);
     window.set_size(PhysicalSize::new(LAPTOP.0, LAPTOP.1));
     show_place(app, Place::Midi);
@@ -3357,6 +3414,10 @@ fn lists_keep_their_place(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow
                 pick_sound(app, 0);
             }
         }
+        // MIDI with a part's card open too.
+        if place == Place::Midi && !app.global::<mo_ui::MidiData>().get_panel_shown() {
+            mo_ui::midi::pick_row(app, 0);
+        }
         // Drawn once first: a list made for another view turns to the picked sound a turn later.
         hover(window, -1.0, -1.0);
         capture(window);
@@ -3405,7 +3466,7 @@ fn lists_keep_their_place(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow
 /// with a sound's card open. Not the Presets page's curves: the sample's four fit in the window.
 const LISTS: [(&str, Place, i32, (f32, f32)); 6] = [
     ("Songs", Place::Songs, 0, (737.0, 556.0)),
-    ("MIDI", Place::Midi, 0, (881.0, 556.0)),
+    ("MIDI", Place::Midi, 0, (736.0, 556.0)),
     ("Plugins", Place::Plugins, 0, (881.0, 556.0)),
     ("Presets", Place::Presets, 0, (901.0, 556.0)),
     ("Sounds tiles", Place::Sounds, 0, (901.0, 556.0)),

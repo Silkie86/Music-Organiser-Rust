@@ -4,21 +4,24 @@
 // studio.slint; mo-app decides every word (mo_app::midi), mo-ui/src/midi.rs fills it.
 import { ListView, ListBox, Fit } from "../list.slint";
 import { SettingsData } from "settings.slint";
-import { Theme, InfoTip, AppKeys, Type, Space, Well, SearchBox, ToggleChip, TempoStepper, Tip, MenuChip, FilterPicks, FilterList, FilterColumn, FilterView, RangeSlider, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, Icons, Widths } from "../studio.slint";
+import { Theme, InfoTip, AppKeys, Type, Space, Well, SearchBox, ToggleChip, TempoStepper, Tip, HoverSense, MenuChip, FilterPicks, FilterList, FilterColumn, FilterView, RangeSlider, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, PlayKey, TabBar, Seam, CardPane, LineMark, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, PageHeader, YearRange, YearBar, Icons, Widths } from "../studio.slint";
 
 // One part in the list.
 export struct MidiLine {
     // Its place in the list on show.
     row: int,
+    // Its place in the index, for the picture of its notes (`MidiData.strip`).
+    place: int,
     title: string,
     // "Night drive 12 · FL Studio · in 3 files".
     from: string,
-    // "Piano · Chords · 8 bars · 64 notes".
+    // Under its name: "Chords · Piano" beside the columns, "Chords · Am · 8 bars" in a narrow list with none.
     details: string,
-    // "Part of a longer phrase", in the accent colour; "" for none.
-    phrase: string,
+    narrow-details: string,
     key: string,
     date: string,
+    // The same, shorter, for a narrow list: "2 Nov 25".
+    short-date: string,
     // How many bars long ("" when unknown) and how many files have these notes, for their columns.
     bars: string,
     files: string,
@@ -51,10 +54,12 @@ export struct RollRoom {
     name: length,
 }
 
-// One of the card's facts: BARS 8.
-export struct MidiFact {
+// A file with the picked part's notes in it.
+export struct PartFile {
     name: string,
-    value: string,
+    path: string,
+    daw: string,
+    saved: string,
 }
 
 // The picked part, as its card shows it.
@@ -63,9 +68,8 @@ export struct PickedPart {
     kind-why: string,
     colour: int,
     title: string,
-    from: string,
-    // Marked where it may break, after its slashes.
-    path: string,
+    // "8 bars · 16 notes · C2 to G4".
+    facts: string,
     // The key finder's reading: "C minor or Eb major", "72% sure", and why.
     key: string,
     key-sure: string,
@@ -82,9 +86,12 @@ export struct PickedPart {
     roll-high: string,
     // "4,000 notes shown of 5,210", or "".
     roll-note: string,
-    // The other files with the same notes, and "and 12 more".
-    others: [string],
-    others-more: string,
+    // The files with these notes, its own first; how many there are; "and 12 more"; and whether the same loop is in
+    // other keys ("" when it isn't).
+    files: [PartFile],
+    files-count: string,
+    files-more: string,
+    in-keys: string,
     // Moved to fit a song ("Fits my song"): how ("Moved 3 semitones up to fit Night drive…"), which is how the roll
     // and the chords show it and how it plays, drags and is sent, and whether the octave is one you chose; "" when
     // it's as it is in the library. And whether that's a move at all (a part can fit as it is): the key and the
@@ -181,6 +188,11 @@ export global MidiData {
     callback years-picked(int, int);
     callback years-cleared();
 
+    // The small picture of the notes of the part at a place in the index, as wide and high as its line's room for it in
+    // the screen's pixels: how thick a note is in them, the grey's colour, its kind's, and whether it's lit in that.
+    // `strips-asked` changes when notes arrive, so the pictures are painted again.
+    pure callback strip(int, int, int, int, color, color, bool, int) -> image;
+    in property <int> strips-asked;
     in property <[MidiLine]> lines;
     in property <int> shown;
     // The line to bring into sight, each time `show-ask` goes up.
@@ -271,8 +283,13 @@ export global MidiData {
     in property <int> landed-row: -1;
     in property <bool> lifted-picked;
     in property <bool> landed-picked;
-    in property <[MidiFact]> facts;
+    // The card's tab: 0 the files it's in, 1 its key and chords, 2 with your song. It stays from part to part.
+    in-out property <int> card-tab;
+    // The card's buttons: with words, the lit one first; the signs beside them; and those at its foot, which find
+    // other parts or its song.
+    in property <[CardAction]> lead-actions;
     in property <[CardAction]> actions;
+    in property <[CardAction]> more-actions;
     // A fitted part's octave buttons, under the line that says how it's moved: Octave down, Octave up, and The app's
     // octave once the octave is one you chose. None for a part that isn't fitted to a song.
     in property <[CardAction]> octave-actions;
@@ -280,96 +297,125 @@ export global MidiData {
     callback menu-chosen(string);
 }
 
-// The list's headings: a click orders the list by that column, a second click turns it round.
+// The list's headings: a click orders the list by that column, a second click turns it round. In a narrow list
+// (beside the card) only the name's and the date's: the rest is under each name.
 component ListHeading inherits HorizontalLayout {
-    // A narrow list (beside the filter column and the card at 1440 wide) leaves out From, Bars and Files, which the
-    // card says too, and keeps a short Key, so the part's name has room (the page's `area.tight`).
-    in property <bool> tight;
-    padding-left: Space.md + Space.xs;
-    padding-right: Space.md + Space.xs;
+    in property <bool> narrow;
+    // The notes' pictures: how wide they are, and at most while they're dragged.
+    in property <length> strip-width;
+    in property <length> strip-most;
+    // The narrowest the pictures may be here: in a very wide list they take what the name can't use.
+    in property <length> strip-least;
+    padding-left: Space.lg;
+    padding-right: Space.lg;
     spacing: Space.md;
-    height: 28px;
-    Rectangle { width: 8px; }
+    height: 30px;
     name-head := ColumnHead {
         horizontal-stretch: 1;
-        text: "PART";
+        preferred-width: 0px;
+        min-width: 0px;
+        text: "Part";
+        plain: true;
         on: MidiData.order-column == "Part";
         // A to Z first.
         up: !MidiData.order-reversed;
         clicked => { MidiData.pick("order", "Part"); }
     }
+    // Over the notes: nothing to order by, only their width to drag.
+    Rectangle {
+        width: root.strip-width;
+        if !root.narrow: Seam {
+            x: -Space.md;
+            width: Space.md;
+            height: parent.height;
+            part: "midi.strip";
+            quiet: true;
+            now: root.strip-width;
+            least: max(Widths.least("midi.strip"), root.strip-least);
+            most: min(Widths.most("midi.strip"), root.strip-most);
+            // Only a gap where the list is so wide that the pictures have no other width to take.
+            enabled: self.least < self.most;
+            grows: -1;
+            follow: true;
+            resizing(w) => { Widths.midi-strip = w; }
+        }
+    }
     // Where it's from (the song or folder, and the DAW): a column of its own, so it never covers the part's name
     // (Solomon's F12 note of 25 Nov, 12:51).
-    if !root.tight: ColumnHead {
+    if !root.narrow: ColumnHead {
         width: Widths.midi-from;
         part: "midi.from";
+        plain: true;
         resizing(w) => { Widths.midi-from = w; }
         // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "FROM";
+        text: "From";
         tip: "The song or MIDI folder it's from, and its DAW";
         can-order: false;
     }
-    if !root.tight: ColumnHead {
+    if !root.narrow: ColumnHead {
         width: Widths.midi-bars;
         part: "midi.bars";
+        plain: true;
         resizing(w) => { Widths.midi-bars = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
         right: true;
-        text: "BARS";
+        text: "Bars";
         tip: "How many bars long";
         on: MidiData.order-column == "Bars";
         up: MidiData.order-reversed;
         clicked => { MidiData.pick("order", "Bars"); }
     }
-    if !root.tight: ColumnHead {
+    if !root.narrow: ColumnHead {
         width: Widths.midi-files;
         part: "midi.files";
+        plain: true;
         resizing(w) => { Widths.midi-files = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
         right: true;
-        text: "FILES";
+        text: "Files";
         tip: "How many of your files have these notes";
         on: MidiData.order-column == "Files";
         up: MidiData.order-reversed;
         clicked => { MidiData.pick("order", "Files"); }
     }
-    ColumnHead {
-        width: root.tight ? 48px : Widths.midi-key;
-        part: root.tight ? "" : "midi.key";
+    if !root.narrow: ColumnHead {
+        width: Widths.midi-key;
+        part: "midi.key";
+        plain: true;
         resizing(w) => { Widths.midi-key = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "KEY";
+        text: "Key";
         on: MidiData.order-column == "Key";
         // Round the circle from C first.
         up: !MidiData.order-reversed;
         clicked => { MidiData.pick("order", "Key"); }
     }
     ColumnHead {
-        width: Widths.midi-saved;
-        part: "midi.saved";
+        // Beside the card the date is short, so the name has the room, and nothing is dragged there.
+        width: root.narrow ? 76px : Widths.midi-saved;
+        part: root.narrow ? "" : "midi.saved";
+        plain: true;
         resizing(w) => { Widths.midi-saved = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "SAVED";
+        right: true;
+        text: "Saved";
         on: MidiData.order-column == "Saved";
         up: MidiData.order-reversed;
         clicked => { MidiData.pick("order", "Saved"); }
     }
 }
 
+// A part's line: its name over what it is, a small picture of its notes, and its columns.
 component MidiLineView inherits ListLine {
     in property <MidiLine> line;
     // As the heading's.
-    in property <bool> tight;
+    in property <bool> narrow;
+    in property <length> strip-width;
     callback chosen();
-    height: 52px;
     selected: line.picked;
     tip: line.why;
-    tip-below: 26px;
+    tip-below: 28px;
     draggable: true;
     lifted: root.line.row == MidiData.lifted-row;
     landed: root.line.row == MidiData.landed-row;
@@ -379,73 +425,60 @@ component MidiLineView inherits ListLine {
         root.chosen();
         MidiData.select(root.line.row);
     }
+    // Its kind's colour, as a thin bar at the left, as on the other lists.
+    Rectangle {
+        x: Space.xs + 2px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: parent.height - 2 * Space.md;
+        border-radius: 1.5px;
+        background: Theme.sound-type(root.line.colour);
+    }
     HorizontalLayout {
         width: 100%;
         height: 100%;
-        padding-left: Space.md;
-        padding-right: Space.md;
+        padding-left: Space.lg;
+        padding-right: Space.lg;
         spacing: Space.md;
-        VerticalLayout {
-            alignment: center;
-            Dot { tint: Theme.sound-type(root.line.colour); }
-        }
+        // Starts from no width and takes what the columns leave, so every line splits the room the same way.
         VerticalLayout {
             horizontal-stretch: 1;
             preferred-width: 0px;
             min-width: 0px;
             alignment: center;
             spacing: Space.xs;
-            HorizontalLayout {
-                spacing: Space.sm;
-                CutText {
-                    over: root.resting;
-                    mouse: root.mouse;
-                    text: root.line.title;
-                    color: Theme.text;
-                    font-size: Type.body;
-                    font-weight: 600;
-                    horizontal-stretch: 1;
-                    preferred-width: 0px;
-                    min-width: 0px;
-                }
-                // Beside the name only in a narrow list: otherwise it has its own column.
-                if root.tight: CutText {
-                    over: root.resting;
-                    mouse: root.mouse;
-                    text: root.line.from;
-                    color: Theme.muted;
-                    font-size: Type.meta;
-                    horizontal-stretch: 1;
-                    preferred-width: 0px;
-                    min-width: 0px;
-                    vertical-alignment: center;
-                }
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.line.title;
+                color: Theme.text;
+                font-size: Type.body;
+                font-weight: 600;
             }
-            HorizontalLayout {
-                spacing: Space.sm;
-                CutText {
-                    over: root.resting;
-                    mouse: root.mouse;
-                    text: root.line.details;
-                    color: Theme.muted;
-                    font-size: Type.meta;
-                    horizontal-stretch: 1;
-                    preferred-width: 0px;
-                    min-width: 0px;
-                }
-                // Cut short when the name's room is (review MZ-2), never drawn over the column beside it.
-                if root.line.phrase != "": CutText {
-                    over: root.resting;
-                    mouse: root.mouse;
-                    text: root.line.phrase;
-                    // Plain information, so not the accent (that means picked or playing).
-                    color: Theme.text;
-                    font-size: Type.meta;
-                    min-width: 0px;
-                }
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                // Where it's from too, in a narrow list with room for it.
+                text: !root.narrow ? root.line.details
+                    : root.width >= 520px ? root.line.narrow-details + " · " + root.line.from : root.line.narrow-details;
+                color: Theme.muted;
+                font-size: Type.meta;
             }
         }
-        if !root.tight: CutText {
+        Rectangle {
+            width: root.strip-width;
+            Image {
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: 26px;
+                // Each of its pixels on one of the screen's.
+                image-fit: fill;
+                source: MidiData.strip(root.line.place, round(self.width / 1phx), round(self.height / 1phx),
+                    max(1, round(2px / 1phx)), Theme.text, Theme.sound-type(root.line.colour), root.line.picked,
+                    MidiData.strips-asked);
+            }
+        }
+        if !root.narrow: CutText {
             width: Widths.midi-from;
             over: root.resting;
             mouse: root.mouse;
@@ -454,7 +487,7 @@ component MidiLineView inherits ListLine {
             font-size: Type.meta;
             vertical-alignment: center;
         }
-        if !root.tight: Text {
+        if !root.narrow: Text {
             width: Widths.midi-bars;
             text: root.line.bars;
             color: Theme.muted;
@@ -463,7 +496,7 @@ component MidiLineView inherits ListLine {
             vertical-alignment: center;
             horizontal-alignment: right;
         }
-        if !root.tight: Text {
+        if !root.narrow: Text {
             width: Widths.midi-files;
             text: root.line.files;
             color: Theme.muted;
@@ -472,23 +505,24 @@ component MidiLineView inherits ListLine {
             vertical-alignment: center;
             horizontal-alignment: right;
         }
-        CutText {
-            width: root.tight ? 48px : Widths.midi-key;
+        if !root.narrow: CutText {
+            width: Widths.midi-key;
             over: root.resting;
             mouse: root.mouse;
             text: root.line.key;
-            color: Theme.text;
+            color: Theme.muted;
             font-family: Theme.number-font;
             font-size: Type.meta;
             vertical-alignment: center;
         }
         Text {
-            width: Widths.midi-saved;
-            text: root.line.date;
+            width: root.narrow ? 76px : Widths.midi-saved;
+            text: root.narrow ? root.line.short-date : root.line.date;
             color: Theme.muted;
             font-family: Theme.number-font;
             font-size: Type.meta;
             vertical-alignment: center;
+            horizontal-alignment: right;
         }
     }
 }
@@ -499,14 +533,16 @@ component MidiLineView inherits ListLine {
 // the window's thread on the graphics card or the processor (mo-ui's piano_roll, from mo_app::piano_roll, which lays
 // it out in the room this gives it); the names are laid on it here.
 component PianoRoll inherits Well {
+    // How tall it is, unless the notes' names need more.
+    in property <length> tall: 200px;
     private property <length> name-row: Type.tiny + 2px;
     // The choices and the window's scale, watched, so the picture is drawn again when one changes.
     private property <bool> keyboard: MidiData.roll-keyboard;
     private property <bool> names: MidiData.roll-names;
     private property <float> scale: 1px / 1phx;
     height: MidiData.roll-names
-        ? clamp(MidiData.roll-keys * self.name-row + 2 * Space.sm, 200px, 520px)
-        : 200px;
+        ? max(self.tall, min(MidiData.roll-keys * self.name-row + 2 * Space.sm, 520px))
+        : self.tall;
     clip: true;
     function laid-out() {
         MidiData.roll-laid-out({
@@ -572,218 +608,141 @@ component PianoRoll inherits Well {
     }
 }
 
-// The roll's two choices, under it.
+// How Play loop plays: a click on each beat, and how fast (changed while it plays, it goes on from the same beat).
+component PlayChoices inherits HorizontalLayout {
+    spacing: Space.sm;
+    alignment: start;
+    StudioButton {
+        icon: Icons.metronome;
+        text: "Metronome";
+        tip: "Metronome: a click on each beat while the loop plays";
+        key: MidiData.metronome-key;
+        open: MidiData.metronome;
+        clicked => { MidiData.metronome-toggled(); }
+    }
+    TempoStepper {
+        sunk: true;
+        slower-key: MidiData.slower-key;
+        faster-key: MidiData.faster-key;
+        bpm-text: MidiData.bpm-text;
+        changed: MidiData.bpm-changed;
+        enabled: MidiData.bpm-known || MidiData.bpm-changed;
+        // A click goes back to the song's tempo while the part plays with it (MP-4).
+        reset-tip: MidiData.play-with-song ? "Back to the song's tempo" : "Back to its own tempo";
+        stepped(by) => { MidiData.bpm-stepped(by); }
+        reset => { MidiData.bpm-reset(); }
+    }
+}
+
+// How the roll shows: the keyboard down its side, and the notes' names on it.
 component RollChoices inherits HorizontalLayout {
     spacing: Space.sm;
     alignment: start;
-    ToggleChip {
+    StudioButton {
+        icon: Icons.midi;
         text: "Keyboard";
-        on: MidiData.roll-keyboard;
+        tip: "Keyboard: the keys down the side of the notes";
+        open: MidiData.roll-keyboard;
         clicked => { MidiData.roll-keyboard = !MidiData.roll-keyboard; }
     }
-    ToggleChip {
-        text: "Note names";
-        on: MidiData.roll-names;
+    StudioButton {
+        text: "C4";
+        tip: "Note names: each note's name on it";
+        open: MidiData.roll-names;
         clicked => { MidiData.roll-names = !MidiData.roll-names; }
     }
 }
 
-component PartPanel inherits SidePanel {
-    close => { MidiData.close-panel(); }
-    HorizontalLayout {
-        spacing: Space.sm;
-        alignment: start;
-        VerticalLayout {
-            alignment: center;
-            Dot { tint: Theme.sound-type(MidiData.picked.colour); }
+// A few words under the card's buttons: how a play went, or what a loop leaves out.
+component CardNote inherits Text {
+    color: Theme.muted;
+    font-size: Type.meta;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+// The files with the picked part's notes, its own first.
+component FilesPane inherits CardPane {
+    head: "In your files";
+    count: MidiData.picked.files-count;
+    for f in MidiData.picked.files: Rectangle {
+        height: 32px;
+        sense := HoverSense { }
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: Space.xs;
+            padding-right: Space.sm;
+            spacing: Space.sm;
+            LineMark { tint: Theme.daw(f.daw); }
+            Text {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                text: f.name;
+                color: Theme.text;
+                font-size: Type.meta;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: f.daw;
+                color: Theme.faint;
+                font-size: Type.small;
+                vertical-alignment: center;
+            }
+            Text {
+                text: f.saved;
+                color: Theme.muted;
+                font-family: Theme.number-font;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
         }
-        Text {
-            text: MidiData.picked.kind;
-            color: Theme.sound-type(MidiData.picked.colour);
-            font-size: Type.meta;
-            font-weight: 600;
-        }
-        // Why it's that kind, behind an "i" (Solomon, 24 Nov 2026: explanations in tooltips).
-        if MidiData.picked.kind-why != "": VerticalLayout {
-            alignment: center;
-            InfoTip { text: MidiData.picked.kind-why; }
+        Tip {
+            text: f.path;
+            hovering: sense.resting;
+            at-y: parent.height + Space.xs;
         }
     }
-    Text {
-        text: MidiData.picked.title;
-        color: Theme.text;
-        font-family: Theme.title-font;
-        font-size: Type.heading;
-        font-weight: 600;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    Text {
-        text: MidiData.picked.from;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    Text {
-        text: MidiData.picked.path;
+    if MidiData.picked.files-more != "": Text {
+        text: MidiData.picked.files-more;
         color: Theme.faint;
         font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
     }
-    // Straight above the roll, which shows the part as this line says it's moved.
-    if MidiData.picked.fit != "": Text {
-        text: MidiData.picked.fit;
-        color: Theme.text;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
+    if MidiData.picked.in-keys != "": CardNote {
+        width: root.width;
+        text: MidiData.picked.in-keys;
     }
-    // The octave is the app's first guess: these move the part from where it is, and the app remembers.
-    if MidiData.octave-actions.length > 0: CardActions {
-        room: root.inside;
-        actions: MidiData.octave-actions;
-        chosen(id) => { MidiData.menu-chosen(id); }
-    }
-    PianoRoll { }
-    if MidiData.roll-keys > 0: RollChoices { }
-    if MidiData.picked.roll-note != "": Text {
-        text: MidiData.picked.roll-note;
-        color: Theme.muted;
-        font-size: Type.meta;
-    }
-    // Where to take the part from to drag it into a DAW, straight under its picture as on every card (the UX
-    // review of 10 Nov, B3): it goes as a MIDI clip of its own (a new .mid file; the part's
-    // own file is never touched).
-    DragHandle {
-        text: "Drag into your DAW as a MIDI clip";
-        tip: "Drag the part out as a new MIDI file of its notes";
-        lifted: MidiData.lifted-picked;
-        landed: MidiData.landed-picked;
-        drag-out => { MidiData.drag-picked(); }
-        drag-let-go => { MidiData.drag-let-go(); }
-    }
-    // The card's buttons, in the order every card keeps (review B2): play first (the lit one), then into the DAW, then
-    // show and copy, in two even columns. Play is the part round and round with a General MIDI sound matched to it.
-    buttons := CardActions {
-        room: root.inside;
-        actions: MidiData.actions;
-        chosen(id) => { MidiData.menu-chosen(id); }
-        StudioButton {
-            main: true;
-            width: max(self.min-width, buttons.cell);
-            enabled: !MidiData.soundfont-missing || MidiData.playing;
-            // Play and stop as signs, as on any transport; "Play with the song" keeps its words, as they say what
-            // it will play.
-            icon: MidiData.playing && MidiData.loop-picked ? Icons.stop : MidiData.play-with-song ? "" : Icons.play;
-            text: MidiData.playing && MidiData.loop-picked ? "Stop" : MidiData.play-with-song ? "Play with the song" : "Play loop";
-            tip: MidiData.playing && MidiData.loop-picked ? "Stop the loop"
-                : MidiData.play-with-song ? "Play the part round and round with the parts of your song it fits, at the song's tempo, or the speed you set"
-                : "Play the part round and round with a General MIDI sound matched to it";
-            key: MidiData.play-key;
-            clicked => { MidiData.play-toggled(); }
-        }
-        StudioButton {
-            width: max(self.min-width, buttons.cell);
-            text: (MidiData.daw-playing == "bitwig" || MidiData.daw-starting == "bitwig") && MidiData.daw-picked ? "Stop in Bitwig" : "Play in Bitwig";
-            tip: (MidiData.daw-playing == "bitwig" || MidiData.daw-starting == "bitwig") && MidiData.daw-picked ? "Stop the part and take its clip out of Bitwig"
-                : MidiData.bitwig-with-song ? "Play the part through what's on the track selected in Bitwig, with the bars of your song it fits going round there (when Bitwig has that song open)"
-                : "Play the part round and round through what's on the track selected in Bitwig";
-            key: MidiData.bitwig-key;
-            clicked => { MidiData.daw-play("bitwig"); }
-        }
-        StudioButton {
-            width: max(self.min-width, buttons.cell);
-            text: (MidiData.daw-playing == "fl" || MidiData.daw-starting == "fl") && MidiData.daw-picked ? "Stop in FL Studio" : "Play in FL Studio";
-            tip: (MidiData.daw-playing == "fl" || MidiData.daw-starting == "fl") && MidiData.daw-picked ? "Stop the part in FL Studio" : "Play the part round and round through the channel selected in FL Studio";
-            key: MidiData.fl-key;
-            clicked => { MidiData.daw-play("fl"); }
-        }
-    }
-    // How Play loop plays: with a click, and how fast. Changed while it plays, it goes on from the same beat.
+}
+
+// A name over what it says, with why behind an "i".
+component Said inherits VerticalLayout {
+    in property <string> name;
+    in property <string> why;
+    spacing: Space.xs;
     HorizontalLayout {
+        spacing: Space.xs;
         alignment: start;
-        spacing: Space.sm;
-        ToggleChip {
-            text: "Metronome";
-            icon: Icons.metronome;
-            tip: "a click on each beat while the loop plays";
-            key: MidiData.metronome-key;
-            on: MidiData.metronome;
-            clicked => { MidiData.metronome-toggled(); }
+        Caps {
+            plain: true;
+            text: root.name;
+            vertical-alignment: center;
         }
-        TempoStepper {
-            slower-key: MidiData.slower-key;
-            faster-key: MidiData.faster-key;
-            bpm-text: MidiData.bpm-text;
-            changed: MidiData.bpm-changed;
-            enabled: MidiData.bpm-known || MidiData.bpm-changed;
-            // A click goes back to the song's tempo while the part plays with it (MP-4).
-            reset-tip: MidiData.play-with-song ? "Back to the song's tempo" : "Back to its own tempo";
-            stepped(by) => { MidiData.bpm-stepped(by); }
-            reset => { MidiData.bpm-reset(); }
-        }
+        if root.why != "": InfoTip { text: root.why; }
     }
-    // The sound it plays with, and at what tempo: a line of its own below the buttons.
-    Text {
-        text: MidiData.sound-line;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if MidiData.daw-note != "": Text {
-        text: MidiData.daw-note;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if MidiData.play-note != "": Text {
-        text: MidiData.play-note;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if MidiData.loop-note != "" && MidiData.playing && MidiData.loop-picked: Text {
-        text: MidiData.loop-note;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if MidiData.soundfont-missing: VerticalLayout {
-        spacing: Space.xs;
-        Text {
-            text: MidiData.soundfont-note;
-            color: Theme.muted;
-            font-size: Type.meta;
-            wrap: word-wrap;
-            min-width: 0px;
-        }
-        HorizontalLayout {
-            alignment: start;
-            StudioButton {
-                horizontal-stretch: 0;
-                text: "Choose a SoundFont…";
-                tip: MidiData.soundfont-where;
-                clicked => { MidiData.choose-soundfont(); }
-            }
-        }
-    }
-    VerticalLayout {
-        spacing: Space.xs;
-        HorizontalLayout {
-            spacing: Space.xs;
-            alignment: start;
-            Caps {
-                y: (parent.height - self.height) / 2;
-                text: MidiData.picked.fit-moved ? "KEY, AS IT IS IN YOUR LIBRARY" : "KEY";
-            }
-            if MidiData.picked.key-why != "": InfoTip { text: MidiData.picked.key-why; }
-        }
+    @children
+}
+
+// Its key and chords as the readers hear them, and what the app made of it: its kind, instrument and phrase.
+component KeyPane inherits CardPane {
+    head: "Key and chords";
+    spacing: Space.md;
+    Said {
+        name: MidiData.picked.fit-moved ? "Key, as it is in your library" : "Key";
+        why: MidiData.picked.key-from == "" ? MidiData.picked.key-why
+            : MidiData.picked.key-why == "" ? MidiData.picked.key-from
+            : MidiData.picked.key-why + " " + MidiData.picked.key-from;
         HorizontalLayout {
             spacing: Space.sm;
             alignment: start;
@@ -803,88 +762,285 @@ component PartPanel inherits SidePanel {
                 }
             }
         }
-        Text {
-            text: MidiData.picked.key-from;
-            color: Theme.faint;
-            font-size: Type.meta;
-            wrap: word-wrap;
-            min-width: 0px;
-        }
     }
-    if MidiData.picked.chords != "": VerticalLayout {
-        spacing: Space.xs;
-        HorizontalLayout {
-            spacing: Space.xs;
-            alignment: start;
-            Caps {
-                y: (parent.height - self.height) / 2;
-                text: MidiData.picked.fit-moved ? "CHORDS, MOVED TO FIT" : "CHORDS";
-            }
-            if MidiData.picked.chords-why != "": InfoTip { text: MidiData.picked.chords-why; }
-        }
+    if MidiData.picked.chords != "": Said {
+        name: MidiData.picked.fit-moved ? "Chords, moved to fit" : "Chords";
+        why: MidiData.picked.chords-why;
         Text {
+            width: root.width;
             text: MidiData.picked.chords;
             color: Theme.text;
             font-size: Type.body;
             wrap: word-wrap;
-            min-width: 0px;
         }
     }
+    Said {
+        name: "Kind";
+        why: MidiData.picked.kind-why;
+        CardNote {
+            width: root.width;
+            text: MidiData.picked.phrase == "" ? MidiData.picked.kind : MidiData.picked.kind + " · " + MidiData.picked.phrase;
+        }
+    }
+    if MidiData.picked.instrument != "": Said {
+        name: "Instrument";
+        CardNote {
+            width: root.width;
+            text: MidiData.picked.instrument;
+        }
+    }
+}
+
+// The menu that picks the song the list is fitted to ("Fits my song"), and Off: in the filters, and on the card.
+component FitMenu inherits MenuChip {
+    name: "Off";
+    bare: true;
+    value: MidiData.fit-song;
+    choices: MidiData.fit-songs;
+    any-text: "Off";
+    picked(song) => { MidiData.fit-song-picked(song); }
+}
+
+// The song you're working on: the list becomes the parts that go with it, and the picked one plays with it.
+component SongPane inherits CardPane {
+    head: "With my song";
+    spacing: Space.md;
+    property <bool> songs: MidiData.fit-songs.length > 0 || MidiData.fit-song != "";
+    // Fitted, how it's moved is said over its notes.
+    if MidiData.picked.fit == "": CardNote {
+        width: root.width;
+        text: !root.songs ? "Your songs show here once the Songs page has read them."
+            : MidiData.fit-song == "" ? "Pick a song: the list shows the parts that go with it, the best first."
+            : "This part isn't in the list for this song.";
+    }
+    if root.songs: HorizontalLayout {
+        alignment: start;
+        FitMenu { most-wide: root.width; }
+    }
+    if MidiData.fit-song != "": HorizontalLayout {
+        alignment: start;
+        ToggleChip {
+            text: "Play with the song";
+            on: MidiData.fit-with-song;
+            clicked => { MidiData.fit-with-song-toggled(); }
+        }
+    }
+}
+
+component PartPanel inherits SidePanel {
+    edge: Space.lg;
+    close => { MidiData.close-panel(); }
+    // So wide that its lists stand side by side, with no tabs. The card's width is set by hand, so this doesn't depend
+    // on itself.
+    property <bool> wide: root.width >= 1000px;
+    // So narrow that the play row's choices go on a line of their own.
+    property <bool> cramped: root.inside < 480px;
+    property <length> gap: root.wide ? 2 * Space.xl : 0px;
+    property <length> column: root.wide ? min(480px, (root.inside - 2 * root.gap) / 3) : root.inside;
+    property <length> files-wants;
+    property <length> key-wants;
+    property <length> song-wants;
+    // Whether the part picked is the one the loop, or a DAW, plays.
+    property <bool> looped: MidiData.playing && MidiData.loop-picked;
+    property <bool> in-bitwig: (MidiData.daw-playing == "bitwig" || MidiData.daw-starting == "bitwig") && MidiData.daw-picked;
+    property <bool> in-fl: (MidiData.daw-playing == "fl" || MidiData.daw-starting == "fl") && MidiData.daw-picked;
+    HorizontalLayout {
+        spacing: Space.sm;
+        // Clear of the card's ×.
+        padding-right: Space.xl;
+        Text {
+            text: MidiData.picked.kind;
+            // Darker on a light theme, where the colours are too pale for words.
+            color: Theme.light ? Theme.sound-type(MidiData.picked.colour).mix(Theme.text, 45%)
+                : Theme.sound-type(MidiData.picked.colour);
+            font-size: Type.meta;
+            font-weight: 600;
+        }
+        CutText {
+            own-mouse: true;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            // Its key once it has one; moved to fit a song, the line over the notes says which it's in.
+            text: MidiData.picked.key-sure == "" || MidiData.picked.fit-moved ? MidiData.picked.facts
+                : MidiData.picked.key + " · " + MidiData.picked.facts;
+            color: Theme.muted;
+            font-size: Type.meta;
+        }
+    }
+    Text {
+        text: MidiData.picked.title;
+        color: Theme.text;
+        font-family: Theme.title-font;
+        font-size: Type.panel-title;
+        font-weight: 600;
+        wrap: word-wrap;
+        min-width: 0px;
+    }
+    // Straight above the roll, which shows the part as this line says it's moved.
+    if MidiData.picked.fit != "": Text {
+        text: MidiData.picked.fit;
+        color: Theme.text;
+        font-size: Type.meta;
+        wrap: word-wrap;
+        min-width: 0px;
+    }
+    // The octave is the app's first guess: these move the part from where it is, and the app remembers.
+    if MidiData.octave-actions.length > 0: CardActions {
+        actions: MidiData.octave-actions;
+        chosen(id) => { MidiData.menu-chosen(id); }
+    }
+    PianoRoll {
+        tall: clamp(min(root.width * 0.42, root.height * 0.36), 200px, 420px);
+    }
+    if MidiData.picked.roll-note != "": CardNote { text: MidiData.picked.roll-note; }
+    // Play, the part round and round with a General MIDI sound matched to it; the sound and its tempo; and how.
     HorizontalLayout {
         spacing: Space.md;
-        for f in MidiData.facts: VerticalLayout {
-            spacing: Space.xs;
+        PlayKey {
+            playing: root.looped;
+            enabled: !MidiData.soundfont-missing || MidiData.playing;
+            tip: root.looped ? "Stop the loop"
+                : MidiData.play-with-song ? "Play the part round and round with the parts of your song it fits, at the song's tempo, or the speed you set"
+                : "Play the part round and round with a General MIDI sound matched to it";
+            key: MidiData.play-key;
+            clicked => { MidiData.play-toggled(); }
+        }
+        CutText {
+            own-mouse: true;
             horizontal-stretch: 1;
-            Caps { text: f.name; }
-            Text {
-                text: f.value;
-                color: Theme.text;
-                font-family: Theme.number-font;
-                font-size: Type.meta;
+            preferred-width: 0px;
+            min-width: 0px;
+            text: MidiData.sound-line;
+            color: Theme.muted;
+            font-size: Type.meta;
+            vertical-alignment: center;
+        }
+        if !root.cramped: VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            HorizontalLayout {
+                spacing: Space.sm;
+                PlayChoices { }
+                RollChoices { }
             }
         }
     }
-    if MidiData.picked.instrument != "": VerticalLayout {
+    if root.cramped: FlexboxLayout {
+        width: root.inside;
+        spacing: Space.sm;
+        PlayChoices { }
+        RollChoices { }
+    }
+    if MidiData.play-note != "": CardNote { text: MidiData.play-note; }
+    if MidiData.loop-note != "" && root.looped: CardNote { text: MidiData.loop-note; }
+    if MidiData.soundfont-missing: VerticalLayout {
+        vertical-stretch: 0;
+        alignment: start;
         spacing: Space.xs;
-        Caps { text: "INSTRUMENT"; }
-        Text {
-            text: MidiData.picked.instrument;
-            color: Theme.muted;
-            font-size: Type.meta;
-            wrap: word-wrap;
-            min-width: 0px;
+        CardNote { text: MidiData.soundfont-note; }
+        HorizontalLayout {
+            alignment: start;
+            StudioButton {
+                horizontal-stretch: 0;
+                text: "Choose a SoundFont…";
+                tip: MidiData.soundfont-where;
+                clicked => { MidiData.choose-soundfont(); }
+            }
         }
     }
-    if MidiData.picked.phrase != "": Text {
-        text: MidiData.picked.phrase;
-        color: Theme.text;
-        font-size: Type.meta;
+    // Into your DAW: one button lit, the others beside it, the signs last. The handle drags the part out as a MIDI
+    // clip of its own (a new .mid file; the part's own file is never touched).
+    CardActions {
+        lead: MidiData.lead-actions;
+        actions: MidiData.actions;
+        chosen(id) => { MidiData.menu-chosen(id); }
+        StudioButton {
+            text: root.in-bitwig ? "Stop in Bitwig" : "Play in Bitwig";
+            tip: root.in-bitwig ? "Stop the part and take its clip out of Bitwig"
+                : MidiData.bitwig-with-song ? "Play the part through what's on the track selected in Bitwig, with the bars of your song it fits going round there (when Bitwig has that song open)"
+                : "Play the part round and round through what's on the track selected in Bitwig";
+            key: MidiData.bitwig-key;
+            clicked => { MidiData.daw-play("bitwig"); }
+        }
+        StudioButton {
+            text: root.in-fl ? "Stop in FL Studio" : "Play in FL Studio";
+            tip: root.in-fl ? "Stop the part in FL Studio" : "Play the part round and round through the channel selected in FL Studio";
+            key: MidiData.fl-key;
+            clicked => { MidiData.daw-play("fl"); }
+        }
+        DragHandle {
+            width: min(188px, root.inside);
+            text: root.inside < 300px ? "Drag to DAW" : "Drag into your DAW";
+            tip: "Drag the part out as a new MIDI file of its notes";
+            lifted: MidiData.lifted-picked;
+            landed: MidiData.landed-picked;
+            drag-out => { MidiData.drag-picked(); }
+            drag-let-go => { MidiData.drag-let-go(); }
+        }
     }
-    if MidiData.picked.others.length > 0: VerticalLayout {
-        spacing: Space.xs;
-        Caps { text: "THE SAME NOTES ARE IN"; }
-        for o in MidiData.picked.others: CutText {
-            own-mouse: true;
-            text: o;
-            color: Theme.muted;
-            font-size: Type.meta;
-            min-width: 0px;
+    if MidiData.daw-note != "": CardNote { text: MidiData.daw-note; }
+    if !root.wide: TabBar {
+        vertical-stretch: 0;
+        tabs: ["In your files", "Key and chords", "With my song"];
+        counts: [MidiData.picked.files-count, "", ""];
+        current <=> MidiData.card-tab;
+    }
+    // What's under the picked tab, or all three side by side, as tall as they say they want to be at this width.
+    Rectangle {
+        property <length> wants: root.wide ? max(root.files-wants, max(root.key-wants, root.song-wants))
+            : MidiData.card-tab == 0 ? root.files-wants : MidiData.card-tab == 1 ? root.key-wants : root.song-wants;
+        vertical-stretch: 0;
+        preferred-height: self.wants;
+        min-height: self.wants;
+        if root.wide || MidiData.card-tab == 0: FilesPane {
+            x: 0;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.files-wants;
         }
-        if MidiData.picked.others-more != "": Text {
-            text: MidiData.picked.others-more;
-            color: Theme.faint;
-            font-size: Type.meta;
+        if root.wide || MidiData.card-tab == 1: KeyPane {
+            x: root.wide ? root.column + root.gap : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.key-wants;
         }
+        if root.wide || MidiData.card-tab == 2: SongPane {
+            x: root.wide ? 2 * (root.column + root.gap) : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.song-wants;
+        }
+    }
+    CardActions {
+        actions: MidiData.more-actions;
+        chosen(id) => { MidiData.menu-chosen(id); }
     }
     Rectangle { vertical-stretch: 1; }
 }
 
-// What the list says of itself, after the "Fits my song" chip and its switch: how a part found is heard, the "parts
-// like this one" chip, and the list's own line. On the same line as those where the page is wide enough, on a line
-// of its own where it isn't (MidiPage's `fit-two-lines`).
+// Over the list while it's ranked: what's looked for of your song (two joined chips with one lit) and whether a part
+// found is heard with it, or the part these are like; then what the list holds.
 component ListSays inherits HorizontalLayout {
     spacing: Space.sm;
-    // How a part found is heard: with the song's parts it fits (lit), or alone.
+    if MidiData.fit-song != "": VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            for words[i] in MidiData.fit-wants-words: ToggleChip {
+                text: words;
+                on: MidiData.fit-wants == i;
+                joined-left: i > 0;
+                joined-right: i + 1 < MidiData.fit-wants-words.length;
+                clicked => { MidiData.fit-wants-picked(i); }
+            }
+        }
+    }
     if MidiData.fit-song != "": VerticalLayout {
         alignment: center;
         ToggleChip {
@@ -918,24 +1074,19 @@ export component MidiPage inherits Rectangle {
     // Ctrl+F (app.search): the keys go to the search box, its words picked so typing replaces them (review X3-22).
     property <int> search-asked: AppKeys.search;
     changed search-asked => { search-box.focus-all(); }
-    // Two things about "Fits my song" go by how wide the page is. Whether the song's parts fit as chips on the line
-    // they share with the bars' slider ("Fit to"), measured on a strip that's never drawn: the 520px is the room the
-    // bars' words, a short slider and "The app's pick" need. The strip is measured with nothing picked in its menu
-    // (a song with more parts than chips has one), and 160px kept for what that menu's chip says is picked: so
-    // picking in the menu, which changes those words, never turns the chips into a menu and back. And whether the
-    // page is too narrow for the song's chip, its switch, "Play with the song" and the list's own line all on one
-    // line (they need about 990px to leave the line room to say something): then the last two go on a line of their
-    // own.
-    // Both are set when the page's width or the chips change, not bound to them: the page's width hangs on what
+    // Whether the song's parts fit as chips on the line they share with the bars' slider ("Fit to"), measured on a strip
+    // that's never drawn: the 520px is the room the bars' words, a short slider and "The app's pick" need. The strip is
+    // measured with nothing picked in its menu (a song with more parts than chips has one), and 160px kept for what
+    // that menu's chip says is picked: so picking in the menu, which changes those words, never turns the chips into a
+    // menu and back. Set when the page's width or the chips change, not bound to them: the page's width hangs on what
     // its lines ask for, and a binding would go round in a circle (as on the Backup page).
     property <bool> fit-chips-fit;
-    property <bool> fit-narrow;
-    property <bool> fit-two-lines: root.fit-narrow && MidiData.fit-song != "";
+    // The list is ranked, by a song or by a part it's like: what it holds is said over it, not beside the title.
+    property <bool> ranked: MidiData.fit-song != "" || MidiData.target != "";
     property <length> fit-chips-width: fit-chips.preferred-width;
     property <length> fit-menu-room: MidiData.fit-parts.more.length > 0 ? 160px : 0px;
     function fit-measure() {
         self.fit-chips-fit = self.fit-chips-width + self.fit-menu-room + 520px <= self.width - 2 * Space.xl;
-        self.fit-narrow = self.width < 990px;
     }
     init => { self.fit-measure(); }
     changed width => { self.fit-measure(); }
@@ -952,105 +1103,81 @@ export component MidiPage inherits Rectangle {
     }
 
     VerticalLayout {
+        // Its own width, so the search can take a share of the page's.
+        x: 0;
+        width: root.width;
         padding: Space.xl;
         padding-bottom: Space.lg;
         spacing: Space.md;
-        PageHeader {
-            title: "MIDI";
-            summary: MidiData.summary;
-            busy: MidiData.busy;
-            done: MidiData.done;
-        }
-        HorizontalLayout {
+        // The title, the search, a new order and reading again, as on Songs and Sounds. In a narrow window the search
+        // and the rest go under the title.
+        FlexboxLayout {
+            // One row or two by the page's width alone, never by the words: those change while the page is read, and
+            // the search mustn't jump about under the mouse.
+            property <length> room: root.width - 2 * Space.xl;
+            property <length> beside: self.room - tools.preferred-width - Space.sm - 1px;
             spacing: Space.sm;
             vertical-stretch: 0;
-            search-box := SearchBox {
-                // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
-                // Ctrl+Down step through the list from here.
-                page-search: true;
-                horizontal-stretch: 1;
-                min-width: 320px;
-                max-width: 480px;
-                hint: "Search MIDI: dark, Cm, trap, piano…";
-                text <=> MidiData.search;
-                edited(t) => { MidiData.search-edited(t); }
-                key(k) => {
-                    if (k == Key.DownArrow) {
-                        keys.focus();
-                        MidiData.step(1);
-                        return true;
+            cross-axis-alignment: center;
+            alignment: space-between;
+            PageHeader {
+                width: parent.beside < 480px ? parent.room : parent.beside;
+                title: "MIDI";
+                // How many of them the filters leave, or that they're shuffled, once either is so.
+                summary: !root.ranked && MidiData.result != "" && (MidiData.any-filter || MidiData.search != "" || MidiData.order-column == "")
+                    ? MidiData.result : MidiData.summary;
+                busy: MidiData.busy;
+                done: MidiData.done;
+            }
+            tools := HorizontalLayout {
+                spacing: Space.sm;
+                search-box := SearchBox {
+                    // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
+                    // Ctrl+Down step through the list from here.
+                    page-search: true;
+                    width: clamp(root.width * 0.276, 290px, 520px);
+                    hint: "Search MIDI: dark, Cm, trap, piano";
+                    text <=> MidiData.search;
+                    edited(t) => { MidiData.search-edited(t); }
+                    key(k) => {
+                        if (k == Key.DownArrow) {
+                            keys.focus();
+                            MidiData.step(1);
+                            return true;
+                        }
+                        false
                     }
-                    false
                 }
-            }
-            // The top row's order on every page (the UX review of 10 Nov, A5): search, how the list is ordered, and
-            // the page's own action at the far right. The list's headings order it (B5); Shuffle is the one order no
-            // column has.
-            VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    horizontal-stretch: 0;
-                    icon: Icons.shuffle;
-                    text: "Shuffle";
-                    tip: "Shuffle: a random order, press again for another";
-                    clicked => { MidiData.shuffle(); }
+                // The list's headings order it (B5); Shuffle is the one order no column has.
+                VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        icon: Icons.shuffle;
+                        text: "Shuffle";
+                        tip: "Shuffle: a random order, press again for another";
+                        clicked => { MidiData.shuffle(); }
+                    }
                 }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    horizontal-stretch: 0;
-                    icon: MidiData.reading ? Icons.stop : Icons.again;
-                    text: MidiData.reading ? "Stop" : "Read MIDI again";
-                    tip: MidiData.reading ? "Stop reading: it carries on from there next time"
-                        : "Read MIDI again: look for new and changed projects and MIDI files, and try the ones that failed again. Only those are read.";
-                    key: MidiData.read-again-key;
-                    clicked => {
-                        if (MidiData.reading) {
-                            MidiData.stop-reading();
-                        } else {
-                            MidiData.read-again();
+                VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        icon: MidiData.reading ? Icons.stop : Icons.again;
+                        text: MidiData.reading ? "Stop" : "Read MIDI again";
+                        tip: MidiData.reading ? "Stop reading: it carries on from there next time"
+                            : "Read MIDI again: look for new and changed projects and MIDI files, and try the ones that failed again. Only those are read.";
+                        key: MidiData.read-again-key;
+                        clicked => {
+                            if (MidiData.reading) {
+                                MidiData.stop-reading();
+                            } else {
+                                MidiData.read-again();
+                            }
                         }
                     }
                 }
             }
         }
-        HorizontalLayout {
-            spacing: Space.sm;
-            vertical-stretch: 0;
-            // "Fits my song": its chip picks the song (and Off), lit while it's on; then what's looked for, two
-            // joined chips with one lit. The list's own line follows, as it does the "parts like this one" chip.
-            if MidiData.fit-songs.length > 0 || MidiData.fit-song != "": VerticalLayout {
-                alignment: center;
-                MenuChip {
-                    name: "Fits my song";
-                    value: MidiData.fit-song;
-                    choices: MidiData.fit-songs;
-                    any-text: "Off";
-                    picked(song) => { MidiData.fit-song-picked(song); }
-                }
-            }
-            if MidiData.fit-song != "": VerticalLayout {
-                alignment: center;
-                HorizontalLayout {
-                    for words[i] in MidiData.fit-wants-words: ToggleChip {
-                        text: words;
-                        on: MidiData.fit-wants == i;
-                        joined-left: i > 0;
-                        joined-right: i + 1 < MidiData.fit-wants-words.length;
-                        clicked => { MidiData.fit-wants-picked(i); }
-                    }
-                }
-            }
-            // What the list says of itself follows on the same line, or on the next where the page is too narrow
-            // for it there.
-            if !root.fit-two-lines: ListSays {
-                horizontal-stretch: 1;
-            }
-            if root.fit-two-lines: Rectangle { }
-        }
-        if root.fit-two-lines: ListSays {
+        if root.ranked: ListSays {
             vertical-stretch: 0;
         }
         // What of the song the list is fitted to, to pick by hand: its parts as a shared filter (lit: fitted to),
@@ -1116,19 +1243,12 @@ export component MidiPage inherits Rectangle {
                 y: 0;
                 width: split.width - self.x;
                 height: split.height;
-                // The card's place is always there (empty until a part is picked), so nothing moves when one is.
-                property <length> list-width: Widths.list-width("midi.card", MidiData.panel-width, self.width - divider.width, 380px, Fit.list-max);
+                // With no card the list has all the room; beside one nobody has dragged, a third of it, as on Songs.
+                property <length> list-width: !MidiData.panel-shown ? self.width
+                    : MidiData.panel-width == 0px ? clamp((self.width - divider.width) / 3, 380px, Fit.narrow-max)
+                    : Widths.list-width("midi.card", MidiData.panel-width, self.width - divider.width, 380px, Fit.list-max);
                 property <length> card-width: self.width - self.list-width - divider.width;
                 property <length> years-width: MidiData.years.length > 1 && MidiData.empty-title == "" ? 56px : 0px;
-                // The narrow layout (no FROM, Bars or Files column) whenever the wide one would leave the part's name
-                // under 120 px, the least the columns' drags leave it: the heading's other columns, its dot, its six
-                // gaps and its padding (8 + 6 x 12 + 2 x 16 = 112 px) taken from the list beside the years (the 26 Nov
-                // review's MZ-2: a list of 620 to 740 px left the names 0 to 120 px). Under 119, as a drag to the very
-                // limit can land a hair under 120: the narrow layout then took the heading being dragged away.
-                property <bool> tight: self.list-width - self.years-width
-                    - (Widths.midi-from + Widths.midi-bars + Widths.midi-files + Widths.midi-key + Widths.midi-saved
-                        + 8px + 6 * Space.md + 2 * (Space.md + Space.xs))
-                    < 119px;
                 if area.years-width > 0: YearRange {
                     x: area.list-width - area.years-width;
                     y: 0;
@@ -1136,6 +1256,8 @@ export component MidiPage inherits Rectangle {
                     years: MidiData.years;
                     picked-from: MidiData.years-from;
                     picked-to: MidiData.years-to;
+                    framed: false;
+                    plain: true;
                     picked(a, b) => { MidiData.years-picked(a, b); }
                     cleared => { MidiData.years-cleared(); }
                 }
@@ -1157,6 +1279,10 @@ export component MidiPage inherits Rectangle {
                         reject
                     }
                     Well {
+                        // The list stands on the page itself, as on Songs.
+                        background: transparent;
+                        border-width: 0px;
+                        lip: false;
                         if MidiData.empty-title != "" || MidiData.shown == 0: EmptyState {
                             title: MidiData.empty-title != "" ? MidiData.empty-title
                                 : MidiData.fit-none-title != "" ? MidiData.fit-none-title : "No parts match";
@@ -1181,20 +1307,39 @@ export component MidiPage inherits Rectangle {
                             whole: lines.rows * lines.row-height;
                             seen: lines.visible-height;
                             scroll-to(y) => { lines.scroll-to(y); }
-                            VerticalLayout {
+                            list-box := VerticalLayout {
+                                // The columns after the notes, the gaps and the edges.
+                                property <length> columns: Widths.midi-from + Widths.midi-bars + Widths.midi-files
+                                    + Widths.midi-key + Widths.midi-saved + 6 * Space.md + 2 * Space.lg;
+                                // The columns go under the name whenever they'd leave it under 120 px beside the
+                                // smallest picture, the least the columns' drags leave it (the 26 Nov review's MZ-2).
+                                // Under 119, as a drag to the very limit can land a hair under 120: the narrow list
+                                // then took the heading being dragged away.
+                                property <bool> narrow: self.width - self.columns - 48px < 119px;
+                                // The notes give way to the name first.
+                                property <length> strip-most: max(48px, self.width - self.columns - 200px);
+                                property <length> strip-width: self.narrow ? clamp(self.width * 0.18, 48px, 200px)
+                                    : max(self.strip-least, min(Widths.midi-strip, self.strip-most));
+                                // In a very wide list the picture takes what the name can't use (past 640 px), so
+                                // the eye has no empty stretch to cross from one to the other.
+                                property <length> strip-least: max(48px, self.strip-most - 440px);
                                 ListHeading {
-                                    tight: area.tight;
+                                    narrow: list-box.narrow;
+                                    strip-width: list-box.strip-width;
+                                    strip-most: list-box.strip-most;
+                                    strip-least: list-box.strip-least;
                                 }
                                 lines := ListView {
                                     own-bar: true;
-                                    row-height: 52px;
+                                    row-height: 56px;
                                     rows: MidiData.lines.length;
                                     show-top: MidiData.show-row * self.row-height;
                                     show-ask: MidiData.show-ask;
                                     show-done <=> MidiData.show-done;
                                     kept-y <=> MidiData.list-y;
                                     for l in MidiData.lines: MidiLineView {
-                                        tight: area.tight;
+                                        narrow: list-box.narrow;
+                                        strip-width: list-box.strip-width;
                                         // Every line this height: the list counts on it.
                                         height: lines.row-height;
                                         line: l;
@@ -1210,6 +1355,7 @@ export component MidiPage inherits Rectangle {
                     }
                 }
                 divider := PanelDivider {
+                    visible: MidiData.panel-shown;
                     x: area.list-width;
                     height: parent.height;
                     // The card's width as it's shown, so a drag starts from what you see. The list stops at its
@@ -1224,16 +1370,6 @@ export component MidiPage inherits Rectangle {
                     width: area.card-width;
                     height: parent.height;
                 }
-                if !MidiData.panel-shown: SidePanel {
-                    x: area.list-width + divider.width;
-                    width: area.card-width;
-                    height: parent.height;
-                    closable: false;
-                    EmptyState {
-                        vertical-stretch: 1;
-                        title: "Pick a part";
-                    }
-                }
                 menu := RightClickMenu {
                     items: MidiData.menu;
                     chosen(id) => { MidiData.menu-chosen(id); }
@@ -1244,28 +1380,44 @@ export component MidiPage inherits Rectangle {
             // list, so the opened column of a narrow window lies over it.
             column := FilterColumn {
                 part: "midi.filters";
+                plain: true;
                 wide: Widths.midi-filters;
                 resizing(w) => { Widths.midi-filters = w; }
                 page-width: split.width;
                 height: split.height;
-                active: MidiData.any-filter;
+                active: MidiData.any-filter || MidiData.fit-song != "";
                 FilterList {
-                    name: "KIND";
+                    plain: true;
+                    name: "Kind";
                     filter: MidiData.kind-filter;
                     toggled(text) => { MidiData.toggle("kind", text); }
                     cleared => { MidiData.clear-chip("kind"); }
                 }
                 FilterList {
-                    name: "FROM";
+                    plain: true;
+                    name: "From";
                     filter: MidiData.from-filter;
                     toggled(text) => { MidiData.toggle("from", text); }
                     cleared => { MidiData.clear-chip("from"); }
                 }
                 FilterList {
-                    name: "KEY";
+                    plain: true;
+                    name: "Key";
                     filter: MidiData.key-filter;
                     toggled(text) => { MidiData.toggle("key", text); }
                     cleared => { MidiData.clear-chip("key"); }
+                }
+                // The parts that go with a song you're working on: the list becomes those, the best first.
+                if MidiData.fit-songs.length > 0 || MidiData.fit-song != "": VerticalLayout {
+                    Caps {
+                        plain: true;
+                        text: "Fits my song";
+                        height: 22px;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        FitMenu { most-wide: column.width - Space.lg; }
+                    }
                 }
                 if MidiData.any-filter: HorizontalLayout {
                     alignment: start;
