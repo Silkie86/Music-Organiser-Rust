@@ -7064,7 +7064,7 @@ mod tests {
         let b = card(&p, 1);
         assert_eq!(
             (b.own_type.as_str(), b.sound_type.as_str(), b.type_from.as_str()),
-            ("Perc", "Perc", "· you set this")
+            ("Perc", "Perc", "You set its type")
         );
         assert!(p.types.iter().any(|(t, _)| t == "Perc"), "{:?}", p.types);
         assert_eq!(p.tags, ["Bright", "dusty", "Warm"]);
@@ -7075,7 +7075,7 @@ mod tests {
         let c = card(&p, 2);
         assert_eq!(
             (c.own_type.as_str(), c.sound_type.as_str(), c.type_from.as_str()),
-            ("", "Snare", "· from its name")
+            ("", "Snare", "From its name")
         );
         // A sound not in the list isn't taken.
         yours::take(&mut p, 99, Change::Favourite(true), 8);
