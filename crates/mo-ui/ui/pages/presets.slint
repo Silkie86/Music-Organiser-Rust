@@ -5,7 +5,7 @@
 import { ListView, ListBox, Fit } from "../list.slint";
 import { CurveEditor } from "curve_editor.slint";
 import { Seam } from "../studio.slint";
-import { Theme, AppKeys, Type, Space, Well, Panel, SearchBox, ToggleChip, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, StudioSlider, Segmented, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, ActionKey, Icons, InfoTip, Widths } from "../studio.slint";
+import { Theme, CardPane, LineMark, TabBar, MenuChip, AppKeys, Type, Space, Well, Panel, SearchBox, ToggleChip, FilterList, FilterColumn, TickLine, FilterView, ListLine, CutText, DragHandle, Caps, ColumnHead, StudioButton, StudioSlider, Segmented, MenuItem, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, ActionKey, Icons, InfoTip, Widths } from "../studio.slint";
 
 // One line of the sounds list.
 export struct PresetLine {
@@ -34,26 +34,39 @@ export struct PresetFact {
     value: string,
 }
 
-// A part to fix the picked sound to, on its card: one click sets it.
-export struct PartChip {
-    text: string,
-    id: string,
-    on: bool,
-}
-
 // The picked sound's card.
 export struct PresetCard {
-    over: string,
+    // The plugin, what it is and where: "Vital · synth · in a song".
+    about: string,
     name: string,
-    plugin: string,
+    // "Pad", "Lead?" for a weak guess, "" for none, and its colour.
     part: string,
     colour: int,
+    // The part as the menu has it.
+    picked-part: string,
+    // Why it's that part, or that you set it.
     reason: string,
-    // The part you set, or "".
-    fixed: string,
+    yours: bool,
     hint: string,
     path: string,
     fixable: bool,
+}
+
+// A line of one of the card's lists of other sounds: `at` picks it.
+export struct RelatedSound {
+    at: int,
+    name: string,
+    colour: int,
+    // Its plugin, or its song or folder.
+    side: string,
+}
+
+// One of those lists: "More from Didums", how many there are, and what it says when it shows only the first of them.
+export struct RelatedSounds {
+    head: string,
+    count: string,
+    note: string,
+    lines: [RelatedSound],
 }
 
 // One line of the curves list.
@@ -147,8 +160,17 @@ export global PresetsData {
     callback close-panel();
     in property <PresetCard> card;
     in property <[PresetFact]> facts;
+    // The card's buttons: with words, the lit one first; the signs beside them; and Show in Songs, by the song's name.
+    in property <[CardAction]> lead-actions;
     in property <[CardAction]> actions;
-    in property <[PartChip]> parts;
+    in property <[CardAction]> song-actions;
+    // The parts its menu lists, and a pick of one ("" for the guess again).
+    in property <[string]> part-choices;
+    callback part-picked(string);
+    // The other sounds from its song (or folder) and of its plugin; the tab they're under stays from sound to sound.
+    in property <[RelatedSounds]> related;
+    in-out property <int> card-tab;
+    callback related-picked(int);
     // What the last export or send did, and why, behind an "i" beside it ("" for no more to say).
     in property <string> message;
     in property <string> message-tip;
@@ -170,6 +192,8 @@ export global PresetsData {
     callback export-shown();
     // To Serum 2: every Serum 1 sound shown, as .fxp files in Serum 2's user presets (shown when there are some).
     in property <int> serum1-shown;
+    // There are some, shown or not.
+    in property <bool> serum1-any;
     in property <ActionKey> serum2-shown-key;
     // To Serum 2 is running: its button stops it (the whole-app review of 26 Nov, PZ-4).
     in property <bool> serum2-running;
@@ -241,8 +265,8 @@ component PresetLineView inherits ListLine {
     in property <PresetLine> line;
     // As the heading's.
     in property <bool> tight;
+    in property <bool> narrow;
     callback chosen();
-    height: 48px;
     selected: line.picked;
     tip: line.part-tip;
     // The part column carries the reason (spec: the reason on hover).
@@ -256,47 +280,59 @@ component PresetLineView inherits ListLine {
         root.chosen();
         PresetsData.select(root.line.row);
     }
+    // Its part's colour, as a thin bar at the left, as on the other lists.
+    Rectangle {
+        x: Space.xs + 2px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: parent.height - 2 * Space.md;
+        border-radius: 1.5px;
+        background: Theme.sound-type(root.line.colour);
+    }
     HorizontalLayout {
         width: 100%;
         height: 100%;
-        padding-left: Space.md;
-        padding-right: Space.md;
+        padding-left: Space.lg;
+        padding-right: Space.lg;
         spacing: Space.md;
-        VerticalLayout {
-            alignment: center;
-            Dot { tint: Theme.sound-type(root.line.colour); }
-        }
         VerticalLayout {
             horizontal-stretch: 3;
             preferred-width: 0px;
             min-width: 0px;
             alignment: center;
+            spacing: Space.xs;
             CutText {
                 over: root.resting;
                 mouse: root.mouse;
                 text: root.line.name;
                 color: Theme.text;
                 font-size: Type.body;
+                font-weight: 600;
             }
             CutText {
                 over: root.resting;
                 mouse: root.mouse;
-                text: root.line.under;
+                // Its song or folder too, in a list too narrow to give that a column.
+                // A preset file's folder is often named after its plugin: said once.
+                text: !root.narrow || root.line.from == "" || root.line.from == root.line.under ? root.line.under
+                    : root.line.under == "" ? root.line.from : root.line.under + " · " + root.line.from;
                 color: Theme.muted;
                 font-size: Type.meta;
             }
         }
+        // In quiet words; in its colour on the line picked.
         CutText {
-            width: Widths.presets-part;
+            width: root.narrow ? min(72px, Widths.presets-part) : Widths.presets-part;
             over: root.resting;
             mouse: root.mouse;
             text: root.line.part;
-            color: root.line.part == "" ? Theme.faint : Theme.sound-type(root.line.colour);
+            color: !root.line.picked || root.line.colour < 0 ? Theme.muted
+                : Theme.light ? Theme.sound-type(root.line.colour).mix(Theme.text, 45%) : Theme.sound-type(root.line.colour);
             font-size: Type.meta;
-            font-weight: root.line.fixed ? 700 : 500;
+            font-weight: root.line.fixed ? 700 : 400;
             vertical-alignment: center;
         }
-        CutText {
+        if !root.narrow: CutText {
             horizontal-stretch: 2;
             preferred-width: 0px;
             min-width: 0px;
@@ -317,7 +353,7 @@ component PresetLineView inherits ListLine {
         if !root.tight: Text {
             width: Widths.presets-file;
             text: root.line.format;
-            color: Theme.faint;
+            color: Theme.muted;
             font-family: Theme.number-font;
             font-size: Type.meta;
             vertical-alignment: center;
@@ -332,31 +368,38 @@ component PresetHeading inherits HorizontalLayout {
     // A narrow list (beside the filter column and the card at 1440 wide) leaves out Kind and File, which the card
     // says too, so the preset's name and its song keep their room.
     in property <bool> tight;
-    height: 28px;
-    padding-left: Space.md + Space.sm + Space.md;
-    padding-right: Space.md + Space.md;
+    // So narrow that the song or folder is under the name.
+    in property <bool> narrow;
+    // What the preset's name and its song, which share the room 3 to 2, can give a column dragged wider.
+    property <length> spare: max(0px, name-head.width - 120px) + max(0px, name-head.width * 2 / 3 - 120px);
+    height: 30px;
+    padding-left: Space.lg;
+    padding-right: Space.lg;
     spacing: Space.md;
     name-head := ColumnHead {
         horizontal-stretch: 3; preferred-width: 0px; min-width: 0px;
-        text: "PRESET";
+        text: "Preset";
+        plain: true;
         on: PresetsData.order-column == "Sound";
         up: !PresetsData.order-reversed;
         clicked => { PresetsData.order-picked("Sound"); }
     }
     ColumnHead {
-        width: Widths.presets-part;
-        part: "presets.part";
+        width: root.narrow ? min(72px, Widths.presets-part) : Widths.presets-part;
+        part: root.narrow ? "" : "presets.part";
         resizing(w) => { Widths.presets-part = w; }
-        // Never so wide the name column beside it gets under 120 px.
-        most: self.width + max(0px, name-head.width - 120px) + max(0px, from-head.width - 120px);
-        text: "PART";
+        // Never so wide the columns that give way for it get under 120 px.
+        most: self.width + root.spare;
+        text: "Part";
+        plain: true;
         on: PresetsData.order-column == "Part";
         up: !PresetsData.order-reversed;
         clicked => { PresetsData.order-picked("Part"); }
     }
-    from-head := ColumnHead {
+    if !root.narrow: ColumnHead {
         horizontal-stretch: 2; preferred-width: 0px; min-width: 0px;
-        text: "SONG OR FOLDER";
+        text: "Song or folder";
+        plain: true;
         on: PresetsData.order-column == "Song or folder";
         up: !PresetsData.order-reversed;
         clicked => { PresetsData.order-picked("Song or folder"); }
@@ -365,9 +408,9 @@ component PresetHeading inherits HorizontalLayout {
         width: Widths.presets-kind;
         part: "presets.kind";
         resizing(w) => { Widths.presets-kind = w; }
-        // Never so wide the name column beside it gets under 120 px.
-        most: self.width + max(0px, name-head.width - 120px) + max(0px, from-head.width - 120px);
-        text: "KIND";
+        most: self.width + root.spare;
+        text: "Kind";
+        plain: true;
         on: PresetsData.order-column == "Kind";
         up: !PresetsData.order-reversed;
         clicked => { PresetsData.order-picked("Kind"); }
@@ -376,9 +419,9 @@ component PresetHeading inherits HorizontalLayout {
         width: Widths.presets-file;
         part: "presets.file";
         resizing(w) => { Widths.presets-file = w; }
-        // Never so wide the name column beside it gets under 120 px.
-        most: self.width + max(0px, name-head.width - 120px) + max(0px, from-head.width - 120px);
-        text: "FILE";
+        most: self.width + root.spare;
+        text: "File";
+        plain: true;
         right: true;
         on: PresetsData.order-column == "File";
         up: !PresetsData.order-reversed;
@@ -490,41 +533,166 @@ component CurveLineView inherits ListLine {
     }
 }
 
-// The picked sound: what it is, the part it plays and why (one click fixes it), what can be done with it, its facts.
+// Your own part for the picked sound, from the part it's guessed to play.
+component PartMenu inherits MenuChip {
+    name: "Set its part";
+    value: PresetsData.card.picked-part;
+    bare: true;
+    lights: false;
+    has-any: PresetsData.card.yours;
+    any-text: "None of yours: use the guess";
+    choices: PresetsData.part-choices;
+    tip: PresetsData.card.yours ? "You set its part" : "Its part is a guess. Pick your own here";
+    picked(p) => { PresetsData.part-picked(p); }
+}
+
+// The other sounds from its song, or of its plugin: a click shows that one's card.
+component RelatedPane inherits CardPane {
+    in property <RelatedSounds> list;
+    callback chosen();
+    head: root.list.head;
+    count: root.list.count;
+    for r in root.list.lines: other := ListLine {
+        height: 32px;
+        clicked => {
+            // Not on a right press, which picks a line for its menu (these have none).
+            if (!AppKeys.picking-for-menu) {
+                root.chosen();
+                PresetsData.related-picked(r.at);
+            }
+        }
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: Space.xs;
+            padding-right: Space.sm;
+            spacing: Space.md;
+            LineMark { tint: Theme.sound-type(r.colour); }
+            CutText {
+                horizontal-stretch: 3;
+                preferred-width: 0px;
+                min-width: 0px;
+                over: other.resting;
+                mouse: other.mouse;
+                text: r.name;
+                color: Theme.text;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            CutText {
+                horizontal-stretch: 2;
+                preferred-width: 0px;
+                min-width: 0px;
+                over: other.resting;
+                mouse: other.mouse;
+                text: r.side;
+                color: Theme.muted;
+                font-size: Type.meta;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if root.list.note != "": Text {
+        text: root.list.note;
+        color: Theme.faint;
+        font-size: Type.meta;
+    }
+}
+
+// Show in Songs, by the picked sound's song.
+component SongButtons inherits CardActions {
+    actions: PresetsData.song-actions;
+    chosen(id) => { PresetsData.menu-chosen(id); }
+}
+
+// The picked sound: what it is and the part it plays, one lit button and the rest, its facts, and the other sounds
+// from its song and of its plugin (Solomon's yes to the pictures of 23 Dec 2026).
 component PresetPanel inherits SidePanel {
+    edge: Space.lg;
     close => { PresetsData.close-panel(); }
-    Caps { text: PresetsData.card.over; }
-    Text {
-        text: PresetsData.card.name;
-        color: Theme.text;
-        font-family: Theme.title-font;
-        font-size: Type.panel-title;
-        font-weight: 600;
-        wrap: word-wrap;
-        min-width: 0px;
+    // Another sound's card starts at its top, not as far down as the last one was scrolled.
+    property <string> sound: PresetsData.card.path + PresetsData.card.name;
+    changed sound => { self.to-top(); }
+    // So wide that its lists stand side by side, with no tabs. The card's width is set by hand, so this doesn't depend
+    // on itself.
+    property <bool> wide: root.width >= 1000px;
+    // So narrow that a name beside the part's menu would break every few letters, and Show in Songs has no room by the
+    // facts: each gets a line of its own.
+    property <bool> cramped: root.inside < 300px;
+    property <length> gap: root.wide ? 2 * Space.xl : 0px;
+    property <length> column: root.wide ? min(480px, (root.inside - root.gap) / 2) : root.inside;
+    property <length> first-wants;
+    property <length> second-wants;
+    property <int> lists: PresetsData.related.length;
+    // The tab picked, or the only one there is.
+    property <int> tab: min(PresetsData.card-tab, root.lists - 1);
+    HorizontalLayout {
+        spacing: Space.sm;
+        // Clear of the card's ×.
+        padding-right: Space.xl;
+        if PresetsData.card.part != "": Text {
+            text: PresetsData.card.part;
+            // Darker on a light theme, where the colours are too pale for words.
+            color: Theme.light ? Theme.sound-type(PresetsData.card.colour).mix(Theme.text, 45%)
+                : Theme.sound-type(PresetsData.card.colour);
+            font-size: Type.meta;
+            font-weight: 600;
+        }
+        CutText {
+            own-mouse: true;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            text: PresetsData.card.about;
+            color: Theme.muted;
+            font-size: Type.meta;
+        }
     }
-    if PresetsData.card.plugin != "": Text {
-        text: PresetsData.card.plugin;
+    HorizontalLayout {
+        spacing: Space.md;
+        Text {
+            text: PresetsData.card.name;
+            color: Theme.text;
+            font-family: Theme.title-font;
+            font-size: Type.panel-title;
+            font-weight: 600;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+            min-width: 0px;
+        }
+        if PresetsData.card.fixable && !root.cramped: VerticalLayout {
+            alignment: center;
+            PartMenu { }
+        }
+    }
+    if PresetsData.card.fixable && root.cramped: HorizontalLayout {
+        alignment: start;
+        PartMenu { }
+    }
+    if PresetsData.card.reason != "": Text {
+        text: PresetsData.card.reason;
         color: Theme.muted;
-        font-size: Type.body;
+        font-size: Type.meta;
         wrap: word-wrap;
         min-width: 0px;
     }
-    // Where to take the sound from to drag it onto a track (Solomon, 13 Nov 2026): Bitwig loads only its own presets
-    // dropped there, so it goes as one wherever one can be made.
-    DragHandle {
-        text: "Drag onto a track or into a folder";
-        tip: "It goes as a Bitwig preset where one can be made, so Bitwig loads it; else as its preset file";
-        lifted: PresetsData.lifted-picked;
-        landed: PresetsData.landed-picked;
-        drag-out => { PresetsData.drag-picked(); }
-        drag-let-go => { PresetsData.drag-let-go(); }
-    }
-    // Every card's buttons: the lit one first, in even columns (the UX review of 10 Nov, B2).
+    // One button lit, the others beside it, the signs last. The handle is where to take the sound from to drag it onto
+    // a track (Solomon, 13 Nov 2026): Bitwig loads only its own presets dropped there, so it goes as one wherever one
+    // can be made.
     CardActions {
-        room: root.inside;
+        lead: PresetsData.lead-actions;
         actions: PresetsData.actions;
         chosen(id) => { PresetsData.menu-chosen(id); }
+        DragHandle {
+            width: min(188px, root.inside);
+            text: root.inside < 300px ? "Drag to DAW" : "Drag onto a track";
+            tip: "Drag it onto a track or into a folder. It goes as a Bitwig preset where one can be made, so Bitwig loads it; else as its preset file";
+            lifted: PresetsData.lifted-picked;
+            landed: PresetsData.landed-picked;
+            drag-out => { PresetsData.drag-picked(); }
+            drag-let-go => { PresetsData.drag-let-go(); }
+        }
     }
     if PresetsData.message != "": HorizontalLayout {
         spacing: Space.xs;
@@ -541,62 +709,37 @@ component PresetPanel inherits SidePanel {
             InfoTip { text: PresetsData.message-tip; }
         }
     }
-    VerticalLayout {
-        spacing: Space.xs;
-        Caps { text: PresetsData.card.fixed != "" ? "PART (YOU SET IT)" : "PART"; }
-        HorizontalLayout {
-            spacing: Space.sm;
-            alignment: start;
-            VerticalLayout {
-                alignment: center;
-                Dot { tint: Theme.sound-type(PresetsData.card.colour); }
-            }
-            Text {
-                text: PresetsData.card.part;
-                color: PresetsData.card.colour < 0 ? Theme.muted : Theme.sound-type(PresetsData.card.colour);
-                font-size: Type.row-title;
-                font-weight: 600;
-            }
-        }
-        Text {
-            text: PresetsData.card.reason;
-            color: Theme.muted;
-            font-size: Type.meta;
-            wrap: word-wrap;
-            min-width: 0px;
-        }
-    }
-    if PresetsData.card.fixable: VerticalLayout {
-        spacing: Space.xs;
-        Caps { text: "IT'S REALLY"; }
-        FlexboxLayout {
-            spacing: Space.xs;
-            for p in PresetsData.parts: ToggleChip {
-                text: p.text;
-                on: p.on;
-                clicked => { PresetsData.menu-chosen(p.id); }
-            }
-        }
-    }
-    // Its facts side by side, as on every card (the UX review of 10 Nov, B4); a long song name wraps in its column.
-    // Each column's width comes from the card: words inside a `for` are measured as one line otherwise.
+    // Its facts side by side, each as wide as its words, onto another line where they don't fit; and its song.
     HorizontalLayout {
         spacing: Space.md;
-        for f in PresetsData.facts: VerticalLayout {
-            property <length> wide: (root.inside - (PresetsData.facts.length - 1) * Space.md) / max(1, PresetsData.facts.length);
-            width: self.wide;
-            spacing: Space.xs;
-            alignment: start;
-            Caps { text: f.name; }
-            Text {
-                width: parent.wide;
-                text: f.value;
-                color: Theme.text;
-                font-size: Type.meta;
-                wrap: word-wrap;
+        property <length> room: root.inside - (root.cramped || PresetsData.song-actions.length == 0 ? 0px : songs.preferred-width + Space.md);
+        FlexboxLayout {
+            width: parent.room;
+            spacing-horizontal: Space.xl;
+            spacing-vertical: Space.sm;
+            for f in PresetsData.facts: VerticalLayout {
+                spacing: Space.xs;
+                name := Text {
+                    text: f.name;
+                    color: Theme.faint;
+                    font-size: Type.meta;
+                }
+                value := CutText {
+                    own-mouse: true;
+                    text: f.value;
+                    color: Theme.text;
+                    font-size: Type.meta;
+                    font-weight: 500;
+                }
+                width: min(max(name.preferred-width, value.preferred-width) + 1px, root.inside * 0.6);
             }
         }
+        songs := VerticalLayout {
+            alignment: center;
+            if !root.cramped: SongButtons { }
+        }
     }
+    if root.cramped && PresetsData.song-actions.length > 0: SongButtons { }
     if PresetsData.card.hint != "": Text {
         text: PresetsData.card.hint;
         color: Theme.muted;
@@ -604,12 +747,50 @@ component PresetPanel inherits SidePanel {
         wrap: word-wrap;
         min-width: 0px;
     }
-    Text {
+    // Where it is, on one line, so what's under it stays put; the whole path when the mouse rests on it.
+    CutText {
+        own-mouse: true;
+        preferred-width: 0px;
+        min-width: 0px;
         text: PresetsData.card.path;
         color: Theme.faint;
-        font-size: Type.small;
-        wrap: word-wrap;
-        min-width: 0px;
+        font-size: Type.meta;
+    }
+    if !root.wide && root.lists > 0: TabBar {
+        vertical-stretch: 0;
+        tabs: root.lists > 1 ? [PresetsData.related[0].head, PresetsData.related[1].head] : [PresetsData.related[0].head];
+        counts: root.lists > 1 ? [PresetsData.related[0].count, PresetsData.related[1].count] : [PresetsData.related[0].count];
+        current: root.tab;
+        asks: true;
+        asked(i) => { PresetsData.card-tab = i; }
+    }
+    // What's under the picked tab, or both lists side by side, as tall as they say they want to be at this width.
+    if root.lists > 0: Rectangle {
+        property <length> wants: root.wide ? max(root.first-wants, root.lists > 1 ? root.second-wants : 0px)
+            : root.tab == 0 ? root.first-wants : root.second-wants;
+        vertical-stretch: 0;
+        preferred-height: self.wants;
+        min-height: self.wants;
+        if root.wide || root.tab == 0: RelatedPane {
+            x: 0;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            list: PresetsData.related[0];
+            chosen => { root.to-top(); }
+            wants <=> root.first-wants;
+        }
+        if root.lists > 1 && (root.wide || root.tab == 1): RelatedPane {
+            x: root.wide ? root.column + root.gap : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            list: PresetsData.related[1];
+            chosen => { root.to-top(); }
+            wants <=> root.second-wants;
+        }
     }
     Rectangle { vertical-stretch: 1; }
 }
@@ -632,77 +813,91 @@ export component PresetsPage inherits Rectangle {
     }
 
     VerticalLayout {
+        // Its own width, so the search can take a share of the page's.
+        x: 0;
+        width: root.width;
         padding: Space.xl;
         padding-bottom: Space.lg;
         spacing: Space.md;
-        PageHeader {
-            title: PresetsData.section == 0 ? "Presets" : "Curves";
-            summary: PresetsData.summary;
-            busy: PresetsData.busy;
-            done: PresetsData.done;
-        }
-        HorizontalLayout {
+        // The title, the search and what's done with the whole list, as on the other lists. In a narrow window the
+        // search and the rest go under the title.
+        FlexboxLayout {
+            // One row or two by the page's width alone, never by the words: those change while the page is read, and
+            // the search mustn't jump about under the mouse.
+            property <length> room: root.width - 2 * Space.xl;
+            property <length> beside: self.room - tools.preferred-width - Space.sm - 1px;
             spacing: Space.sm;
             vertical-stretch: 0;
-            // One box for both sections (Presets and Curves are two places on the rail, shown by this one page): the
-            // page keeps each section's words and puts them back on a switch.
-            search-box := SearchBox {
-                // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
-                // Ctrl+Down step through the list from here.
-                page-search: true;
-                horizontal-stretch: 1;
-                min-width: 320px;
-                max-width: 480px;
-                hint: PresetsData.section == 0 ? "Search presets, plugins, songs and parts" : "Search curves, songs and settings";
-                text <=> PresetsData.search;
-                edited(t) => { PresetsData.search-edited(t); }
-                key(k) => {
-                    if (k == Key.DownArrow) {
-                        keys.focus();
-                        if (PresetsData.section == 0) {
-                            PresetsData.step(1);
-                        } else {
-                            PresetsData.curve-step(1);
+            cross-axis-alignment: center;
+            alignment: space-between;
+            PageHeader {
+                width: parent.beside < 480px ? parent.room : parent.beside;
+                title: PresetsData.section == 0 ? "Presets" : "Curves";
+                summary: PresetsData.summary;
+                busy: PresetsData.busy;
+                done: PresetsData.done;
+            }
+            tools := HorizontalLayout {
+                spacing: Space.sm;
+                // One box for both sections (Presets and Curves are two places on the rail, shown by this one page): the
+                // page keeps each section's words and puts them back on a switch.
+                search-box := SearchBox {
+                    // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
+                    // Ctrl+Down step through the list from here.
+                    page-search: true;
+                    width: clamp(root.width * 0.276, 290px, 520px);
+                    hint: PresetsData.section == 0 ? "Search presets, plugins, songs, parts" : "Search curves, songs and settings";
+                    text <=> PresetsData.search;
+                    edited(t) => { PresetsData.search-edited(t); }
+                    key(k) => {
+                        if (k == Key.DownArrow) {
+                            keys.focus();
+                            if (PresetsData.section == 0) {
+                                PresetsData.step(1);
+                            } else {
+                                PresetsData.curve-step(1);
+                            }
+                            return true;
                         }
-                        return true;
+                        false
                     }
-                    false
                 }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if PresetsData.section == 1: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    horizontal-stretch: 0;
-                    icon: Icons.dice;
-                    text: "Randomise";
-                    enabled: PresetsData.random-can;
-                    tip: "Randomise: make a new curve from parts of the curves shown; with a highlight, roll only that part again";
-                    key: PresetsData.randomise-key;
-                    clicked => { PresetsData.randomise(); }
+                if PresetsData.section == 1: VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        horizontal-stretch: 0;
+                        icon: Icons.dice;
+                        text: "Randomise";
+                        enabled: PresetsData.random-can;
+                        tip: "Randomise: make a new curve from parts of the curves shown; with a highlight, roll only that part again";
+                        key: PresetsData.randomise-key;
+                        clicked => { PresetsData.randomise(); }
+                    }
                 }
-            }
-            if PresetsData.section == 0 && PresetsData.serum1-shown > 0: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    horizontal-stretch: 0;
-                    text: PresetsData.serum2-running ? "Stop" : "To Serum 2";
-                    enabled: PresetsData.serum2-running || !PresetsData.exporting;
-                    tip: PresetsData.serum2-running ? "Stop putting sounds in Serum 2 after the save it's on" : PresetsData.serum2-shown-key.what + " (" + PresetsData.serum1-shown + "): Serum 2 loads them as they are, from User › From my songs";
-                    key: PresetsData.serum2-shown-key.key;
-                    clicked => { PresetsData.serum2-shown(); }
+                if PresetsData.section == 0 && (PresetsData.serum1-any || PresetsData.serum2-running): VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        horizontal-stretch: 0;
+                        // As wide in both its words, and there while none is shown: the search beside it stays put.
+                        width: 104px;
+                        text: PresetsData.serum2-running ? "Stop" : "To Serum 2";
+                        enabled: PresetsData.serum2-running || (PresetsData.serum1-shown > 0 && !PresetsData.exporting);
+                        tip: PresetsData.serum2-running ? "Stop putting sounds in Serum 2 after the save it's on" : PresetsData.serum2-shown-key.what + " (" + PresetsData.serum1-shown + "): Serum 2 loads them as they are, from User › From my songs";
+                        key: PresetsData.serum2-shown-key.key;
+                        clicked => { PresetsData.serum2-shown(); }
+                    }
                 }
-            }
-            if PresetsData.section == 0: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    horizontal-stretch: 0;
-                    text: PresetsData.exporting-shown ? "Stop export" : "Export these";
-                    main: true;
-                    enabled: PresetsData.exporting-shown || (PresetsData.shown > 0 && !PresetsData.exporting);
-                    tip: PresetsData.exporting-shown ? "Stop the export after the save it's on" : PresetsData.export-shown-key.what;
-                    key: PresetsData.export-shown-key.key;
-                    clicked => { PresetsData.export-shown(); }
+                if PresetsData.section == 0: VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        horizontal-stretch: 0;
+                        width: 116px;
+                        text: PresetsData.exporting-shown ? "Stop export" : "Export these";
+                        enabled: PresetsData.exporting-shown || (PresetsData.shown > 0 && !PresetsData.exporting);
+                        tip: PresetsData.exporting-shown ? "Stop the export after the save it's on" : PresetsData.export-shown-key.what;
+                        key: PresetsData.export-shown-key.key;
+                        clicked => { PresetsData.export-shown(); }
+                    }
                 }
             }
         }
@@ -754,11 +949,13 @@ export component PresetsPage inherits Rectangle {
                 width: split.width - self.x;
                 height: split.height;
                 property <bool> panel: PresetsData.section == 0 ? PresetsData.panel-shown : PresetsData.curve-panel-shown;
-                // The card's place is always there (empty until something is picked), so nothing moves when it is.
-                // On Curves the list is a narrow column (268, up to 360 in a wide window) and the editor card has all
+                // With no card the list has all the room; beside one nobody has dragged, a third of it, as on the other
+                // lists. On Curves the list is a narrow column (268, up to 360 in a wide window) and the editor card has all
                 // the rest: the picture is what the page is for.
                 property <length> list-width: PresetsData.section == 1
                     ? (Widths.curves-list > 0 ? min(Widths.curves-list, self.curves-most) : max(268px, min(360px, self.width * 22%)))
+                    : !self.panel ? self.width
+                    : PresetsData.panel-width == 0px ? clamp((self.width - divider.width) / 3, 380px, Fit.narrow-max)
                     : Widths.list-width("presets.card", PresetsData.panel-width, self.width - divider.width, 380px, Fit.list-max);
                 // The Curves list never so wide the editor beside it gets under 480.
                 property <length> curves-most: max(Widths.least("curves.list"), min(Widths.most("curves.list"), self.width - divider.width - 480px));
@@ -771,6 +968,8 @@ export component PresetsPage inherits Rectangle {
                     years: PresetsData.years;
                     picked-from: PresetsData.years-from;
                     picked-to: PresetsData.years-to;
+                    framed: false;
+                    plain: true;
                     picked(a, b) => { PresetsData.years-picked(a, b); }
                     cleared => { PresetsData.years-cleared(); }
                 }
@@ -800,6 +999,10 @@ export component PresetsPage inherits Rectangle {
                         reject
                     }
                     Well {
+                        // The list stands on the page itself, as on the other lists.
+                        background: transparent;
+                        border-width: 0px;
+                        lip: false;
                         if PresetsData.section == 0 && PresetsData.empty-title != "": EmptyState {
                             title: PresetsData.empty-title;
                             text: PresetsData.empty-text;
@@ -814,20 +1017,24 @@ export component PresetsPage inherits Rectangle {
                             whole: list.rows * list.row-height;
                             seen: list.visible-height;
                             scroll-to(y) => { list.scroll-to(y); }
-                            VerticalLayout {
+                            list-box := VerticalLayout {
+                                property <bool> tight: self.width < 600px;
+                                property <bool> narrow: self.width < 460px;
                                 PresetHeading {
-                                    tight: area.list-width < 620px;
+                                    tight: list-box.tight;
+                                    narrow: list-box.narrow;
                                 }
                                 list := ListView {
                                     own-bar: true;
-                                    row-height: 48px;
+                                    row-height: 56px;
                                     rows: PresetsData.lines.length;
                                     show-top: PresetsData.show-row * self.row-height;
                                     show-ask: PresetsData.show-ask;
                                     show-done <=> PresetsData.show-done;
                                     kept-y <=> PresetsData.list-y;
                                     for l in PresetsData.lines: PresetLineView {
-                                        tight: area.list-width < 620px;
+                                        tight: list-box.tight;
+                                        narrow: list-box.narrow;
                                         // Every line this height: the list counts on it.
                                         height: list.row-height;
                                         line: l;
@@ -877,6 +1084,7 @@ export component PresetsPage inherits Rectangle {
                     }
                 }
                 divider := PanelDivider {
+                    visible: PresetsData.section == 1 || PresetsData.panel-shown;
                     x: area.list-width;
                     height: parent.height;
                     // The card's width as it's shown, so a drag starts from what you see. The list stops at its
@@ -923,14 +1131,14 @@ export component PresetsPage inherits Rectangle {
                     found-opens: PresetsData.curve-found-menu.length > 0;
                     found-clicked(x, y) => { found-menu.open-at(x, y); }
                 }
-                if !area.panel: SidePanel {
+                if PresetsData.section == 1 && !area.panel: SidePanel {
                     x: area.list-width + divider.width;
                     width: area.card-width;
                     height: parent.height;
                     closable: false;
                     EmptyState {
                         vertical-stretch: 1;
-                        title: PresetsData.section == 0 ? "Pick a sound" : "Pick a curve";
+                        title: "Pick a curve";
                     }
                 }
                 menu := RightClickMenu {
@@ -952,13 +1160,15 @@ export component PresetsPage inherits Rectangle {
             // none of the rest. After the list, so the opened column of a narrow window lies over it.
             column := FilterColumn {
                 part: "presets.filters";
+                plain: true;
                 wide: Widths.presets-filters;
                 resizing(w) => { Widths.presets-filters = w; }
                 page-width: split.width;
                 height: split.height;
                 active: PresetsData.section == 0 ? PresetsData.any-filter : PresetsData.curve-any-filter;
                 if PresetsData.section == 0: FilterList {
-                    name: "PLUGIN";
+                    plain: true;
+                    name: "Plugin";
                     filter: PresetsData.plugin-filter;
                     orders: PresetsData.plugin-orders;
                     order: PresetsData.plugin-order;
@@ -967,27 +1177,31 @@ export component PresetsPage inherits Rectangle {
                     cleared => { PresetsData.clear-chip("plugin"); }
                 }
                 if PresetsData.section == 0: FilterList {
-                    name: "PART";
+                    plain: true;
+                    name: "Part";
                     filter: PresetsData.part-filter;
                     toggled(text) => { PresetsData.toggle("part", text); }
                     cleared => { PresetsData.clear-chip("part"); }
                 }
                 // The plugin's format (VST2, VST3, CLAP, AU, or Native: the DAW's own).
                 if PresetsData.section == 0: FilterList {
-                    name: "FORMAT";
+                    plain: true;
+                    name: "Format";
                     filter: PresetsData.format-filter;
                     toggled(text) => { PresetsData.toggle("format", text); }
                     cleared => { PresetsData.clear-chip("format"); }
                 }
                 if PresetsData.section == 0: FilterList {
-                    name: "TYPE";
+                    plain: true;
+                    name: "Type";
                     filter: PresetsData.type-filter;
                     toggled(text) => { PresetsData.toggle("type", text); }
                     cleared => { PresetsData.clear-chip("type"); }
                 }
                 // Where the sound was found: in a song, or as a preset file on disk.
                 if PresetsData.section == 0: FilterList {
-                    name: "FOUND IN";
+                    plain: true;
+                    name: "Found in";
                     filter: PresetsData.from-filter;
                     toggled(text) => { PresetsData.toggle("from", text); }
                     cleared => { PresetsData.clear-chip("from"); }
@@ -1011,19 +1225,22 @@ export component PresetsPage inherits Rectangle {
                     }
                 }
                 if PresetsData.section == 1: FilterList {
-                    name: "FOUND IN";
+                    plain: true;
+                    name: "Found in";
                     filter: PresetsData.curve-found-in;
                     toggled(text) => { PresetsData.toggle("found-in", text); }
                     cleared => { PresetsData.clear-chip("found-in"); }
                 }
                 if PresetsData.section == 1: FilterList {
-                    name: "SHAPE";
+                    plain: true;
+                    name: "Shape";
                     filter: PresetsData.curve-shape;
                     toggled(text) => { PresetsData.toggle("curve-shape", text); }
                     cleared => { PresetsData.clear-chip("curve-shape"); }
                 }
                 if PresetsData.section == 1: FilterList {
-                    name: "RHYTHM";
+                    plain: true;
+                    name: "Rhythm";
                     filter: PresetsData.curve-rhythm;
                     toggled(text) => { PresetsData.toggle("curve-rhythm", text); }
                     cleared => { PresetsData.clear-chip("curve-rhythm"); }
@@ -1034,7 +1251,8 @@ export component PresetsPage inherits Rectangle {
                     clicked => { PresetsData.curve-other-speeds-toggled(!PresetsData.curve-other-speeds); }
                 }
                 if PresetsData.section == 1: FilterList {
-                    name: "FEEL";
+                    plain: true;
+                    name: "Feel";
                     filter: PresetsData.curve-feel;
                     toggled(text) => { PresetsData.toggle("curve-feel", text); }
                     cleared => { PresetsData.clear-chip("curve-feel"); }
@@ -1057,7 +1275,8 @@ export component PresetsPage inherits Rectangle {
                     background: Theme.edge;
                 }
                 if PresetsData.section == 1: Caps {
-                    text: "RANDOMISE";
+                    plain: true;
+                    text: "Randomise";
                 }
                 if PresetsData.section == 1: Text {
                     text: PresetsData.random-says;

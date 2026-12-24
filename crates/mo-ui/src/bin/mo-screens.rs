@@ -168,6 +168,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return made;
     }
+    // `mo-screens <folder> presets` and `plugins`: those pages, the same way.
+    if std::env::args().nth(2).as_deref() == Some("presets") {
+        presets_close_up(&app, &window, &out, 2)?;
+        usual_window(&app, &window, &graphite);
+        let mut shots = Vec::new();
+        let made = presets_shots(&app, &window, &graphite, &mut shots);
+        for (name, pixels) in shots {
+            image::save_buffer(out.join(name), &pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        }
+        return made;
+    }
+    if std::env::args().nth(2).as_deref() == Some("plugins") {
+        mo_ui::plugins::connect(&app, out.join("no library.db"), feed.clone(), &Shortcuts::default());
+        plugins_close_up(&app, &window, &out, 2)?;
+        usual_window(&app, &window, &graphite);
+        let mut shots = Vec::new();
+        plugins_shots(&app, &window, &mut shots);
+        for (name, pixels) in shots {
+            image::save_buffer(out.join(name), &pixels, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)?;
+        }
+        return Ok(());
+    }
     // `mo-screens <folder> card`: a song's card, as wide as it comes and as narrow, close up.
     if std::env::args().nth(2).as_deref() == Some("card") {
         // Its menu first, at the size its button's place is known for.
@@ -217,76 +239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     backup_shots(&app, &window, &out, 1)?;
     // The Plugins page, from made-up songs: a plugin picked, on each of its card's tabs.
     mo_ui::plugins::connect(&app, out.join("no library.db"), feed.clone(), &Shortcuts::default());
-    app.set_place(Place::Plugins.index() as i32);
-    let (plugins, copies) = sample_plugins();
-    let serum = plugins.find("serum", "");
-    let kontakt = plugins.find("kontakt7", "");
-    let massive = plugins.find("massive", "");
-    mo_ui::plugins::show_sample(&app, plugins.clone(), serum, 0, &copies);
-    capture(&window);
-    shots.push(("plugins.png".into(), capture(&window)));
-    // The strip above the list opened: the plugins to install as cards, and the room to free.
-    let plugins_data = app.global::<mo_ui::PluginsData>();
-    plugins_data.set_strip_open(true);
-    capture(&window);
-    shots.push(("plugins-strip.png".into(), capture(&window)));
-    plugins_data.set_strip_open(false);
-    mo_ui::plugins::show_sample(&app, plugins.clone(), kontakt, 1, &[]);
-    capture(&window);
-    shots.push(("plugins-on-disk.png".into(), capture(&window)));
-    mo_ui::plugins::show_sample(&app, plugins.clone(), serum, 2, &copies);
-    capture(&window);
-    shots.push(("plugins-copies.png".into(), capture(&window)));
-    mo_ui::plugins::show_sample(&app, plugins, massive, 0, &[]);
-    capture(&window);
-    shots.push(("plugins-missing.png".into(), capture(&window)));
-    // Moved folders whose link stopped working (the whole-app review of 19 Nov, PM-2), each a chip with a sign for
-    // what's wrong (Solomon, 24 Nov 2026): one whose link leads elsewhere, one whose drive came back under another
-    // letter, one an update put a real folder back in place of, a second copy, and one whose drive isn't plugged in;
-    // Link again as a sign.
-    let (broken, tried) = sample_broken_links();
-    mo_ui::plugins::show_links_sample(&app, broken, tried);
-    capture(&window);
-    shots.push(("plugins-links.png".into(), capture(&window)));
-    mo_ui::plugins::show_links_sample(&app, Vec::new(), std::collections::BTreeMap::new());
-    // Kontakt 7's Clean up list: its sound library ticked, its presets waiting for a tick, one library kept.
-    mo_ui::plugins::show_sample(&app, sample_plugins().0, kontakt, 1, &[]);
-    mo_ui::plugins::show_clean_sample(
-        &app,
-        "Kontakt 7",
-        "Tick what to remove. Everything goes to the Recycle Bin, so you can still put it back.",
-        &[
-            (r"D:\Libraries\Kontakt Factory Library 2", "Sounds", "46.2 GB", "", true, true),
-            (
-                r"D:\Libraries\Choir Omnia",
-                "Sounds",
-                "3.10 GB",
-                "A project uses a sample in it (Choir Ah C3.wav).",
-                false,
-                false,
-            ),
-            (r"C:\Users\you\Documents\Native Instruments\Kontakt 7", "Presets and settings", "412 MB", "", true, false),
-        ],
-        "Frees 46.2 GB",
-    );
-    capture(&window);
-    shots.push(("plugins-clean-up.png".into(), capture(&window)));
-    // Kontakt 7's Uninstall card: its own uninstaller picked, the other version's left for you to pick.
-    mo_ui::plugins::show_card_sample(
-        &app,
-        "Uninstall Kontakt 7?",
-        "12 projects use it. They'll open with Kontakt 7 missing.",
-        "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo it. It \
-         opens in its own window and may ask questions.",
-        &[
-            ("Native Instruments · 1.20 GB", "Native Instruments Kontakt 7", "", "", true, true),
-            ("Native Instruments · 1.31 GB", "Native Instruments Kontakt 8", "", "", true, false),
-        ],
-        "",
-        ("Uninstall", "Keep it"),
-    );
-    capture(&window);
-    shots.push(("plugins-uninstall.png".into(), capture(&window)));
+    plugins_shots(&app, &window, &mut shots);
     settings_shots(&app, &window, &graphite, &mut shots);
     // Space with the App files card open: what each part of the app's folder takes, and C: nearly full.
     app.set_place(Place::Space.index() as i32);
@@ -2254,6 +2207,146 @@ fn midi_shots(
     Ok(())
 }
 
+/// The Plugins page, from made-up songs: a plugin picked, on each of its card's tabs, and each card that opens there.
+fn plugins_shots(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow, shots: &mut Vec<(String, Vec<u8>)>) {
+    app.set_place(Place::Plugins.index() as i32);
+    let (plugins, copies) = sample_plugins();
+    let serum = plugins.find("serum", "");
+    let kontakt = plugins.find("kontakt7", "");
+    let massive = plugins.find("massive", "");
+    mo_ui::plugins::show_sample(app, plugins.clone(), serum, 0, &copies);
+    capture(window);
+    shots.push(("plugins.png".into(), capture(window)));
+    // The strip above the list opened: the plugins to install as cards, and the room to free.
+    let plugins_data = app.global::<mo_ui::PluginsData>();
+    plugins_data.set_strip_open(true);
+    capture(window);
+    shots.push(("plugins-strip.png".into(), capture(window)));
+    plugins_data.set_strip_open(false);
+    mo_ui::plugins::show_sample(app, plugins.clone(), kontakt, 1, &[]);
+    capture(window);
+    shots.push(("plugins-on-disk.png".into(), capture(window)));
+    mo_ui::plugins::show_sample(app, plugins.clone(), serum, 2, &copies);
+    capture(window);
+    shots.push(("plugins-copies.png".into(), capture(window)));
+    mo_ui::plugins::show_sample(app, plugins, massive, 0, &[]);
+    capture(window);
+    shots.push(("plugins-missing.png".into(), capture(window)));
+    // Moved folders whose link stopped working (the whole-app review of 19 Nov, PM-2), each a chip with a sign for
+    // what's wrong (Solomon, 24 Nov 2026): one whose link leads elsewhere, one whose drive came back under another
+    // letter, one an update put a real folder back in place of, a second copy, and one whose drive isn't plugged in;
+    // Link again as a sign.
+    let (broken, tried) = sample_broken_links();
+    mo_ui::plugins::show_links_sample(app, broken, tried);
+    capture(window);
+    shots.push(("plugins-links.png".into(), capture(window)));
+    mo_ui::plugins::show_links_sample(app, Vec::new(), std::collections::BTreeMap::new());
+    // Kontakt 7's Clean up list: its sound library ticked, its presets waiting for a tick, one library kept.
+    mo_ui::plugins::show_sample(app, sample_plugins().0, kontakt, 1, &[]);
+    mo_ui::plugins::show_clean_sample(
+        app,
+        "Kontakt 7",
+        "Tick what to remove. Everything goes to the Recycle Bin, so you can still put it back.",
+        &[
+            (r"D:\Libraries\Kontakt Factory Library 2", "Sounds", "46.2 GB", "", true, true),
+            (
+                r"D:\Libraries\Choir Omnia",
+                "Sounds",
+                "3.10 GB",
+                "A project uses a sample in it (Choir Ah C3.wav).",
+                false,
+                false,
+            ),
+            (r"C:\Users\you\Documents\Native Instruments\Kontakt 7", "Presets and settings", "412 MB", "", true, false),
+        ],
+        "Frees 46.2 GB",
+    );
+    capture(window);
+    shots.push(("plugins-clean-up.png".into(), capture(window)));
+    // Kontakt 7's Uninstall card: its own uninstaller picked, the other version's left for you to pick.
+    mo_ui::plugins::show_card_sample(
+        app,
+        "Uninstall Kontakt 7?",
+        "12 projects use it. They'll open with Kontakt 7 missing.",
+        "This runs its own uninstaller, the same one Windows Settings, Apps uses, so Put back can't undo it. It \
+         opens in its own window and may ask questions.",
+        &[
+            ("Native Instruments · 1.20 GB", "Native Instruments Kontakt 7", "", "", true, true),
+            ("Native Instruments · 1.31 GB", "Native Instruments Kontakt 8", "", "", true, false),
+        ],
+        "",
+        ("Uninstall", "Keep it"),
+    );
+    capture(window);
+    shots.push(("plugins-uninstall.png".into(), capture(window)));
+}
+
+/// The usual size and look again, after pictures close up.
+fn usual_window(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow, graphite: &Look) {
+    mo_ui::apply_look(app, graphite);
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    capture(window);
+}
+
+/// The Presets page close up (`scale` 2): the list alone, then beside a sound's card, in a window as wide as
+/// Solomon's, in the narrowest one, and on a light theme.
+fn presets_close_up(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = |name: &str, size, scale| save_close_up(window, out, name, size, scale);
+    let usual = (WIDTH, HEIGHT);
+    show_place(app, Place::Presets);
+    mo_ui::presets::show_sample(app);
+    let data = app.global::<mo_ui::PresetsData>();
+    save("presets-list-close.png", usual, scale)?;
+    save("presets-list-wide.png", (3440, 1300), 1)?;
+    mo_ui::presets::pick_row(app, 0);
+    save("presets-card-close.png", usual, scale)?;
+    data.set_card_tab(1);
+    save("presets-card-tab-close.png", usual, scale)?;
+    data.set_card_tab(0);
+    save("presets-card-wide.png", (3440, 1300), 1)?;
+    save("presets-card-narrow-close.png", (NARROW, HEIGHT), scale)?;
+    mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
+    save("presets-card-paper.png", usual, scale)?;
+    mo_ui::presets::pick_row(app, usize::MAX);
+    Ok(())
+}
+
+/// The Plugins page close up, the same way, with each of the card's tabs.
+fn plugins_close_up(
+    app: &mo_ui::AppWindow,
+    window: &MinimalSoftwareWindow,
+    out: &std::path::Path,
+    scale: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = |name: &str, size, scale| save_close_up(window, out, name, size, scale);
+    let usual = (WIDTH, HEIGHT);
+    app.set_place(Place::Plugins.index() as i32);
+    let (plugins, copies) = sample_plugins();
+    let serum = plugins.find("serum", "");
+    mo_ui::plugins::show_sample(app, plugins.clone(), None, 0, &[]);
+    save("plugins-list-close.png", usual, scale)?;
+    save("plugins-list-wide.png", (3440, 1300), 1)?;
+    mo_ui::plugins::show_sample(app, plugins, serum, 0, &copies);
+    let data = app.global::<mo_ui::PluginsData>();
+    save("plugins-card-close.png", usual, scale)?;
+    data.set_tab(1);
+    save("plugins-card-disk-close.png", usual, scale)?;
+    data.set_tab(2);
+    save("plugins-card-copies-close.png", usual, scale)?;
+    data.set_tab(0);
+    save("plugins-card-wide.png", (3440, 1300), 1)?;
+    save("plugins-card-narrow-close.png", (NARROW, HEIGHT), scale)?;
+    mo_ui::apply_look(app, &Look::from_settings(Some("Paper"), None));
+    save("plugins-card-paper.png", usual, scale)?;
+    Ok(())
+}
+
 /// The MIDI page close up (`scale` 2): the list alone, then beside a part's card on each of its tabs, fitted to a
 /// song, in a window as wide as Solomon's, in the narrowest one, and on a light theme.
 fn midi_close_up(
@@ -2718,6 +2811,8 @@ fn wide_shots(
     // A card dragged narrower than it's shown in a wide window (his F12 notes of 25 Nov, 10:03: every card but the
     // song's stuck): the list grows past its usual widest to take the room, instead of the card staying as it was.
     show_place(app, Place::Presets);
+    // With a sound picked: there's no card otherwise.
+    mo_ui::presets::pick_row(app, 0);
     let presets = app.global::<mo_ui::PresetsData>();
     let kept = presets.get_panel_width();
     capture_sized(window, WIDE, Duration::from_millis(400));
@@ -3418,6 +3513,10 @@ fn lists_keep_their_place(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow
         if place == Place::Midi && !app.global::<mo_ui::MidiData>().get_panel_shown() {
             mo_ui::midi::pick_row(app, 0);
         }
+        // And Presets.
+        if place == Place::Presets {
+            mo_ui::presets::pick_row(app, 0);
+        }
         // Drawn once first: a list made for another view turns to the picked sound a turn later.
         hover(window, -1.0, -1.0);
         capture(window);
@@ -3468,7 +3567,7 @@ const LISTS: [(&str, Place, i32, (f32, f32)); 6] = [
     ("Songs", Place::Songs, 0, (737.0, 556.0)),
     ("MIDI", Place::Midi, 0, (736.0, 556.0)),
     ("Plugins", Place::Plugins, 0, (881.0, 556.0)),
-    ("Presets", Place::Presets, 0, (901.0, 556.0)),
+    ("Presets", Place::Presets, 0, (736.0, 556.0)),
     ("Sounds tiles", Place::Sounds, 0, (901.0, 556.0)),
     ("Sounds List", Place::Sounds, 1, (736.0, 556.0)),
 ];
@@ -5430,7 +5529,7 @@ fn sample_plugins() -> (mo_app::plugins::Plugins, Vec<mo_library::plugins::Scann
             "Serum",
             &[
                 (r"C:\Program Files\Common Files\VST3\Serum.vst3", 0, 40 * MB, &[]),
-                (r"C:\Users\silki\Documents\Xfer\Serum Presets", 1, 2 * GB, &[]),
+                (r"C:\Users\you\Documents\Xfer\Serum Presets", 1, 2 * GB, &[]),
             ],
         ),
         space("FabFilter Pro-Q 3", &[(r"C:\Program Files\Common Files\VST3\FabFilter Pro-Q 3.vst3", 0, 60 * MB, &[])]),
@@ -5499,7 +5598,7 @@ fn sample_plugins() -> (mo_app::plugins::Plugins, Vec<mo_library::plugins::Scann
 }
 
 /// The Presets page's Plugin menu: the first thing in its filter column.
-const PLUGIN_CHIP: (f32, f32) = (288.0, 152.0);
+const PLUGIN_CHIP: (f32, f32) = (267.0, 108.0);
 /// A page's turn of the wheel: `-PAGE_DOWN` turns a page down, `PAGE_DOWN` up ([`scroll`]).
 const PAGE_DOWN: f32 = 300.0;
 /// On the chips of the folder strip under the Sounds list, with the tree open.

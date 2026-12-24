@@ -150,13 +150,17 @@ light that means something. It should feel like a rack unit on a desk, not a web
   it's from, its bars, files and key have columns too. Its card starts with the piano roll, then one row to play it
   (Play, its sound, metronome, speed, keyboard, note names), one lit button (Send to Bitwig) and the rest, and In your
   files, Key and chords and With my song under tabs, side by side from 1000 px. "Fits my song" is with the filters.
+- A preset has no picture of its own, so its line is quiet: a bar in its part's colour, its name, its plugin and part in
+  small words, and its song. Its card has the name, one line of facts, one lit button, then the song's other sounds
+  (`mo_app::presets::related`), so a sound leads to the ones made beside it. The part is a button with a menu, and
+  says why the app guessed it in its tooltip.
 - The player bar shows the bounce it plays (Solomon, 23 Dec 2026: "Build it like this"): its waveform across the bar
   (`Waveform`, a line every 4 px, each as loud as its stretch is on the whole), what has played in the accent and the
   rest grey (`Waveform.rest`), the time under the mouse, a click to go there. Its Play key is the one round key filled
   with the accent (`PlayKey.main`). A plain line stands in until the waveform is read.
 
 - The calmer look (Solomon, 23 Dec 2026: "Same look, calmer and roomier", then "Build it like this" to the Songs
-  mock-ups), on Songs first, then Sounds, then MIDI, and page by page after: the search sits on the title's row, group and column headings are
+  mock-ups), on Songs, Sounds, MIDI and Presets so far: the search sits on the title's row, group and column headings are
   faint and in small letters (`Caps.plain`, `ColumnHead.plain`), the filter column has no line beside it and thinner
   boxes with more room (`FilterColumn.plain`, `FilterList.plain`, `TickLine.plain`), the list stands on the page
   itself, not in a sunken screen, and the years are plain figures beside its scroll bar (`YearRange.plain`), with All
