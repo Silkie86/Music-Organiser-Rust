@@ -32,8 +32,8 @@ use mo_app::log;
 use mo_app::places::Place;
 use mo_app::plugins::went::Went;
 use mo_app::plugins::{
-    self, Chip, Filters, Group, NEEDED_COUNT_CHOICES, Plugins, Sort, State, UNUSED_YEARS_CHOICES, copy_lines,
-    no_copies_note, search_url,
+    self, Chip, Filters, Group, NEEDED_COUNT_CHOICES, Plugins, Sort, State, UNUSED_YEARS_CHOICES, copy_lines, in_year,
+    no_copies_note, search_url, year_bars,
 };
 use mo_app::shell;
 use mo_app::shortcuts::{PLUGINS_ACTIONS, Shortcuts};
@@ -45,14 +45,11 @@ use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedSt
 use crate::filters::FilterModels;
 use crate::{
     AppWindow, CardAction, CopyRow, MenuItem, NeededCard, PluginListLine, PluginsData, RoomBar, RoomFolder, UseRow,
-    YearBar,
+    YearBar, YearColumn,
 };
 
 /// The page's Measure again key's action (F5).
 pub const MEASURE: &str = "plugins.measure";
-
-/// The side card's tabs.
-const TABS: [&str; 3] = ["Songs", "On disk", "Installed copies"];
 
 /// What the page knows, on the window's thread.
 #[derive(Default)]
@@ -67,6 +64,8 @@ struct Page {
     /// The card's song lines as shown, for opening one.
     uses: Vec<i64>,
     years: Vec<(i32, usize)>,
+    /// The years the lines' bars run over, oldest first, and the most songs any plugin was used in in one of them.
+    chart: (Vec<i32>, u32),
     /// Counts the reads of copies, so one for a plugin picked before is dropped.
     copies_asked: u64,
     /// The plugin whose copies were asked for last, by name: its lines are the ones up, or on their way.
@@ -158,7 +157,7 @@ impl Model for Lines {
         PAGE.with(|p| {
             let p = p.try_borrow().ok()?;
             let pl = p.plugins.as_ref()?;
-            Some(line(pl, *pl.shown.get(row)?))
+            Some(line(pl, *pl.shown.get(row)?, &p.chart.0, p.chart.1))
         })
     }
 
@@ -204,7 +203,6 @@ pub fn connect(app: &AppWindow, library: PathBuf, feed: Feed, shortcuts: &Shortc
     data.set_lines(ModelRc::from(LINES.with(|m| m.clone()) as Rc<dyn Model<Data = PluginListLine>>));
     // The order's heading is lit before the list is read.
     data.set_sort_column(Sort::default().column().into());
-    data.set_tabs(strings(TABS));
     fill_actions(app);
     crate::finder::on_open(Kind::Plugin, |app, hit, _| {
         let (key, own) = mo_app::finder::plugin_of(&hit.id);
@@ -697,6 +695,8 @@ fn arrived(app: &AppWindow, built: Result<Plugins, String>, in_bin: Vec<Went>) {
             PAGE.with(|p| {
                 let mut p = p.borrow_mut();
                 p.years = fresh.year_counts();
+                p.chart = (fresh.chart_years(), fresh.most_in_a_year());
+                data.set_chart_years(p.chart.0.len() as i32);
                 background::free_later(p.plugins.replace(fresh));
                 // The same plugin at its new place, so its tab, DAW and "Every save" stay as they were.
                 p.picked = picked;
@@ -904,7 +904,7 @@ fn refresh(app: &AppWindow) {
     LINES.with(|m| m.notify.reset());
 }
 
-fn line(pl: &Plugins, i: usize) -> PluginListLine {
+fn line(pl: &Plugins, i: usize, chart: &[i32], most: u32) -> PluginListLine {
     let r = &pl.rows[i];
     let kind = match r.kind {
         mo_library::PluginKind::Instrument => "Instrument",
@@ -923,11 +923,8 @@ fn line(pl: &Plugins, i: usize) -> PluginListLine {
         row: i as i32,
         name: r.name.as_str().into(),
         details: details.into(),
-        songs: match r.songs {
-            0 => "No songs".into(),
-            1 => "1 song".into(),
-            n => format!("{n} songs").into(),
-        },
+        songs: r.songs.to_string().into(),
+        bars: ModelRc::new(VecModel::from(year_bars(&r.years, chart, most))),
         last: r.last_used.map_or_else(|| "Never".to_owned(), |t| t.format("%b %Y").to_string()).into(),
         size: if r.bytes() > 0 { mo_space::size::size_text(r.bytes()).into() } else { SharedString::new() },
         state: if !r.installed {
@@ -947,6 +944,7 @@ fn fill_cards(app: &AppWindow) {
         let Some(pl) = p.plugins.as_ref() else { return };
         let cards = pl.needed();
         data.set_cards_summary(pl.needed_summary(&cards).into());
+        data.set_cards_short(pl.needed_short(&cards).into());
         data.set_all_installed(pl.needed_count > 0 && pl.all_installed());
         data.set_has_missing(pl.any_missing());
         let counts = NEEDED_COUNT_CHOICES.map(card_count_words);
@@ -1089,7 +1087,7 @@ fn fill_actions(app: &AppWindow) {
                 key: shortcuts.shown_key(a.id).into(),
                 id: a.id.into(),
                 enabled: enabled(a.id),
-                main: false,
+                main: a.id == "plugins.projects",
                 danger: a.id == "plugins.uninstall",
                 quiet: mo_app::themes::quiet_button(action_words(a.id)),
                 icon: mo_app::themes::button_icon(action_words(a.id)).into(),
@@ -1098,7 +1096,10 @@ fn fill_actions(app: &AppWindow) {
         crate::icons_last(actions)
     };
     data.set_actions(ModelRc::new(VecModel::from(buttons(false))));
-    data.set_file_actions(ModelRc::new(VecModel::from(buttons(true))));
+    // Uninstall stands apart from the other two.
+    let (uninstall, files): (Vec<_>, Vec<_>) = buttons(true).into_iter().partition(|a| a.danger);
+    data.set_file_actions(ModelRc::new(VecModel::from(files)));
+    data.set_uninstall_actions(ModelRc::new(VecModel::from(uninstall)));
 }
 
 fn fill_panel(app: &AppWindow) {
@@ -1106,15 +1107,31 @@ fn fill_panel(app: &AppWindow) {
     let card = PAGE.with(|p| {
         let p = p.borrow();
         let pl = p.plugins.as_ref()?;
-        Some((pl.card(p.picked?)?, pl.sizes_note(), pl.scanner_note()))
+        let row = p.picked?;
+        let r = pl.rows.get(row)?;
+        let size = if r.bytes() > 0 { mo_space::size::size_text(r.bytes()) } else { String::new() };
+        Some((pl.card(row)?, pl.sizes_note(), pl.scanner_note(), r.years.clone(), p.chart.0.clone(), size))
     });
-    let Some((card, sizes, scanner)) = card else {
+    let Some((card, sizes, scanner, years, chart, size)) = card else {
         data.set_has_pick(false);
         return;
     };
     data.set_has_pick(true);
     data.set_name(card.name.into());
     data.set_facts(card.facts.into());
+    data.set_used(card.used.into());
+    data.set_room_size(size.into());
+    // Its own years against its own best one, each with how many songs.
+    let shares = year_bars(&years, &chart, 0);
+    let columns = chart.iter().zip(shares).map(|(&year, share)| {
+        let songs = in_year(&years, year);
+        YearColumn {
+            year: year.to_string().into(),
+            songs: if songs == 0 { SharedString::new() } else { songs.to_string().into() },
+            share,
+        }
+    });
+    data.set_year_columns(ModelRc::new(VecModel::from(columns.collect::<Vec<_>>())));
     data.set_state(match card.state {
         State::Installed => 0,
         State::Missing => 1,
@@ -1171,9 +1188,8 @@ fn fill_uses(app: &AppWindow) {
     FILTER_MODELS.with(|m| data.set_use_daws(m.use_daw.view(&mo_app::filters::show(&choices, &picked))));
     data.set_every_save(every);
     data.set_uses_note(uses.note.into());
-    // The tab says how many songs, like "Used in 12 songs".
-    let tabs = [uses.title.as_str(), TABS[1], TABS[2]];
-    data.set_tabs(strings(tabs));
+    // Each tab says how much it holds: how many songs (each once, with Every save too), the room, the copies.
+    data.set_songs_count(uses.songs.to_string().into());
     let rows: Vec<UseRow> = uses
         .lines
         .iter()
@@ -1204,6 +1220,7 @@ fn ask_copies(app: &AppWindow) {
         let data = app.global::<PluginsData>();
         data.set_copies(ModelRc::new(VecModel::from(Vec::<CopyRow>::new())));
         data.set_copies_note("Reading…".into());
+        data.set_copies_count(SharedString::new());
     }
     if let Some(job) = job {
         COPIES.with(|c| {
@@ -1225,6 +1242,7 @@ fn copies_arrived(app: &AppWindow, asked: u64, found: &[ScannedPlugin]) {
     });
     let Some(note) = note else { return };
     let data = app.global::<PluginsData>();
+    data.set_copies_count(if found.is_empty() { SharedString::new() } else { found.len().to_string().into() });
     data.set_copies_note(note.into());
     let rows: Vec<CopyRow> = copy_lines(found)
         .into_iter()
@@ -1243,10 +1261,6 @@ fn copies_arrived(app: &AppWindow, asked: u64, found: &[ScannedPlugin]) {
 /// The chip filter a page name means ("show", "kind", "format"); `None` for the DAWs.
 fn group_named(name: &str) -> Option<Group> {
     Group::ALL.into_iter().find(|g| g.name().eq_ignore_ascii_case(name))
-}
-
-fn strings<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(items.into_iter().map(|s| SharedString::from(s.as_ref())).collect::<Vec<_>>()))
 }
 
 /// For the screenshots, with no event loop to send work back: shows `plugins` as if just read, picks `row` on tab

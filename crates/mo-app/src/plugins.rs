@@ -191,8 +191,8 @@ pub struct PluginRow {
     /// The songs whose newest save misses only this plugin: installing it opens them with nothing missing.
     pub opens: usize,
     pub last_used: Option<NaiveDateTime>,
-    /// The years its saves were made in, newest first.
-    pub years: Vec<i32>,
+    /// The years its saves were made in, newest first, each with how many songs used it that year.
+    pub years: Vec<(i32, u32)>,
     pub room: Option<PluginSpace>,
     /// Installed, measured, and no song has used it in the years asked about (or ever), nor stands in for a missing
     /// version ([`Self::stands_in`]).
@@ -436,7 +436,7 @@ impl Filters {
             return false;
         }
         if let Some((a, b)) = self.years
-            && !p.years.iter().any(|y| (a..=b).contains(y))
+            && !p.years.iter().any(|(y, _)| (a..=b).contains(y))
         {
             return false;
         }
@@ -738,6 +738,29 @@ impl Plugins {
         }
     }
 
+    /// [`Self::needed_summary`] in a few words, for the line over the list: "6 plugins to install would open 19 more
+    /// songs".
+    pub fn needed_short(&self, cards: &[Needed]) -> String {
+        let missing = self.missing_now.len();
+        if missing == 0 {
+            return String::new();
+        }
+        let keys: HashSet<&str> = cards.iter().map(|c| self.rows[c.row].key.as_str()).collect();
+        let opened = self.missing_now.iter().filter(|m| m.iter().all(|k| keys.contains(k.as_str()))).count();
+        if opened == 0 {
+            return if missing == 1 {
+                "1 of your songs is missing a plugin".to_owned()
+            } else {
+                format!("{missing} of your songs are missing a plugin")
+            };
+        }
+        format!(
+            "{} to install would open {}",
+            plural(cards.len(), "plugin", "plugins"),
+            plural(opened, "more song", "more songs")
+        )
+    }
+
     /// Every song is missing nothing: said where the cards would be.
     pub fn all_installed(&self) -> bool {
         !self.rows.is_empty() && self.missing_now.is_empty() && self.looked_for_installed
@@ -753,7 +776,7 @@ impl Plugins {
         self.rows.iter().any(|r| r.room.is_some())
     }
 
-    /// "You could free 71.4 GB from 12 plugins none of your songs have used in over 2 years." Empty when there's
+    /// "You could free 71.4 GB from 12 plugins none of your songs have used in over 2 years". Empty when there's
     /// nothing to free.
     pub fn freeable(&self) -> String {
         let unused: Vec<&PluginRow> = self.rows.iter().filter(|r| r.unused && r.bytes() > 0).collect();
@@ -763,7 +786,7 @@ impl Plugins {
         let total: u64 = unused.iter().map(|r| r.bytes()).sum();
         let years = if self.unused_years == 1 { "a year".to_owned() } else { format!("{} years", self.unused_years) };
         format!(
-            "{} in {} none of your songs have used in over {years}.",
+            "{} in {} none of your songs have used in over {years}",
             size_text(total),
             plural(unused.len(), "plugin", "plugins")
         )
@@ -798,11 +821,26 @@ impl Plugins {
         s
     }
 
+    /// The years a plugin's little chart runs over, oldest first: every year from the first a plugin was used in to
+    /// the last, [`YEARS_SHOWN`] at most (the newest). None before any was.
+    pub fn chart_years(&self) -> Vec<i32> {
+        let used = self.year_counts();
+        let (Some(&(last, _)), Some(&(first, _))) = (used.first(), used.last()) else { return Vec::new() };
+        (first.max(last - YEARS_SHOWN + 1)..=last).collect()
+    }
+
+    /// The most songs any plugin was used in in one year, which every line's bars are measured against.
+    pub fn most_in_a_year(&self) -> u32 {
+        let chart = self.chart_years();
+        let on_chart = |year: &i32| chart.first() <= Some(year) && Some(year) <= chart.last();
+        self.rows.iter().flat_map(|r| &r.years).filter(|(y, _)| on_chart(y)).map(|&(_, n)| n).max().unwrap_or(0)
+    }
+
     /// The years on the year strip, newest first, with how many plugins were used in each.
     pub fn year_counts(&self) -> Vec<(i32, usize)> {
         let mut counts: HashMap<i32, usize> = HashMap::new();
         for r in &self.rows {
-            for y in &r.years {
+            for (y, _) in &r.years {
                 *counts.entry(*y).or_default() += 1;
             }
         }
@@ -864,9 +902,6 @@ impl Plugins {
             .to_owned(),
         );
         facts.push(r.vendor.clone());
-        if let Some(t) = r.last_used {
-            facts.push(format!("last used {}", t.format("%B %Y")));
-        }
         let facts = facts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let state = if !r.installed {
             State::Missing
@@ -879,6 +914,7 @@ impl Plugins {
         Some(Card {
             name: r.name.clone(),
             facts,
+            used: used_text(r),
             state,
             other_version: other.map(|o| format!("You have {o}, which may open these songs.")).unwrap_or_default(),
             room: self.room_lines(r),
@@ -921,7 +957,7 @@ impl Plugins {
         } else {
             format!("{} saves in all. Each song shows its newest save that uses it.", saves.len())
         };
-        SongsUsing { title, note, lines, daws: if daws.len() > 1 { daws } else { Vec::new() } }
+        SongsUsing { title, songs: song_count, note, lines, daws: if daws.len() > 1 { daws } else { Vec::new() } }
     }
 
     /// The saves using the picked plugin (only the picked DAWs' ones, when any are picked), for Show in Songs.
@@ -1028,8 +1064,10 @@ impl State {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub name: String,
-    /// "VST3 · Instrument · Xfer Records · last used March 2024".
+    /// "VST3 · Instrument · Xfer Records".
     pub facts: String,
+    /// "Used in 6 songs, last in October 2026 · 2.04 GB".
+    pub used: String,
     pub state: State,
     pub other_version: String,
     pub room: RoomLines,
@@ -1073,6 +1111,8 @@ pub struct FolderLine {
 pub struct SongsUsing {
     /// "Used in 12 songs".
     pub title: String,
+    /// How many songs that is.
+    pub songs: usize,
     pub note: String,
     pub lines: Vec<UseLine>,
     /// The DAWs to pick from, when it's used in more than one.
@@ -1221,10 +1261,18 @@ fn row(
     let when = |id: &i64| saves.get(id).map(|s| s.modified);
     ids.sort_by(|a, b| when(b).cmp(&when(a)).then_with(|| b.cmp(a)));
     let last_used = ids.first().and_then(when);
-    let mut years: Vec<i32> = ids.iter().filter_map(when).map(|t| t.year()).collect();
-    years.dedup();
-    years.sort_by(|a, b| b.cmp(a));
-    years.dedup();
+    // Each song once a year, however many saves it has then; a save of no song counts as one.
+    let mut in_year: Vec<(i32, Result<usize, i64>)> =
+        ids.iter().filter_map(|id| Some((when(id)?.year(), song_of.get(id).copied().ok_or(*id)))).collect();
+    in_year.sort_unstable_by(|a, b| b.cmp(a));
+    in_year.dedup();
+    let mut years: Vec<(i32, u32)> = Vec::new();
+    for (year, _) in in_year {
+        match years.last_mut() {
+            Some((y, songs)) if *y == year => *songs += 1,
+            _ => years.push((year, 1)),
+        }
+    }
 
     let mut by_format: HashMap<&str, HashSet<i64>> = HashMap::new();
     for u in g {
@@ -1264,6 +1312,40 @@ fn row(
         unused: false,
         stands_in: None,
     }
+}
+
+/// How many songs use a plugin, when last, and its room: the card's line under its years.
+fn used_text(r: &PluginRow) -> String {
+    let mut s = if r.songs == 0 && r.saves.is_empty() {
+        "No song uses it".to_owned()
+    } else {
+        format!("Used in {}", plural(r.songs.max(1), "song", "songs"))
+    };
+    if let Some(t) = r.last_used {
+        s.push_str(&format!(", last in {}", t.format("%B %Y")));
+    }
+    if r.bytes() > 0 {
+        s.push_str(&format!(" · {}", size_text(r.bytes())));
+    }
+    s
+}
+
+/// The most years a plugin's chart shows.
+pub const YEARS_SHOWN: i32 = 20;
+
+/// How tall each year's bar is on a plugin's line (0 to 1; 0 for a year it wasn't used in), for `chart` years. Tall
+/// against its own best year, so the years it was used in are plain to see whichever plugin it is, and less tall
+/// altogether the less it's used beside the most used one (`most`, [`Plugins::most_in_a_year`]).
+pub fn year_bars(years: &[(i32, u32)], chart: &[i32], most: u32) -> Vec<f32> {
+    // Only the years charted: a file with a broken date (1970, 2107) must not make every other year look small.
+    let own = chart.iter().map(|&y| in_year(years, y)).max().unwrap_or(0).max(1) as f32;
+    let tall = 0.4 + 0.6 * (own / most.max(1) as f32).min(1.0).sqrt();
+    chart.iter().map(|&y| in_year(years, y) as f32 / own * tall).collect()
+}
+
+/// How many songs used it in `year`.
+pub fn in_year(years: &[(i32, u32)], year: i32) -> u32 {
+    years.iter().find(|&&(y, _)| y == year).map_or(0, |&(_, songs)| songs)
 }
 
 fn kind_number(k: PluginKind) -> u8 {

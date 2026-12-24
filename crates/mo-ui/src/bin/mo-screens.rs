@@ -3513,9 +3513,12 @@ fn lists_keep_their_place(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow
         if place == Place::Midi && !app.global::<mo_ui::MidiData>().get_panel_shown() {
             mo_ui::midi::pick_row(app, 0);
         }
-        // And Presets.
+        // And Presets and Plugins.
         if place == Place::Presets {
             mo_ui::presets::pick_row(app, 0);
+        }
+        if place == Place::Plugins {
+            mo_ui::plugins::show_sample(app, sample_plugins().0, Some(0), 0, &[]);
         }
         // Drawn once first: a list made for another view turns to the picked sound a turn later.
         hover(window, -1.0, -1.0);
@@ -3566,7 +3569,7 @@ fn lists_keep_their_place(app: &mo_ui::AppWindow, window: &MinimalSoftwareWindow
 const LISTS: [(&str, Place, i32, (f32, f32)); 6] = [
     ("Songs", Place::Songs, 0, (737.0, 556.0)),
     ("MIDI", Place::Midi, 0, (736.0, 556.0)),
-    ("Plugins", Place::Plugins, 0, (881.0, 556.0)),
+    ("Plugins", Place::Plugins, 0, (736.0, 556.0)),
     ("Presets", Place::Presets, 0, (736.0, 556.0)),
     ("Sounds tiles", Place::Sounds, 0, (901.0, 556.0)),
     ("Sounds List", Place::Sounds, 1, (736.0, 556.0)),

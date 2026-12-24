@@ -121,7 +121,7 @@ fn plugins_are_counted_by_song_not_by_save() {
     assert_eq!((serum.songs, serum.songs_now), (2, 2));
     assert_eq!(serum.daws, ["Bitwig", "FL Studio"]);
     assert_eq!(serum.last_used, Some(at(2026, 9)));
-    assert_eq!(serum.years, [2026, 2025, 2023, 2019]);
+    assert_eq!(serum.years.iter().map(|y| y.0).collect::<Vec<_>>(), [2026, 2025, 2023, 2019]);
     // The most saves first, as the C# page.
     assert_eq!(p.rows[0].name, "Serum");
 }
@@ -132,6 +132,35 @@ fn a_daws_own_device_is_one_row_per_daw() {
     let delays: Vec<&PluginRow> = p.rows.iter().filter(|r| r.name == "Delay").collect();
     assert_eq!(delays.len(), 2);
     assert!(delays.iter().any(|r| r.own == "Bitwig" && r.format_text() == "Bitwig native"));
+}
+
+#[test]
+fn a_plugins_years_count_each_song_once_a_year() {
+    let p = plugins();
+    let serum = row(&p, "Serum");
+    // Didums has three saves with it, Late one.
+    let counted: u32 = serum.years.iter().map(|y| y.1).sum();
+    assert!(counted >= serum.songs as u32 && serum.years.iter().all(|y| y.1 as usize <= serum.songs));
+    assert!(serum.years.windows(2).all(|w| w[0].0 > w[1].0), "newest first, each year once: {:?}", serum.years);
+    // The chart runs over every year between the first and the last, used or not.
+    let chart = p.chart_years();
+    assert!(chart.windows(2).all(|w| w[1] == w[0] + 1) && chart.last() == Some(&2026), "{chart:?}");
+    assert!(chart.contains(&2019));
+    assert!(p.most_in_a_year() >= 1);
+}
+
+#[test]
+fn a_lines_bars_say_when_and_how_much() {
+    let chart = [2023, 2024, 2025, 2026];
+    let most_used = year_bars(&[(2026, 100), (2024, 50)], &chart, 100);
+    assert_eq!(most_used, [0.0, 0.5, 0.0, 1.0]);
+    // One used once still shows its year, lower than the most used one's best.
+    let once = year_bars(&[(2025, 1)], &chart, 100);
+    assert!(once[2] > 0.3 && once[2] < 0.5 && once[0] == 0.0, "{once:?}");
+    assert_eq!(year_bars(&[], &chart, 0), [0.0; 4]);
+    // Hundreds of songs with no date read as 1970: off the chart, and no measure for the years on it.
+    assert_eq!(year_bars(&[(2026, 2), (1970, 400)], &chart, 2), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(in_year(&[(2025, 3)], 2025), 3);
 }
 
 #[test]
@@ -154,6 +183,8 @@ fn a_missing_plugin_opens_the_songs_whose_newest_save_misses_only_it() {
         p.needed_summary(&cards),
         "2 of your songs are missing a plugin. Install these 3 and 2 songs open with nothing missing."
     );
+    assert_eq!(p.needed_short(&cards), "3 plugins to install would open 2 more songs");
+    assert_eq!(p.needed_short(&[]), "2 of your songs are missing a plugin");
     // Fewer cards: only Massive's song opens.
     let mut few = plugins();
     few.needed_count = 1;
@@ -180,7 +211,7 @@ fn sizes_go_to_their_rows_and_unused_ones_can_free_room() {
     let kontakt = row(&p, "Kontakt 7");
     assert!(kontakt.never_used() && kontakt.unused);
     assert_eq!(kontakt.format, "VST3");
-    assert_eq!(p.freeable(), "46.7 GB in 2 plugins none of your songs have used in over 2 years.");
+    assert_eq!(p.freeable(), "46.7 GB in 2 plugins none of your songs have used in over 2 years");
     assert!(p.has_sizes() && p.any_missing());
     assert_eq!(p.sizes_note(), "Sizes measured 1 Oct 2026.");
     assert_eq!(p.summary(), "8 plugins used, 4 not installed on this computer, 1 installed that no song uses");
@@ -297,7 +328,10 @@ fn the_card_lists_songs_newest_first_each_once() {
 
     let card = p.card(serum).unwrap();
     assert_eq!(card.state, State::Installed);
-    assert_eq!(card.facts, "VST3 · Instrument · last used September 2026");
+    assert_eq!(card.facts, "VST3 · Instrument");
+    assert_eq!(card.used, "Used in 2 songs, last in September 2026 · 33.4 MB");
+    let kontakt = p.card(p.find("kontakt7", "").unwrap()).unwrap();
+    assert!(kontakt.used.starts_with("No song uses it · "), "{}", kontakt.used);
     assert_eq!(card.room.summary, "33.4 MB on disk · last used Sep 2026 in Late");
     assert_eq!(card.room.parts.iter().map(|r| r.name).collect::<Vec<_>>(), ["Plugin files", "Presets and settings"]);
     assert_eq!(card.room.folders[0].kind, "Plugin file");

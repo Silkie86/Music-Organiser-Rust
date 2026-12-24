@@ -89,6 +89,7 @@ pub const PARTS: &[Part] = &[
     part("midi.files", 44.0, 44.0, 120.0),
     part("midi.key", 96.0, 48.0, 240.0),
     part("midi.saved", 96.0, 60.0, 240.0),
+    part("plugins.years", 132.0, 48.0, 480.0),
     part("plugins.songs", 80.0, 60.0, 200.0),
     part("plugins.last", 76.0, 76.0, 200.0),
     part("plugins.size", 72.0, 48.0, 180.0),

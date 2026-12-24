@@ -110,6 +110,7 @@ fn give(app: &AppWindow, name: &str, width: f32) {
         "midi.files" => app.global::<crate::Widths>().set_midi_files(width),
         "midi.key" => app.global::<crate::Widths>().set_midi_key(width),
         "midi.saved" => app.global::<crate::Widths>().set_midi_saved(width),
+        "plugins.years" => app.global::<crate::Widths>().set_plugins_years(width),
         "plugins.songs" => app.global::<crate::Widths>().set_plugins_songs(width),
         "plugins.last" => app.global::<crate::Widths>().set_plugins_last(width),
         "plugins.size" => app.global::<crate::Widths>().set_plugins_size(width),
