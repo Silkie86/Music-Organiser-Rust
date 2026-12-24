@@ -497,6 +497,7 @@ export global Widths {
     // 0 until it's dragged: the song's panel over the board takes two fifths of the room then.
     in-out property <length> songs-board-card: 0px;
     // The lists' columns of fixed width, by page and column.
+    in-out property <length> sounds-strip: 300px;
     in-out property <length> sounds-type: 110px;
     in-out property <length> sounds-key: 52px;
     in-out property <length> sounds-tempo: 80px;
@@ -1166,12 +1167,15 @@ export component Panel inherits Rectangle {
 
 // A sunken panel, like a screen set into the hardware: for previews, lists and empty pages.
 export component Well inherits Rectangle {
+    // Whether it catches the light along its foot: off for one shown flat.
+    in property <bool> lip: true;
     background: Theme.well;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.edge;
     // The lip a sunken screen catches the light on, along its bottom edge.
     Rectangle {
+        visible: root.lip;
         x: parent.border-radius;
         y: parent.height - 1px;
         width: parent.width - 2 * parent.border-radius;
@@ -1897,6 +1901,7 @@ component MenuChipFace inherits Rectangle {
     property <bool> lit: root.lights && root.value != "";
     // Says only what's picked, without the name before it, where the name is already written above it (FilterList).
     in property <bool> bare;
+    in property <string> tip;
     callback clicked;
     width: label.preferred-width + 34px;
     height: 28px;
@@ -1930,6 +1935,11 @@ component MenuChipFace inherits Rectangle {
     }
     touch := TouchArea {
         clicked => { root.clicked(); }
+    }
+    Tip {
+        text: root.tip;
+        hovering: root.tip != "" && touch.has-hover && !touch.pressed;
+        at-y: root.height + Space.xs;
     }
 }
 
@@ -3215,6 +3225,10 @@ export component WordBox inherits Rectangle {
 export component TabBar inherits Rectangle {
     in property <[string]> tabs;
     in-out property <int> current;
+    // Where the page picks (it has more to do than show another tab): a click only says which, and `current` follows
+    // the page.
+    in property <bool> asks;
+    callback asked(int);
     // How many each holds, after its name ("" for none said), and whether some of them need a look: the count in amber.
     in property <[string]> counts;
     in property <[bool]> warns;
@@ -3280,7 +3294,13 @@ export component TabBar inherits Rectangle {
                 font-weight: 500;
             }
             touch := TouchArea {
-                clicked => { root.current = i; }
+                clicked => {
+                    if (root.asks) {
+                        root.asked(i);
+                    } else {
+                        root.current = i;
+                    }
+                }
             }
         }
     }
@@ -4570,6 +4590,8 @@ export struct CardAction {
 // the width of the layout that places it.
 export component CardActions inherits FlexboxLayout {
     in property <[CardAction]> actions;
+    // Buttons that come before the ones given as children, on a card without a `room`.
+    in property <[CardAction]> lead;
     in property <length> room;
     property <int> columns: self.room >= 600px ? 4 : 2;
     out property <length> cell: (self.room - (self.columns - 1) * self.spacing) / self.columns - 0.5px;
@@ -4578,6 +4600,17 @@ export component CardActions inherits FlexboxLayout {
     // Two lists, one of them empty: a button with a `width` of its own gets no place from this layout unless that
     // width is a real one, so the buttons without a room mustn't have the binding at all.
     property <[CardAction]> none: [];
+    for a in root.lead: StudioButton {
+        text: a.text;
+        key: a.key;
+        enabled: a.enabled;
+        main: a.main;
+        danger: a.danger;
+        quiet: a.quiet;
+        icon: Icons.named(a.icon);
+        tip: a.icon == "" ? a.tip : a.tip == "" ? a.text : a.text + ": " + a.tip;
+        clicked => { root.chosen(a.id); }
+    }
     @children
     for a in root.room > 0 ? root.none : root.actions: StudioButton {
         text: a.text;

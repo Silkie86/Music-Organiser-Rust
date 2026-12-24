@@ -74,6 +74,7 @@ pub const PARTS: &[Part] = &[
     part("songs.tracks", 0.0, 118.0, 480.0),
     // The lists' columns of fixed width, by page: the least that still shows the heading, about three times as wide
     // at most. The column that stretches (the name) gives or takes the room.
+    part("sounds.strip", 300.0, 48.0, 640.0),
     part("sounds.type", 110.0, 60.0, 300.0),
     part("sounds.key", 52.0, 40.0, 140.0),
     part("sounds.tempo", 80.0, 60.0, 200.0),

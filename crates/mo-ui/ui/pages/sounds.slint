@@ -6,7 +6,7 @@ import { ListView, ListBox, Fit } from "../list.slint";
 import { FolderTree, PickStrip, TreeLine, TreePick, MixPart } from "../folder_tree.slint";
 import { EditStrip, SoundEdit } from "sound_edit.slint";
 import { SettingsData } from "settings.slint";
-import { Theme, AppKeys, Type, Space, Heights, Well, Panel, StudioSlider, LikeFavourites, SearchBox, ToggleChip, MenuChip, FilterPicks, FilterList, FilterColumn, TickLine, RangeSlider, OneOfChip, FilterView, FilterChoice, ListLine, CutText, DragHandle, Caps, ColumnHead, Heart, HeartToggle, TagChip, WordBox, PickButton, StudioButton, CloseButton, HoverNote, HoverSense, Tip, TipState, PointerPad, Segmented, MenuItem, MenuButton, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Waveform, Dot, PageHeader, LinkText, MapName, MapInset, YearRange, YearBar, Icons, InfoTip, Widths } from "../studio.slint";
+import { Theme, AppKeys, Seam, PlayKey, TabBar, SignCount, Type, Space, Heights, Well, Panel, StudioSlider, LikeFavourites, SearchBox, ToggleChip, MenuChip, FilterPicks, FilterList, FilterColumn, TickLine, RangeSlider, OneOfChip, FilterView, FilterChoice, ListLine, CutText, DragHandle, Caps, ColumnHead, Heart, HeartToggle, TagChip, WordBox, PickButton, StudioButton, CloseButton, HoverNote, HoverSense, Tip, TipState, PointerPad, Segmented, MenuItem, MenuButton, CardAction, CardActions, RightClickMenu, SidePanel, PanelDivider, EmptyState, Waveform, Dot, PageHeader, LinkText, MapName, MapInset, YearRange, YearBar, Icons, InfoTip, Widths } from "../studio.slint";
 
 // One tile: `row` is its place in the shown sounds, for picking it.
 export struct SoundTile {
@@ -57,6 +57,8 @@ export struct TileRow {
 // One line of the List and History views.
 export struct SoundLine {
     row: int,
+    // Its place in the library, for its waveform's picture (`SoundsData.strip`).
+    place: int,
     name: string,
     sound-type: string,
     colour: int,
@@ -74,12 +76,6 @@ export struct SoundLine {
     favourite: bool,
     picked: bool,
     playing: bool,
-}
-
-// One fact under the picked sound's waveform ("Key", "Fm").
-export struct SoundFact {
-    name: string,
-    value: string,
 }
 
 // The picked sound, for its panel.
@@ -125,7 +121,7 @@ export struct PickedSound {
     name: string,
     sound-type: string,
     colour: int,
-    // Where the type came from: "you set this", "from its name", "learned from your library".
+    // Where the type came from, for its menu's tip: "From its name", "Learned from your library".
     type-from: string,
     // The whole path (for its tip), and as the card shows it on one line: the whole path, then cut shorter at its
     // start one folder at a time ("…\Drums\Kick.wav"), longest first.
@@ -135,18 +131,19 @@ export struct PickedSound {
     points: int,
     // How long the waveform lasts (the analysis reads up to the first minute).
     seconds: float,
-    facts: [SoundFact],
+    // Its key, tempo, length and use on one line: "A minor · 0.9 s · used in 2 songs".
+    facts: string,
     favourite: bool,
     // Your own type for it ("" when you haven't given it one).
     own-type: string,
     // What the analysis says it sounds like ("punchy, bright").
     character: string,
     // The songs that use it, newest first, each by its newest save that uses it (or, for a sound Rediscover dug out
-    // that none use, those of the sound it sounds like), with the words on the card's switch ("Used in 4") and any
+    // that none use, those of the sound it sounds like), with how many for the card's tab and any words
     // above the list; and each of those saves, for Every save, with its own words and its chip's tip. A song's saves
     // count once (Solomon's F12 note of 23 Nov 2026: "used in 44 projects but they basically the same project").
     projects: [UsedInLine],
-    projects-title: string,
+    projects-count: string,
     projects-note: string,
     every-save: [UsedInLine],
     every-save-note: string,
@@ -159,7 +156,7 @@ export global SoundsData {
     // Sounds like the picked one, most alike first, and a word while there are none to show.
     in property <[AlikeLine]> alike;
     in property <string> alike-note;
-    // Which list the card shows under its switch: 0 the sounds like it, 1 the songs that use it. It stays as picked
+    // The card's tab: 0 the sounds like it, 1 the songs that use it, 2 its tags. It stays as picked
     // from sound to sound, and so does Every save (each save that uses it, rather than each song once).
     in-out property <int> card-list;
     in-out property <bool> every-save;
@@ -459,6 +456,11 @@ export global SoundsData {
     // How many sounds are shown, for the list's empty state.
     in property <int> shown;
     in property <[TileRow]> tile-rows;
+    // The small waveform of the sound at a place in the library, as wide and high as its line's room for it in the
+    // screen's pixels: its line and gap widths in them, the grey's colour, its type's, and whether it's lit in that.
+    // `strips-asked` changes when waveforms arrive, so the pictures are painted again.
+    pure callback strip(int, int, int, int, color, color, bool, int) -> image;
+    in property <int> strips-asked;
     in property <[SoundLine]> lines;
     // How many tiles fit side by side; the page says when that changes, with how far the tiles were turned down, how
     // tall the room they're in is and a row's height, so it can keep the tiles you were looking at in sight.
@@ -539,6 +541,8 @@ export global SoundsData {
     callback menu-chosen(string);
     // The same, as the card's buttons after Play, and the one pressed (Edit there closes the strip too; the menu's,
     // chosen on a sound just right-clicked, only opens it).
+    // The card's buttons with words, before its drag handle, and its signs, after it.
+    in property <[CardAction]> lead-actions;
     in property <[CardAction]> actions;
     callback card-chosen(string);
     in property <string> play-tip;
@@ -720,8 +724,6 @@ component SoundName inherits HorizontalLayout {
     min-width: 0px;
     spacing: Space.sm;
     CutText {
-        horizontal-stretch: 1;
-        preferred-width: 0px;
         min-width: 0px;
         over: root.over;
         mouse: root.mouse;
@@ -734,30 +736,50 @@ component SoundName inherits HorizontalLayout {
         alignment: center;
         Heart { }
     }
+    // The heart stands right after the name.
+    Rectangle {
+        horizontal-stretch: 1;
+    }
 }
 
-// The List, History and Rediscover views' line. In a narrow list (`narrow`) it takes two lines, its name and length
-// over the rest, because the columns alone (about 510 px) are wider than the list there and the name had no room.
+// A sound's small waveform, on its line: as long as the sound is, grey until its line is lit.
+component SoundStrip inherits Rectangle {
+    in property <int> place;
+    in property <int> colour;
+    in property <bool> lit;
+    Image {
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: min(28px, parent.height);
+        // Each of its pixels on one of the screen's.
+        image-fit: fill;
+        source: SoundsData.strip(root.place, round(self.width / 1phx), round(self.height / 1phx),
+            max(1, round(2px / 1phx)), Theme.text, Theme.sound-type(root.colour), root.lit, SoundsData.strips-asked);
+    }
+}
+
+// The List, History and Rediscover views' line: the sound's name over what it is, its waveform, and its columns. In a
+// narrow list (`narrow`, beside the card) only its length stands after the waveform, and the rest is under the name.
 component SoundLineView inherits ListLine {
     in property <SoundLine> line;
     in property <bool> history;
     in property <bool> rediscover;
     in property <bool> narrow;
+    in property <length> strip-width;
     // A click on it, so the page can take the keys (arrows, Space) from the search box.
     callback chosen();
-    // Its columns after the name, one after another for a narrow list's second line, the empty ones left out, in
-    // words that make sense without the columns' names over them: "Bass · Am · 140 BPM · played Tue · from Loops".
-    // On Rediscover its reason comes first, as it's why the sound is there, so the line is cut short after it.
-    property <string> facts: root.rediscover ? root.then(root.line.reason, root.about)
-        : root.then(root.then(root.about, root.history ? root.labelled("played", root.line.when) : root.line.used-words),
-            root.labelled("from", root.line.folder));
+    // Under the name, the empty ones left out: in a narrow list what it is and its folder, "Bass · Am · Loops", and
+    // how much it's used where there's room for that (beside the card there isn't, and the card says it); beside its
+    // columns only what they don't say. On History when it was played comes first, and on Rediscover its reason, as
+    // that's why the sound is there: the line is cut short after it.
+    property <string> facts: root.then(root.then(root.rediscover ? root.line.reason
+            : root.narrow && root.history && root.line.when != "" ? "Played " + root.line.when : "",
+        root.narrow ? root.about : ""), root.rediscover ? ""
+        : root.then(root.line.folder, root.narrow && !root.history && root.width >= 520px ? root.line.used-words : ""));
     // What it is: its type, key and tempo.
     property <string> about: root.then(root.then(root.line.sound-type, root.line.key), root.line.bpm);
     pure function then(first: string, next: string) -> string {
         return first == "" ? next : next == "" ? first : first + " · " + next;
-    }
-    pure function labelled(word: string, value: string) -> string {
-        return value == "" ? "" : word + " " + value;
     }
     selected: line.picked;
     draggable: true;
@@ -770,24 +792,48 @@ component SoundLineView inherits ListLine {
         SoundsData.select(root.line.row);
     }
     double-clicked => { SoundsData.play-row(root.line.row); }
-    if !root.narrow: HorizontalLayout {
+    // Its type's colour, as a thin bar at the left (a song's line has its DAW's there).
+    Rectangle {
+        x: Space.xs + 2px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: parent.height - 2 * Space.md;
+        border-radius: 1.5px;
+        background: Theme.sound-type(root.line.colour);
+    }
+    HorizontalLayout {
         width: 100%;
         height: 100%;
-        padding-left: Space.md;
-        padding-right: Space.md;
+        padding-left: Space.lg;
+        padding-right: Space.lg;
         spacing: Space.md;
+        // Starts from no width and takes what the columns leave, so every line splits the room the same way.
         VerticalLayout {
             alignment: center;
-            Dot { tint: Theme.sound-type(root.line.colour); }
+            spacing: Space.xs;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            SoundName {
+                line: root.line;
+                over: root.resting;
+                mouse: root.mouse;
+            }
+            CutText {
+                over: root.resting;
+                mouse: root.mouse;
+                text: root.facts;
+                color: Theme.muted;
+                font-size: Type.meta;
+            }
         }
-        // Columns that stretch start from no width, so every line splits the room the same way.
-        SoundName {
-            horizontal-stretch: 2;
-            line: root.line;
-            over: root.resting;
-            mouse: root.mouse;
+        SoundStrip {
+            width: root.strip-width;
+            place: root.line.place;
+            colour: root.line.colour;
+            lit: root.line.picked;
         }
-        CutText {
+        if !root.narrow: CutText {
             width: Widths.sounds-type;
             over: root.resting;
             mouse: root.mouse;
@@ -796,7 +842,7 @@ component SoundLineView inherits ListLine {
             font-size: Type.meta;
             vertical-alignment: center;
         }
-        Text {
+        if !root.narrow: Text {
             width: Widths.sounds-key;
             text: root.line.key;
             color: Theme.muted;
@@ -804,13 +850,23 @@ component SoundLineView inherits ListLine {
             font-size: Type.meta;
             vertical-alignment: center;
         }
-        Text {
+        if !root.narrow: Text {
             width: Widths.sounds-tempo;
             text: root.line.bpm;
             color: Theme.muted;
             font-family: Theme.number-font;
             font-size: Type.meta;
             vertical-alignment: center;
+        }
+        // Rediscover's reasons say how it's used already.
+        if !root.narrow && !root.rediscover: Text {
+            width: Widths.sounds-used;
+            text: root.history ? root.line.when : root.line.used;
+            color: Theme.muted;
+            font-family: Theme.number-font;
+            font-size: Type.meta;
+            vertical-alignment: center;
+            horizontal-alignment: right;
         }
         Text {
             width: Widths.sounds-length;
@@ -821,122 +877,73 @@ component SoundLineView inherits ListLine {
             vertical-alignment: center;
             horizontal-alignment: right;
         }
-        // Rediscover's reasons say how it's used already.
-        Text {
-            width: root.rediscover ? 0 : Widths.sounds-used;
-            text: root.rediscover ? "" : root.history ? root.line.when : root.line.used;
-            color: Theme.muted;
-            font-family: Theme.number-font;
-            font-size: Type.meta;
-            vertical-alignment: center;
-            horizontal-alignment: right;
-        }
-        CutText {
-            horizontal-stretch: root.rediscover ? 3 : 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            over: root.resting;
-            mouse: root.mouse;
-            text: root.rediscover ? root.line.reason : root.line.folder;
-            color: Theme.muted;
-            font-size: Type.meta;
-            vertical-alignment: center;
-        }
-    }
-    if root.narrow: VerticalLayout {
-        width: 100%;
-        height: 100%;
-        padding-left: Space.md;
-        padding-right: Space.md;
-        alignment: center;
-        spacing: Space.xs;
-        HorizontalLayout {
-            spacing: Space.md;
-            VerticalLayout {
-                alignment: center;
-                Dot { tint: Theme.sound-type(root.line.colour); }
-            }
-            SoundName {
-                horizontal-stretch: 1;
-                line: root.line;
-                over: root.resting;
-                mouse: root.mouse;
-            }
-            Text {
-                width: Widths.sounds-length;
-                text: root.line.length;
-                color: Theme.muted;
-                font-family: Theme.number-font;
-                font-size: Type.meta;
-                vertical-alignment: center;
-                horizontal-alignment: right;
-            }
-        }
-        // Under the name: past the dot and the room after it, as the line above has.
-        HorizontalLayout {
-            spacing: Space.md;
-            Rectangle { width: 8px; }
-            CutText {
-                horizontal-stretch: 1;
-                preferred-width: 0px;
-                min-width: 0px;
-                over: root.resting;
-                mouse: root.mouse;
-                text: root.facts;
-                color: Theme.muted;
-                font-size: Type.meta;
-            }
-        }
     }
 }
 
-// The List, History and Rediscover views' column names; in a narrow list, those of a line's first line.
+// The List, History and Rediscover views' column names; in a narrow list, those of the name and the length.
 component ListHeading inherits HorizontalLayout {
     in property <bool> history;
     in property <bool> rediscover;
     in property <bool> narrow;
+    in property <length> strip-width;
+    in property <length> strip-most;
     // The plain List: a click on Sound, Type or Key orders it, a second click turns it round. History and Rediscover
     // have their own order.
     property <bool> orders: !root.history && !root.rediscover;
-    padding-left: Space.md + Space.xs;
-    padding-right: Space.md + Space.xs;
+    padding-left: Space.lg;
+    padding-right: Space.lg;
     spacing: Space.md;
-    height: 28px;
-    Rectangle { width: 8px; }
+    height: 30px;
     name-head := ColumnHead {
-        horizontal-stretch: 2;
+        horizontal-stretch: 1;
         preferred-width: 0px;
         min-width: 0px;
-        text: "SOUND";
+        text: "Sound";
+        plain: true;
         can-order: root.orders;
         on: root.orders && SoundsData.order-column == "Sound";
         // A to Z, or round the keys from C, first.
         up: !SoundsData.order-reversed;
         clicked => { SoundsData.order-by-column("Sound"); }
     }
+    // Over the waveforms: nothing to order by, only their width to drag.
+    Rectangle {
+        width: root.strip-width;
+        if !root.narrow: Seam {
+            x: -Space.md;
+            width: Space.md;
+            height: parent.height;
+            part: "sounds.strip";
+            quiet: true;
+            now: root.strip-width;
+            most: min(Widths.most("sounds.strip"), root.strip-most);
+            grows: -1;
+            follow: true;
+            resizing(w) => { Widths.sounds-strip = w; }
+        }
+    }
     if !root.narrow: ColumnHead {
         width: Widths.sounds-type;
         part: "sounds.type";
+        plain: true;
         resizing(w) => { Widths.sounds-type = w; }
         // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "TYPE";
+        text: "Type";
         can-order: root.orders;
         on: root.orders && SoundsData.order-column == "Type";
-        // A to Z, or round the keys from C, first.
         up: !SoundsData.order-reversed;
         clicked => { SoundsData.order-by-column("Type"); }
     }
     if !root.narrow: ColumnHead {
         width: Widths.sounds-key;
         part: "sounds.key";
+        plain: true;
         resizing(w) => { Widths.sounds-key = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "KEY";
+        text: "Key";
         can-order: root.orders;
         on: root.orders && SoundsData.order-column == "Key";
-        // A to Z, or round the keys from C, first.
         up: !SoundsData.order-reversed;
         clicked => { SoundsData.order-by-column("Key"); }
     }
@@ -944,38 +951,31 @@ component ListHeading inherits HorizontalLayout {
     if !root.narrow: ColumnHead {
         width: Widths.sounds-tempo;
         part: "sounds.tempo";
+        plain: true;
         resizing(w) => { Widths.sounds-tempo = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "TEMPO";
+        text: "Tempo";
         can-order: false;
+    }
+    if !root.narrow && !root.rediscover: ColumnHead {
+        width: Widths.sounds-used;
+        part: !root.history && !SoundsData.knows-use ? "" : "sounds.used";
+        plain: true;
+        resizing(w) => { Widths.sounds-used = w; }
+        most: self.width + max(0px, name-head.width - 120px);
+        text: root.history ? "Played" : SoundsData.knows-use ? "Used" : "";
+        can-order: false;
+        right: true;
     }
     ColumnHead {
         width: Widths.sounds-length;
         part: "sounds.length";
+        plain: true;
         resizing(w) => { Widths.sounds-length = w; }
-        // Never so wide the name column beside it gets under 120 px.
         most: self.width + max(0px, name-head.width - 120px);
-        text: "LENGTH";
+        text: "Length";
         can-order: false;
         right: true;
-    }
-    if !root.narrow: ColumnHead {
-        width: root.rediscover ? 0 : Widths.sounds-used;
-        part: root.rediscover || (!root.history && !SoundsData.knows-use) ? "" : "sounds.used";
-        resizing(w) => { Widths.sounds-used = w; }
-        // Never so wide the name column beside it gets under 120 px.
-        most: self.width + max(0px, name-head.width - 120px);
-        text: root.rediscover ? "" : root.history ? "PLAYED" : SoundsData.knows-use ? "USED" : "";
-        can-order: false;
-        right: true;
-    }
-    if !root.narrow: Caps {
-        horizontal-stretch: root.rediscover ? 3 : 1;
-        preferred-width: 0px;
-        min-width: 0px;
-        text: root.rediscover ? "WHY" : "FOLDER";
-        vertical-alignment: center;
     }
 }
 
@@ -1247,34 +1247,334 @@ component BitwigCard inherits Panel {
     }
 }
 
-// The picked sound: what it is, its waveform (click to play from there), Play and what else it can do, its facts and
-// tags. Nothing in it may be wider than the card: long names wrap, and so do the buttons and tags; the path keeps to
-// one line.
+// One of the card's lists, under its tab or, in a wide card, in a column beside the others with its name over it
+// (`wide`). It says how tall it wants to be at its real width (as Songs' `CardPane`), so the card scrolls far enough.
+component SoundPane inherits VerticalLayout {
+    in property <bool> wide;
+    in property <string> head;
+    in property <string> count;
+    in-out property <length> wants;
+    spacing: Space.xs;
+    alignment: start;
+    init => { self.wants = self.preferred-height; }
+    changed preferred-height => { self.wants = self.preferred-height; }
+    if root.wide: HorizontalLayout {
+        height: 32px;
+        spacing: Space.sm;
+        Text {
+            text: root.head;
+            color: Theme.text;
+            font-size: Type.body;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.count;
+            color: Theme.faint;
+            font-size: Type.meta;
+            vertical-alignment: center;
+        }
+    }
+    @children
+}
+
+// A thin bar in a colour at the start of one of those lists' lines (a sound's type, a song's DAW).
+component LineMark inherits VerticalLayout {
+    in property <color> tint;
+    alignment: center;
+    Rectangle {
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: root.tint;
+    }
+}
+
+// The sounds like the picked one, most alike first.
+component AlikePane inherits SoundPane {
+    head: "Sounds like this";
+    // Room for each one's waveform beside its name.
+    property <bool> strips: root.width >= 300px;
+    if SoundsData.alike-note != "": Text {
+        width: root.width;
+        text: SoundsData.alike-note;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    for a in SoundsData.alike: alike-line := ListLine {
+        height: 32px;
+        draggable: true;
+        lifted: a.place == SoundsData.lifted-alike;
+        landed: a.place == SoundsData.landed-alike;
+        drag-out => { SoundsData.drag-alike(a.place); }
+        drag-let-go => { SoundsData.drag-let-go(); }
+        clicked => { SoundsData.pick-alike(a.place); }
+        double-clicked => { SoundsData.play-alike(a.place); }
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: Space.xs;
+            padding-right: Space.sm;
+            spacing: Space.sm;
+            LineMark { tint: Theme.sound-type(a.colour); }
+            CutText {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                over: alike-line.resting;
+                mouse: alike-line.mouse;
+                text: a.name;
+                color: Theme.text;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            if root.strips: SoundStrip {
+                width: root.width * 0.3;
+                place: a.place;
+                colour: a.colour;
+            }
+            if root.strips: Text {
+                width: 72px;
+                text: a.sound-type;
+                color: Theme.muted;
+                font-size: Type.meta;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                width: 36px;
+                text: a.likeness;
+                color: Theme.muted;
+                font-family: Theme.number-font;
+                font-size: Type.meta;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+// The songs that use it (or, with Every save, each save that does), newest first.
+component UsedInPane inherits SoundPane {
+    head: "Used in";
+    count: SoundsData.picked.projects-count;
+    // Every save is on, and changes the list: each save that uses it, rather than each song once.
+    property <bool> every-save: SoundsData.every-save && SoundsData.picked.more-saves;
+    property <string> used-note: root.every-save ? SoundsData.picked.every-save-note : SoundsData.picked.projects-note;
+    property <[UsedInLine]> used-lines: root.every-save ? SoundsData.picked.every-save : SoundsData.picked.projects;
+    // Only when a song has more than one save, as it changes nothing otherwise.
+    if SoundsData.picked.more-saves: HorizontalLayout {
+        alignment: start;
+        every := ToggleChip {
+            text: "Every save";
+            on: SoundsData.every-save;
+            clicked => { SoundsData.every-save = !SoundsData.every-save; }
+            Tip {
+                text: SoundsData.picked.every-save-tip;
+                hovering: every.hovered;
+                at-y: every.height + Space.xs;
+            }
+        }
+    }
+    if root.used-note != "": Text {
+        width: root.width;
+        text: root.used-note;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+    for u in root.used-lines: song-line := ListLine {
+        height: 32px;
+        tip: "Open it on the Songs page";
+        clicked => { SoundsData.open-project(u.id); }
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: Space.xs;
+            padding-right: Space.sm;
+            spacing: Space.sm;
+            LineMark { tint: Theme.daw(u.daw); }
+            CutText {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                over: song-line.resting;
+                mouse: song-line.mouse;
+                text: u.name;
+                color: Theme.text;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            if u.saves != "": Text {
+                text: u.saves;
+                color: Theme.faint;
+                font-size: Type.small;
+                vertical-alignment: center;
+            }
+            Text {
+                text: u.saved;
+                color: Theme.muted;
+                font-family: Theme.number-font;
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// Its tags (a click picks or unpicks one on the Tag filter, its × takes it away), a box to add one, and what the
+// analysis says it sounds like.
+component TagsPane inherits SoundPane {
+    head: "Tags";
+    count: SoundsData.picked-tags.length == 0 ? "" : SoundsData.picked-tags.length;
+    spacing: Space.sm;
+    // Whether the box has the keys, and where it is in the window.
+    in-out property <bool> tag-keys;
+    out property <bool> box-has-keys: tag-box.has-keys;
+    out property <length> box-top: tag-box.absolute-position.y;
+    out property <length> box-height: tag-box.height;
+    public function focus-box() {
+        tag-box.focus-all();
+    }
+    // Another sound's card: a tag half typed for the last one doesn't go to this one.
+    property <string> picked-path: SoundsData.picked.path;
+    changed picked-path => { tag-box.text = ""; }
+    FlexboxLayout {
+        width: root.width;
+        spacing: Space.xs;
+        for t in SoundsData.picked-tags: TagChip {
+            text: t.text;
+            on: t.on;
+            remove-tip: "Take the tag " + t.text + " away from this sound";
+            clicked => { SoundsData.toggle-choice("tag", t.text); }
+            removed => { SoundsData.remove-tag(t.text); }
+        }
+        tag-box := WordBox {
+            width: 180px;
+            hint: "Add a tag";
+            tip: SoundsData.tag-tip;
+            key: SoundsData.tag-key;
+            // Not while another app's window is in front: the box gets them back with the window.
+            changed has-keys => {
+                if (self.has-keys || AppKeys.window-active) {
+                    root.tag-keys = self.has-keys;
+                }
+            }
+            accepted(text) => {
+                SoundsData.add-tag(text);
+                self.text = "";
+            }
+        }
+    }
+    if SoundsData.picked.character != "": Text {
+        width: root.width;
+        text: "Sounds " + SoundsData.picked.character;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+}
+
+// Your own type for the picked sound, from the type it has.
+component TypeMenu inherits MenuChip {
+    name: "Type";
+    value: SoundsData.picked.sound-type;
+    bare: true;
+    lights: false;
+    has-any: SoundsData.picked.own-type != "";
+    any-text: "None of yours: its name's type";
+    choices: SoundsData.type-choices;
+    tip: SoundsData.picked.type-from;
+    picked(t) => { SoundsData.set-type(t); }
+}
+
+// How much silence Play leaves out at a sound's start, for every sound played.
+component TrimMenu inherits MenuChip {
+    name: "Trim silence";
+    value: SoundsData.trim-silence ? SoundsData.trim-level-db + " dB" : "";
+    any-text: "Off: play the whole file";
+    choices: SoundsData.trim-choices;
+    picked(t) => { SoundsData.pick-trim(t); }
+}
+
+// The picked sound: what it is, its waveform first of all (click to play from there), Play, one lit button and the
+// rest, and its lists under tabs (Solomon's yes to the pictures of 23 Dec 2026). Nothing in it may be wider than the
+// card: long names wrap, and so do the buttons and tags; the path keeps to one line.
 component SoundPanel inherits SidePanel {
+    edge: Space.lg;
     close => { SoundsData.close-panel(); }
     // Whether the tag box has the keys: when the card closes with them, the page gives them back to its list.
     in-out property <bool> tag-keys;
+    // The keys were in the tag box on a tab that's gone from sight: the page takes them back.
+    callback keys-left();
+    // So wide that its lists stand side by side, with no tabs. The card's width is set by hand, so this doesn't depend
+    // on itself.
+    property <bool> wide: root.width >= 1000px;
+    // So narrow that a name beside the type's menu would break every few letters: the menus get a line of their own.
+    property <bool> cramped: root.inside < 300px;
+    property <length> gap: root.wide ? 2 * Space.xl : 0px;
+    property <length> column: root.wide ? min(480px, (root.inside - 2 * root.gap) / 3) : root.inside;
+    property <length> alike-wants;
+    property <length> used-wants;
+    property <int> tab: SoundsData.card-list;
+    changed tab => {
+        if (!root.wide && self.tab != 2 && self.tag-keys) {
+            self.tag-keys = false;
+            root.keys-left();
+        }
+    }
+    changed wide => {
+        // The box stays in sight, with its keys, when the lists go back onto tabs.
+        if (!self.wide && self.tag-keys) {
+            SoundsData.card-list = 2;
+        }
+    }
+    // Ctrl+T (sounds.tag): the keys go to the tag box, with anything typed in it picked.
+    property <int> tag-asked: SoundsData.tag-asked;
+    changed tag-asked => {
+        if (!root.wide) {
+            SoundsData.card-list = 2;
+        }
+        tags.focus-box();
+    }
+    // The tag box keeps the keys when the tags added push it down the card, out of sight (they wrap onto another line,
+    // or the card gets shorter): Slint takes the keys from a part out of sight at the next key, even Enter's own
+    // release, and then nothing had them. The card scrolls after the box as it moves in the card or the card's height
+    // changes, never as the card is scrolled. Asked only while the box has the keys.
+    property <length> tag-box-at: tags.box-has-keys ? root.held-at(tags.box-top) : 0px;
+    changed tag-box-at => { root.keep-tag-box(); }
+    changed height => { root.keep-tag-box(); }
+    function keep-tag-box() {
+        if (tags.box-has-keys) {
+            root.reveal(tags.box-top, tags.box-top + tags.box-height);
+        }
+    }
     HorizontalLayout {
         spacing: Space.sm;
-        alignment: start;
-        VerticalLayout {
-            alignment: center;
-            Dot { tint: Theme.sound-type(SoundsData.picked.colour); }
-        }
+        // Clear of the card's ×.
+        padding-right: Space.xl;
         Text {
             text: SoundsData.picked.sound-type;
-            color: Theme.sound-type(SoundsData.picked.colour);
+            // Darker on a light theme, where the colours are too pale for words.
+            color: Theme.light ? Theme.sound-type(SoundsData.picked.colour).mix(Theme.text, 45%)
+                : Theme.sound-type(SoundsData.picked.colour);
             font-size: Type.meta;
             font-weight: 600;
         }
-        Text {
-            text: SoundsData.picked.type-from;
+        CutText {
+            own-mouse: true;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            text: SoundsData.picked.facts;
             color: Theme.muted;
             font-size: Type.meta;
         }
     }
     HorizontalLayout {
-        spacing: Space.sm;
+        spacing: Space.md;
         // A name with no spaces breaks where it must, rather than making the card wider.
         Text {
             text: SoundsData.picked.name;
@@ -1286,8 +1586,13 @@ component SoundPanel inherits SidePanel {
             horizontal-stretch: 1;
             min-width: 0px;
         }
+        // Your own type for it, from the type it has.
+        if !root.cramped: VerticalLayout {
+            alignment: center;
+            TypeMenu { }
+        }
         VerticalLayout {
-            alignment: start;
+            alignment: center;
             HeartToggle {
                 on: SoundsData.picked.favourite;
                 tip: SoundsData.picked.favourite ? "A favourite: click to make it not one" : "Make it a favourite";
@@ -1296,50 +1601,8 @@ component SoundPanel inherits SidePanel {
             }
         }
     }
-    // The path on one line, so the card keeps its height from sound to sound and what's under it stays put (Solomon,
-    // 12 Nov 2026): as much of its end as fits, its first folders cut to "…"; the whole path in its tip.
-    Rectangle {
-        min-width: 0px;
-        height: one-line.preferred-height;
-        one-line := Text {
-            text: "…";
-            font-size: Type.meta;
-            visible: false;
-        }
-        for tail[i] in SoundsData.picked.path-tails: Rectangle {
-            width: parent.width;
-            height: parent.height;
-            // Of the cuts, longest first, the one that shows is the first that fits: this one fits, and the one
-            // before (longer) doesn't. The last shows anyway, its end cut if even that's too long.
-            this := Text {
-                text: tail;
-                font-size: Type.meta;
-                visible: false;
-            }
-            longer := Text {
-                text: i == 0 ? "" : SoundsData.picked.path-tails[i - 1];
-                font-size: Type.meta;
-                visible: false;
-            }
-            visible: (i == 0 || longer.preferred-width > self.width)
-                && (this.preferred-width <= self.width || i == SoundsData.picked.path-tails.length - 1);
-            Text {
-                width: parent.width;
-                text: tail;
-                color: Theme.muted;
-                font-size: Type.meta;
-                overflow: elide;
-            }
-        }
-        path-sense := HoverSense { }
-        Tip {
-            text: SoundsData.picked.path;
-            hovering: path-sense.hovered;
-            at-y: parent.height + Space.xs;
-        }
-    }
     Well {
-        height: 88px;
+        height: clamp(min(root.width * 0.3, root.height * 0.25), 88px, 320px);
         Waveform {
             x: Space.sm;
             width: parent.width - 2 * Space.sm;
@@ -1367,268 +1630,135 @@ component SoundPanel inherits SidePanel {
             part-let-go => { SoundsData.drag-let-go(); }
         }
     }
-    // Where to take the sound from to drag it into a DAW or a folder: a handle of its own, as a click on the waveform
-    // seeks there (Solomon's F12 note, 5 Nov 2026: the card had no plain place to drag it from). With a part picked, it
-    // carries the part (Ctrl as it's pressed: the whole file).
-    DragHandle {
-        text: SoundsData.part-text != ""
-            ? "Drag the part · " + SoundsData.part-text
-            : "Drag into your DAW or a folder";
-        tip: SoundsData.part-text != ""
-            ? "Drag the part out as a file of its own, a copy in Edited sounds. Ctrl as you press it: the whole file"
-            : "Drag the sound out as its own file, where it is on disk";
-        lit: SoundsData.part-text != "";
-        lifted: SoundsData.lifted-picked;
-        landed: SoundsData.landed-picked;
-        drag-out => { SoundsData.drag-picked(self.control-held); }
-        drag-let-go => { SoundsData.drag-let-go(); }
-    }
-    // Every card's buttons: the lit one first, in even columns (the UX review of 10 Nov, B2).
-    buttons := CardActions {
-        room: root.inside;
-        actions: SoundsData.actions;
-        chosen(id) => { SoundsData.card-chosen(id); }
-        StudioButton {
-            width: max(self.min-width, buttons.cell);
-            icon: SoundsData.playing ? Icons.stop : Icons.play;
-            text: SoundsData.playing ? "Stop" : "Play";
-            main: true;
+    // Play, where the sound is, and Trim silence, for every sound played.
+    HorizontalLayout {
+        spacing: Space.md;
+        PlayKey {
+            playing: SoundsData.playing;
             tip: SoundsData.play-tip;
             key: SoundsData.play-key;
             clicked => { SoundsData.play(); }
         }
-    }
-    // Your own type for it: a button, not a filter's chip, as giving it a type filters nothing. Beside it Trim silence,
-    // for every sound played (here, by the Play button, as the page's top row has no room left).
-    HorizontalLayout {
-        alignment: start;
-        spacing: Space.sm;
-        PickButton {
-            name: "Your type";
-            value: SoundsData.picked.own-type;
-            none-text: "None of yours: its name's type";
-            choices: SoundsData.type-choices;
-            picked(t) => { SoundsData.set-type(t); }
-        }
-        PickButton {
-            name: "Trim silence";
-            value: SoundsData.trim-silence ? SoundsData.trim-level-db + " dB" : "";
-            none-text: "Off: play the whole file";
-            choices: SoundsData.trim-choices;
-            picked(t) => { SoundsData.pick-trim(t); }
-        }
-    }
-    // In a narrow panel the facts wrap onto a second line, rather than run past its edge.
-    FlexboxLayout {
-        alignment: stretch;
-        spacing-horizontal: Space.md;
-        spacing-vertical: Space.sm;
-        for f in SoundsData.picked.facts: VerticalLayout {
-            spacing: Space.xs;
+        // The path on one line, so the card keeps its height from sound to sound and what's under it stays put
+        // (Solomon, 12 Nov 2026): as much of its end as fits, its first folders cut to "…"; the whole path in its tip.
+        VerticalLayout {
+            alignment: center;
             horizontal-stretch: 1;
-            Caps { text: f.name; }
-            Text {
-                text: f.value;
-                color: Theme.text;
-                font-family: Theme.number-font;
-                font-size: Type.meta;
-            }
-        }
-    }
-    if SoundsData.picked.character != "": Text {
-        text: SoundsData.picked.character;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-    }
-    // Its tags (a click picks or unpicks one on the Tag filter, its × takes it away) and a box to add one.
-    VerticalLayout {
-        spacing: Space.xs;
-        Caps { text: "TAGS"; }
-        FlexboxLayout {
-            spacing: Space.xs;
-            for t in SoundsData.picked-tags: TagChip {
-                text: t.text;
-                on: t.on;
-                remove-tip: "Take the tag " + t.text + " away from this sound";
-                clicked => { SoundsData.toggle-choice("tag", t.text); }
-                removed => { SoundsData.remove-tag(t.text); }
-            }
-            tag-box := WordBox {
-                width: 180px;
-                hint: "Add a tag";
-                tip: SoundsData.tag-tip;
-                key: SoundsData.tag-key;
-                // Not while another app's window is in front: the box gets them back with the window.
-                changed has-keys => {
-                    if (self.has-keys || AppKeys.window-active) {
-                        root.tag-keys = self.has-keys;
+            preferred-width: 0px;
+            min-width: 0px;
+            Rectangle {
+                min-width: 0px;
+                height: one-line.preferred-height;
+                one-line := Text {
+                    text: "…";
+                    font-size: Type.meta;
+                    visible: false;
+                }
+                for tail[i] in SoundsData.picked.path-tails: Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    // Of the cuts, longest first, the one that shows is the first that fits: this one fits, and the
+                    // one before (longer) doesn't. The last shows anyway, its end cut if even that's too long.
+                    this := Text {
+                        text: tail;
+                        font-size: Type.meta;
+                        visible: false;
+                    }
+                    longer := Text {
+                        text: i == 0 ? "" : SoundsData.picked.path-tails[i - 1];
+                        font-size: Type.meta;
+                        visible: false;
+                    }
+                    visible: (i == 0 || longer.preferred-width > self.width)
+                        && (this.preferred-width <= self.width || i == SoundsData.picked.path-tails.length - 1);
+                    Text {
+                        width: parent.width;
+                        text: tail;
+                        color: Theme.muted;
+                        font-size: Type.meta;
+                        overflow: elide;
                     }
                 }
-                accepted(text) => {
-                    SoundsData.add-tag(text);
-                    self.text = "";
-                }
-            }
-        }
-    }
-    // Every save is on, and changes the list: each save that uses it, rather than each song once.
-    property <bool> every-save: SoundsData.every-save && SoundsData.picked.more-saves;
-    property <string> used-note: root.every-save ? SoundsData.picked.every-save-note : SoundsData.picked.projects-note;
-    property <[UsedInLine]> used-lines: root.every-save ? SoundsData.picked.every-save : SoundsData.picked.projects;
-    property <int> tag-asked: SoundsData.tag-asked;
-    changed tag-asked => { tag-box.focus-all(); }
-    // Another sound's card: a tag half typed for the last one doesn't go to this one.
-    property <string> picked-path: SoundsData.picked.path;
-    changed picked-path => { tag-box.text = ""; }
-    // The tag box keeps the keys when the tags added push it down the card, out of sight (they wrap onto another line,
-    // or the filter rows over the card do and the card gets shorter): Slint takes the keys from a part out of sight at
-    // the next key, even Enter's own release, and then nothing had them. The card scrolls after the box as it moves in
-    // the card or the card's height changes, never as the card is scrolled. Asked only while the box has the keys.
-    property <length> tag-box-at: tag-box.has-keys ? root.held-at(tag-box.absolute-position.y) : 0px;
-    changed tag-box-at => { root.keep-tag-box(); }
-    changed height => { root.keep-tag-box(); }
-    function keep-tag-box() {
-        if (tag-box.has-keys) {
-            root.reveal(tag-box.absolute-position.y, tag-box.absolute-position.y + tag-box.height);
-        }
-    }
-    VerticalLayout {
-        spacing: Space.xs;
-        // The sounds like it, or the songs that use it: one switch, as the card has room for one list (Solomon's
-        // F12 note, 5 Nov 2026: "a list of projects used in ... on the card somewhere you can switch to see").
-        HorizontalLayout {
-            alignment: start;
-            Segmented {
-                choices: ["Sounds like this", SoundsData.picked.projects-title];
-                current: SoundsData.card-list;
-                picked(i) => { SoundsData.card-list = i; }
-            }
-        }
-        // Each save that uses it, rather than each song once, as on the Plugins card; only when a song has more than
-        // one, as it changes nothing otherwise. On a line of its own: beside the switch, a narrow card cut it off.
-        if SoundsData.card-list == 1 && SoundsData.picked.more-saves: HorizontalLayout {
-            alignment: start;
-            every := ToggleChip {
-                text: "Every save";
-                on: SoundsData.every-save;
-                clicked => { SoundsData.every-save = !SoundsData.every-save; }
+                path-sense := HoverSense { }
                 Tip {
-                    text: SoundsData.picked.every-save-tip;
-                    hovering: every.hovered;
-                    at-y: every.height + Space.xs;
+                    text: SoundsData.picked.path;
+                    hovering: path-sense.hovered;
+                    at-y: parent.height + Space.xs;
                 }
             }
         }
-        if SoundsData.card-list == 0 && SoundsData.alike-note != "": Text {
-            width: root.inside;
-            text: SoundsData.alike-note;
-            color: Theme.muted;
-            font-size: Type.meta;
-            wrap: word-wrap;
-        }
-        if SoundsData.card-list == 0: VerticalLayout {
-            spacing: Space.xs;
-            for a in SoundsData.alike: alike-line := ListLine {
-                height: 28px;
-                draggable: true;
-                lifted: a.place == SoundsData.lifted-alike;
-                landed: a.place == SoundsData.landed-alike;
-                drag-out => { SoundsData.drag-alike(a.place); }
-                drag-let-go => { SoundsData.drag-let-go(); }
-                clicked => { SoundsData.pick-alike(a.place); }
-                double-clicked => { SoundsData.play-alike(a.place); }
-                HorizontalLayout {
-                    width: 100%;
-                    height: 100%;
-                    padding-left: Space.sm;
-                    padding-right: Space.sm;
-                    spacing: Space.sm;
-                    VerticalLayout {
-                        alignment: center;
-                        Dot { tint: Theme.sound-type(a.colour); }
-                    }
-                    CutText {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        over: alike-line.resting;
-                        mouse: alike-line.mouse;
-                        text: a.name;
-                        color: Theme.text;
-                        font-size: Type.meta;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: a.sound-type;
-                        color: Theme.muted;
-                        font-size: Type.meta;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        width: 36px;
-                        text: a.likeness;
-                        color: Theme.muted;
-                        font-family: Theme.number-font;
-                        font-size: Type.meta;
-                        vertical-alignment: center;
-                        horizontal-alignment: right;
-                    }
-                }
-            }
-        }
-        if SoundsData.card-list == 1 && root.used-note != "": Text {
-            width: root.inside;
-            text: root.used-note;
-            color: Theme.muted;
-            font-size: Type.meta;
-            wrap: word-wrap;
-        }
-        if SoundsData.card-list == 1: VerticalLayout {
-            spacing: Space.xs;
-            for u in root.used-lines: song-line := ListLine {
-                height: 28px;
-                tip: "Open it on the Songs page";
-                clicked => { SoundsData.open-project(u.id); }
-                HorizontalLayout {
-                    width: 100%;
-                    height: 100%;
-                    padding-left: Space.sm;
-                    padding-right: Space.sm;
-                    spacing: Space.sm;
-                    VerticalLayout {
-                        alignment: center;
-                        Dot { tint: Theme.daw(u.daw); }
-                    }
-                    CutText {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        over: song-line.resting;
-                        mouse: song-line.mouse;
-                        text: u.name;
-                        color: Theme.text;
-                        font-size: Type.meta;
-                        vertical-alignment: center;
-                    }
-                    if u.saves != "": Text {
-                        text: u.saves;
-                        color: Theme.faint;
-                        font-size: Type.small;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: u.saved;
-                        color: Theme.muted;
-                        font-family: Theme.number-font;
-                        font-size: Type.meta;
-                        vertical-alignment: center;
-                    }
-                }
-            }
+        if !root.cramped: VerticalLayout {
+            alignment: center;
+            TrimMenu { }
         }
     }
-    Rectangle { vertical-stretch: 1; }
+    if root.cramped: FlexboxLayout {
+        width: root.inside;
+        spacing: Space.sm;
+        TypeMenu { }
+        TrimMenu { }
+    }
+    // One button lit, the others beside it, the signs last. The handle is where to take the sound from to drag it into
+    // a DAW or a folder, as a click on the waveform seeks there (Solomon's F12 note, 5 Nov 2026: the card had no plain
+    // place to drag it from). With a part picked, it carries the part (Ctrl as it's pressed: the whole file).
+    CardActions {
+        lead: SoundsData.lead-actions;
+        actions: SoundsData.actions;
+        chosen(id) => { SoundsData.card-chosen(id); }
+        DragHandle {
+            width: min(188px, root.inside);
+            text: SoundsData.part-text != "" ? "Drag the part · " + SoundsData.part-text
+                : root.cramped ? "Drag to DAW" : "Drag into your DAW";
+            tip: SoundsData.part-text != ""
+                ? "Drag the part out as a file of its own, a copy in Edited sounds. Ctrl as you press it: the whole file"
+                : "Drag the sound into your DAW or a folder: its own file, where it is on disk";
+            lit: SoundsData.part-text != "";
+            lifted: SoundsData.lifted-picked;
+            landed: SoundsData.landed-picked;
+            drag-out => { SoundsData.drag-picked(self.control-held); }
+            drag-let-go => { SoundsData.drag-let-go(); }
+        }
+    }
+    if !root.wide: TabBar {
+        vertical-stretch: 0;
+        tabs: ["Sounds like this", "Used in", "Tags"];
+        counts: ["", SoundsData.picked.projects-count, SoundsData.picked-tags.length == 0 ? "" : SoundsData.picked-tags.length];
+        current <=> SoundsData.card-list;
+    }
+    // The list under the picked tab, or all three side by side, as tall as they say they want to be at this width.
+    Rectangle {
+        property <length> wants: root.wide ? max(root.alike-wants, max(root.used-wants, tags.wants))
+            : SoundsData.card-list == 0 ? root.alike-wants : SoundsData.card-list == 1 ? root.used-wants : tags.wants;
+        vertical-stretch: 1;
+        preferred-height: self.wants;
+        min-height: self.wants;
+        if root.wide || SoundsData.card-list == 0: AlikePane {
+            x: 0;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.alike-wants;
+        }
+        if root.wide || SoundsData.card-list == 1: UsedInPane {
+            x: root.wide ? root.column + root.gap : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.used-wants;
+        }
+        // Always there, as its box may have the keys and hold a tag not given yet.
+        tags := TagsPane {
+            x: root.wide ? 2 * (root.column + root.gap) : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            visible: root.wide || SoundsData.card-list == 2;
+            wide: root.wide;
+            tag-keys <=> root.tag-keys;
+        }
+    }
 }
 
 export component SoundsPage inherits Rectangle {
@@ -1649,6 +1779,9 @@ export component SoundsPage inherits Rectangle {
             keys.focus();
         }
     }
+    // The folder tree opens from a line at the top of the filters, unless the window is so narrow that they're folded
+    // away themselves (`FilterColumn`): then it keeps its tab.
+    property <bool> tree-in-column: split.width >= 860px;
     // A tooltip put up in the view that went would stay over the next one, as one from a page that went would (the
     // app's `changed place`): a forgotten folder's path, clicked on Rediscover with its tip on show, stayed over the
     // List. The Swept card's lines stay put now (the whole-app review of 19 Nov, SN-10), so a mouse resting on one
@@ -1657,93 +1790,115 @@ export component SoundsPage inherits Rectangle {
     changed view-shown => { TipState.hide(); }
 
     VerticalLayout {
+        // Its own width, so the search can take a share of the page's.
+        x: 0;
+        width: root.width;
         padding: Space.xl;
         padding-bottom: Space.lg;
         spacing: Space.md;
-        PageHeader {
-            title: "Sounds";
-            summary: SoundsData.summary;
-            busy: SoundsData.busy;
-            done: SoundsData.done;
-        }
-        // The views, the search and Autoplay, in every page's order (the UX review of 10 Nov, A5). They wrap onto another line when there isn't room (a narrow window), so
-        // nothing runs off the page and the rows under them wrap too.
+        // The title, the search and what the view does with the whole list, as on Songs. In a narrow window the search
+        // and the rest go under the title.
         FlexboxLayout {
             spacing: Space.sm;
             vertical-stretch: 0;
-            VerticalLayout {
-                alignment: center;
-                Segmented {
-                    choices: SoundsData.views;
-                    current: SoundsData.view;
-                    picked(i) => { SoundsData.pick-view(i); }
-                }
+            cross-axis-alignment: center;
+            alignment: space-between;
+            PageHeader {
+                title: "Sounds";
+                summary: SoundsData.summary;
+                busy: SoundsData.busy;
+                done: SoundsData.done;
             }
-            search-box := SearchBox {
-                // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
-                // Ctrl+Down step through the list from here.
-                page-search: true;
-                // Wide enough for its hint, whatever else the row holds (it showed cut short on Tiles and List).
-                min-width: 320px;
-                preferred-width: 400px;
-                hint: "Search names, types, tags and folders";
-                text <=> SoundsData.search;
-                edited(t) => { SoundsData.search-edited(t); }
-                key(k) => {
-                    if (k == Key.DownArrow) {
-                        keys.focus();
-                        SoundsData.step(2, false);
-                        return true;
+            HorizontalLayout {
+                spacing: Space.sm;
+                search-box := SearchBox {
+                    // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
+                    // Ctrl+Down step through the list from here.
+                    page-search: true;
+                    width: clamp(root.width * 0.276, 290px, 520px);
+                    hint: "Search names, types, tags, folders";
+                    text <=> SoundsData.search;
+                    edited(t) => { SoundsData.search-edited(t); }
+                    key(k) => {
+                        if (k == Key.DownArrow) {
+                            keys.focus();
+                            SoundsData.step(2, false);
+                            return true;
+                        }
+                        false
                     }
-                    false
+                }
+                // The views' own actions: Shuffle for a new order (Tiles, List) or a new set (Rediscover), and a kit's
+                // roll.
+                if SoundsData.view < 2: VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        icon: Icons.shuffle;
+                        text: "Shuffle";
+                        tip: "Shuffle: a new order";
+                        clicked => { SoundsData.shuffle(); }
+                    }
+                }
+                if SoundsData.view == 4: VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        icon: Icons.shuffle;
+                        text: SoundsData.re-busy ? "Shuffling…" : "Shuffle";
+                        tip: "Shuffle: dig out a new set";
+                        enabled: !SoundsData.re-cant-dig;
+                        clicked => { SoundsData.re-shuffle(); }
+                    }
+                }
+                if SoundsData.view == 5: VerticalLayout {
+                    alignment: center;
+                    StudioButton {
+                        text: SoundsData.kit-busy ? "Rolling…" : "Roll a kit";
+                        main: true;
+                        tip: "Fill every pad that isn't locked";
+                        clicked => { SoundsData.kit-roll(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToggleChip {
+                        text: "Autoplay";
+                        on: SoundsData.autoplay;
+                        clicked => { SoundsData.toggle-autoplay(); }
+                    }
                 }
             }
-            // How Tiles and List are ordered: one small drop-down beside the search, not a row of chips of its own
-            // (the UX review of 10 Nov, A4; Solomon, 10 Nov: "not all has to be chips"), and Shuffle for a new order.
-            if SoundsData.view < 2: VerticalLayout {
-                alignment: center;
-                OneOfChip {
+        }
+        // The views as a quiet row of tabs, and at its right what the list goes by.
+        FlexboxLayout {
+            spacing: Space.sm;
+            vertical-stretch: 0;
+            cross-axis-alignment: center;
+            alignment: space-between;
+            TabBar {
+                wrap: false;
+                asks: true;
+                tabs: SoundsData.views;
+                current: SoundsData.view;
+                asked(i) => { SoundsData.pick-view(i); }
+            }
+            HorizontalLayout {
+                spacing: Space.sm;
+                // How Tiles and List are ordered: one small drop-down, not a row of chips of its own (the UX review of
+                // 10 Nov, A4; Solomon, 10 Nov: "not all has to be chips").
+                if SoundsData.view < 2: OneOfChip {
                     name: "Order";
                     filter: SoundsData.order-filter;
                     picked(text) => { SoundsData.pick-order(text); }
                 }
-            }
-            if SoundsData.view < 2: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    icon: Icons.shuffle;
-                    text: "Shuffle";
-                    tip: "Shuffle: a new order";
-                    clicked => { SoundsData.shuffle(); }
-                }
-            }
-            // Rediscover's and Kits' own actions sit here too, and their choices in the column at the side, so the
-            // list starts at the same height in every view (the UX review of 10 Nov, E2: it started at three).
-            if SoundsData.view == 4: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    icon: Icons.shuffle;
-                    text: SoundsData.re-busy ? "Shuffling…" : "Shuffle";
-                    tip: "Shuffle: dig out a new set";
-                    enabled: !SoundsData.re-cant-dig;
-                    clicked => { SoundsData.re-shuffle(); }
-                }
-            }
-            if SoundsData.view == 5: VerticalLayout {
-                alignment: center;
-                StudioButton {
-                    text: SoundsData.kit-busy ? "Rolling…" : "Roll a kit";
-                    main: true;
-                    tip: "Fill every pad that isn't locked";
-                    clicked => { SoundsData.kit-roll(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                ToggleChip {
-                    text: "Autoplay";
-                    on: SoundsData.autoplay;
-                    clicked => { SoundsData.toggle-autoplay(); }
+                // Which date the years beside the list go by. Not on Rediscover, which digs by the files' dates.
+                if SoundsData.view <= 2 && SoundsData.years-by-choices.length > 0: MenuChip {
+                    name: "Years";
+                    value: SoundsData.years-by;
+                    choices: SoundsData.years-by-choices;
+                    has-any: false;
+                    lights: false;
+                    tip: SoundsData.years-by-about;
+                    picked(c) => { SoundsData.years-by-picked(c); }
                 }
             }
         }
@@ -1758,14 +1913,22 @@ export component SoundsPage inherits Rectangle {
                 width: split.width - self.x;
                 height: split.height - (strip.visible ? strip.height : 0px);
                 // In a wide window (the UX review of 10 Nov, A1) the views made of lines (List, History, Rediscover)
-                // stop at `Fit.list-max`, so a line's name and its numbers stay within one look of each other, and the
-                // card takes the room that's left. Tiles and the Galaxy take all the room: more of them is the point.
+                // stop at `Fit.list-max` beside a card, so a line's name and its numbers stay within one look of each
+                // other, and the card takes the room that's left. With no card there's no empty place for one: the list
+                // has the room, as on Songs. Tiles and the Galaxy take all the room: more of them is the point.
+                property <bool> has-lines: SoundsData.view == 1 || SoundsData.view == 3 || SoundsData.view == 4;
                 property <length> lines-max: SoundsData.view == 1 || SoundsData.view == 3 ? Fit.list-max
                     : SoundsData.view == 4 ? Fit.list-max + 300px
                     : self.width;
                 property <length> list-width: SoundsData.panel-shown || SoundsData.bitwig-shown
-                    ? Widths.list-width("sounds.card", SoundsData.panel-width, self.width - divider.width, 380px, self.lines-max)
-                    : min(self.lines-max, self.width);
+                    ? (SoundsData.panel-width == 0px && self.has-lines && !self.beside-folders
+                        // Beside a card nobody has dragged, a list of lines takes a third of the room, as on Songs.
+                        ? clamp((self.width - divider.width) / 3, 380px, Fit.narrow-max)
+                        : Widths.list-width("sounds.card", SoundsData.panel-width, self.width - divider.width, 380px, self.lines-max))
+                    : self.width;
+                // Rediscover's list has its forgotten folders in it too, beside a card at its usual width.
+                property <bool> beside-folders: SoundsData.view == 4 && SoundsData.folders.length > 0
+                    && self.width - divider.width - Widths.usual("sounds.card") >= 900px;
                 property <length> card-width: self.width - self.list-width - divider.width;
                 // Rediscover's forgotten folders take the list's right side when there's room.
                 property <length> folders-width: SoundsData.view == 4 && SoundsData.folders.length > 0 && self.list-width >= 900px
@@ -1786,11 +1949,8 @@ export component SoundsPage inherits Rectangle {
                     years: area.re-strip ? SoundsData.re-years : SoundsData.years;
                     picked-from: area.re-strip ? SoundsData.re-years-from : SoundsData.years-from;
                     picked-to: area.re-strip ? SoundsData.re-years-to : SoundsData.years-to;
-                    // Rediscover digs by the files' dates: the pick is the other views'.
-                    by: SoundsData.years-by;
-                    by-choices: area.re-strip ? [] : SoundsData.years-by-choices;
-                    by-about: SoundsData.years-by-about;
-                    by-picked(c) => { SoundsData.years-by-picked(c); }
+                    framed: false;
+                    plain: true;
                     picked(a, b) => {
                         if (area.re-strip) {
                             SoundsData.re-years-picked(a, b);
@@ -1842,6 +2002,10 @@ export component SoundsPage inherits Rectangle {
                         reject
                     }
                     Well {
+                        // A list of lines stands on the page itself, as on Songs; the tiles, the map and the kit are screens.
+                        background: area.has-lines ? transparent : Theme.well;
+                        border-width: area.has-lines ? 0px : 1px;
+                        lip: !area.has-lines;
                         if SoundsData.empty-title != "" || (SoundsData.shown == 0 && SoundsData.view != 5): EmptyState {
                             // On top of the galaxy, whose picture from the graphics card covers whatever is under it.
                             z: 1;
@@ -1992,15 +2156,22 @@ export component SoundsPage inherits Rectangle {
                             seen: lines.visible-height;
                             scroll-to(y) => { lines.scroll-to(y); }
                             list-box := VerticalLayout {
-                                // Two lines a sound where the columns would leave its name under about 100 px (in a
-                                // 900 px window); a big window with the panel and the year strip open keeps one line. The
-                                // columns take about 510 px (SoundLineView): make one wider, and raise this with it.
-                                property <bool> narrow: self.width < 660px;
-                                property <length> line-height: self.narrow ? 52px : 40px;
+                                // Beside the card, only the name, the waveform and the length: the rest is in the line
+                                // under the name, and on the card. The columns need this much, with room for a
+                                // waveform worth looking at.
+                                property <bool> narrow: self.width < 860px;
+                                property <length> line-height: 56px;
+                                // The widest the waveforms may be: the name keeps 200 px beside the other columns.
+                                property <length> strip-most: max(48px, self.width - 200px - Widths.sounds-type - Widths.sounds-key
+                                    - Widths.sounds-tempo - Widths.sounds-used - Widths.sounds-length - 9 * Space.md);
+                                property <length> strip-width: self.narrow ? clamp(self.width * 0.28, 48px, 260px)
+                                    : min(Widths.sounds-strip, self.strip-most);
                                 ListHeading {
                                     history: SoundsData.view == 3;
                                     rediscover: SoundsData.view == 4;
                                     narrow: list-box.narrow;
+                                    strip-width: list-box.strip-width;
+                                    strip-most: list-box.strip-most;
                                 }
                                 lines := ListView {
                                     own-bar: true;
@@ -2015,6 +2186,7 @@ export component SoundsPage inherits Rectangle {
                                         // Every line this height: the list counts on it.
                                         height: lines.row-height;
                                         narrow: list-box.narrow;
+                                        strip-width: list-box.strip-width;
                                         line: l;
                                         history: SoundsData.view == 3;
                                         rediscover: SoundsData.view == 4;
@@ -2352,18 +2524,7 @@ export component SoundsPage inherits Rectangle {
                     width: area.card-width;
                     height: parent.height;
                     tag-keys <=> root.card-keys;
-                }
-                // Where the lines stop short of a wide window, the card's place is there before a sound is picked,
-                // so a wide screen has no empty side (Solomon, 11 Nov).
-                if !SoundsData.panel-shown && !SoundsData.bitwig-shown && area.width - area.list-width >= 360px: SidePanel {
-                    x: area.list-width + divider.width;
-                    width: area.width - self.x;
-                    height: parent.height;
-                    closable: false;
-                    EmptyState {
-                        vertical-stretch: 1;
-                        title: "Pick a sound";
-                    }
+                    keys-left => { keys.focus(); }
                 }
                 menu := RightClickMenu {
                     items: SoundsData.menu;
@@ -2412,6 +2573,7 @@ export component SoundsPage inherits Rectangle {
                 taken-off(path, hidden) => { SoundsData.tree-taken-off(path, hidden); }
                 search-edited(words) => { SoundsData.tree-search-edited(words); }
                 cleared => { SoundsData.tree-cleared(); }
+                no-tab: root.tree-in-column;
                 fold => { SoundsData.tree-fold(); }
                 right-clicked(path, x, y) => {
                     SoundsData.tree-menu-asked(path);
@@ -2425,13 +2587,14 @@ export component SoundsPage inherits Rectangle {
             // After the list, so the opened column of a narrow window lies over it.
             column := FilterColumn {
                 part: "sounds.filters";
+                plain: true;
                 wide: Widths.sounds-filters;
                 resizing(w) => { Widths.sounds-filters = w; }
                 page-width: split.width;
                 // Room for the folder tree too, at the width it's kept at (the tree's own room is worked out from the
                 // column's, so the column can't ask it).
                 keep-room: 760px + (SoundsData.view >= 4 ? 0px
-                    : SoundsData.tree-folded || split.width < 1100px ? 28px + Space.sm
+                    : SoundsData.tree-folded || split.width < 1100px ? (root.tree-in-column ? 0px : 28px + Space.sm)
                     : Widths.sounds-folders + Space.lg);
                 height: split.height;
                 // Rediscover and Kits keep choices here, not filters.
@@ -2441,12 +2604,50 @@ export component SoundsPage inherits Rectangle {
                 // Room for what comes as you pick (Keys that mix well, a Clear button), so a pick never moves a type
                 // into More types: the types fill the rest.
                 keep-free: SoundsData.view < 4
-                    ? (SoundsData.key-filter.more-picked == "" ? Heights.tick-line + Space.md : 0px) + (SoundsData.any-filter ? 0px : Heights.button + Space.md)
-                    : SoundsData.view == 4 && !SoundsData.re-any-type ? Heights.button + Space.md : 0px;
+                    ? (SoundsData.key-filter.more-picked == "" ? Heights.plain-tick-line + Space.lg : 0px) + (SoundsData.any-filter ? 0px : Heights.button + Space.lg)
+                    : SoundsData.view == 4 && !SoundsData.re-any-type ? Heights.button + Space.lg : 0px;
                 if SoundsData.view < 4: VerticalLayout {
-                    spacing: Space.md;
+                    spacing: Space.lg;
+                    // The folder tree beside the filters, opened and folded away by this line.
+                    if root.tree-in-column: ListLine {
+                        height: 32px;
+                        clicked => { tree.turn(); }
+                        HorizontalLayout {
+                            width: 100%;
+                            height: 100%;
+                            padding-left: Space.xs;
+                            padding-right: Space.sm;
+                            spacing: Space.sm;
+                            SignCount {
+                                icon: Icons.folder;
+                                tint: SoundsData.tree-any ? Theme.accent : Theme.muted;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: SoundsData.tree-picked == "" ? "Folders" : "Folders: " + SoundsData.tree-picked;
+                                color: SoundsData.tree-any || !tree.shut ? Theme.text : Theme.muted;
+                                font-size: Type.meta;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 6px;
+                                    height: 8px;
+                                    viewbox-width: 6;
+                                    viewbox-height: 8;
+                                    commands: tree.shut ? "M1 1L4.5 4L1 7" : "M4.5 1L1 4L4.5 7";
+                                    stroke: Theme.muted;
+                                    stroke-width: 1.5px;
+                                }
+                            }
+                        }
+                    }
                     FilterList {
-                        name: "TYPE";
+                        plain: true;
+                        name: "Type";
                         more-name: "More types";
                         filter: SoundsData.type-filter;
                         // As many types as there's room for as tick lines, the rest in More types (Solomon, 11 Nov
@@ -2464,7 +2665,8 @@ export component SoundsPage inherits Rectangle {
                     // One of three, so a switch: both, hits (one-shots) or loops.
                     VerticalLayout {
                         Caps {
-                            text: "LENGTH";
+                            plain: true;
+                            text: "Length";
                             height: 22px;
                         }
                         HorizontalLayout {
@@ -2485,12 +2687,14 @@ export component SoundsPage inherits Rectangle {
                         }
                     }
                     FilterList {
-                        name: "KEY";
+                        plain: true;
+                        name: "Key";
                         filter: SoundsData.key-filter;
                         toggled(text) => { SoundsData.toggle-choice("key", text); }
                         cleared => { SoundsData.clear-chip("key"); }
                     }
                     if SoundsData.key-filter.more-picked != "": TickLine {
+                        plain: true;
                         text: "Keys that mix well";
                         on: SoundsData.mix-well;
                         clicked => { SoundsData.toggle("mix-well"); }
@@ -2501,7 +2705,8 @@ export component SoundsPage inherits Rectangle {
                         HorizontalLayout {
                             height: 22px;
                             Caps {
-                                text: "TEMPO";
+                                plain: true;
+                                text: "Tempo";
                                 vertical-alignment: center;
                             }
                             Text {
@@ -2525,7 +2730,8 @@ export component SoundsPage inherits Rectangle {
                         }
                     }
                     if SoundsData.tag-filter.chips.length + SoundsData.tag-filter.more.length > 0: FilterList {
-                        name: "TAG";
+                        plain: true;
+                        name: "Tag";
                         more-name: "More tags";
                         filter: SoundsData.tag-filter;
                         toggled(text) => { SoundsData.toggle-choice("tag", text); }
@@ -2533,10 +2739,12 @@ export component SoundsPage inherits Rectangle {
                     }
                     VerticalLayout {
                         Caps {
-                            text: "SHOW ONLY";
+                            plain: true;
+                            text: "Show only";
                             height: 22px;
                         }
                         TickLine {
+                            plain: true;
                             text: "Favourites";
                             on: SoundsData.favourites;
                             clicked => { SoundsData.toggle("favourites"); }
@@ -2549,17 +2757,20 @@ export component SoundsPage inherits Rectangle {
                             released(v) => { SoundsData.like-favourites-set(v); }
                         }
                         if SoundsData.knows-use: TickLine {
+                            plain: true;
                             text: "In my songs";
                             on: SoundsData.used;
                             clicked => { SoundsData.toggle("used"); }
                         }
                         if SoundsData.knows-use: TickLine {
+                            plain: true;
                             text: "Unused";
                             on: SoundsData.unused;
                             clicked => { SoundsData.toggle("unused"); }
                         }
                         // Only while folders are picked on the folder tree: a click shows every folder's sounds again.
                         if SoundsData.folder != "": TickLine {
+                            plain: true;
                             text: "Folders: " + SoundsData.folder;
                             on: true;
                             clicked => { SoundsData.toggle("folder"); }
@@ -2569,12 +2780,14 @@ export component SoundsPage inherits Rectangle {
                     VerticalLayout {
                         // Only sounds whose audio is exactly the same are copies: one of each shows while it's on.
                         TickLine {
+                            plain: true;
                             text: SoundsData.hide-copies-text;
                             on: SoundsData.hide-copies;
                             clicked => { SoundsData.toggle("hide-copies"); }
                         }
                         // Sounds silent all through, or empty, are left out while it's on (Solomon, 12 Nov 2026).
                         TickLine {
+                            plain: true;
                             text: SoundsData.hide-silent-text;
                             on: SoundsData.hide-silent;
                             clicked => { SoundsData.toggle("hide-silent"); }
@@ -2599,9 +2812,10 @@ export component SoundsPage inherits Rectangle {
                 }
                 // Rediscover's own choices, in the filters' place: the types, how far afield, and how many.
                 if SoundsData.view == 4: VerticalLayout {
-                    spacing: Space.md;
+                    spacing: Space.lg;
                     FilterList {
-                        name: "TYPE";
+                        plain: true;
+                        name: "Type";
                         more-name: "More types";
                         filter: SoundsData.re-type-filter;
                         spare-room: column.spare-room;
@@ -2626,7 +2840,8 @@ export component SoundsPage inherits Rectangle {
                     VerticalLayout {
                         padding-right: Space.sm;
                         Caps {
-                            text: "HOW FAR AFIELD";
+                            plain: true;
+                            text: "How far afield";
                             height: 22px;
                         }
                         StudioSlider {
@@ -2639,7 +2854,8 @@ export component SoundsPage inherits Rectangle {
                     }
                     VerticalLayout {
                         Caps {
-                            text: "HOW MANY";
+                            plain: true;
+                            text: "How many";
                             height: 22px;
                         }
                         HorizontalLayout {
@@ -2664,6 +2880,7 @@ export component SoundsPage inherits Rectangle {
                         }
                     }
                     TickLine {
+                        plain: true;
                         text: "Sounds used once too";
                         on: SoundsData.re-rarely;
                         clicked => { SoundsData.re-toggle-rarely(); }
@@ -2686,18 +2903,21 @@ export component SoundsPage inherits Rectangle {
                 }
                 // The kit builder's choices, in the filters' place.
                 if SoundsData.view == 5: VerticalLayout {
-                    spacing: Space.md;
+                    spacing: Space.lg;
                     VerticalLayout {
                         Caps {
-                            text: "ROLL FROM";
+                            plain: true;
+                            text: "Roll from";
                             height: 22px;
                         }
                         TickLine {
+                            plain: true;
                             text: "Sounds I haven't used";
                             on: SoundsData.kit-unused;
                             clicked => { SoundsData.kit-toggle("unused"); }
                         }
                         TickLine {
+                            plain: true;
                             text: "One pack";
                             on: SoundsData.kit-pack;
                             clicked => { SoundsData.kit-toggle("pack"); }
@@ -2706,7 +2926,8 @@ export component SoundsPage inherits Rectangle {
                     VerticalLayout {
                         padding-right: Space.sm;
                         Caps {
-                            text: "HOW IT PICKS";
+                            plain: true;
+                            text: "How it picks";
                             height: 22px;
                         }
                         StudioSlider {
@@ -2740,20 +2961,24 @@ export component SoundsPage inherits Rectangle {
                     }
                     VerticalLayout {
                         Caps {
-                            text: "EXPORT AS";
+                            plain: true;
+                            text: "Export as";
                             height: 22px;
                         }
                         TickLine {
+                            plain: true;
                             text: "Elektron ready (48 kHz)";
                             on: SoundsData.kit-elektron;
                             clicked => { SoundsData.kit-toggle("elektron"); }
                         }
                         TickLine {
+                            plain: true;
                             text: "Mono";
                             on: SoundsData.kit-mono;
                             clicked => { SoundsData.kit-toggle("mono"); }
                         }
                         TickLine {
+                            plain: true;
                             text: "Normalise";
                             on: SoundsData.kit-normalise;
                             clicked => { SoundsData.kit-toggle("normalise"); }

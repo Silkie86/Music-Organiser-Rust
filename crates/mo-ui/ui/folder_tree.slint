@@ -209,7 +209,9 @@ export component FolderTree inherits Rectangle {
     // while (as the filter column does), without changing how it's kept for a wider window.
     in property <bool> narrow;
     property <bool> open-narrow;
-    property <bool> shut: root.narrow ? !root.open-narrow : root.folded;
+    // Shut, it takes no room at all: the page has a line of its own that opens it (`turn`), not the tab here.
+    in property <bool> no-tab;
+    out property <bool> shut: root.narrow ? !root.open-narrow : root.folded;
     in property <bool> any-picked;
     // What's in the picks: their types, and the line under them ("1,004 sounds · 62 used · 942 never used") with the
     // share of them used.
@@ -231,7 +233,7 @@ export component FolderTree inherits Rectangle {
     property <length> least: root.part != "" ? Widths.least(root.part) : 180px;
     property <length> most-now: max(root.part != "" ? Widths.usual(root.part) : 280px, root.most-wide);
     property <length> shown-wide: max(root.least, min(root.wide, root.most-now));
-    out property <length> room: root.narrow || root.folded ? 28px + Space.sm : root.shown-wide + Space.lg;
+    out property <length> room: root.no-tab && (root.narrow || root.folded) ? 0px : root.narrow || root.folded ? 28px + Space.sm : root.shown-wide + Space.lg;
     // Whether its search box has the keys (a page's own keys leave them to it while it does).
     out property <bool> typing;
     callback toggled(string);
@@ -244,6 +246,10 @@ export component FolderTree inherits Rectangle {
     callback search-edited(string);
     callback cleared();
     callback fold();
+    // Opens it, or folds it away.
+    public function turn() {
+        root.fold-or-open();
+    }
     function fold-or-open() {
         if root.narrow {
             root.open-narrow = !root.open-narrow;
@@ -251,7 +257,7 @@ export component FolderTree inherits Rectangle {
             root.fold();
         }
     }
-    width: root.shut ? 28px : root.shown-wide;
+    width: !root.shut ? root.shown-wide : root.no-tab ? 0px : 28px;
     clip: true;
     background: root.narrow && !root.shut ? Theme.background : transparent;
     Rectangle {
@@ -259,7 +265,7 @@ export component FolderTree inherits Rectangle {
         width: 1px;
         background: Theme.edge;
     }
-    if root.shut: Rectangle {
+    if root.shut && !root.no-tab: Rectangle {
         width: 27px;
         border-radius: Theme.radius;
         background: Theme.surface;

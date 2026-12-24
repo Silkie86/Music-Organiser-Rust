@@ -61,13 +61,16 @@ use mo_sounds::rediscover::{self, FolderUse};
 use mo_sounds::scan::HearAgain;
 use mo_sounds::usage::{self, Usage};
 use mo_sounds::{Sound, SoundsDb, SoundsError};
-use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    Timer, TimerMode, VecModel,
+};
 
 use crate::filters::FilterModels;
 use crate::finder::How;
 use crate::{
-    AlikeLine, AppKeys, AppWindow, CardAction, FolderLine, MenuItem, PickedSound, SoundFact, SoundLine, SoundTile,
-    SoundsData, TileRow, UsedInLine, YearBar,
+    AlikeLine, AppKeys, AppWindow, CardAction, FolderLine, MenuItem, PickedSound, SoundLine, SoundTile, SoundsData,
+    TileRow, UsedInLine, YearBar,
 };
 use mo_library::ProjectFile;
 
@@ -591,6 +594,7 @@ fn line(p: &Page, row: usize, at: usize) -> SoundLine {
     let used = p.list.used_in(at);
     SoundLine {
         row: row as i32,
+        place: at as i32,
         name: s.name().into(),
         sound_type: now.sound_type.into(),
         colour: list::type_colour(now.sound_type),
@@ -656,6 +660,34 @@ fn card_wave(s: &Sound) -> (String, i32) {
     .unwrap_or_default()
 }
 
+/// The small waveform on the line of the sound at `place` in the library, `size` of the screen's pixels: its lines
+/// `line` of them wide with a gap as wide between; in its type's colour when it's `lit`, else grey. Empty while it's
+/// read ([`peaks`]).
+fn strip_picture(place: i32, size: (i32, i32), line: i32, ink: slint::Color, tint: slint::Color, lit: bool) -> Image {
+    // More than any list is wide on any screen: a size worked out wrong mid-layout asks for no more than this.
+    let (width, height) = (size.0.clamp(0, 8192) as usize, size.1.clamp(0, 512) as usize);
+    let look = mo_app::wave_strip::Paint {
+        width,
+        height,
+        line: line.max(1) as usize,
+        gap: line.max(1) as usize,
+        colour: if lit { tint } else { ink }.as_argb_encoded() & 0xFF_FF_FF,
+        alpha: if lit { 1.0 } else { 0.42 },
+    };
+    let pixels = PAGE.with(|p| {
+        let p = p.borrow();
+        let s = p.list.sound(usize::try_from(place).ok()?)?;
+        let seconds = s.analysis.as_ref().map_or(0.0, |a| a.seconds);
+        peaks::with(s, |w| mo_app::wave_strip::paint(&w.to_vec(), seconds, look))
+    });
+    let Some(pixels) = pixels.filter(|p| !p.is_empty()) else { return Image::default() };
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
+    for (to, [r, g, b, a]) in buffer.make_mut_slice().iter_mut().zip(pixels) {
+        *to = Rgba8Pixel { r, g, b, a };
+    }
+    Image::from_rgba8_premultiplied(buffer)
+}
+
 /// The waveforms of the sounds on show with these ids are back ([`peaks`]): the tiles show them, and so does the
 /// picked sound's card when it's one of them.
 fn waves_arrived(app: &AppWindow, ids: &[i64]) {
@@ -668,6 +700,9 @@ fn waves_arrived(app: &AppWindow, ids: &[i64]) {
         TILE_ROWS.with(|m| m.notify.reset());
         grid::changed();
     }
+    // The small ones on the lines of a list, and of the card's.
+    let data = app.global::<SoundsData>();
+    data.set_strips_asked(data.get_strips_asked().wrapping_add(1));
     if let Some(card) = card {
         show_card_wave(app, card);
     }
@@ -2961,14 +2996,17 @@ fn show_actions(data: &SoundsData, shortcuts: &Shortcuts) {
             key,
             id: id.into(),
             enabled: true,
-            main: false,
+            // The one button lit.
+            main: id == TO_BITWIG,
             danger: false,
             quiet: mo_app::themes::quiet_button(text),
             icon: mo_app::themes::button_icon(text).into(),
         });
     }
     data.set_menu(ModelRc::new(VecModel::from(menu)));
-    data.set_actions(ModelRc::new(VecModel::from(crate::icons_last(actions))));
+    let (signs, words): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| !a.icon.is_empty());
+    data.set_lead_actions(ModelRc::new(VecModel::from(words)));
+    data.set_actions(ModelRc::new(VecModel::from(signs)));
     data.set_play_tip(
         "Play or stop the picked sound. A click on the sound playing stops it too, and so does a right click on its \
          waveform."
@@ -2990,6 +3028,9 @@ fn wire(app: &AppWindow, feed: Feed, shortcuts: &Shortcuts) {
     data.set_tile_rows(ModelRc::from(TILE_ROWS.with(|m| m.clone()) as Rc<dyn Model<Data = TileRow>>));
     data.set_lines(ModelRc::from(LINES.with(|m| m.clone()) as Rc<dyn Model<Data = SoundLine>>));
     data.set_views(strings(VIEWS));
+    data.on_strip(|place, width, height, line, ink, tint, lit, _| {
+        strip_picture(place, (width, height), line, ink, tint, lit)
+    });
     show_actions(&data, shortcuts);
     edit_strip::show_keys(app, shortcuts);
     // The filters whose choices don't come from the sounds (length, key, tempo) show from the start, without numbers
@@ -4522,21 +4563,15 @@ fn picked_sound(p: &Page, at: usize) -> PickedSound {
     let Some(now) = p.list.now(at) else { return PickedSound::default() };
     let s = now.sound;
     let a = s.analysis.as_ref();
-    let mut facts = vec![
-        ("Key", list::key_text(s)),
-        ("Tempo", a.and_then(|a| a.bpm).map(list::bpm_text).unwrap_or_default()),
-        ("Length", a.map(|a| list::length_text(a.seconds)).unwrap_or_default()),
-    ];
-    if let Some(used) = p.list.used_in(at) {
-        facts.push(("Used", list::used_text(Some(used))));
-    }
-    let facts: Vec<SoundFact> = facts
-        .into_iter()
-        .map(|(name, value)| SoundFact {
-            name: name.into(),
-            value: if value.is_empty() { "–".into() } else { value.into() },
-        })
-        .collect();
+    let facts: Vec<String> = [
+        list::key_text(s),
+        a.and_then(|a| a.bpm).map(list::bpm_text).unwrap_or_default(),
+        a.map(|a| list::length_text(a.seconds)).unwrap_or_default(),
+        list::used_words(p.list.used_in(at)),
+    ]
+    .into_iter()
+    .filter(|f| !f.is_empty())
+    .collect();
     let used = used_in(p, at);
     let lines = |lines: &[list::ProjectLine]| -> ModelRc<UsedInLine> {
         let lines: Vec<UsedInLine> = lines
@@ -4552,11 +4587,11 @@ fn picked_sound(p: &Page, at: usize) -> PickedSound {
         ModelRc::new(VecModel::from(lines))
     };
     let type_from = match now.type_source {
-        "you" => "· you set this",
-        "name" => "· from its name",
-        "learned" => "· learned from your library",
-        "model" => "· guessed from how it sounds",
-        _ => "",
+        "you" => "You set its type",
+        "name" => "Its type is from its name. Pick your own here",
+        "learned" => "Its type is learned from your library. Pick your own here",
+        "model" => "Its type is guessed from how it sounds. Pick your own here",
+        _ => "Pick its type here",
     };
     let (wave_shape, wave_points) = card_wave(s);
     PickedSound {
@@ -4571,12 +4606,12 @@ fn picked_sound(p: &Page, at: usize) -> PickedSound {
         wave: wave_shape.into(),
         points: wave_points,
         seconds: a.map_or(0.0, |a| a.seconds) as f32,
-        facts: ModelRc::new(VecModel::from(facts)),
+        facts: facts.join(" · ").into(),
         favourite: now.favourite,
         own_type: now.own_type.unwrap_or_default().into(),
         character: a.map(|a| a.character.join(", ")).unwrap_or_default().into(),
         projects: lines(&used.lines),
-        projects_title: used.title.into(),
+        projects_count: used.title.strip_prefix("Used in ").unwrap_or_default().into(),
         projects_note: used.note.into(),
         every_save: lines(&used.every_lines),
         every_save_note: used.every_note.into(),
@@ -5257,7 +5292,7 @@ fn send_to_bitwig(app: &AppWindow, feed: &Feed, id: i64, path: String, name: Str
 fn show_sending(app: &AppWindow, sending: bool) {
     let data = app.global::<SoundsData>();
     let text = CARD_ACTIONS.iter().find(|a| a.1 == TO_BITWIG).map_or("", |a| a.0);
-    let actions = data.get_actions();
+    let actions = data.get_lead_actions();
     for i in 0..actions.row_count() {
         if let Some(mut a) = actions.row_data(i).filter(|a| a.id == TO_BITWIG) {
             a.enabled = !sending;
@@ -7029,7 +7064,7 @@ mod tests {
         let b = card(&p, 1);
         assert_eq!(
             (b.own_type.as_str(), b.sound_type.as_str(), b.type_from.as_str()),
-            ("Perc", "Perc", "· you set this")
+            ("Perc", "Perc", "You set its type")
         );
         assert!(p.types.iter().any(|(t, _)| t == "Perc"), "{:?}", p.types);
         assert_eq!(p.tags, ["Bright", "dusty", "Warm"]);
@@ -7040,7 +7075,7 @@ mod tests {
         let c = card(&p, 2);
         assert_eq!(
             (c.own_type.as_str(), c.sound_type.as_str(), c.type_from.as_str()),
-            ("", "Snare", "· from its name")
+            ("", "Snare", "Its type is from its name. Pick your own here")
         );
         // A sound not in the list isn't taken.
         yours::take(&mut p, 99, Change::Favourite(true), 8);
@@ -7091,20 +7126,18 @@ mod tests {
         let mut p = Page { list: lib.list.clone(), places: lib.places.clone(), ..Page::default() };
         // The first sound's own song, which opens on the Songs page by its save's id; Every save names the save.
         let card = picked_sound(&p, 0);
-        assert_eq!(card.projects_title, "Used in 1");
+        assert_eq!(card.projects_count, "1");
         let line = card.projects.row_data(0).unwrap_or_default();
         assert_eq!((line.id, line.name.as_str(), line.daw.as_str()), (5, "Night drive", "FL Studio"));
         let save = card.every_save.row_data(0).unwrap_or_default();
         assert_eq!((save.id, save.name.as_str(), card.more_saves), (5, "Night drive_3", false));
-        let facts: Vec<(String, String)> =
-            card.facts.iter().map(|f| (f.name.to_string(), f.value.to_string())).collect();
-        assert!(facts.contains(&("Used".to_owned(), "1 song".to_owned())), "{facts:?}");
+        assert_eq!(card.facts, "used in 1 song");
         // The second, which no project uses: none, until Rediscover says it sounds like the first.
         let card = picked_sound(&p, 1);
-        assert_eq!((card.projects_title.as_str(), card.projects.row_count()), ("Used in 0", 0));
+        assert_eq!((card.projects_count.as_str(), card.projects.row_count()), ("0", 0));
         p.re_likes = HashMap::from([(2, 1)]);
         let card = picked_sound(&p, 1);
-        assert_eq!(card.projects_title, "Used in 0");
+        assert_eq!(card.projects_count, "0");
         assert!(card.projects_note.contains("Boom kick, which it sounds like, is in 1 song"), "{}", card.projects_note);
         assert_eq!(card.projects.row_count(), 1);
     }
