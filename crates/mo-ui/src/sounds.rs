@@ -7075,7 +7075,7 @@ mod tests {
         let c = card(&p, 2);
         assert_eq!(
             (c.own_type.as_str(), c.sound_type.as_str(), c.type_from.as_str()),
-            ("", "Snare", "From its name")
+            ("", "Snare", "Its type is from its name. Pick your own here")
         );
         // A sound not in the list isn't taken.
         yours::take(&mut p, 99, Change::Favourite(true), 8);
