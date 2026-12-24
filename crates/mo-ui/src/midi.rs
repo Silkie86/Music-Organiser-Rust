@@ -5256,8 +5256,8 @@ mod tests {
     #[test]
     fn the_sample_holds_every_kind_and_a_copy() {
         let s = sample();
-        assert_eq!(s.cat.entries.len(), 9);
-        assert_eq!(s.cat.phrase_count, 10);
+        assert_eq!(s.cat.entries.len(), 12);
+        assert_eq!(s.cat.phrase_count, 13);
         assert!(Role::ALL.iter().filter(|r| **r != Role::Other).all(|r| s.cat.role_counts().contains_key(r)));
     }
 
