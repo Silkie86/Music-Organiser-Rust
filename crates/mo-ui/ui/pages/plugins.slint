@@ -4,7 +4,7 @@
 // there. Only shared parts from studio.slint; mo-app decides every word (mo_app::plugins), mo-ui/src/plugins.rs
 // fills it. Read-only for now: Clean up, Uninstall and Move join in the page's second part.
 import { ListView, ListBox, Fit } from "../list.slint";
-import { Theme, AppKeys, Type, Space, Well, InfoTip, NoticeStrip, SearchBox, ToggleChip, TickBox, FilterPicks, FilterList, FilterColumn, FilterView, ListLine, CutText, Caps, ColumnHead, StudioButton, LinkText, CardAction, CardActions, MenuItem, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, TabBar, Icons, SignChip, Widths } from "../studio.slint";
+import { Theme, CardPane, LineMark, Seam, AppKeys, Type, Space, Well, InfoTip, SearchBox, ToggleChip, TickBox, FilterPicks, FilterList, FilterColumn, FilterView, ListLine, CutText, Caps, ColumnHead, StudioButton, LinkText, CardAction, CardActions, MenuItem, RightClickMenu, SidePanel, PanelDivider, EmptyState, Dot, PageHeader, YearRange, YearBar, TabBar, Icons, SignChip, Widths } from "../studio.slint";
 
 // One line of the list.
 export struct PluginListLine {
@@ -13,13 +13,21 @@ export struct PluginListLine {
     name: string,
     // "VST3 · Instrument · Xfer Records · FL Studio, Bitwig".
     details: string,
-    // "12 songs", or "No songs".
+    // How many songs use it, and how tall each year's bar is (0 to 1, oldest first; 0 for a year it wasn't used in).
     songs: string,
+    bars: [float],
     // "Mar 2024", or "Never".
     last: string,
     size: string,
     // 0 installed, 1 missing, 2 installed but unused.
     state: int,
+}
+
+// One year of the card's chart: how many songs used the plugin that year ("" for none), and how tall its bar is.
+export struct YearColumn {
+    year: string,
+    songs: string,
+    share: float,
 }
 
 // A moved folder whose link doesn't work, on the line above the list (the whole-app review of 19 Nov, PM-2): its
@@ -121,6 +129,8 @@ export global PluginsData {
     // The Install these cards, what they'd open, or that every song has what it needs.
     in property <[NeededCard]> cards;
     in property <string> cards-summary;
+    // The same in a few words, for the line over the list.
+    in property <string> cards-short;
     in property <bool> all-installed;
     // "46.7 GB in 2 plugins none of your songs have used in over 2 years."
     in property <string> freeable;
@@ -164,14 +174,24 @@ export global PluginsData {
     in property <bool> has-pick;
     in property <string> name;
     in property <string> facts;
+    // "Used in 6 songs, last in October 2026 · 2.04 GB", under its years.
+    in property <string> used;
+    in property <[YearColumn]> year-columns;
+    // How many years the lines' bars run over.
+    in property <int> chart-years;
     in property <string> state-text;
     in property <int> state;
     in property <string> other;
     in property <[CardAction]> actions;
     // The ones that change files (Clean up, Uninstall, Move), kept apart from the ones that only show things.
     in property <[CardAction]> file-actions;
+    // Uninstall, apart from the rest.
+    in property <[CardAction]> uninstall-actions;
     in property <[MenuItem]> menu;
-    in property <[string]> tabs;
+    // What each tab holds: how many songs, its room, how many copies.
+    in property <string> songs-count;
+    in property <string> room-size;
+    in property <string> copies-count;
     in-out property <int> tab;
     in property <string> uses-note;
     in property <[UseRow]> uses;
@@ -244,20 +264,57 @@ export global PluginsData {
     callback open-use(int);
 }
 
-// A plugin's state as a small word in its colour.
-component StatePill inherits Rectangle {
-    in property <int> state;
-    in property <string> text;
-    property <color> tint: state == 1 ? Theme.missing : state == 2 ? Theme.warning : Theme.ok;
-    width: label.preferred-width + 2 * Space.sm;
-    height: 20px;
-    border-radius: 10px;
-    background: tint.transparentize(85%);
-    label := Text {
-        text: root.text;
-        color: root.tint;
-        font-size: Type.tiny;
-        font-weight: 600;
+// The years a plugin was used in, as little bars on its line: grey, and lit on the line picked.
+component YearBars inherits Rectangle {
+    in property <[float]> bars;
+    in property <bool> lit;
+    property <length> step: root.width / max(1, root.bars.length);
+    // Never so wide that they read as blocks.
+    property <length> bar: clamp(root.step - max(2px, root.step / 8), 2px, 42px);
+    for share[i] in root.bars: Rectangle {
+        x: i * root.step + (root.step - self.width) / 2;
+        y: root.height - self.height;
+        width: root.bar;
+        // A year with nothing is a faint foot, so the years keep their places.
+        height: share > 0 ? max(3px, root.height * share) : 1px;
+        background: share == 0 ? Theme.stroke : root.lit ? Theme.accent : Theme.muted;
+    }
+}
+
+// The same for the card: a bar for each year with how many songs, over the year.
+component YearChart inherits Well {
+    property <length> step: (root.width - 2 * Space.md) / max(1, PluginsData.year-columns.length);
+    // With room for "2026" under each bar, else "26", else only some of them.
+    property <int> every: max(1, ceil(24px / root.step));
+    height: 128px;
+    for c[i] in PluginsData.year-columns: Rectangle {
+        x: Space.md + i * root.step;
+        y: Space.sm;
+        width: root.step;
+        height: root.height - 2 * Space.sm;
+        property <length> room: self.height - 2 * 18px;
+        bar := Rectangle {
+            width: clamp(root.step - Space.sm, 3px, 56px);
+            height: c.share > 0 ? max(3px, parent.room * c.share) : 2px;
+            y: 18px + parent.room - self.height;
+            border-radius: 2px;
+            background: c.share > 0 ? Theme.accent : Theme.stroke;
+        }
+        Text {
+            y: bar.y - self.height - 2px;
+            text: c.songs;
+            color: Theme.text;
+            font-family: Theme.number-font;
+            font-size: Type.small;
+        }
+        Text {
+            y: parent.height - self.height;
+            visible: mod(PluginsData.year-columns.length - 1 - i, root.every) == 0;
+            text: root.step >= 36px ? c.year : "'" + mod(c.year.to-float(), 100);
+            color: Theme.muted;
+            font-family: Theme.number-font;
+            font-size: Type.small;
+        }
     }
 }
 
@@ -326,139 +383,89 @@ component NeededTile inherits Rectangle {
     }
 }
 
-// The picked plugin. Nothing in it may be wider than the card: long names and paths wrap.
-component PluginPanel inherits SidePanel {
-    closable: PluginsData.has-pick;
-    close => { PluginsData.close-panel(); }
-    if !PluginsData.has-pick: EmptyState {
-        vertical-stretch: 1;
-        title: "Pick a plugin";
-    }
-    if PluginsData.has-pick: HorizontalLayout {
+// The songs using the picked plugin (or, with Every save, each save that does), newest first.
+component SongsPane inherits CardPane {
+    // How tall its list may be: past that it turns on its own, as there can be hundreds.
+    in property <length> most;
+    head: "Songs";
+    count: PluginsData.songs-count;
+    spacing: Space.sm;
+    FlexboxLayout {
+        width: root.width;
         spacing: Space.sm;
-        alignment: start;
-        StatePill {
-            state: PluginsData.state;
-            text: PluginsData.state-text;
+        cross-axis-alignment: center;
+        // Each DAW its songs come from, as a chip: pick as many as you like, as the list's DAW filter.
+        if PluginsData.use-daws.chips.length > 0: FilterPicks {
+            name: "DAW";
+            filter: PluginsData.use-daws;
+            toggled(text) => { PluginsData.use-daw-picked(text); }
+            cleared => { PluginsData.use-daws-cleared(); }
         }
-    }
-    if PluginsData.has-pick: Text {
-        text: PluginsData.name;
-        color: Theme.text;
-        font-family: Theme.title-font;
-        font-size: Type.panel-title;
-        font-weight: 600;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if PluginsData.has-pick: Text {
-        text: PluginsData.facts;
-        color: Theme.muted;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    if PluginsData.has-pick && PluginsData.other != "": Text {
-        text: PluginsData.other;
-        color: Theme.ok;
-        font-size: Type.meta;
-        wrap: word-wrap;
-        min-width: 0px;
-    }
-    // Every card's buttons in even columns (the UX review of 10 Nov, B2); the three that change files stand on
-    // their own under a thin line, away from the ones that only show things (E6).
-    if PluginsData.has-pick: CardActions {
-        room: root.inside;
-        actions: PluginsData.actions;
-        chosen(id) => { PluginsData.menu-chosen(id); }
-    }
-    if PluginsData.has-pick: Rectangle {
-        height: 1px;
-        background: Theme.edge;
-    }
-    if PluginsData.has-pick: CardActions {
-        room: root.inside;
-        actions: PluginsData.file-actions;
-        chosen(id) => { PluginsData.menu-chosen(id); }
-    }
-    if PluginsData.has-pick: TabBar {
-        tabs: PluginsData.tabs;
-        current <=> PluginsData.tab;
-    }
-    // The songs using it.
-    if PluginsData.has-pick && PluginsData.tab == 0: VerticalLayout {
-        spacing: Space.sm;
-        vertical-stretch: 1;
-        HorizontalLayout {
-            spacing: Space.sm;
-            alignment: start;
-            // Each DAW its songs come from, as a chip: pick as many as you like, as the list's DAW filter.
-            if PluginsData.use-daws.chips.length > 0: FilterPicks {
-                name: "DAW";
-                filter: PluginsData.use-daws;
-                toggled(text) => { PluginsData.use-daw-picked(text); }
-                cleared => { PluginsData.use-daws-cleared(); }
-            }
-            ToggleChip {
-                text: "Every save";
-                on: PluginsData.every-save;
-                clicked => { PluginsData.every-save-toggled(); }
-            }
-            // How many saves in all, and which one each song's line stands for: behind an "i", not on the card
-            // (Solomon, 24 Nov 2026: explanations in tooltips).
-            if PluginsData.uses-note != "": VerticalLayout {
-                alignment: center;
-                InfoTip { text: PluginsData.uses-note; }
-            }
+        ToggleChip {
+            text: "Every save";
+            on: PluginsData.every-save;
+            clicked => { PluginsData.every-save-toggled(); }
         }
-        Well {
-            min-height: 220px;
-            vertical-stretch: 1;
-            ListView {
-                for u in PluginsData.uses: use-line := ListLine {
-                    height: 36px;
-                    tip: "Open it on the Songs page";
-                    clicked => { PluginsData.open-use(u.at); }
-                    HorizontalLayout {
-                        padding-left: Space.md;
-                        padding-right: Space.md;
-                        spacing: Space.sm;
-                        VerticalLayout {
-                            alignment: center;
-                            Dot { tint: Theme.daw(u.daw); }
-                        }
-                        CutText {
-                            over: use-line.resting;
-                            mouse: use-line.mouse;
-                            text: u.name;
-                            color: Theme.text;
-                            font-size: Type.body;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        if u.saves != "": Text {
-                            text: u.saves;
-                            color: Theme.faint;
-                            font-size: Type.small;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: u.date;
-                            color: Theme.muted;
-                            font-family: Theme.number-font;
-                            font-size: Type.small;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
-                            width: 96px;
-                        }
-                    }
+        // How many saves in all, and which one each song's line stands for: behind an "i", not on the card
+        // (Solomon, 24 Nov 2026: explanations in tooltips).
+        if PluginsData.uses-note != "": InfoTip { text: PluginsData.uses-note; }
+    }
+    ListView {
+        height: clamp(PluginsData.uses.length * 32px, 32px, max(96px, root.most));
+        for u in PluginsData.uses: use-line := ListLine {
+            height: 32px;
+            tip: "Open it on the Songs page";
+            clicked => {
+                // Not on a right press, which picks a line for its menu (these have none).
+                if (!AppKeys.picking-for-menu) {
+                    PluginsData.open-use(u.at);
+                }
+            }
+            HorizontalLayout {
+                width: 100%;
+                height: 100%;
+                padding-left: Space.xs;
+                padding-right: Space.sm;
+                spacing: Space.sm;
+                LineMark { tint: Theme.daw(u.daw); }
+                CutText {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    over: use-line.resting;
+                    mouse: use-line.mouse;
+                    text: u.name;
+                    color: Theme.text;
+                    font-size: Type.meta;
+                    vertical-alignment: center;
+                }
+                // Not in a narrow card, where they'd leave the name no room.
+                if u.saves != "" && root.width >= 300px: Text {
+                    text: u.saves;
+                    color: Theme.faint;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                }
+                Text {
+                    width: 96px;
+                    text: u.date;
+                    color: Theme.muted;
+                    font-family: Theme.number-font;
+                    font-size: Type.meta;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
                 }
             }
         }
     }
-    // Its room on disk.
+}
+
+// Its room on disk; or Clean up, Uninstall and Move, which take its place while they're under way.
+component DiskPane inherits CardPane {
+    head: "On disk";
+    count: PluginsData.room-size;
     // Clean up: the folders that may go, ticked or not, and why the rest stay; then what went, with Put back.
-    if PluginsData.has-pick && PluginsData.tab == 1 && PluginsData.clean-shown: VerticalLayout {
+    if PluginsData.clean-shown: VerticalLayout {
         spacing: Space.md;
         Text {
             text: PluginsData.clean-title;
@@ -602,7 +609,7 @@ component PluginPanel inherits SidePanel {
             }
         }
     }
-    if PluginsData.has-pick && PluginsData.tab == 1 && !PluginsData.clean-shown: VerticalLayout {
+    if !PluginsData.clean-shown: VerticalLayout {
         spacing: Space.md;
         if PluginsData.binned-text != "": HorizontalLayout {
             spacing: Space.sm;
@@ -669,7 +676,7 @@ component PluginPanel inherits SidePanel {
             wrap: word-wrap;
             min-width: 0px;
         }
-        if PluginsData.room-folders.length > 0: Caps { text: "FILES AND FOLDERS"; }
+        if PluginsData.room-folders.length > 0: Caps { plain: true; text: "Files and folders"; }
         for f in PluginsData.room-folders: VerticalLayout {
             spacing: Space.xs;
             HorizontalLayout {
@@ -723,8 +730,13 @@ component PluginPanel inherits SidePanel {
             min-width: 0px;
         }
     }
-    // Its installed copies.
-    if PluginsData.has-pick && PluginsData.tab == 2: VerticalLayout {
+}
+
+// Its installed copies.
+component CopiesPane inherits CardPane {
+    head: "Installed copies";
+    count: PluginsData.copies-count;
+    VerticalLayout {
         spacing: Space.md;
         if PluginsData.copies-note != "": Text {
             text: PluginsData.copies-note;
@@ -797,8 +809,161 @@ component PluginPanel inherits SidePanel {
             min-width: 0px;
         }
     }
+}
+
+// The picked plugin: the years you used it in first of all, one lit button, its lists under tabs, and at the foot what
+// changes its files (Solomon's yes to the pictures of 23 Dec 2026). Nothing in it may be wider than the card: long
+// names and paths wrap.
+component PluginPanel inherits SidePanel {
+    edge: Space.lg;
+    close => { PluginsData.close-panel(); }
+    // Another plugin's card starts at its top, not as far down as the last one was scrolled.
+    property <string> plugin: PluginsData.name;
+    changed plugin => { self.to-top(); }
+    // So wide that its lists stand side by side, with no tabs. The card's width is set by hand, so this doesn't depend
+    // on itself.
+    property <bool> wide: root.width >= 1000px;
+    property <length> gap: root.wide ? 2 * Space.xl : 0px;
+    property <length> column: root.wide ? min(480px, (root.inside - 2 * root.gap) / 3) : root.inside;
+    property <length> songs-wants;
+    property <length> disk-wants;
+    property <length> copies-wants;
+    HorizontalLayout {
+        spacing: Space.sm;
+        // Clear of the card's ×.
+        padding-right: Space.xl;
+        Text {
+            text: PluginsData.state-text;
+            // Darker on a light theme, where the colours are too pale for words.
+            property <color> tint: PluginsData.state == 1 ? Theme.missing : PluginsData.state == 2 ? Theme.warning : Theme.ok;
+            color: Theme.light ? self.tint.mix(Theme.text, 45%) : self.tint;
+            font-size: Type.meta;
+            font-weight: 600;
+        }
+        CutText {
+            own-mouse: true;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            text: PluginsData.facts;
+            color: Theme.muted;
+            font-size: Type.meta;
+        }
+    }
+    Text {
+        text: PluginsData.name;
+        color: Theme.text;
+        font-family: Theme.title-font;
+        font-size: Type.panel-title;
+        font-weight: 600;
+        wrap: word-wrap;
+        min-width: 0px;
+    }
+    if PluginsData.other != "": Text {
+        text: PluginsData.other;
+        color: Theme.ok;
+        font-size: Type.meta;
+        wrap: word-wrap;
+        min-width: 0px;
+    }
+    if PluginsData.year-columns.length > 0: YearChart { }
+    Text {
+        text: PluginsData.used;
+        color: Theme.muted;
+        font-size: Type.meta;
+        wrap: word-wrap;
+        min-width: 0px;
+    }
+    CardActions {
+        actions: PluginsData.actions;
+        chosen(id) => { PluginsData.menu-chosen(id); }
+    }
+    if !root.wide: TabBar {
+        vertical-stretch: 0;
+        tabs: ["Songs", "On disk", "Installed copies"];
+        counts: [PluginsData.songs-count, PluginsData.room-size, PluginsData.copies-count];
+        current <=> PluginsData.tab;
+    }
+    // What's under the picked tab, or all three side by side, as tall as they say they want to be at this width.
+    Rectangle {
+        property <length> wants: root.wide ? max(root.songs-wants, max(root.disk-wants, root.copies-wants))
+            : PluginsData.tab == 0 ? root.songs-wants : PluginsData.tab == 1 ? root.disk-wants : root.copies-wants;
+        vertical-stretch: 0;
+        preferred-height: self.wants;
+        min-height: self.wants;
+        if root.wide || PluginsData.tab == 0: SongsPane {
+            x: 0;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            // The rest of the card's height, about: what's over the list and under it takes the rest.
+            most: root.height - 480px;
+            wants <=> root.songs-wants;
+        }
+        if root.wide || PluginsData.tab == 1: DiskPane {
+            x: root.wide ? root.column + root.gap : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.disk-wants;
+        }
+        if root.wide || PluginsData.tab == 2: CopiesPane {
+            x: root.wide ? 2 * (root.column + root.gap) : 0px;
+            y: 0;
+            width: root.column;
+            height: self.preferred-height;
+            wide: root.wide;
+            wants <=> root.copies-wants;
+        }
+    }
     // The spare room goes here, not between the parts.
     Rectangle { vertical-stretch: 1; }
+    // What changes its files, at the foot, away from the buttons that only show things (E6), and Uninstall away from
+    // the other two.
+    FlexboxLayout {
+        width: root.inside;
+        spacing: Space.sm;
+        alignment: space-between;
+        CardActions {
+            actions: PluginsData.file-actions;
+            chosen(id) => { PluginsData.menu-chosen(id); }
+        }
+        CardActions {
+            actions: PluginsData.uninstall-actions;
+            chosen(id) => { PluginsData.menu-chosen(id); }
+        }
+    }
+}
+
+// One of the two tips over the list: a sign in its colour and a few words.
+component TipWords inherits HorizontalLayout {
+    horizontal-stretch: 0;
+    in property <string> icon;
+    in property <color> tint;
+    in property <string> text;
+    spacing: Space.sm;
+    if root.icon != "": VerticalLayout {
+        alignment: center;
+        Path {
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.icon;
+            stroke: root.tint;
+            stroke-width: 1.5px;
+        }
+    }
+    CutText {
+        own-mouse: true;
+        min-width: 0px;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Type.meta;
+        vertical-alignment: center;
+    }
 }
 
 export component PluginsPage inherits Rectangle {
@@ -808,26 +973,30 @@ export component PluginsPage inherits Rectangle {
     changed search-asked => { search-box.focus-all(); }
 
     VerticalLayout {
+        // Its own width, so the search can take a share of the page's.
+        x: 0;
+        width: root.width;
         padding: Space.xl;
         padding-bottom: Space.lg;
         spacing: Space.md;
-        HorizontalLayout {
-            spacing: Space.md;
+        // The title and the search, as on the other lists. In a narrow window the search goes under the title.
+        FlexboxLayout {
+            property <length> room: root.width - 2 * Space.xl;
+            property <length> beside: self.room - search-box.width - Space.sm - 1px;
+            spacing: Space.sm;
             vertical-stretch: 0;
+            cross-axis-alignment: center;
+            alignment: space-between;
             PageHeader {
-                horizontal-stretch: 1;
+                width: parent.beside < 480px ? parent.room : parent.beside;
                 title: "Plugins";
                 summary: PluginsData.summary;
             }
-        }
-        HorizontalLayout {
-            spacing: Space.sm;
-            vertical-stretch: 0;
             search-box := SearchBox {
                 // Esc goes on to the window's keys (the page's next step back, app.escape), and Ctrl+Up and
                 // Ctrl+Down step through the list from here.
                 page-search: true;
-                horizontal-stretch: 1;
+                width: clamp(root.width * 0.276, 290px, 520px);
                 hint: "Search plugins or makers";
                 text <=> PluginsData.search;
                 edited(t) => { PluginsData.search-edited(t); }
@@ -901,17 +1070,38 @@ export component PluginsPage inherits Rectangle {
                 }
             }
         }
-        // What to install and what room to free, folded to one line until opened (the UX review of 10 Nov, A4: the
-        // install cards, their switch, the room line and its switch stood in four rows above the list, which
-        // started more than halfway down the window).
-        if PluginsData.has-missing || PluginsData.all-installed || PluginsData.has-sizes || PluginsData.measure-text != "": NoticeStrip {
-            quiet: true;
-            property <string> needs: PluginsData.has-missing ? PluginsData.cards-summary
+        // What to install and what room to free: one quiet line until opened (the UX review of 10 Nov, A4: they stood
+        // in four rows above the list, which started more than halfway down the window).
+        if PluginsData.has-missing || PluginsData.all-installed || PluginsData.has-sizes || PluginsData.measure-text != "": tips := VerticalLayout {
+            spacing: Space.sm;
+            vertical-stretch: 0;
+            property <string> needs: PluginsData.has-missing ? PluginsData.cards-short
                 : PluginsData.all-installed ? "Every song has the plugins it needs on this computer." : "";
-            property <string> room: PluginsData.freeable != "" ? "Room to free: " + PluginsData.freeable
+            property <string> room: PluginsData.freeable != "" ? PluginsData.freeable
                 : PluginsData.has-sizes ? "No installed plugin has gone unused that long." : PluginsData.measure-text;
-            text: self.needs != "" && self.room != "" ? self.needs + "  \u{00b7}  " + self.room : self.needs + self.room;
-            open <=> PluginsData.strip-open;
+            HorizontalLayout {
+                spacing: Space.xl;
+                if tips.needs != "": TipWords {
+                    icon: PluginsData.has-missing ? Icons.warning : "";
+                    tint: Theme.missing;
+                    text: tips.needs;
+                }
+                if tips.room != "": TipWords {
+                    icon: PluginsData.freeable != "" ? Icons.drive : "";
+                    tint: Theme.warning;
+                    text: tips.room;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    LinkText {
+                        text: PluginsData.strip-open ? "Hide" : "Show";
+                        tint: Theme.text;
+                        font-size: Type.meta;
+                        clicked => { PluginsData.strip-open = !PluginsData.strip-open; }
+                    }
+                }
+            }
             if PluginsData.strip-open: VerticalLayout {
                 spacing: Space.md;
                 padding-right: Space.sm;
@@ -923,13 +1113,13 @@ export component PluginsPage inherits Rectangle {
                     HorizontalLayout {
                         spacing: Space.md;
                         Caps {
-                            text: "INSTALL THESE TO OPEN MORE OF YOUR SONGS";
+                            plain: true;
+                            text: "Install these to open more of your songs";
                             vertical-alignment: center;
                         }
                         CutText {
                             own-mouse: true;
-                            // The strip's own line says how many songs they open.
-                            text: PluginsData.cards.length > 0 ? "" : "Cards are off.";
+                            text: PluginsData.cards.length > 0 ? PluginsData.cards-summary : "Cards are off.";
                             color: Theme.muted;
                             font-size: Type.meta;
                             vertical-alignment: center;
@@ -1015,10 +1205,13 @@ export component PluginsPage inherits Rectangle {
                 y: 0;
                 width: split.width - self.x;
                 height: split.height;
-                property <length> list-width: Widths.list-width("plugins.card", PluginsData.panel-width, self.width - divider.width, 380px, Fit.list-max);
+                // With no card the list has all the room; beside one nobody has dragged, a third of it, as on the other
+                // lists.
+                property <length> list-width: !PluginsData.has-pick ? self.width
+                    : PluginsData.panel-width == 0px ? clamp((self.width - divider.width) / 3, 380px, Fit.narrow-max)
+                    : Widths.list-width("plugins.card", PluginsData.panel-width, self.width - divider.width, 380px, Fit.list-max);
                 property <length> card-width: self.width - self.list-width - divider.width;
                 property <length> years-width: PluginsData.years.length > 1 && PluginsData.message == "" ? 56px : 0px;
-                property <bool> wide: self.list-width > 640px;
                 keys := FocusScope {
                     x: 0;
                     width: area.list-width - area.years-width;
@@ -1038,6 +1231,10 @@ export component PluginsPage inherits Rectangle {
                         reject
                     }
                     Well {
+                        // The list stands on the page itself, as on the other lists.
+                        background: transparent;
+                        border-width: 0px;
+                        lip: false;
                         if PluginsData.message != "": EmptyState {
                             x: Space.xl;
                             width: parent.width - 2 * Space.xl;
@@ -1059,53 +1256,94 @@ export component PluginsPage inherits Rectangle {
                             whole: plugin-list.rows * plugin-list.row-height;
                             seen: plugin-list.visible-height;
                             scroll-to(y) => { plugin-list.scroll-to(y); }
-                            VerticalLayout {
+                            list-box := VerticalLayout {
+                                // The columns after the years, the gaps and the edges. They go when they'd leave the
+                                // name under 120 px beside the smallest chart: the card says them too.
+                                property <length> columns: Widths.plugins-songs + Widths.plugins-last + Widths.plugins-size
+                                    + 4 * Space.md + 2 * Space.lg;
+                                property <bool> wide: self.width - self.columns - 48px >= 119px;
+                                property <length> years-most: max(48px, self.width - self.columns - 200px);
+                                property <length> years-width: !self.wide ? clamp(self.width * 0.24, 48px, 160px)
+                                    : max(self.years-least, min(Widths.plugins-years, self.years-most));
+                                // In a very wide list the years take what the name can't use (past 640 px), so the
+                                // eye has no empty stretch to cross from one to the other: up to 48 px a year, as bars
+                                // further apart stop reading as one picture.
+                                property <length> years-least: max(48px, min(self.years-most - 440px, PluginsData.chart-years * 48px));
+                                // And past that the room is left empty after the last column, so a plugin's name, years
+                                // and size stay side by side.
+                                property <length> spare: self.wide ? max(0px, self.width - self.columns - self.years-width - 640px) : 0px;
+                                property <length> songs-width: self.wide ? Widths.plugins-songs : 48px;
                                 // The headings order the list: a click goes by that column, a second turns it round.
                                 HorizontalLayout {
-                                    padding-left: Space.md + Space.xs;
-                                    padding-right: Space.md + Space.xs;
+                                    height: 30px;
+                                    padding-left: Space.lg;
+                                    padding-right: Space.lg + list-box.spare;
                                     spacing: Space.md;
-                                    Rectangle { width: 8px; }
                                     name-head := ColumnHead {
                                         horizontal-stretch: 1;
-                                        text: "PLUGIN";
+                                        preferred-width: 0px;
+                                        min-width: 0px;
+                                        text: "Plugin";
+                                        plain: true;
                                         on: PluginsData.sort-column == "Plugin";
                                         // A to Z first.
                                         up: !PluginsData.sort-reversed;
                                         clicked => { PluginsData.sort-picked("Plugin"); }
                                     }
+                                    // Over the years: nothing to order by, only their width to drag.
+                                    Rectangle {
+                                        width: list-box.years-width;
+                                        if list-box.wide: Seam {
+                                            x: -Space.md;
+                                            width: Space.md;
+                                            height: parent.height;
+                                            part: "plugins.years";
+                                            quiet: true;
+                                            now: list-box.years-width;
+                                            least: max(Widths.least("plugins.years"), list-box.years-least);
+                                            most: min(Widths.most("plugins.years"), list-box.years-most);
+                                            // Only a gap where the list is so wide that they have no other width to take.
+                                            enabled: self.least < self.most;
+                                            grows: -1;
+                                            follow: true;
+                                            resizing(w) => { Widths.plugins-years = w; }
+                                        }
+                                    }
                                     ColumnHead {
-                                        width: Widths.plugins-songs;
-                                        part: "plugins.songs";
+                                        width: list-box.songs-width;
+                                        part: list-box.wide ? "plugins.songs" : "";
                                         resizing(w) => { Widths.plugins-songs = w; }
                                         // Never so wide the name column beside it gets under 120 px.
                                         most: self.width + max(0px, name-head.width - 120px);
                                         right: true;
-                                        text: "SONGS";
+                                        text: "Songs";
+                                        plain: true;
                                         on: PluginsData.sort-column == "Songs";
                                         up: PluginsData.sort-reversed;
                                         clicked => { PluginsData.sort-picked("Songs"); }
                                     }
-                                    if area.wide: ColumnHead {
+                                    if list-box.wide: ColumnHead {
                                         width: Widths.plugins-last;
                                         part: "plugins.last";
                                         resizing(w) => { Widths.plugins-last = w; }
                                         // Never so wide the name column beside it gets under 120 px.
                                         most: self.width + max(0px, name-head.width - 120px);
                                         right: true;
-                                        text: "LAST USED";
+                                        text: "Last used";
+                                        plain: true;
                                         on: PluginsData.sort-column == "Last used";
                                         up: PluginsData.sort-reversed;
                                         clicked => { PluginsData.sort-picked("Last used"); }
                                     }
-                                    ColumnHead {
+                                    if list-box.wide: ColumnHead {
                                         width: Widths.plugins-size;
                                         part: "plugins.size";
                                         resizing(w) => { Widths.plugins-size = w; }
                                         // Never so wide the name column beside it gets under 120 px.
                                         most: self.width + max(0px, name-head.width - 120px);
                                         right: true;
-                                        text: "SIZE";
+                                        text: "Size";
+                                        plain: true;
                                         on: PluginsData.sort-column == "Size";
                                         up: PluginsData.sort-reversed;
                                         clicked => { PluginsData.sort-picked("Size"); }
@@ -1123,42 +1361,57 @@ export component PluginsPage inherits Rectangle {
                                         // Every line this height: the list counts on it.
                                         height: plugin-list.row-height;
                                         selected: line.row == PluginsData.selected;
+                                        tip: line.state == 1 ? "Missing: not installed on this computer" : line.state == 2 ? "Unused: it takes room, and no song has used it lately" : "";
                                         clicked => {
                                             keys.focus();
                                             PluginsData.select(line.row);
                                         }
                                         right-clicked(x, y) => { menu.open-at(x, y); }
+                                        // Red for one that's missing, amber for one that's big and unused.
+                                        Rectangle {
+                                            x: Space.xs + 2px;
+                                            y: (parent.height - self.height) / 2;
+                                            width: 3px;
+                                            height: parent.height - 2 * Space.md;
+                                            border-radius: 1.5px;
+                                            background: line.state == 1 ? Theme.missing : line.state == 2 ? Theme.warning : Theme.stroke;
+                                        }
                                         HorizontalLayout {
-                                            padding-left: Space.md;
-                                            padding-right: Space.md;
+                                            width: 100%;
+                                            height: 100%;
+                                            padding-left: Space.lg;
+                                            padding-right: Space.lg + list-box.spare;
                                             spacing: Space.md;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Dot { tint: line.state == 1 ? Theme.missing : line.state == 2 ? Theme.warning : Theme.ok; }
-                                            }
                                             VerticalLayout {
                                                 alignment: center;
                                                 spacing: Space.xs;
                                                 horizontal-stretch: 1;
-                                                // The state in a word beside the name, as a red dot alone is easy to miss
-                                                // (the UX review of 10 Nov, B11).
+                                                preferred-width: 0px;
+                                                min-width: 0px;
+                                                // The state as a sign beside the name, its words in the line's tooltip.
                                                 HorizontalLayout {
                                                     spacing: Space.sm;
+                                                    alignment: start;
                                                     CutText {
                                                         over: plugin-line.resting;
                                                         mouse: plugin-line.mouse;
+                                                        min-width: 0px;
                                                         text: line.name;
                                                         color: Theme.text;
-                                                        font-size: Type.row-title;
-                                                        font-weight: 500;
-                                                        horizontal-stretch: line.state == 0 ? 1 : 0;
+                                                        font-size: Type.body;
+                                                        font-weight: 600;
                                                     }
-                                                    if line.state != 0: Text {
-                                                        text: line.state == 1 ? "Missing" : "Unused";
-                                                        color: line.state == 1 ? Theme.missing : Theme.warning;
-                                                        font-size: Type.meta;
-                                                        vertical-alignment: center;
-                                                        horizontal-stretch: 1;
+                                                    if line.state != 0: VerticalLayout {
+                                                        alignment: center;
+                                                        Path {
+                                                            width: 14px;
+                                                            height: 14px;
+                                                            viewbox-width: 16;
+                                                            viewbox-height: 16;
+                                                            commands: line.state == 1 ? Icons.warning : Icons.moon;
+                                                            stroke: line.state == 1 ? Theme.missing : Theme.warning;
+                                                            stroke-width: 1.5px;
+                                                        }
                                                     }
                                                 }
                                                 CutText {
@@ -1169,15 +1422,23 @@ export component PluginsPage inherits Rectangle {
                                                     font-size: Type.meta;
                                                 }
                                             }
+                                            YearBars {
+                                                width: list-box.years-width;
+                                                height: 26px;
+                                                y: (parent.height - self.height) / 2;
+                                                bars: line.bars;
+                                                lit: line.row == PluginsData.selected;
+                                            }
                                             Text {
-                                                width: Widths.plugins-songs;
+                                                width: list-box.songs-width;
                                                 text: line.songs;
-                                                color: Theme.text;
+                                                color: Theme.muted;
+                                                font-family: Theme.number-font;
                                                 font-size: Type.meta;
                                                 vertical-alignment: center;
                                                 horizontal-alignment: right;
                                             }
-                                            if area.wide: Text {
+                                            if list-box.wide: Text {
                                                 width: Widths.plugins-last;
                                                 text: line.last;
                                                 color: Theme.muted;
@@ -1186,7 +1447,7 @@ export component PluginsPage inherits Rectangle {
                                                 vertical-alignment: center;
                                                 horizontal-alignment: right;
                                             }
-                                            Text {
+                                            if list-box.wide: Text {
                                                 width: Widths.plugins-size;
                                                 text: line.size;
                                                 color: line.state == 2 ? Theme.warning : Theme.muted;
@@ -1209,10 +1470,13 @@ export component PluginsPage inherits Rectangle {
                     years: PluginsData.years;
                     picked-from: PluginsData.years-from;
                     picked-to: PluginsData.years-to;
+                    framed: false;
+                    plain: true;
                     picked(a, b) => { PluginsData.years-picked(a, b); }
                     cleared => { PluginsData.years-cleared(); }
                 }
                 divider := PanelDivider {
+                    visible: PluginsData.has-pick;
                     x: area.list-width;
                     height: parent.height;
                     // The card's width as it's shown, so a drag starts from what you see. The list stops at its
@@ -1222,7 +1486,7 @@ export component PluginsPage inherits Rectangle {
                     resizing(w) => { PluginsData.panel-width = w; }
                     part: "plugins.card";
                 }
-                PluginPanel {
+                if PluginsData.has-pick: PluginPanel {
                     x: area.list-width + divider.width;
                     width: area.card-width;
                     height: parent.height;
@@ -1238,30 +1502,35 @@ export component PluginsPage inherits Rectangle {
             // lies over it.
             column := FilterColumn {
                 part: "plugins.filters";
+                plain: true;
                 wide: Widths.plugins-filters;
                 resizing(w) => { Widths.plugins-filters = w; }
                 page-width: split.width;
                 height: split.height;
                 active: PluginsData.any-filter;
                 if PluginsData.show-filter.chips.length + PluginsData.show-filter.more.length > 0: FilterList {
-                    name: "SHOW";
+                    plain: true;
+                    name: "Show";
                     filter: PluginsData.show-filter;
                     toggled(text) => { PluginsData.toggle("show", text); }
                     cleared => { PluginsData.clear-filter("show"); }
                 }
                 if PluginsData.kind-filter.chips.length + PluginsData.kind-filter.more.length > 0: FilterList {
-                    name: "KIND";
+                    plain: true;
+                    name: "Kind";
                     filter: PluginsData.kind-filter;
                     toggled(text) => { PluginsData.toggle("kind", text); }
                     cleared => { PluginsData.clear-filter("kind"); }
                 }
                 if PluginsData.format-filter.chips.length + PluginsData.format-filter.more.length > 0: FilterList {
-                    name: "FORMAT";
+                    plain: true;
+                    name: "Format";
                     filter: PluginsData.format-filter;
                     toggled(text) => { PluginsData.toggle("format", text); }
                     cleared => { PluginsData.clear-filter("format"); }
                 }
                 if PluginsData.daw-filter.chips.length + PluginsData.daw-filter.more.length > 0: FilterList {
+                    plain: true;
                     name: "DAW";
                     filter: PluginsData.daw-filter;
                     toggled(text) => { PluginsData.toggle("daw", text); }
